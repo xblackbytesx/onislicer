@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! wgpu 3D viewport with a depth buffer, rendered to an offscreen texture and shown as an egui
+//! image. Renders the plate grid + any number of flat-shaded meshes (per-vertex colour, so the
+//! selected object can be highlighted). World Z is up.
+
+use oni_geo::{Mat4, Vec3};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+const SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    light_dir: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) color: vec3<f32>,
+};
+
+@vertex
+fn vs_model(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> VOut {
+    var o: VOut;
+    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    o.normal = normal;
+    o.color = color;
+    return o;
+}
+
+@fragment
+fn fs_model(in: VOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.normal);
+    let l = normalize(u.light_dir.xyz);
+    let d = abs(dot(n, l)) * 0.8 + 0.2;
+    return vec4<f32>(in.color * d, 1.0);
+}
+
+@vertex
+fn vs_line(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return u.view_proj * vec4<f32>(pos, 1.0);
+}
+
+@fragment
+fn fs_line() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.34, 0.37, 0.45, 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LineVertex {
+    pub pos: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Uniforms {
+    view_proj: [[f32; 4]; 4],
+    light_dir: [f32; 4],
+}
+
+/// Orbit camera (yaw/pitch around a target, with a zoom distance). World Z is up.
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub target: Vec3,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            yaw: 0.9,
+            pitch: 0.6,
+            distance: 250.0,
+            target: Vec3::new(100.0, 60.0, 20.0),
+        }
+    }
+}
+
+impl Camera {
+    pub fn frame(&mut self, build: (f32, f32, f32), zext: (f32, f32)) {
+        self.target = Vec3::new(build.0 * 0.5, build.1 * 0.5, (zext.0 + zext.1) * 0.5);
+        let span = build.0.max(build.1).max(build.2).max(zext.1 - zext.0).max(1.0);
+        self.distance = span * 1.8;
+    }
+
+    fn eye_dir(&self) -> Vec3 {
+        Vec3::new(
+            self.pitch.cos() * self.yaw.cos(),
+            self.pitch.cos() * self.yaw.sin(),
+            self.pitch.sin(),
+        )
+    }
+
+    pub fn uniforms(&self, aspect: f32) -> Uniforms {
+        let dir = self.eye_dir();
+        let eye = self.target + dir * self.distance;
+        let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
+        let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, 0.5, self.distance * 4.0 + 2000.0);
+        Uniforms {
+            view_proj: (proj * view).to_cols_array_2d(),
+            light_dir: [dir.x, dir.y, dir.z, 0.0],
+        }
+    }
+}
+
+/// Renderable geometry: all object triangles (with colour) + the plate grid.
+pub struct Scene {
+    pub model: Vec<Vertex>,
+    pub grid: Vec<LineVertex>,
+}
+
+/// Plate grid line vertices on z = 0 spanning `bx` x `by` millimetres.
+pub fn plate_grid(bx: f32, by: f32) -> Vec<LineVertex> {
+    let mut v = Vec::new();
+    let n = 10u32;
+    for i in 0..=n {
+        let x = bx * i as f32 / n as f32;
+        v.push(LineVertex { pos: [x, 0.0, 0.0] });
+        v.push(LineVertex { pos: [x, by, 0.0] });
+    }
+    for j in 0..=n {
+        let y = by * j as f32 / n as f32;
+        v.push(LineVertex { pos: [0.0, y, 0.0] });
+        v.push(LineVertex { pos: [bx, y, 0.0] });
+    }
+    v
+}
+
+pub struct Viewport {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    model_pipeline: wgpu::RenderPipeline,
+    grid_pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    model_vbuf: Option<wgpu::Buffer>,
+    model_count: u32,
+    grid_vbuf: Option<wgpu::Buffer>,
+    grid_count: u32,
+    color_view: Option<wgpu::TextureView>,
+    depth_view: Option<wgpu::TextureView>,
+    tex_id: Option<egui::TextureId>,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+}
+
+impl Viewport {
+    pub fn new(rs: &egui_wgpu::RenderState) -> Self {
+        let device = rs.device.clone();
+        let format = rs.target_format;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewport-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewport-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-uniform"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewport-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewport-pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+
+        let model_vbl = wgpu::VertexBufferLayout {
+            array_stride: 36,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 24,
+                    shader_location: 2,
+                },
+            ],
+        };
+        let line_vbl = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            }],
+        };
+
+        let model_pipeline = make_pipeline(
+            &device,
+            &layout,
+            &shader,
+            "vs_model",
+            "fs_model",
+            model_vbl,
+            wgpu::PrimitiveTopology::TriangleList,
+            format,
+        );
+        let grid_pipeline = make_pipeline(
+            &device,
+            &layout,
+            &shader,
+            "vs_line",
+            "fs_line",
+            line_vbl,
+            wgpu::PrimitiveTopology::LineList,
+            format,
+        );
+
+        Self {
+            device,
+            queue: rs.queue.clone(),
+            model_pipeline,
+            grid_pipeline,
+            uniform_buf,
+            bind_group,
+            model_vbuf: None,
+            model_count: 0,
+            grid_vbuf: None,
+            grid_count: 0,
+            color_view: None,
+            depth_view: None,
+            tex_id: None,
+            size: (0, 0),
+            format,
+        }
+    }
+
+    pub fn set_scene(&mut self, scene: &Scene) {
+        self.model_count = scene.model.len() as u32;
+        self.model_vbuf = (!scene.model.is_empty()).then(|| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("viewport-model-vb"),
+                contents: bytemuck::cast_slice(&scene.model),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        self.grid_count = scene.grid.len() as u32;
+        self.grid_vbuf = (!scene.grid.is_empty()).then(|| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("viewport-grid-vb"),
+                contents: bytemuck::cast_slice(&scene.grid),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+    }
+
+    fn ensure_targets(&mut self, renderer: &mut egui_wgpu::Renderer, w: u32, h: u32) {
+        if self.size == (w, h) && self.color_view.is_some() {
+            return;
+        }
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let color = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewport-color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewport-depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color.create_view(&Default::default());
+        let depth_view = depth.create_view(&Default::default());
+
+        match self.tex_id {
+            Some(id) => renderer.update_egui_texture_from_wgpu_texture(
+                &self.device,
+                &color_view,
+                wgpu::FilterMode::Linear,
+                id,
+            ),
+            None => {
+                self.tex_id = Some(renderer.register_native_texture(
+                    &self.device,
+                    &color_view,
+                    wgpu::FilterMode::Linear,
+                ));
+            }
+        }
+        self.color_view = Some(color_view);
+        self.depth_view = Some(depth_view);
+        self.size = (w, h);
+    }
+
+    /// Render the scene into the offscreen target and return the egui texture id to display.
+    pub fn render(
+        &mut self,
+        renderer: &mut egui_wgpu::Renderer,
+        w: u32,
+        h: u32,
+        uniforms: Uniforms,
+    ) -> Option<egui::TextureId> {
+        if w == 0 || h == 0 {
+            return self.tex_id;
+        }
+        self.ensure_targets(renderer, w, h);
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let color = self.color_view.as_ref()?;
+        let depth = self.depth_view.as_ref()?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("viewport-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewport-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.06,
+                            g: 0.07,
+                            b: 0.09,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(vb) = &self.grid_vbuf {
+                pass.set_pipeline(&self.grid_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..self.grid_count, 0..1);
+            }
+            if let Some(vb) = &self.model_vbuf {
+                pass.set_pipeline(&self.model_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..self.model_count, 0..1);
+            }
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.tex_id
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vs_entry: &str,
+    fs_entry: &str,
+    vbl: wgpu::VertexBufferLayout,
+    topology: wgpu::PrimitiveTopology,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: vs_entry,
+            compilation_options: Default::default(),
+            buffers: &[vbl],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: fs_entry,
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}

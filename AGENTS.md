@@ -100,10 +100,17 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
 
 ## Format notes & gotchas
 
-- **`.goo`**: big-endian, custom RLE, negated-sum checksum, **no encryption**. Two preview images
-  are RGB565. **The encoder in `oni-formats/src/goo.rs` is written from the documented layout
-  but has NOT yet been byte-validated against UVtools** — the first real `make build` must verify
-  output opens correctly in UVtools and prints on hardware (see verification in the plan).
+- **`.goo`**: big-endian; fixed **195,477-byte** header (`HEADER_SIZE`) with two RGB565 previews
+  (116² and 290²); per-layer motion block; RLE (`[tag:2][nlen:2][low4:4]`, tags 00=black/11=white/
+  01=grey+value); one's-complement checksum; no encryption. `oni-formats/src/goo.rs` is a
+  clean-room reimplementation mapped from the **MIT** `connorslade/goo` crate, written as a
+  *streaming* writer. Guards: `header_is_exact_size` (must equal 195,477), our decoder round-trip,
+  and a byte-diff vs the `goo` crate behind `--features goo-reference` (`make test-goo`). We emit
+  black/white/grey chunks only — **not** the optional diff-from-previous chunk (tag 0b10) the
+  reference uses to compress grey *gradients*; our output stays valid (round-trip proves it) but is
+  larger for anti-aliased layers. Adding diff-compression (smaller AA files + full byte-identity) is
+  a planned optimization. **Still confirm on hardware / in UVtools**: the per-layer `data_len`
+  convention (currently marker+data+checksum) and lift-speed units (mm/min vs mm/s) are the likely tweaks.
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
 - **`.ctb`** (Phase 2): RLE7 layers + RLE15 previews + optional `u32` "86 cipher". **Do NOT ship
@@ -111,8 +118,14 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
 
 ## Roadmap / phase status
 
-- **Phase 1 (in progress):** STL → `.goo`/`.svg` on the desktop. Core vertical + CLI + minimal GUI
-  + Docker/Makefile build + bundled Elegoo profiles. *3D viewport in the GUI is the immediate next step.*
+- **Phase 1 (in progress):** STL → `.goo`/`.svg` on the desktop. Core vertical + CLI + GUI (device/
+  settings, live layer preview, **wgpu 3D viewport** of plate+model with orbit camera) + Docker/Makefile
+  build + bundled Elegoo profiles. The GUI is a **multi-object scene**: a list of `SceneObject`s,
+  each with its own placement (rotate/scale/position), rendered in a **depth-buffered** wgpu viewport
+  (offscreen color+depth texture shown as an egui image; selected object highlighted) and sliced as a
+  union. Caveat: union uses even-odd fill, so objects must not **overlap/collide** (per-object
+  rasterize+OR is the fix). Next GUI steps: interactive transform *gizmos*, auto-arrange. GUI graphics:
+  egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
 - Phase 2: `.ctb` + NanoDLP, 3MF import, golden-file format tests, expanded profiles.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
 - Phase 4: GPU (`wgpu` compute) slicer. Phase 6: automatic supports.

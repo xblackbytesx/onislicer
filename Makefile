@@ -29,7 +29,7 @@ RUN = $(DOCKER) run --rm -t \
 
 WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-profiles -p oni-formats -p oni-core
 
-.PHONY: image build build-linux build-windows build-wasm app test clippy fmt fmt-check clean clean-cache dist-dirs
+.PHONY: image build build-linux build-windows build-wasm app test test-goo clippy fmt fmt-check clean clean-cache dist-dirs
 
 image:
 	$(DOCKER) build -t $(IMAGE) -f docker/builder.Dockerfile .
@@ -64,6 +64,10 @@ app: dist-dirs
 
 test:
 	$(RUN) cargo test --workspace --features oni-core/parallel
+
+# Byte-diff the GOO encoder against the MIT reference `goo` crate (dev-dependency).
+test-goo:
+	$(RUN) cargo test -p oni-formats --features goo-reference
 
 clippy:
 	$(RUN) cargo clippy --workspace --all-targets -- -D warnings

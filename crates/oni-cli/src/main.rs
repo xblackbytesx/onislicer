@@ -167,7 +167,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
     );
     if format == FormatId::Goo {
         eprintln!(
-            "note: .goo output is a work-in-progress encoder — validate it in UVtools before printing."
+            "note: .goo is a spec-faithful encoder but not yet hardware-validated — open it in UVtools before printing."
         );
     }
     Ok(())

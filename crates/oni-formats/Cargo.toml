@@ -12,3 +12,13 @@ oni-types = { workspace = true }
 oni-slice = { workspace = true }
 oni-profiles = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# MIT-licensed reference encoder, used ONLY to byte-diff our GOO output in tests.
+# Not a runtime dependency — nothing in `src/` references it.
+goo = "0.1.1"
+
+[features]
+# Enables the byte-for-byte diff test against the `goo` crate. Off by default so a change in
+# the reference crate's API can't break the normal test suite.
+goo-reference = []
