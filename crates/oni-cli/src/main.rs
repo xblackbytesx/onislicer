@@ -158,7 +158,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         let _ = std::io::stdout().flush();
     };
 
-    let summary = slice_to_path(&model, &cfg, &a.output, &cancel, &progress)
+    let summary = slice_to_path(&[model], &cfg, &a.output, &cancel, &progress)
         .with_context(|| "slicing failed")?;
     println!(
         "\nDone: {} layers written to {}",

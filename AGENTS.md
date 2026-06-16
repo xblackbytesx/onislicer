@@ -122,10 +122,12 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   settings, live layer preview, **wgpu 3D viewport** of plate+model with orbit camera) + Docker/Makefile
   build + bundled Elegoo profiles. The GUI is a **multi-object scene**: a list of `SceneObject`s,
   each with its own placement (rotate/scale/position), rendered in a **depth-buffered** wgpu viewport
-  (offscreen color+depth texture shown as an egui image; selected object highlighted) and sliced as a
-  union. Caveat: union uses even-odd fill, so objects must not **overlap/collide** (per-object
-  rasterize+OR is the fix). Next GUI steps: interactive transform *gizmos*, auto-arrange. GUI graphics:
-  egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
+  (offscreen color+depth texture shown as an egui image; selected object highlighted). Slicing the
+  union uses `oni_slice::MultiSlicer` (slice each object, OR-composite the layers, Z-cull), so
+  overlapping/touching objects are correct. New objects grid-**auto-arrange** so they don't stack.
+  The `slice_to_*` APIs take `&[PositionedModel]`. Next GUI steps: interactive transform *gizmos*,
+  click-to-select in the viewport. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1
+  (see `oni-app/src/viewport.rs`).
 - Phase 2: `.ctb` + NanoDLP, 3MF import, golden-file format tests, expanded profiles.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
 - Phase 4: GPU (`wgpu` compute) slicer. Phase 6: automatic supports.

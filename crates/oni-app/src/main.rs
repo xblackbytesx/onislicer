@@ -9,9 +9,9 @@ mod viewport;
 
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
-use oni_geo::{stl::load_stl_path, Mesh, PositionedModel, Triangle, Vec3};
+use oni_geo::{stl::load_stl_path, Mesh, PositionedModel, Vec3};
 use oni_profiles::{PrinterProfile, PrintSettings, ProfileRegistry};
-use oni_slice::{CpuSlicer, SliceParams, Slicer};
+use oni_slice::{MultiSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, FormatId, Resolution};
 use viewport::{plate_grid, Camera, Scene, Vertex, Viewport};
 
@@ -77,7 +77,7 @@ struct App {
     status: String,
 
     // Layer preview.
-    slicer: Option<CpuSlicer>,
+    slicer: Option<MultiSlicer>,
     preview_params: Option<SliceParams>,
     layer_count: u32,
     layer_idx: u32,
@@ -161,18 +161,33 @@ impl App {
         }
     }
 
-    /// All objects' world triangles merged into one model for slicing the union.
-    fn combined_model(&self) -> Option<PositionedModel> {
-        if self.objects.is_empty() {
-            return None;
+    /// One positioned model per object (sliced together as a union by MultiSlicer).
+    fn positioned_models(&self) -> Vec<PositionedModel> {
+        self.objects.iter().map(|o| o.positioned()).collect()
+    }
+
+    /// Lay all objects out in a grid on the plate so they don't stack.
+    fn arrange(&mut self) {
+        let n = self.objects.len();
+        if n == 0 {
+            return;
         }
-        let mut tris = Vec::new();
-        for o in &self.objects {
-            for t in o.positioned().world_triangles() {
-                tris.push(Triangle::new(t[0], t[1], t[2]));
-            }
+        let (bx, by) = self
+            .current_printer()
+            .map(|p| {
+                let b = p.build_size();
+                (b.0, b.1)
+            })
+            .unwrap_or((100.0, 100.0));
+        let cols = (n as f32).sqrt().ceil().max(1.0) as usize;
+        let rows = n.div_ceil(cols);
+        let cw = bx / cols as f32;
+        let ch = by / rows as f32;
+        for (i, o) in self.objects.iter_mut().enumerate() {
+            o.pos[0] = cw * ((i % cols) as f32 + 0.5);
+            o.pos[1] = ch * ((i / cols) as f32 + 0.5);
         }
-        Some(PositionedModel::new(Mesh::new(tris)))
+        self.needs_rebuild = true;
     }
 
     /// Viewport geometry for all objects (selected highlighted) + the plate grid.
@@ -211,8 +226,14 @@ impl App {
         };
         self.scene_upload = Some(self.build_scene(&printer));
 
-        if let Some(model) = self.combined_model() {
-            let slicer = CpuSlicer::new(&model);
+        let models = self.positioned_models();
+        if models.is_empty() {
+            self.slicer = None;
+            self.preview_params = None;
+            self.layer_count = 0;
+            self.texture = None;
+        } else {
+            let slicer = MultiSlicer::new(&models);
             let settings = self.settings_from_ui();
             let full = build_params(&printer, &settings);
             let (_zmin, zmax) = slicer.z_extent_mm();
@@ -226,11 +247,6 @@ impl App {
             self.preview_params = Some(downscale_params(full, PREVIEW_MAX_PX));
             self.slicer = Some(slicer);
             self.preview_dirty = true;
-        } else {
-            self.slicer = None;
-            self.preview_params = None;
-            self.layer_count = 0;
-            self.texture = None;
         }
     }
 
@@ -256,8 +272,9 @@ impl App {
                         pos: [cx, cy, 0.0],
                     });
                     self.selected = self.objects.len() - 1;
-                    self.status = format!("Added {} ({} object(s)).", file_name(&path), self.objects.len());
-                    self.needs_rebuild = true;
+                    self.status =
+                        format!("Added {} ({} object(s)).", file_name(&path), self.objects.len());
+                    self.arrange();
                 }
                 Err(e) => self.status = format!("Failed to load STL: {e}"),
             }
@@ -294,10 +311,11 @@ impl App {
             self.status = "No printer selected.".to_string();
             return;
         };
-        let Some(model) = self.combined_model() else {
+        let models = self.positioned_models();
+        if models.is_empty() {
             self.status = "No objects to slice.".to_string();
             return;
-        };
+        }
         let format = if self.export_svg {
             FormatId::Svg
         } else {
@@ -315,7 +333,7 @@ impl App {
         };
         let cancel = CancelToken::new();
         self.status = "Slicing...".to_string();
-        match slice_to_path(&model, &cfg, &out, &cancel, &|_, _| {}) {
+        match slice_to_path(&models, &cfg, &out, &cancel, &|_, _| {}) {
             Ok(summary) => {
                 self.status = format!("Done: {} layers -> {}", summary.layer_count, out.display())
             }
@@ -381,6 +399,9 @@ impl App {
             ui.label("Objects");
             if ui.button("➕ Add STL…").clicked() {
                 self.add_object();
+            }
+            if !self.objects.is_empty() && ui.button("Arrange").clicked() {
+                self.arrange();
             }
         });
         let names: Vec<String> = self.objects.iter().map(|o| o.name.clone()).collect();

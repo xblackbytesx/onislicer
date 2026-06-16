@@ -8,7 +8,7 @@ use glam::Vec2;
 use oni_formats::{writer_for, FormatError, FormatWriter, PrintArtifactMeta};
 use oni_geo::PositionedModel;
 use oni_profiles::{PrinterProfile, PrintSettings};
-use oni_slice::{CpuSlicer, LayerSink, SliceDriver, SliceError, SliceParams, SlicedLayer};
+use oni_slice::{LayerSink, MultiSlicer, SliceDriver, SliceError, SliceParams, SlicedLayer};
 use oni_types::FormatId;
 use std::io::Write;
 
@@ -69,14 +69,14 @@ pub fn build_params(printer: &PrinterProfile, settings: &PrintSettings) -> Slice
 /// Slice `model` and stream the encoded result to `out`. Memory stays bounded regardless of the
 /// layer count. `progress(done, total)` is invoked as chunks complete.
 pub fn slice_to_writer(
-    model: &PositionedModel,
+    models: &[PositionedModel],
     cfg: &JobConfig,
     out: &mut dyn Write,
     cancel: &CancelToken,
     progress: &(dyn Fn(u32, u32) + Sync),
 ) -> Result<SliceSummary, CoreError> {
     let params = build_params(&cfg.printer, &cfg.settings);
-    let slicer = CpuSlicer::new(model);
+    let slicer = MultiSlicer::new(models);
     let writer = writer_for(cfg.format)?;
 
     let meta = PrintArtifactMeta {
@@ -97,7 +97,7 @@ pub fn slice_to_writer(
 /// Convenience: slice straight to a file path (native targets only).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn slice_to_path<P: AsRef<std::path::Path>>(
-    model: &PositionedModel,
+    models: &[PositionedModel],
     cfg: &JobConfig,
     path: P,
     cancel: &CancelToken,
@@ -105,7 +105,7 @@ pub fn slice_to_path<P: AsRef<std::path::Path>>(
 ) -> Result<SliceSummary, CoreError> {
     let file = std::fs::File::create(path).map_err(|e| CoreError::Io(e.to_string()))?;
     let mut buf = std::io::BufWriter::new(file);
-    let summary = slice_to_writer(model, cfg, &mut buf, cancel, progress)?;
+    let summary = slice_to_writer(models, cfg, &mut buf, cancel, progress)?;
     buf.flush().map_err(|e| CoreError::Io(e.to_string()))?;
     Ok(summary)
 }
