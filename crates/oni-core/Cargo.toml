@@ -1,0 +1,22 @@
+[package]
+name = "oni-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OniSlicer orchestration: the SliceJob that ties geometry, slicing and encoding together."
+
+[dependencies]
+oni-types = { workspace = true }
+oni-geo = { workspace = true }
+oni-slice = { workspace = true }
+oni-profiles = { workspace = true }
+oni-formats = { workspace = true }
+glam = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = []
+# Forward per-layer parallelism to the slicing engine.
+parallel = ["oni-slice/parallel"]

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: Test & lint (native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features oni-core/parallel
+      - name: Test
+        run: cargo test --workspace --features oni-core/parallel
+
+  wasm-clean:
+    name: wasm-clean gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      # The core vertical must keep compiling for the browser (no native-only deps).
+      - name: Build core vertical for wasm32
+        run: >
+          cargo build --target wasm32-unknown-unknown
+          -p oni-types -p oni-geo -p oni-slice
+          -p oni-profiles -p oni-formats -p oni-core

@@ -1,0 +1,13 @@
+[package]
+name = "oni-geo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Mesh, transforms and plane-mesh intersection primitives for OniSlicer."
+
+[dependencies]
+oni-types = { workspace = true }
+glam = { workspace = true }
+thiserror = { workspace = true }

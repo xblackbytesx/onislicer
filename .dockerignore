@@ -1,0 +1,8 @@
+target
+dist
+out
+.git
+.github
+**/*.goo
+**/*.ctb
+*.log

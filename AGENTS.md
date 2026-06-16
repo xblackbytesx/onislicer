@@ -1,0 +1,127 @@
+# AGENTS.md — OniSlicer
+
+Canonical onboarding + decision record for both human and AI contributors. Keep this
+**living**: when an architectural decision changes, update the relevant section here in
+the same change.
+
+## Mission & non-goals
+
+OniSlicer is a performance-focused, **free software (AGPL-3.0-or-later)**,
+cross-platform **MSLA resin slicer** in Rust. It exists because the resin-slicing space
+is dominated by proprietary tools (Chitubox, LycheeSlicer, VoxelDance), and we aim to be a
+welcoming, contribution-friendly alternative.
+
+Core premise: **an MSLA slicer mostly just outputs one bitmap per layer.** Everything else
+(profiles, formats, UI, supports) hangs off that pipeline.
+
+**v1 non-goals (deferred, but the seams exist):** automatic support generation, the web/remote
+client, the GPU slicing backend. Pre-supported imported STLs already "work" in v1 — they're
+just meshes.
+
+## Confirmed architectural decisions (ADR-style)
+
+1. **Native desktop first**, web/remote later — everything behind a UI-agnostic core + a
+   (future) job API so the *same* slicing code runs native / remote / in-browser.
+2. **Elegoo `.goo` is the first format** (documented, no encryption, lowest risk). `.svg`
+   ships alongside as a verifiable visual debug output. `.ctb` + NanoDLP come in Phase 2.
+3. **License: AGPL-3.0-or-later**, with section 7
+   terms in `NOTICE` (keep "Based on OniSlicer", mark modified versions, no trademark
+   rights; name and logo per `TRADEMARKS.md`). Contributions are signed off under the DCO
+   (`DCO`, `CONTRIBUTING.md`), no CLA. Code from other projects only under an
+   AGPL-3.0-or-later compatible license, notices kept. Bundled profiles stay CC0-1.0 data.
+4. **Slicing engine is CPU-first behind a `Slicer` trait** (the correctness "oracle"); a
+   wgpu compute GPU backend lands later and is validated byte-for-byte against the CPU output.
+5. **Streaming + RLE memory rule (non-negotiable):** a 5200-layer print is 300+ GB
+   uncompressed. Layers are produced one at a time and handed straight to the format encoder,
+   which RLE-compresses and writes immediately. **No full-print buffer ever exists.**
+6. **Profiles are decoupled, versioned, shareable data** (Printer / Resin / matched Print
+   profile) — the basis of a future community library. The on-disk schema is a public contract.
+
+## Workspace map
+
+Pipeline vertical (`types → geo → slice → profiles → formats → core`) is **wasm-clean**:
+it must keep compiling for `wasm32-unknown-unknown` so it can later run in the browser.
+Only `cli`, `app` (and future `server`) are native-only.
+
+| Crate | Responsibility | wasm-clean |
+|---|---|---|
+| `oni-types` | Cross-cutting value types: `Resolution`, `Mirror`, `FormatId`, `AntiAlias`, unit newtypes. (Small foundational crate — a pragmatic addition beyond the original plan list to keep the dep DAG acyclic.) | ✅ |
+| `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (with reserved `supports` slot), plane↔mesh intersection, reserved `SupportGenerator` trait. | ✅ |
+| `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. | ✅ |
+| `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
+| `oni-formats` | `FormatWriter` trait, `PrintArtifactMeta`, `GooWriter`, `SvgWriter`, registry. | ✅ |
+| `oni-core` | `SliceJob` façade tying geo→slice→formats; progress/cancel. | ✅ |
+| `oni-cli` | `oni slice model.stl --printer <id> -o out.goo`. | ❌ |
+| `oni-app` | Minimal eframe desktop app (viewport TODO). | ❌ |
+
+## The downward-only dependency rule (enforced)
+
+Dependencies point **down the table only**: `app/cli → core → {formats, profiles, slice, geo} → types`.
+Never let a native-only dep (tokio, winit, wgpu, rfd, …) leak into a wasm-clean crate.
+CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates on every PR
+(`make build-wasm`) — if that breaks, you introduced a forbidden dependency.
+
+## Key traits & contracts
+
+- `Slicer::slice_layer(&model, z_index, &params) -> SlicedLayer` — one layer; the driver owns parallelism.
+- `LayerSink::push(SlicedLayer)` — streaming consumer; encoders implement the bridge.
+- `FormatWriter::{begin, write_layer, finish}` — streaming encoder; bounded memory.
+- `PrintArtifactMeta` — shared intermediate (`PrinterProfile` + `PrintSettings` + resolution + previews).
+- `SupportGenerator::generate(...)` — reserved; zero implementors in v1. Supports are "more
+  triangles to slice" inserted between layout and slicing.
+
+## Profile schema = a versioned public contract
+
+`ProfileMeta.schema_version` gates compatibility. Unknown fields from a newer schema are
+currently **tolerated** (serde ignores them, so an older binary still loads the profile); a
+catch-all that *preserves* them losslessly on round-trip is a planned refinement (it was
+deferred from v1 because `#[serde(flatten)]` + the `toml` backend is fragile). `ProfileRegistry`
+resolves by namespaced `id` with precedence
+**User > Community-cached > Bundled**. A `PrintProfile` references a printer + resin **by id**
+(loose coupling), never by embedding. This is what lets the future community library
+(`onislicer-profiles` repo) grow without breaking installed clients.
+
+## Build & dev workflow
+
+The host needs **only Docker** — no local Rust. Everything runs in the builder image.
+
+- `make image` — build the builder (zig + cargo-zigbuild + targets). Run once.
+- `make build` — cross-compile the CLI (Linux x86_64+arm64, Windows x86_64) + wasm gate → `./dist`.
+- `make app` — build the native GUI for this host.
+- `make test` / `make clippy` / `make fmt` / `make clean`.
+
+Cross-compilation uses **cargo-zigbuild** (Zig as the cross C linker). macOS caveat:
+we can *build* mac binaries from Linux, but **cannot codesign/notarize** without Apple tooling
++ a paid Developer ID → Gatekeeper flags them. Plan: build via Docker now; sign on a macOS CI
+runner only at release; document `xattr -d com.apple.quarantine` for early adopters. The GUI for
+macOS additionally needs the macOS SDK/frameworks, so it is built on a mac runner, not via zigbuild.
+
+Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
+
+## Format notes & gotchas
+
+- **`.goo`**: big-endian, custom RLE, negated-sum checksum, **no encryption**. Two preview images
+  are RGB565. **The encoder in `oni-formats/src/goo.rs` is written from the documented layout
+  but has NOT yet been byte-validated against UVtools** — the first real `make build` must verify
+  output opens correctly in UVtools and prints on hardware (see verification in the plan).
+- **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
+  never leave undefined trailing pixels — zero-pad each row to full width.
+- **`.ctb`** (Phase 2): RLE7 layers + RLE15 previews + optional `u32` "86 cipher". **Do NOT ship
+  the DRM-locked/fully-encrypted tier** (legal + brittle). Validate against catibo/UVtools/sl1toctb.
+
+## Roadmap / phase status
+
+- **Phase 1 (in progress):** STL → `.goo`/`.svg` on the desktop. Core vertical + CLI + minimal GUI
+  + Docker/Makefile build + bundled Elegoo profiles. *3D viewport in the GUI is the immediate next step.*
+- Phase 2: `.ctb` + NanoDLP, 3MF import, golden-file format tests, expanded profiles.
+- Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
+- Phase 4: GPU (`wgpu` compute) slicer. Phase 6: automatic supports.
+
+## Contribution conventions
+
+- **Outside code:** only under a license compatible with AGPL-3.0-or-later, its notices kept and
+  its source named in the commit. Every commit carries a DCO `Signed-off-by` line.
+- Every source file carries the `SPDX-License-Identifier: AGPL-3.0-or-later` header.
+- Validate format output against **UVtools** before claiming a format works.
+- Keep the wasm-clean crates wasm-clean (run `make build-wasm`).
+- `cargo fmt` + `cargo clippy -D warnings` before pushing.

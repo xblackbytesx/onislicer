@@ -1,0 +1,75 @@
+<h1 align="center">OniSlicer</h1>
+
+<p align="center">A fast, open-source, cross-platform MSLA resin slicer in Rust.</p>
+
+---
+
+OniSlicer turns 3D models into the per-layer images that MSLA (LCD/DLP) resin printers
+expose, and writes them in real printer formats. It's a free software
+(**AGPL-3.0-or-later**) alternative to closed tools like Chitubox and LycheeSlicer, designed
+to be performant and welcoming to contributions.
+
+> **Status: early Phase 1.** The CLI slices an STL to Elegoo `.goo` (and `.svg` for inspection).
+> The desktop GUI and more formats are landing next.
+
+## Features (Phase 1)
+
+- Load binary/ASCII **STL**, place it on the build plate, set layer height + exposure.
+- **CPU slicer** (active-edge-table scanline fill), streaming + RLE so memory stays flat even
+  on huge prints.
+- Export **`.goo`** (Elegoo) and **`.svg`** (visual debug).
+- Decoupled, shareable **printer / resin / matched profiles**, with a bundled Elegoo
+  Mars / Saturn / Jupiter set.
+
+## Output formats
+
+| Format | Status |
+|---|---|
+| Elegoo `.goo` | Phase 1 (validate against UVtools) |
+| `.svg` (vector / debug) | Phase 1 |
+| Chitubox `.ctb` | Phase 2 |
+| NanoDLP | Phase 2 |
+
+## Build — you only need Docker
+
+There is **no local Rust dependency**. The whole toolchain runs in a builder image.
+
+```sh
+make image     # once: builds the cross-compilation builder image
+make build     # cross-compiles the CLI (Linux/Windows) + verifies the wasm gate -> ./dist
+make app       # builds the native desktop GUI for your machine
+make test
+```
+
+## Usage (CLI)
+
+```sh
+oni slice model.stl --printer elegoo/saturn-3-ultra --layer-height 50 -o model.goo
+oni slice model.stl --format svg -o model.svg     # inspect cross-sections
+oni profiles list                                  # show bundled printers/resins
+```
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md): every commit is signed
+off under the [Developer Certificate of Origin](./DCO), and code from other projects comes in
+only under a license compatible with ours. How the code is built is in [AGENTS.md](./AGENTS.md).
+
+While researching the idea for OniSlicer I came across
+[mslicer](https://github.com/connorslade/mslicer), another open source resin
+slicer written in Rust. It's a lovely project, and its
+[write-up](https://connorslade.com/projects/mslicer) is a great read if you want
+to know how resin slicing works.
+
+## License
+
+OniSlicer is free software under the
+[GNU Affero General Public License, version 3 or later](./LICENSE), with the additional terms
+in [NOTICE](./NOTICE): forks keep a "Based on OniSlicer" attribution and mark themselves as
+modified versions. You may use, study, change and share it; a version you distribute or offer
+over a network must come with its source under the same license.
+
+The name and logo are not covered by the license: forks are welcome under a name of their own.
+See [TRADEMARKS.md](./TRADEMARKS.md).
+
+The bundled printer and resin profiles are CC0-1.0, free for any tool to use.

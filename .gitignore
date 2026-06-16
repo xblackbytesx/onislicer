@@ -1,0 +1,36 @@
+# ---- Rust ----
+/target/
+**/*.rs.bk
+*.pdb
+# NOTE: Cargo.lock is intentionally committed — this workspace ships binaries
+# (oni-cli, oni-app), so a locked dependency set is desirable.
+
+# ---- Build outputs ----
+/dist/
+/out/
+
+# ---- Slicer output artifacts ----
+# Ignore scratch outputs at the repo root only; committed fixtures (e.g.
+# tests/fixtures/*.goo for golden-file format tests) stay tracked.
+/*.goo
+/*.ctb
+/*.nanodlp
+/*.svg
+
+# ---- Web frontend (Phase 3) ----
+node_modules/
+
+# ---- Editors & tooling ----
+/.idea/
+/.vscode/
+.zed/
+*.swp
+*~
+
+# ---- OS cruft ----
+.DS_Store
+Thumbs.db
+
+# ---- Misc ----
+*.log
+.env

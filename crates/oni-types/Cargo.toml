@@ -1,0 +1,11 @@
+[package]
+name = "oni-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-cutting value types shared across the OniSlicer workspace."
+
+[dependencies]
+serde = { workspace = true }

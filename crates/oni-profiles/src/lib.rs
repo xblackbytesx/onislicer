@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Decoupled, versioned, shareable profiles — the foundation of a future community library.
+//!
+//! Three independent entities, linked **by id** (never embedded):
+//! - [`PrinterProfile`] — hardware (build volume, resolution, pixel pitch, mirror, format).
+//! - [`ResinProfile`] — material (baseline exposures/lifts), independent of any printer.
+//! - [`PrintProfile`] — a LycheeSlicer-style matched combo referencing a printer + resin by id.
+//!
+//! The on-disk schema is a **public contract** (`ProfileMeta::schema_version`); unknown fields
+//! are preserved on round-trip (the `extra` catch-all) so newer community profiles aren't
+//! corrupted by older clients. [`ProfileRegistry`] resolves by id with precedence
+//! **User > Community > Bundled**.
+
+pub mod bundled;
+
+use oni_types::{FormatId, Mirror, Resolution};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Stable, namespaced profile identifier, e.g. `"elegoo/saturn-3-ultra"`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProfileId(pub String);
+
+impl From<&str> for ProfileId {
+    fn from(s: &str) -> Self {
+        ProfileId(s.to_string())
+    }
+}
+impl std::fmt::Display for ProfileId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Where a profile came from. Drives registry precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSource {
+    #[default]
+    Bundled,
+    Community,
+    User,
+}
+
+impl ProfileSource {
+    fn rank(self) -> u8 {
+        match self {
+            ProfileSource::Bundled => 0,
+            ProfileSource::Community => 1,
+            ProfileSource::User => 2,
+        }
+    }
+}
+
+/// Common metadata carried by every profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProfileMeta {
+    pub id: ProfileId,
+    pub schema_version: u32,
+    #[serde(default)]
+    pub revision: u32,
+    pub name: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub source: ProfileSource,
+    #[serde(default = "default_license")]
+    pub license: String,
+}
+
+fn default_license() -> String {
+    "CC0-1.0".to_string()
+}
+
+/// Exposure parameters (seconds).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExposureSettings {
+    pub normal_s: f32,
+    pub bottom_s: f32,
+    #[serde(default)]
+    pub transition_layers: u32,
+    #[serde(default)]
+    pub light_off_delay_s: f32,
+}
+
+/// Lift/retract motion parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiftSettings {
+    pub lift_height_mm: f32,
+    pub lift_speed_mm_min: f32,
+    pub retract_speed_mm_min: f32,
+    #[serde(default)]
+    pub rest_before_lift_s: f32,
+    #[serde(default)]
+    pub rest_after_lift_s: f32,
+}
+
+/// The concrete knobs the slicer + encoder consume.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrintSettings {
+    pub layer_height_um: u32,
+    pub exposure: ExposureSettings,
+    pub lift: LiftSettings,
+    #[serde(default)]
+    pub bottom_layers: u32,
+    #[serde(default)]
+    pub anti_alias: oni_types::AntiAlias,
+}
+
+/// HARDWARE profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrinterProfile {
+    pub meta: ProfileMeta,
+    /// Usable build volume in millimetres `[x, y, z]`.
+    pub build_volume_mm: [f32; 3],
+    pub resolution: Resolution,
+    /// Physical pixel pitch in micrometres `[x, y]` (may be non-square on some panels).
+    pub pixel_size_um: [f32; 2],
+    #[serde(default)]
+    pub mirror: Mirror,
+    pub default_format: FormatId,
+}
+
+impl PrinterProfile {
+    pub fn pixel_size(&self) -> (f32, f32) {
+        (self.pixel_size_um[0], self.pixel_size_um[1])
+    }
+    pub fn build_size(&self) -> (f32, f32, f32) {
+        (self.build_volume_mm[0], self.build_volume_mm[1], self.build_volume_mm[2])
+    }
+}
+
+/// MATERIAL profile, independent of any printer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResinProfile {
+    pub meta: ProfileMeta,
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    pub base: PrintSettings,
+}
+
+/// MATCHED combo: loosely couples a printer + resin by id (LycheeSlicer-style).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrintProfile {
+    pub meta: ProfileMeta,
+    pub printer: ProfileId,
+    pub resin: ProfileId,
+    pub settings: PrintSettings,
+}
+
+/// A profile file/bundle (single or many of each kind) for import/export and bundled data.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProfileFile {
+    #[serde(default)]
+    pub printers: Vec<PrinterProfile>,
+    #[serde(default)]
+    pub resins: Vec<ResinProfile>,
+    #[serde(default)]
+    pub prints: Vec<PrintProfile>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileError {
+    #[error("profile not found: {0}")]
+    NotFound(String),
+    #[error("failed to parse profile data: {0}")]
+    Parse(String),
+    #[error("failed to serialize profile data: {0}")]
+    Serialize(String),
+    #[error("print profile `{print}` references missing {kind} `{id}`")]
+    DanglingReference {
+        print: String,
+        kind: &'static str,
+        id: String,
+    },
+}
+
+/// In-memory store of all known profiles, resolved by id with source precedence.
+#[derive(Clone, Debug, Default)]
+pub struct ProfileRegistry {
+    printers: BTreeMap<String, PrinterProfile>,
+    resins: BTreeMap<String, ResinProfile>,
+    prints: BTreeMap<String, PrintProfile>,
+}
+
+impl ProfileRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A registry preloaded with the bundled (Elegoo) profiles.
+    pub fn with_bundled() -> Self {
+        let mut r = Self::new();
+        r.merge_file(bundled::bundled_file(), ProfileSource::Bundled);
+        r
+    }
+
+    /// Merge a parsed file, tagging every profile with `source` and applying precedence.
+    pub fn merge_file(&mut self, mut file: ProfileFile, source: ProfileSource) {
+        for mut p in file.printers.drain(..) {
+            p.meta.source = source;
+            self.insert_printer(p);
+        }
+        for mut r in file.resins.drain(..) {
+            r.meta.source = source;
+            self.insert_resin(r);
+        }
+        for mut pr in file.prints.drain(..) {
+            pr.meta.source = source;
+            self.insert_print(pr);
+        }
+    }
+
+    /// Import a TOML string (single profile or bundle) as a user/community source.
+    pub fn import_str(&mut self, toml_str: &str, source: ProfileSource) -> Result<(), ProfileError> {
+        let file: ProfileFile =
+            toml::from_str(toml_str).map_err(|e| ProfileError::Parse(e.to_string()))?;
+        self.merge_file(file, source);
+        Ok(())
+    }
+
+    /// Export a single printer profile (plus optional matched resins/prints) as TOML.
+    pub fn export_printer(&self, id: &str) -> Result<String, ProfileError> {
+        let printer = self
+            .printer(id)
+            .ok_or_else(|| ProfileError::NotFound(id.to_string()))?
+            .clone();
+        let file = ProfileFile {
+            printers: vec![printer],
+            ..Default::default()
+        };
+        toml::to_string_pretty(&file).map_err(|e| ProfileError::Serialize(e.to_string()))
+    }
+
+    fn insert_printer(&mut self, p: PrinterProfile) {
+        let id = p.meta.id.0.clone();
+        if should_replace(self.printers.get(&id).map(|e| e.meta.source), p.meta.source) {
+            self.printers.insert(id, p);
+        }
+    }
+    fn insert_resin(&mut self, p: ResinProfile) {
+        let id = p.meta.id.0.clone();
+        if should_replace(self.resins.get(&id).map(|e| e.meta.source), p.meta.source) {
+            self.resins.insert(id, p);
+        }
+    }
+    fn insert_print(&mut self, p: PrintProfile) {
+        let id = p.meta.id.0.clone();
+        if should_replace(self.prints.get(&id).map(|e| e.meta.source), p.meta.source) {
+            self.prints.insert(id, p);
+        }
+    }
+
+    pub fn printer(&self, id: &str) -> Option<&PrinterProfile> {
+        self.printers.get(id)
+    }
+    pub fn resin(&self, id: &str) -> Option<&ResinProfile> {
+        self.resins.get(id)
+    }
+    pub fn print_profile(&self, id: &str) -> Option<&PrintProfile> {
+        self.prints.get(id)
+    }
+
+    pub fn printers(&self) -> impl Iterator<Item = &PrinterProfile> {
+        self.printers.values()
+    }
+    pub fn resins(&self) -> impl Iterator<Item = &ResinProfile> {
+        self.resins.values()
+    }
+    pub fn prints(&self) -> impl Iterator<Item = &PrintProfile> {
+        self.prints.values()
+    }
+
+    /// Resolve a matched print profile and its referenced printer + resin, validating the links.
+    pub fn resolve_print(
+        &self,
+        id: &str,
+    ) -> Result<(&PrintProfile, &PrinterProfile, &ResinProfile), ProfileError> {
+        let print = self
+            .print_profile(id)
+            .ok_or_else(|| ProfileError::NotFound(id.to_string()))?;
+        let printer = self.printer(&print.printer.0).ok_or_else(|| {
+            ProfileError::DanglingReference {
+                print: id.to_string(),
+                kind: "printer",
+                id: print.printer.0.clone(),
+            }
+        })?;
+        let resin = self.resin(&print.resin.0).ok_or_else(|| {
+            ProfileError::DanglingReference {
+                print: id.to_string(),
+                kind: "resin",
+                id: print.resin.0.clone(),
+            }
+        })?;
+        Ok((print, printer, resin))
+    }
+}
+
+fn should_replace(existing: Option<ProfileSource>, incoming: ProfileSource) -> bool {
+    match existing {
+        None => true,
+        Some(e) => incoming.rank() >= e.rank(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_loads_and_resolves() {
+        let reg = ProfileRegistry::with_bundled();
+        assert!(reg.printers().count() >= 3, "expect Mars/Saturn/Jupiter set");
+        // Every matched print profile must resolve its printer + resin.
+        let print_ids: Vec<String> = reg.prints().map(|p| p.meta.id.0.clone()).collect();
+        for id in print_ids {
+            reg.resolve_print(&id).expect("matched profile must resolve");
+        }
+    }
+
+    #[test]
+    fn user_overrides_bundled() {
+        let mut reg = ProfileRegistry::with_bundled();
+        let first = reg.printers().next().unwrap().meta.id.0.clone();
+        let toml = format!(
+            r#"
+[[printers]]
+meta = {{ id = "{first}", schema_version = 1, name = "Custom Override" }}
+build_volume_mm = [100.0, 100.0, 100.0]
+resolution = {{ x = 1000, y = 1000 }}
+pixel_size_um = [100.0, 100.0]
+default_format = "goo"
+"#
+        );
+        reg.import_str(&toml, ProfileSource::User).unwrap();
+        assert_eq!(reg.printer(&first).unwrap().meta.name, "Custom Override");
+    }
+}

@@ -1,0 +1,32 @@
+OniSlicer
+Copyright (C) 2026 The OniSlicer contributors
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License along with this program,
+in the file LICENSE. If not, see <https://www.gnu.org/licenses/>.
+
+
+Additional terms under section 7 of the GNU Affero General Public License, version 3
+
+These terms apply to OniSlicer and to every work based on it.
+
+(b) Attribution. A work based on OniSlicer that displays Appropriate Legal Notices, such as an
+    About screen, must keep in them the attribution "Based on OniSlicer" together with a link
+    to the OniSlicer source code.
+
+(c) Origin. A modified version must be marked in a reasonable way as different from the original,
+    and must not be presented as OniSlicer itself or as made by the OniSlicer project.
+
+(e) Trademarks. This license grants no rights to use the name "OniSlicer" or the OniSlicer
+    logo. Their use is described in TRADEMARKS.md.
+
+
+Bundled printer and resin profiles (crates/oni-profiles/profiles/) are data, offered under
+CC0-1.0 as marked in each profile, so other tools may use them freely.

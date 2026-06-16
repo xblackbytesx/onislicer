@@ -1,0 +1,126 @@
+# Bundled Elegoo printer / resin / matched-print profiles for OniSlicer.
+#
+# NOTE: specs are best-effort and MUST be validated against the printer + UVtools before
+# relying on them for a real print. `pixel_size_um = build_mm / resolution * 1000`, so scaling
+# is self-consistent with the stated build volume even if absolute numbers need a tweak.
+# `mirror` defaults to "none"; confirm orientation on first print.
+
+# ----------------------------------------------------------------------------- printers
+
+[[printers]]
+meta = { id = "elegoo/mars-3", schema_version = 1, name = "Elegoo Mars 3", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [143.43, 89.60, 175.0]
+resolution = { x = 4098, y = 2560 }
+pixel_size_um = [35.0, 35.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/mars-4-ultra", schema_version = 1, name = "Elegoo Mars 4 Ultra", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [153.36, 77.76, 165.0]
+resolution = { x = 8520, y = 4320 }
+pixel_size_um = [18.0, 18.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/saturn-2", schema_version = 1, name = "Elegoo Saturn 2", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [218.88, 123.12, 250.0]
+resolution = { x = 7680, y = 4320 }
+pixel_size_um = [28.5, 28.5]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/saturn-3-ultra", schema_version = 1, name = "Elegoo Saturn 3 Ultra", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [218.88, 122.88, 220.0]
+resolution = { x = 11520, y = 5120 }
+pixel_size_um = [19.0, 24.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/jupiter", schema_version = 1, name = "Elegoo Jupiter", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [277.848, 156.264, 300.0]
+resolution = { x = 5448, y = 3064 }
+pixel_size_um = [51.0, 51.0]
+mirror = "none"
+default_format = "goo"
+
+# ----------------------------------------------------------------------------- resins
+
+[[resins]]
+meta = { id = "elegoo/standard-grey", schema_version = 1, name = "Elegoo Standard Grey", source = "bundled", license = "CC0-1.0" }
+vendor = "Elegoo"
+color = "grey"
+[resins.base]
+layer_height_um = 50
+bottom_layers = 5
+[resins.base.exposure]
+normal_s = 2.5
+bottom_s = 30.0
+transition_layers = 3
+light_off_delay_s = 0.5
+[resins.base.lift]
+lift_height_mm = 6.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 150.0
+rest_before_lift_s = 0.0
+rest_after_lift_s = 0.5
+
+[[resins]]
+meta = { id = "elegoo/abs-like-grey", schema_version = 1, name = "Elegoo ABS-Like Grey", source = "bundled", license = "CC0-1.0" }
+vendor = "Elegoo"
+color = "grey"
+[resins.base]
+layer_height_um = 50
+bottom_layers = 6
+[resins.base.exposure]
+normal_s = 2.8
+bottom_s = 35.0
+transition_layers = 4
+light_off_delay_s = 0.5
+[resins.base.lift]
+lift_height_mm = 7.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+rest_before_lift_s = 0.0
+rest_after_lift_s = 0.5
+
+# --------------------------------------------------------------------- matched print profiles
+
+[[prints]]
+meta = { id = "elegoo/saturn-3-ultra+standard-grey", schema_version = 1, name = "Saturn 3 Ultra — Standard Grey 50um", source = "bundled", license = "CC0-1.0" }
+printer = "elegoo/saturn-3-ultra"
+resin = "elegoo/standard-grey"
+[prints.settings]
+layer_height_um = 50
+bottom_layers = 5
+[prints.settings.exposure]
+normal_s = 2.6
+bottom_s = 28.0
+transition_layers = 3
+light_off_delay_s = 0.5
+[prints.settings.lift]
+lift_height_mm = 6.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 150.0
+rest_after_lift_s = 0.5
+
+[[prints]]
+meta = { id = "elegoo/mars-4-ultra+standard-grey", schema_version = 1, name = "Mars 4 Ultra — Standard Grey 50um", source = "bundled", license = "CC0-1.0" }
+printer = "elegoo/mars-4-ultra"
+resin = "elegoo/standard-grey"
+[prints.settings]
+layer_height_um = 50
+bottom_layers = 5
+[prints.settings.exposure]
+normal_s = 2.4
+bottom_s = 26.0
+transition_layers = 3
+light_off_delay_s = 0.5
+[prints.settings.lift]
+lift_height_mm = 6.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 150.0
+rest_after_lift_s = 0.5

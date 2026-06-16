@@ -1,0 +1,20 @@
+[package]
+name = "oni-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OniSlicer command-line interface."
+
+[[bin]]
+name = "oni"
+path = "src/main.rs"
+
+[dependencies]
+oni-core = { workspace = true, features = ["parallel"] }
+oni-geo = { workspace = true }
+oni-profiles = { workspace = true }
+oni-types = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }

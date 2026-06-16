@@ -1,0 +1,21 @@
+[package]
+name = "oni-slice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The OniSlicer slicing engine: Slicer trait, CPU rasterizer, streaming driver."
+
+[dependencies]
+oni-types = { workspace = true }
+oni-geo = { workspace = true }
+glam = { workspace = true }
+thiserror = { workspace = true }
+rayon = { workspace = true, optional = true }
+
+[features]
+default = []
+# Per-layer parallelism via rayon. Off by default so the crate stays wasm32-clean;
+# native shells (CLI/GUI/server) turn it on.
+parallel = ["dep:rayon"]

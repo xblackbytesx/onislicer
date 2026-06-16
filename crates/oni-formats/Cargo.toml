@@ -1,0 +1,14 @@
+[package]
+name = "oni-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streaming output-format encoders (.goo, .svg, ...) for OniSlicer."
+
+[dependencies]
+oni-types = { workspace = true }
+oni-slice = { workspace = true }
+oni-profiles = { workspace = true }
+thiserror = { workspace = true }
