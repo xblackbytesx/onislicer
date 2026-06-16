@@ -129,6 +129,14 @@ impl Camera {
         let far = inv.project_point3(Vec3::new(ndc.x, ndc.y, 1.0));
         (near, (far - near).normalize_or_zero())
     }
+
+    /// World-space `(right, up)` camera basis vectors, for screen-space panning.
+    pub fn basis(&self) -> (Vec3, Vec3) {
+        let forward = -self.eye_dir();
+        let right = forward.cross(Vec3::Z).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        (right, up)
+    }
 }
 
 /// Renderable geometry: all object triangles (with colour) + the plate grid.

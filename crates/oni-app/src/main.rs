@@ -111,6 +111,7 @@ struct App {
     scene_upload: Option<Scene>,
     object_aabbs: Vec<Aabb>,
     drag_mode: DragMode,
+    panning: bool,
     settings: Settings,
     show_settings: bool,
 }
@@ -157,6 +158,7 @@ impl App {
             scene_upload: None,
             object_aabbs: Vec::new(),
             drag_mode: DragMode::None,
+            panning: false,
             settings,
             show_settings: false,
         };
@@ -674,6 +676,28 @@ impl eframe::App for App {
                 }
             }
 
+            // Right-drag pans the scene (screen-space translate of the look-at target). A latch
+            // keeps panning going even if the cursor leaves the viewport mid-drag.
+            let (sec_down, sec_pressed, pdelta) = ui.input(|i| {
+                (
+                    i.pointer.secondary_down(),
+                    i.pointer.button_pressed(egui::PointerButton::Secondary),
+                    i.pointer.delta(),
+                )
+            });
+            if sec_pressed && response.contains_pointer() {
+                self.panning = true;
+            }
+            if !sec_down {
+                self.panning = false;
+            }
+            if self.panning && pdelta != egui::Vec2::ZERO {
+                let world_per_pt =
+                    2.0 * self.cam.distance * 22.5f32.to_radians().tan() / rect.height().max(1.0);
+                let (right, up) = self.cam.basis();
+                self.cam.target += (-pdelta.x * right + pdelta.y * up) * world_per_pt;
+            }
+
             // Click selects the object under the cursor.
             if response.clicked() {
                 if let Some(pp) = response.interact_pointer_pos() {
@@ -685,8 +709,9 @@ impl eframe::App for App {
                 }
             }
 
-            // A drag starting on an object moves it on the plate; elsewhere it orbits the camera.
-            if response.drag_started() {
+            // A LEFT drag starting on an object moves it on the plate; elsewhere it orbits.
+            // (Scoped to Primary so right-drag is left entirely to panning, above.)
+            if response.drag_started_by(egui::PointerButton::Primary) {
                 self.drag_mode = DragMode::Orbit;
                 if let Some(pp) = response.interact_pointer_pos() {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
@@ -704,7 +729,7 @@ impl eframe::App for App {
                 }
             }
 
-            if response.dragged() {
+            if response.dragged_by(egui::PointerButton::Primary) {
                 match self.drag_mode {
                     DragMode::Orbit => {
                         let dd = response.drag_delta();
@@ -728,7 +753,7 @@ impl eframe::App for App {
                     DragMode::None => {}
                 }
             }
-            if response.drag_stopped() {
+            if response.drag_stopped_by(egui::PointerButton::Primary) {
                 self.drag_mode = DragMode::None;
             }
 

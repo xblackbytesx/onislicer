@@ -127,8 +127,9 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   union uses `oni_slice::MultiSlicer` (slice each object, OR-composite the layers, Z-cull), so
   overlapping/touching objects are correct. New objects grid-**auto-arrange** so they don't stack.
   The `slice_to_*` APIs take `&[PositionedModel]`. The viewport supports **click-to-select** and
-  **drag-to-move** on the plate via AABB ray-picking (`Camera::ray` unprojects; drag-on-object moves,
-  drag-on-empty orbits); cached per-object world AABBs in `object_aabbs`. A **Settings** window
+  **drag-to-move** on the plate via AABB ray-picking (`Camera::ray` unprojects; left drag-on-object
+  moves, left drag-on-empty orbits, **right-drag pans** via `Camera::basis`, scroll zooms); cached
+  per-object world AABBs in `object_aabbs`. A **Settings** window
   (`Settings` struct / `show_settings`) holds user prefs — first one: **invert vertical orbit**
   (default **on**). **Settings persist** across sessions via eframe storage (`App::save`/`get_value`).
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
