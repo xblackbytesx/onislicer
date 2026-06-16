@@ -51,6 +51,7 @@ Only `cli`, `app` (and future `server`) are native-only.
 | `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
 | `oni-formats` | `FormatWriter` trait, `PrintArtifactMeta`, `GooWriter`, `SvgWriter`, registry. | ✅ |
 | `oni-core` | `SliceJob` façade tying geo→slice→formats; progress/cancel. | ✅ |
+| `oni-project` | `.onislicer` (3MF/OPC ZIP) project read/write: meshes + `<build>` transforms + an `onislicer.json` metadata part. zip+roxmltree+serde_json. | ❌ (native; not in wasm gate) |
 | `oni-cli` | `oni slice model.stl --printer <id> -o out.goo`. | ❌ |
 | `oni-app` | Minimal eframe desktop app (viewport TODO). | ❌ |
 
@@ -125,9 +126,15 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   (offscreen color+depth texture shown as an egui image; selected object highlighted). Slicing the
   union uses `oni_slice::MultiSlicer` (slice each object, OR-composite the layers, Z-cull), so
   overlapping/touching objects are correct. New objects grid-**auto-arrange** so they don't stack.
-  The `slice_to_*` APIs take `&[PositionedModel]`. Next GUI steps: interactive transform *gizmos*,
-  click-to-select in the viewport. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1
-  (see `oni-app/src/viewport.rs`).
+  The `slice_to_*` APIs take `&[PositionedModel]`. The viewport supports **click-to-select** and
+  **drag-to-move** on the plate via AABB ray-picking (`Camera::ray` unprojects; drag-on-object moves,
+  drag-on-empty orbits); cached per-object world AABBs in `object_aabbs`. A **Settings** window
+  (`Settings` struct / `show_settings`) holds user prefs — first one: **invert vertical orbit**
+  (default **on**). **Settings persist** across sessions via eframe storage (`App::save`/`get_value`).
+  **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
+  transforms in standard 3MF parts, our printer/settings/placement in `Metadata/onislicer.json`.
+  Placement math is shared via `oni_geo::place_on_plate`. Next GUI steps: rotate/scale *gizmos*,
+  snapping. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
 - Phase 2: `.ctb` + NanoDLP, 3MF import, golden-file format tests, expanded profiles.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
 - Phase 4: GPU (`wgpu` compute) slicer. Phase 6: automatic supports.

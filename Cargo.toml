@@ -6,6 +6,7 @@ members = [
     "crates/oni-slice",
     "crates/oni-profiles",
     "crates/oni-formats",
+    "crates/oni-project",
     "crates/oni-core",
     "crates/oni-cli",
     "crates/oni-app",
@@ -33,7 +34,7 @@ log = "0.4"
 env_logger = "0.11"
 
 # GUI stack (oni-app only — native-only)
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wgpu"] }
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wgpu", "persistence"] }
 egui = "0.29"
 rfd = "0.15"
 
@@ -43,6 +44,7 @@ oni-geo = { path = "crates/oni-geo" }
 oni-slice = { path = "crates/oni-slice" }
 oni-profiles = { path = "crates/oni-profiles" }
 oni-formats = { path = "crates/oni-formats" }
+oni-project = { path = "crates/oni-project" }
 oni-core = { path = "crates/oni-core" }
 
 [profile.release]

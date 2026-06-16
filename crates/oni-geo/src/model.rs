@@ -98,6 +98,21 @@ impl PositionedModel {
     }
 }
 
+/// Place a mesh on the plate: scale + rotate about its centroid, drop onto z = 0, then offset (mm).
+/// Shared by the GUI and the project format so they agree on the final transform.
+pub fn place_on_plate(mesh: Mesh, scale: f32, rot_rad: [f32; 3], offset: Vec3) -> PositionedModel {
+    let mut m = PositionedModel::new(mesh);
+    if let Some(bb) = m.world_aabb() {
+        let c = bb.center();
+        m.translate(Vec3::new(-c.x, -c.y, -bb.min.z));
+    }
+    m.scale(scale.max(0.0001));
+    m.rotate_euler(rot_rad[0], rot_rad[1], rot_rad[2]);
+    m.drop_to_plate();
+    m.translate(offset);
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

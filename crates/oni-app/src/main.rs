@@ -9,7 +9,7 @@ mod viewport;
 
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
-use oni_geo::{stl::load_stl_path, Mesh, PositionedModel, Vec3};
+use oni_geo::{stl::load_stl_path, Aabb, Mesh, PositionedModel, Vec2, Vec3};
 use oni_profiles::{PrinterProfile, PrintSettings, ProfileRegistry};
 use oni_slice::{MultiSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, FormatId, Resolution};
@@ -18,6 +18,30 @@ use viewport::{plate_grid, Camera, Scene, Vertex, Viewport};
 const PREVIEW_MAX_PX: u32 = 640;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
+
+/// What a viewport drag is currently doing.
+#[derive(Clone, Copy)]
+enum DragMode {
+    None,
+    Orbit,
+    Move { index: usize, grab: Vec2 },
+}
+
+/// User preferences shown in the Settings window. Persisted across sessions via eframe storage.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// Invert the vertical axis when orbiting the camera. On by default.
+    invert_orbit_y: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            invert_orbit_y: true,
+        }
+    }
+}
 
 /// One mesh placed on the build plate with its own transform.
 struct SceneObject {
@@ -31,20 +55,16 @@ struct SceneObject {
 impl SceneObject {
     /// Positioned model: scale + rotate about the mesh centroid, drop onto the plate, then place.
     fn positioned(&self) -> PositionedModel {
-        let mut m = PositionedModel::new(self.mesh.clone());
-        if let Some(bb) = m.world_aabb() {
-            let c = bb.center();
-            m.translate(Vec3::new(-c.x, -c.y, -bb.min.z)); // centroid XY at origin, bottom at z=0
-        }
-        m.scale((self.scale_pct / 100.0).max(0.01));
-        m.rotate_euler(
-            self.rot[0].to_radians(),
-            self.rot[1].to_radians(),
-            self.rot[2].to_radians(),
-        );
-        m.drop_to_plate();
-        m.translate(Vec3::new(self.pos[0], self.pos[1], self.pos[2]));
-        m
+        oni_geo::place_on_plate(
+            self.mesh.clone(),
+            self.scale_pct / 100.0,
+            [
+                self.rot[0].to_radians(),
+                self.rot[1].to_radians(),
+                self.rot[2].to_radians(),
+            ],
+            Vec3::new(self.pos[0], self.pos[1], self.pos[2]),
+        )
     }
 }
 
@@ -89,6 +109,10 @@ struct App {
     viewport: Option<Viewport>,
     cam: Camera,
     scene_upload: Option<Scene>,
+    object_aabbs: Vec<Aabb>,
+    drag_mode: DragMode,
+    settings: Settings,
+    show_settings: bool,
 }
 
 impl App {
@@ -103,6 +127,10 @@ impl App {
 
         let s = default_settings();
         let viewport = cc.wgpu_render_state.as_ref().map(Viewport::new);
+        let settings = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Settings>(s, "settings"))
+            .unwrap_or_default();
         let mut app = Self {
             reg,
             printer_ids,
@@ -127,6 +155,10 @@ impl App {
             viewport,
             cam: Camera::default(),
             scene_upload: None,
+            object_aabbs: Vec::new(),
+            drag_mode: DragMode::None,
+            settings,
+            show_settings: false,
         };
         app.rebuild();
         app.frame_camera();
@@ -190,43 +222,19 @@ impl App {
         self.needs_rebuild = true;
     }
 
-    /// Viewport geometry for all objects (selected highlighted) + the plate grid.
-    fn build_scene(&self, printer: &PrinterProfile) -> Scene {
-        let b = printer.build_size();
-        let mut model = Vec::new();
-        for (i, o) in self.objects.iter().enumerate() {
-            let color = if i == self.selected {
-                COLOR_SELECTED
-            } else {
-                COLOR_NORMAL
-            };
-            for t in o.positioned().world_triangles() {
-                let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
-                let normal = [n.x, n.y, n.z];
-                for v in t {
-                    model.push(Vertex {
-                        pos: [v.x, v.y, v.z],
-                        normal,
-                        color,
-                    });
-                }
-            }
-        }
-        Scene {
-            model,
-            grid: plate_grid(b.0, b.1),
-        }
-    }
-
-    /// Recompute the slicer/preview params and the viewport scene from the current objects.
+    /// Recompute object AABBs, the viewport scene, and the slicer/preview from current objects.
     fn rebuild(&mut self) {
         self.needs_rebuild = false;
         let Some(printer) = self.current_printer() else {
             return;
         };
-        self.scene_upload = Some(self.build_scene(&printer));
-
         let models = self.positioned_models();
+        self.object_aabbs = models
+            .iter()
+            .map(|m| m.world_aabb().unwrap_or_else(|| Aabb::from_point(Vec3::ZERO)))
+            .collect();
+        self.scene_upload = Some(scene_from_models(&models, self.selected, printer.build_size()));
+
         if models.is_empty() {
             self.slicer = None;
             self.preview_params = None;
@@ -278,6 +286,91 @@ impl App {
                 }
                 Err(e) => self.status = format!("Failed to load STL: {e}"),
             }
+        }
+    }
+
+    fn save_project(&mut self) {
+        let Some(printer) = self.current_printer() else {
+            self.status = "No printer selected.".to_string();
+            return;
+        };
+        if self.objects.is_empty() {
+            self.status = "Nothing to save.".to_string();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("OniSlicer project", &["onislicer"])
+            .set_file_name("project.onislicer")
+            .save_file()
+        else {
+            return;
+        };
+        let project = oni_project::Project {
+            printer_id: self.printer_ids.get(self.printer_idx).cloned().unwrap_or_default(),
+            settings: self.settings_from_ui(),
+            format: if self.export_svg {
+                FormatId::Svg
+            } else {
+                printer.default_format
+            },
+            objects: self
+                .objects
+                .iter()
+                .map(|o| oni_project::ProjectObject {
+                    name: o.name.clone(),
+                    mesh: o.mesh.clone(),
+                    rotation_deg: o.rot,
+                    scale_pct: o.scale_pct,
+                    position_mm: o.pos,
+                })
+                .collect(),
+        };
+        match oni_project::save_path(&project, &path) {
+            Ok(()) => {
+                self.status = format!("Saved {} ({} objects).", file_name(&path), self.objects.len())
+            }
+            Err(e) => self.status = format!("Save failed: {e}"),
+        }
+    }
+
+    fn open_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("OniSlicer project", &["onislicer"])
+            .pick_file()
+        else {
+            return;
+        };
+        match oni_project::load_path(&path) {
+            Ok(project) => {
+                self.objects = project
+                    .objects
+                    .into_iter()
+                    .map(|o| SceneObject {
+                        name: o.name,
+                        mesh: o.mesh,
+                        rot: o.rotation_deg,
+                        scale_pct: o.scale_pct,
+                        pos: o.position_mm,
+                    })
+                    .collect();
+                self.selected = 0;
+                if let Some(i) = self.printer_ids.iter().position(|p| p == &project.printer_id) {
+                    self.printer_idx = i;
+                }
+                self.layer_height_um = project.settings.layer_height_um;
+                self.normal_exposure = project.settings.exposure.normal_s;
+                self.bottom_exposure = project.settings.exposure.bottom_s;
+                self.aa = match project.settings.anti_alias {
+                    AntiAlias::None => 1,
+                    AntiAlias::Grayscale { samples } => samples.max(1),
+                };
+                self.export_svg = project.format == FormatId::Svg;
+                self.status =
+                    format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
+                self.rebuild();
+                self.frame_camera();
+            }
+            Err(e) => self.status = format!("Open failed: {e}"),
         }
     }
 
@@ -343,7 +436,20 @@ impl App {
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        ui.heading("OniSlicer");
+        ui.horizontal(|ui| {
+            ui.heading("OniSlicer");
+            if ui.button("⚙ Settings").clicked() {
+                self.show_settings = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Open project").clicked() {
+                self.open_project();
+            }
+            if ui.button("Save project").clicked() {
+                self.save_project();
+            }
+        });
         ui.separator();
 
         let printer_ids = self.printer_ids.clone();
@@ -475,6 +581,21 @@ impl App {
         }
     }
 
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label("Camera");
+                ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
+                ui.add_space(6.0);
+                ui.weak("More settings coming soon.");
+            });
+        self.show_settings = open;
+    }
+
     fn apply_matched_profile(&mut self) {
         if self.print_idx == 0 {
             return;
@@ -493,7 +614,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "settings", &self.settings);
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.settings_window(ctx);
         egui::SidePanel::left("controls")
             .min_width(300.0)
             .show(ctx, |ui| self.controls(ui));
@@ -535,13 +661,12 @@ impl eframe::App for App {
                 return;
             };
             let size = ui.available_size();
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+            let ppp = ctx.pixels_per_point();
+            let w = ((rect.width() * ppp) as u32).max(1);
+            let h = ((rect.height() * ppp) as u32).max(1);
+            let aspect = w as f32 / h as f32;
 
-            if response.dragged() {
-                let d = response.drag_delta();
-                self.cam.yaw -= d.x * 0.01;
-                self.cam.pitch = (self.cam.pitch - d.y * 0.01).clamp(-1.4, 1.4);
-            }
             if response.hovered() {
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll != 0.0 {
@@ -549,14 +674,68 @@ impl eframe::App for App {
                 }
             }
 
+            // Click selects the object under the cursor.
+            if response.clicked() {
+                if let Some(pp) = response.interact_pointer_pos() {
+                    let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                    if let Some(i) = pick_object(&self.object_aabbs, o, d) {
+                        self.selected = i;
+                        self.needs_rebuild = true;
+                    }
+                }
+            }
+
+            // A drag starting on an object moves it on the plate; elsewhere it orbits the camera.
+            if response.drag_started() {
+                self.drag_mode = DragMode::Orbit;
+                if let Some(pp) = response.interact_pointer_pos() {
+                    let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                    if let Some(i) = pick_object(&self.object_aabbs, o, d) {
+                        self.selected = i;
+                        self.needs_rebuild = true;
+                        let z0 = self.object_aabbs.get(i).map(|b| b.min.z).unwrap_or(0.0);
+                        let grab = ray_plane_z(o, d, z0)
+                            .map(|hit| {
+                                Vec2::new(self.objects[i].pos[0] - hit.x, self.objects[i].pos[1] - hit.y)
+                            })
+                            .unwrap_or(Vec2::ZERO);
+                        self.drag_mode = DragMode::Move { index: i, grab };
+                    }
+                }
+            }
+
+            if response.dragged() {
+                match self.drag_mode {
+                    DragMode::Orbit => {
+                        let dd = response.drag_delta();
+                        self.cam.yaw -= dd.x * 0.01;
+                        let s = if self.settings.invert_orbit_y { 1.0 } else { -1.0 };
+                        self.cam.pitch = (self.cam.pitch + s * dd.y * 0.01).clamp(-1.4, 1.4);
+                    }
+                    DragMode::Move { index, grab } => {
+                        if let Some(pp) = response.interact_pointer_pos() {
+                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                            let z0 = self.object_aabbs.get(index).map(|b| b.min.z).unwrap_or(0.0);
+                            if let Some(hit) = ray_plane_z(o, d, z0) {
+                                if let Some(obj) = self.objects.get_mut(index) {
+                                    obj.pos[0] = hit.x + grab.x;
+                                    obj.pos[1] = hit.y + grab.y;
+                                    self.needs_rebuild = true;
+                                }
+                            }
+                        }
+                    }
+                    DragMode::None => {}
+                }
+            }
+            if response.drag_stopped() {
+                self.drag_mode = DragMode::None;
+            }
+
             if let Some(scene) = self.scene_upload.take() {
                 vp.set_scene(&scene);
             }
-
-            let ppp = ctx.pixels_per_point();
-            let w = ((rect.width() * ppp) as u32).max(1);
-            let h = ((rect.height() * ppp) as u32).max(1);
-            let uniforms = self.cam.uniforms(w as f32 / h as f32);
+            let uniforms = self.cam.uniforms(aspect);
 
             if let Some(rs) = frame.wgpu_render_state() {
                 let mut renderer = rs.renderer.write();
@@ -572,6 +751,83 @@ impl eframe::App for App {
             }
         });
     }
+}
+
+/// Build viewport geometry from already-positioned models (selected highlighted) + plate grid.
+fn scene_from_models(models: &[PositionedModel], selected: usize, build: (f32, f32, f32)) -> Scene {
+    let mut model = Vec::new();
+    for (i, m) in models.iter().enumerate() {
+        let color = if i == selected {
+            COLOR_SELECTED
+        } else {
+            COLOR_NORMAL
+        };
+        for t in m.world_triangles() {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+            let normal = [n.x, n.y, n.z];
+            for v in t {
+                model.push(Vertex {
+                    pos: [v.x, v.y, v.z],
+                    normal,
+                    color,
+                });
+            }
+        }
+    }
+    Scene {
+        model,
+        grid: plate_grid(build.0, build.1),
+    }
+}
+
+/// Slab ray/AABB test; returns the near hit distance if the ray hits the box.
+fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    let inv = Vec3::new(
+        if d.x != 0.0 { 1.0 / d.x } else { f32::INFINITY },
+        if d.y != 0.0 { 1.0 / d.y } else { f32::INFINITY },
+        if d.z != 0.0 { 1.0 / d.z } else { f32::INFINITY },
+    );
+    let t1 = (min - o) * inv;
+    let t2 = (max - o) * inv;
+    let near = t1.min(t2).max_element();
+    let far = t1.max(t2).min_element();
+    if far >= near.max(0.0) {
+        Some(if near >= 0.0 { near } else { far })
+    } else {
+        None
+    }
+}
+
+/// Ray / horizontal-plane (z = z0) intersection point.
+fn ray_plane_z(o: Vec3, d: Vec3, z0: f32) -> Option<Vec3> {
+    if d.z.abs() < 1e-6 {
+        return None;
+    }
+    let t = (z0 - o.z) / d.z;
+    (t >= 0.0).then(|| o + d * t)
+}
+
+/// Nearest object whose AABB the ray hits.
+fn pick_object(aabbs: &[Aabb], o: Vec3, d: Vec3) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (i, bb) in aabbs.iter().enumerate() {
+        if let Some(t) = ray_aabb(o, d, bb.min, bb.max) {
+            if best.map_or(true, |(bt, _)| t < bt) {
+                best = Some((t, i));
+            }
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+/// Map a screen pointer within `rect` to a world ray via the camera.
+fn pointer_ray(cam: &Camera, rect: egui::Rect, pp: egui::Pos2, aspect: f32) -> (Vec3, Vec3) {
+    let local = pp - rect.min;
+    let ndc = Vec2::new(
+        2.0 * local.x / rect.width() - 1.0,
+        1.0 - 2.0 * local.y / rect.height(),
+    );
+    cam.ray(aspect, ndc)
 }
 
 /// Downscale slice params so the longest side is at most `max_px`, preserving physical scale.

@@ -3,7 +3,7 @@
 //! image. Renders the plate grid + any number of flat-shaded meshes (per-vertex colour, so the
 //! selected object can be highlighted). World Z is up.
 
-use oni_geo::{Mat4, Vec3};
+use oni_geo::{Mat4, Vec2, Vec3};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -106,15 +106,28 @@ impl Camera {
         )
     }
 
-    pub fn uniforms(&self, aspect: f32) -> Uniforms {
-        let dir = self.eye_dir();
-        let eye = self.target + dir * self.distance;
+    fn view_proj(&self, aspect: f32) -> Mat4 {
+        let eye = self.target + self.eye_dir() * self.distance;
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
         let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, 0.5, self.distance * 4.0 + 2000.0);
+        proj * view
+    }
+
+    pub fn uniforms(&self, aspect: f32) -> Uniforms {
+        let dir = self.eye_dir();
         Uniforms {
-            view_proj: (proj * view).to_cols_array_2d(),
+            view_proj: self.view_proj(aspect).to_cols_array_2d(),
             light_dir: [dir.x, dir.y, dir.z, 0.0],
         }
+    }
+
+    /// World-space ray `(origin, direction)` through a normalized-device-coordinate point
+    /// (`ndc` components in `[-1, 1]`, y up).
+    pub fn ray(&self, aspect: f32, ndc: Vec2) -> (Vec3, Vec3) {
+        let inv = self.view_proj(aspect).inverse();
+        let near = inv.project_point3(Vec3::new(ndc.x, ndc.y, 0.0));
+        let far = inv.project_point3(Vec3::new(ndc.x, ndc.y, 1.0));
+        (near, (far - near).normalize_or_zero())
     }
 }
 

@@ -13,10 +13,12 @@ path = "src/main.rs"
 
 [dependencies]
 oni-core = { workspace = true, features = ["parallel"] }
+oni-project = { workspace = true }
 oni-geo = { workspace = true }
 oni-slice = { workspace = true }
 oni-profiles = { workspace = true }
 oni-types = { workspace = true }
+serde = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui-wgpu = "0.29"
