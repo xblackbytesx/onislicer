@@ -67,9 +67,11 @@ impl PositionedModel {
         Some(out)
     }
 
-    /// Bake world-space triangles (transform applied once). The slicer holds onto this.
+    /// Bake world-space triangles (transform applied once). The slicer holds onto this. Includes
+    /// realized support geometry, which is *already* in world space (not re-transformed).
     pub fn world_triangles(&self) -> Vec<[Vec3; 3]> {
-        self.mesh
+        let mut tris: Vec<[Vec3; 3]> = self
+            .mesh
             .triangles
             .iter()
             .map(|t| {
@@ -79,7 +81,11 @@ impl PositionedModel {
                     self.transform.transform_point3(t.vertices[2]),
                 ]
             })
-            .collect()
+            .collect();
+        if let Some(geom) = self.supports.as_ref().and_then(|s| s.geometry.as_ref()) {
+            tris.extend(geom.triangles.iter().map(|t| t.vertices));
+        }
+        tris
     }
 
     /// Translate so the model's lowest point rests on the plate (world z = 0).

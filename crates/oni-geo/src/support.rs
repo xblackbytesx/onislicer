@@ -1,32 +1,60 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Support-generation **seam**. Reserved for Phase 6 — there are deliberately **no**
-//! implementors of [`SupportGenerator`] in v1.
+//! Support-generation **seam**. The generator that fills these in lives in `oni-support`
+//! (it needs the slicer for island detection); this crate only owns the data contract.
 //!
 //! The design contract: support generation is a transform `PositionedModel -> PositionedModel`
 //! that fills in `supports = Some(..)`, inserted between layout and slicing. The slicer treats
-//! `supports.geometry` as just more triangles to slice. Pre-supported imported meshes already
-//! "work" today because they're plain geometry.
+//! `supports.geometry` (already in world space) as just more triangles to slice, so pre-supported
+//! imported meshes also "work" with no special handling.
 
 use crate::mesh::Mesh;
 use crate::model::PositionedModel;
 use glam::Vec3;
 
-/// A single contact point where a support touches the model.
+/// Why a point needs support — drives preview colour and density/bracing logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportPointKind {
+    /// Sits on a downward-facing (overhang) surface of the mesh.
+    Overhang,
+    /// A floating island found by slicing: nothing supports it in the layer below.
+    Island,
+    /// A local low point / tip that must be anchored.
+    Minimum,
+}
+
+/// A contact point where the model needs support, in world (plate) coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SupportPoint {
+    pub pos: Vec3,
+    pub kind: SupportPointKind,
+}
+
+/// A single contact tip touching the model — feathered: a small contact that widens into the body.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SupportTip {
     pub contact: Vec3,
     pub radius_mm: f32,
 }
 
-/// A vertical (or near-vertical) support column.
+/// A vertical (or near-vertical) support column from `top` (just under the tip) down to `base`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pillar {
     pub base: Vec3,
     pub top: Vec3,
     pub radius_mm: f32,
+    /// True when the base rests on the build plate (gets a foot/raft); false = lands on the model.
+    pub on_plate: bool,
 }
 
-/// A base raft beneath the model/supports.
+/// A diagonal/horizontal brace between two pillars, for buckling resistance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bridge {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius_mm: f32,
+}
+
+/// A base raft beneath the supports.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Raft {
     pub thickness_mm: f32,
@@ -36,21 +64,63 @@ pub struct Raft {
 /// The realized support structure attached to a [`PositionedModel`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SupportStructure {
+    /// Detected contact points (analysis result; kept for preview + regeneration).
+    pub points: Vec<SupportPoint>,
     pub tips: Vec<SupportTip>,
     pub pillars: Vec<Pillar>,
+    pub bridges: Vec<Bridge>,
     pub raft: Option<Raft>,
-    /// Realized mesh for the supports (lazily generated); sliced together with the model.
+    /// Realized world-space mesh for the supports; sliced together with the model.
     pub geometry: Option<Mesh>,
 }
 
-/// Tunables for a future support generator.
+/// Bracing (cross-bridge) tunables. Generated as a pass over the pillar set, independent of the
+/// pillars themselves so it can be toggled/regenerated on its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bracing {
+    pub enabled: bool,
+    /// A pillar with more unbraced free height than this gets braced to nearby pillars (mm).
+    pub max_unbraced_height_mm: f32,
+    /// Only brace pillars whose horizontal separation is within this (mm).
+    pub max_span_mm: f32,
+    pub radius_mm: f32,
+}
+
+impl Default for Bracing {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_unbraced_height_mm: 15.0,
+            max_span_mm: 8.0,
+            radius_mm: 0.5,
+        }
+    }
+}
+
+/// Tunables for the auto-support generator. Defaults favour **small feathered tips** (large stem,
+/// very small contact) for clean removal, per the project's stated preference.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SupportConfig {
-    /// Overhang angle (degrees from vertical) below which supports are needed.
+    /// Downward faces inclined within this angle of the *horizontal* plane are overhangs needing
+    /// support (so 0° = a flat ceiling, always supported; a near-vertical wall never is).
     pub overhang_angle_deg: f32,
-    pub tip_radius_mm: f32,
+    /// Target spacing between support points on overhangs / large islands (mm).
+    pub point_spacing_mm: f32,
+    /// Islands smaller than this still get a single support but are never subdivided (mm²).
+    pub island_min_area_mm2: f32,
+    /// Tiny feathered tip contact radius (mm).
+    pub contact_radius_mm: f32,
+    /// How far the tip penetrates into the model surface (mm).
+    pub contact_depth_mm: f32,
+    /// Length of the tapered cone from the contact up to the pillar body (mm).
+    pub tip_length_mm: f32,
+    /// Pillar body radius (mm).
     pub pillar_radius_mm: f32,
-    pub density: f32,
+    /// Foot radius where a pillar meets the plate (≥ `pillar_radius_mm`) (mm).
+    pub base_radius_mm: f32,
+    /// Allow pillars to land on lower model surfaces instead of always routing to the plate.
+    pub allow_on_model: bool,
+    pub bracing: Bracing,
     pub raft: Option<Raft>,
 }
 
@@ -58,9 +128,15 @@ impl Default for SupportConfig {
     fn default() -> Self {
         Self {
             overhang_angle_deg: 45.0,
-            tip_radius_mm: 0.25,
-            pillar_radius_mm: 0.8,
-            density: 1.0,
+            point_spacing_mm: 3.0,
+            island_min_area_mm2: 0.2,
+            contact_radius_mm: 0.15,
+            contact_depth_mm: 0.3,
+            tip_length_mm: 2.5,
+            pillar_radius_mm: 0.6,
+            base_radius_mm: 1.5,
+            allow_on_model: true,
+            bracing: Bracing::default(),
             raft: Some(Raft {
                 thickness_mm: 1.5,
                 margin_mm: 2.0,
@@ -73,9 +149,11 @@ impl Default for SupportConfig {
 pub enum SupportError {
     #[error("support generation is not implemented yet")]
     NotImplemented,
+    #[error("model is empty")]
+    EmptyModel,
 }
 
-/// The reserved support-generation interface. v1 ships no implementors.
+/// The support-generation interface. The concrete generator lives in `oni-support`.
 pub trait SupportGenerator {
     fn generate(
         &self,

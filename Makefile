@@ -27,7 +27,7 @@ RUN = $(DOCKER) run --rm -t \
 	-v onislicer-target:/src/target \
 	-w /src $(IMAGE)
 
-WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-profiles -p oni-formats -p oni-core
+WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-support -p oni-profiles -p oni-formats -p oni-core
 
 .PHONY: image build build-linux build-windows build-wasm app test test-goo clippy fmt fmt-check clean clean-cache dist-dirs
 

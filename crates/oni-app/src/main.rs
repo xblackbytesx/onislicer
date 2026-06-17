@@ -9,9 +9,13 @@ mod viewport;
 
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
-use oni_geo::{stl::load_stl_path, Aabb, Mesh, PositionedModel, Vec2, Vec3};
+use oni_geo::{
+    stl::load_stl_path, Aabb, Mesh, PositionedModel, SupportConfig, SupportGenerator,
+    SupportStructure, Vec2, Vec3,
+};
 use oni_profiles::{PrinterProfile, PrintSettings, ProfileRegistry};
 use oni_slice::{MultiSlicer, SliceParams, Slicer};
+use oni_support::AutoSupportGenerator;
 use oni_types::{AntiAlias, FormatId, Resolution};
 use std::path::{Path, PathBuf};
 use viewport::{build_volume_box, plate_grid, Camera, LineVertex, Scene, Vertex, Viewport};
@@ -21,6 +25,8 @@ const PREVIEW_MAX_PX: u32 = 640;
 const MAX_RECENT: usize = 8;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
+/// Support geometry in the viewport (distinct teal so it reads against the model).
+const COLOR_SUPPORT: [f32; 3] = [0.25, 0.72, 0.66];
 /// Build-volume box edges: muted by default, warning-red when a model overshoots the build height.
 const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
@@ -52,7 +58,7 @@ enum GizmoMode {
 struct Settings {
     /// Invert the vertical axis when orbiting the camera. On by default.
     invert_orbit_y: bool,
-    /// On startup, offer to resume the most recent not-yet-sliced project. On by default.
+    /// On startup, offer to resume the most recent project. On by default.
     offer_resume: bool,
 }
 
@@ -65,13 +71,10 @@ impl Default for Settings {
     }
 }
 
-/// One entry in the recent-projects list (persisted). `sliced` is set once the project has been
-/// sliced to disk, which suppresses it from the startup resume offer.
+/// One entry in the recent-projects list (persisted, most-recent first).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RecentProject {
     path: String,
-    #[serde(default)]
-    sliced: bool,
 }
 
 /// One mesh placed on the build plate with its own transform.
@@ -81,9 +84,25 @@ struct SceneObject {
     rot: [f32; 3],  // degrees
     scale_pct: f32, // percent
     pos: [f32; 3],  // plate mm: (x, y) center, z lift
+    /// Auto-generated supports (world space) + the transform they were built for. Cleared when the
+    /// object moves so stale supports never get sliced.
+    supports: Option<SupportStructure>,
+    support_xform: Option<([f32; 3], f32, [f32; 3])>,
 }
 
 impl SceneObject {
+    fn new(name: String, mesh: Mesh, rot: [f32; 3], scale_pct: f32, pos: [f32; 3]) -> Self {
+        Self {
+            name,
+            mesh,
+            rot,
+            scale_pct,
+            pos,
+            supports: None,
+            support_xform: None,
+        }
+    }
+
     /// Positioned model: scale + rotate about the mesh centroid, drop onto the plate, then place.
     fn positioned(&self) -> PositionedModel {
         oni_geo::place_on_plate(
@@ -96,6 +115,18 @@ impl SceneObject {
             ],
             Vec3::new(self.pos[0], self.pos[1], self.pos[2]),
         )
+    }
+
+    /// Positioned model with its supports attached, so the slicer/preview include them.
+    fn positioned_for_slice(&self) -> PositionedModel {
+        let mut pm = self.positioned();
+        pm.supports = self.supports.clone();
+        pm
+    }
+
+    /// Key identifying the current placement; supports generated for a different key are stale.
+    fn xform_key(&self) -> ([f32; 3], f32, [f32; 3]) {
+        (self.rot, self.scale_pct, self.pos)
     }
 }
 
@@ -160,9 +191,11 @@ struct App {
     settings: Settings,
     show_settings: bool,
 
+    /// Auto-support tunables, applied when generating supports for the selected object.
+    support_cfg: SupportConfig,
+
     // Project session / recents.
     recent: Vec<RecentProject>,
-    current_project: Option<PathBuf>,
     /// Set at startup to the project the resume banner offers; cleared once opened or dismissed.
     resume_offer: Option<PathBuf>,
 }
@@ -183,13 +216,13 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value::<Vec<RecentProject>>(s, "recent"))
             .unwrap_or_default();
-        // Offer to resume the most recent not-yet-sliced project that still exists on disk.
+        // Offer to resume the most recent project that still exists on disk.
         let resume_offer = settings
             .offer_resume
             .then(|| {
                 recent
                     .iter()
-                    .find(|r| !r.sliced && Path::new(&r.path).is_file())
+                    .find(|r| Path::new(&r.path).is_file())
                     .map(|r| PathBuf::from(&r.path))
             })
             .flatten();
@@ -229,8 +262,8 @@ impl App {
             gizmo_mode: GizmoMode::Translate,
             settings,
             show_settings: false,
+            support_cfg: SupportConfig::default(),
             recent,
-            current_project: None,
             resume_offer,
         };
         app.rebuild();
@@ -280,6 +313,39 @@ impl App {
         self.objects.iter().map(|o| o.positioned()).collect()
     }
 
+    /// Analyze the object and auto-generate supports for its current placement (synchronous).
+    fn generate_supports(&mut self, idx: usize) {
+        let Some(obj) = self.objects.get(idx) else {
+            return;
+        };
+        if obj.mesh.is_empty() {
+            self.status = "Object has no geometry to support.".to_string();
+            return;
+        }
+        let pm = obj.positioned();
+        let cfg = self.support_cfg;
+        match AutoSupportGenerator.generate(&pm, &cfg) {
+            Ok(s) => {
+                let n = s.tips.len();
+                let key = self.objects[idx].xform_key();
+                self.objects[idx].supports = Some(s);
+                self.objects[idx].support_xform = Some(key);
+                self.needs_rebuild = true;
+                self.status = format!("Generated {n} supports.");
+            }
+            Err(e) => self.status = format!("Support generation failed: {e}"),
+        }
+    }
+
+    fn clear_supports(&mut self, idx: usize) {
+        if let Some(obj) = self.objects.get_mut(idx) {
+            obj.supports = None;
+            obj.support_xform = None;
+            self.needs_rebuild = true;
+            self.status = "Cleared supports.".to_string();
+        }
+    }
+
     /// Lay all objects out in a grid on the plate so they don't stack.
     fn arrange(&mut self) {
         let n = self.objects.len();
@@ -310,6 +376,13 @@ impl App {
         let Some(printer) = self.current_printer() else {
             return;
         };
+        // Drop supports left stale by a placement change (they're absolute world geometry).
+        for o in self.objects.iter_mut() {
+            if o.supports.is_some() && o.support_xform != Some(o.xform_key()) {
+                o.supports = None;
+                o.support_xform = None;
+            }
+        }
         let models = self.positioned_models();
         self.object_aabbs = models
             .iter()
@@ -318,6 +391,7 @@ impl App {
         let build = printer.build_size();
         self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
         let mut scene = scene_from_models(&models, self.selected, build, self.over_height);
+        add_supports_to_scene(&mut scene, &self.objects);
         if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
             scene.grid.extend(gizmo_lines(self.gizmo_mode, aabb));
         }
@@ -331,7 +405,9 @@ impl App {
             self.clip_hi = 0;
             self.texture = None;
         } else {
-            let slicer = MultiSlicer::new(&models);
+            let slice_models: Vec<PositionedModel> =
+                self.objects.iter().map(|o| o.positioned_for_slice()).collect();
+            let slicer = MultiSlicer::new(&slice_models);
             let settings = self.settings_from_ui();
             let full = build_params(&printer, &settings);
             let (_zmin, zmax) = slicer.z_extent_mm();
@@ -451,13 +527,8 @@ impl App {
                     } else {
                         [cx, cy, 0.0]
                     };
-                    self.objects.push(SceneObject {
-                        name,
-                        mesh,
-                        rot: [0.0; 3],
-                        scale_pct: 100.0,
-                        pos,
-                    });
+                    self.objects
+                        .push(SceneObject::new(name, mesh, [0.0; 3], 100.0, pos));
                 }
                 self.selected = Some(self.objects.len() - 1);
                 self.status =
@@ -513,8 +584,7 @@ impl App {
         };
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
-                self.current_project = Some(path.clone());
-                self.push_recent(&path, false);
+                self.push_recent(&path);
                 self.status = format!("Saved {} ({} objects).", file_name(&path), self.objects.len())
             }
             Err(e) => self.status = format!("Save failed: {e}"),
@@ -543,13 +613,7 @@ impl App {
         self.objects = project
             .objects
             .into_iter()
-            .map(|o| SceneObject {
-                name: o.name,
-                mesh: o.mesh,
-                rot: o.rotation_deg,
-                scale_pct: o.scale_pct,
-                pos: o.position_mm,
-            })
+            .map(|o| SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm))
             .collect();
         self.selected = if self.objects.is_empty() { None } else { Some(0) };
         if let Some(i) = self.printer_ids.iter().position(|p| p == &project.printer_id) {
@@ -566,8 +630,8 @@ impl App {
         // Restore the saved resin/print-profile selection (falls back to "custom" if it's not in
         // this install's profile registry); the loaded `settings` above remain authoritative.
         self.restore_resin_filter(project.print_profile_id.as_deref());
-        self.current_project = Some(path.clone());
-        self.push_recent(&path, false);
+        self.resume_offer = None;
+        self.push_recent(&path);
         self.status = format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
         self.rebuild();
         self.frame_camera();
@@ -601,22 +665,12 @@ impl App {
         }
     }
 
-    /// Move `path` to the front of the recent list (dedup), tagged with its sliced state.
-    fn push_recent(&mut self, path: &Path, sliced: bool) {
+    /// Move `path` to the front of the recent list (dedup).
+    fn push_recent(&mut self, path: &Path) {
         let p = path.to_string_lossy().to_string();
         self.recent.retain(|r| r.path != p);
-        self.recent.insert(0, RecentProject { path: p, sliced });
+        self.recent.insert(0, RecentProject { path: p });
         self.recent.truncate(MAX_RECENT);
-    }
-
-    /// Mark the current project (if any) as sliced, so it won't be offered for resume.
-    fn mark_current_sliced(&mut self) {
-        let Some(cur) = self.current_project.as_ref().map(|p| p.to_string_lossy().to_string()) else {
-            return;
-        };
-        if let Some(r) = self.recent.iter_mut().find(|r| r.path == cur) {
-            r.sliced = true;
-        }
     }
 
     fn update_texture(&mut self, ctx: &egui::Context) {
@@ -649,7 +703,8 @@ impl App {
             self.status = "No printer selected.".to_string();
             return;
         };
-        let models = self.positioned_models();
+        let models: Vec<PositionedModel> =
+            self.objects.iter().map(|o| o.positioned_for_slice()).collect();
         if models.is_empty() {
             self.status = "No objects to slice.".to_string();
             return;
@@ -669,7 +724,6 @@ impl App {
         self.status = "Slicing...".to_string();
         match slice_to_path(&models, &cfg, &out, &cancel, &|_, _| {}) {
             Ok(summary) => {
-                self.mark_current_sliced();
                 self.status = format!("Done: {} layers -> {}", summary.layer_count, out.display())
             }
             Err(e) => self.status = format!("Slice failed: {e}"),
@@ -700,12 +754,7 @@ impl App {
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| r.path.clone());
-                        let label = if r.sliced {
-                            format!("{name}   · sliced")
-                        } else {
-                            name
-                        };
-                        if ui.button(label).clicked() {
+                        if ui.button(name).clicked() {
                             open_recent = Some(PathBuf::from(&r.path));
                             ui.close_menu();
                         }
@@ -849,6 +898,56 @@ impl App {
                     changed |= ui.add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z ")).changed();
                 });
             }
+
+            // --- Supports (selected object) ---
+            ui.separator();
+            ui.label("Supports");
+            ui.horizontal(|ui| {
+                ui.label("Overhang °");
+                ui.add(egui::DragValue::new(&mut self.support_cfg.overhang_angle_deg).speed(1.0));
+                ui.label("Spacing mm");
+                ui.add(egui::DragValue::new(&mut self.support_cfg.point_spacing_mm).speed(0.1));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Pillar r");
+                ui.add(egui::DragValue::new(&mut self.support_cfg.pillar_radius_mm).speed(0.05));
+                ui.label("Tip r");
+                ui.add(egui::DragValue::new(&mut self.support_cfg.contact_radius_mm).speed(0.01));
+            });
+            ui.checkbox(&mut self.support_cfg.allow_on_model, "Allow supports on model");
+            self.support_cfg.overhang_angle_deg = self.support_cfg.overhang_angle_deg.clamp(5.0, 85.0);
+            self.support_cfg.point_spacing_mm = self.support_cfg.point_spacing_mm.clamp(0.5, 20.0);
+            self.support_cfg.pillar_radius_mm = self.support_cfg.pillar_radius_mm.clamp(0.1, 3.0);
+            self.support_cfg.contact_radius_mm = self.support_cfg.contact_radius_mm.clamp(0.05, 1.0);
+
+            let has = self.objects.get(s).map(|o| o.supports.is_some()).unwrap_or(false);
+            let count = self
+                .objects
+                .get(s)
+                .and_then(|o| o.supports.as_ref())
+                .map(|x| x.tips.len())
+                .unwrap_or(0);
+            let mut do_generate = false;
+            let mut do_clear = false;
+            ui.horizontal(|ui| {
+                if ui.button("Generate supports").clicked() {
+                    do_generate = true;
+                }
+                if has && ui.button("Clear").clicked() {
+                    do_clear = true;
+                }
+            });
+            if has {
+                ui.weak(format!("{count} supports on this object."));
+            } else {
+                ui.weak("No supports yet — Generate to analyze overhangs + islands.");
+            }
+            if do_generate {
+                self.generate_supports(s);
+            }
+            if do_clear {
+                self.clear_supports(s);
+            }
         }
 
         ui.separator();
@@ -900,16 +999,18 @@ impl App {
                     &mut self.settings.offer_resume,
                     "Offer to resume recent project on startup",
                 );
-                ui.weak("Applies to projects that haven't been sliced yet. Takes effect next launch.");
+                ui.weak("Takes effect on next launch.");
             });
         self.show_settings = open;
     }
 
-    /// A dismissable top banner offering to resume the most recent un-sliced project.
+    /// A dismissable top banner offering to resume the most recent project.
     fn resume_banner(&mut self, ctx: &egui::Context) {
         let Some(path) = self.resume_offer.clone() else {
             return;
         };
+        let mut open = false;
+        let mut dismiss = false;
         egui::TopBottomPanel::top("resume-banner")
             .frame(
                 egui::Frame::none()
@@ -918,17 +1019,17 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("⟳");
-                    ui.label(format!("Resume “{}”?", file_name(&path)));
-                    if ui.button("Open").clicked() {
-                        self.resume_offer = None;
-                        self.load_project_from(path.clone());
-                    }
-                    if ui.button("Dismiss").clicked() {
-                        self.resume_offer = None;
-                    }
+                    ui.label(format!("⟳ Resume “{}”?", file_name(&path)));
+                    open = ui.button("Open").clicked();
+                    dismiss = ui.button("Dismiss").clicked();
                 });
             });
+        if open {
+            self.resume_offer = None;
+            self.load_project_from(path);
+        } else if dismiss {
+            self.resume_offer = None;
+        }
     }
 
     /// Flatten the matched print profiles for the selected printer into rows joined with their
@@ -1487,6 +1588,25 @@ fn scene_from_models(
     let mut grid = plate_grid(build.0, build.1);
     grid.extend(build_volume_box(build.0, build.1, build.2, box_color));
     Scene { model, grid }
+}
+
+/// Overlay each object's realized support geometry into the scene, in the distinct support colour.
+fn add_supports_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+    for obj in objects {
+        let Some(geom) = obj.supports.as_ref().and_then(|s| s.geometry.as_ref()) else {
+            continue;
+        };
+        for t in &geom.triangles {
+            let normal = [t.normal.x, t.normal.y, t.normal.z];
+            for v in t.vertices {
+                scene.model.push(Vertex {
+                    pos: [v.x, v.y, v.z],
+                    normal,
+                    color: COLOR_SUPPORT,
+                });
+            }
+        }
+    }
 }
 
 /// Slab ray/AABB test; returns the near hit distance if the ray hits the box.

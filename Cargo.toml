@@ -4,6 +4,7 @@ members = [
     "crates/oni-types",
     "crates/oni-geo",
     "crates/oni-slice",
+    "crates/oni-support",
     "crates/oni-profiles",
     "crates/oni-formats",
     "crates/oni-project",
@@ -42,6 +43,7 @@ rfd = "0.15"
 oni-types = { path = "crates/oni-types" }
 oni-geo = { path = "crates/oni-geo" }
 oni-slice = { path = "crates/oni-slice" }
+oni-support = { path = "crates/oni-support" }
 oni-profiles = { path = "crates/oni-profiles" }
 oni-formats = { path = "crates/oni-formats" }
 oni-project = { path = "crates/oni-project" }

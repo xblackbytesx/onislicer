@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "oni-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Automatic support generation for OniSlicer (overhang + slice-based island detection, pillars, bracing)."
+
+[dependencies]
+oni-geo = { workspace = true }
+oni-slice = { workspace = true }
+oni-types = { workspace = true }
+glam = { workspace = true }

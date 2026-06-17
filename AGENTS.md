@@ -46,8 +46,9 @@ Only `cli`, `app` (and future `server`) are native-only.
 | Crate | Responsibility | wasm-clean |
 |---|---|---|
 | `oni-types` | Cross-cutting value types: `Resolution`, `Mirror`, `FormatId`, `AntiAlias`, unit newtypes. (Small foundational crate — a pragmatic addition beyond the original plan list to keep the dep DAG acyclic.) | ✅ |
-| `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (with reserved `supports` slot), plane↔mesh intersection, reserved `SupportGenerator` trait. | ✅ |
+| `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (`world_triangles()` includes any realized support geometry), plane↔mesh intersection, the support seam (`SupportGenerator` trait + `SupportStructure`/`SupportConfig`/`SupportPoint`/`Pillar`/`Bridge`). | ✅ |
 | `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. | ✅ |
+| `oni-support` | Auto-support generator (`AutoSupportGenerator`): overhang-face + slice-based **island** detection (reuses `CpuSlicer`), point thinning, pillar routing (plate / land-on-model via downward raycast), feathered-tip + tapered-pillar **tessellation** → `supports.geometry` (sliced via `world_triangles`). Wired into the app (Supports panel + teal viewport preview); **bracing** is the remaining piece. Implements geo's `SupportGenerator`. | ✅ |
 | `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
 | `oni-formats` | `FormatWriter` trait, `PrintArtifactMeta`, `GooWriter`, `SvgWriter`, registry. | ✅ |
 | `oni-core` | `SliceJob` façade tying geo→slice→formats; progress/cancel. | ✅ |
@@ -57,7 +58,8 @@ Only `cli`, `app` (and future `server`) are native-only.
 
 ## The downward-only dependency rule (enforced)
 
-Dependencies point **down the table only**: `app/cli → core → {formats, profiles, slice, geo} → types`.
+Dependencies point **down the table only**: `app/cli → core → {formats, profiles, support, slice, geo} → types`
+(and `support → {slice, geo}`).
 Never let a native-only dep (tokio, winit, wgpu, rfd, …) leak into a wasm-clean crate.
 CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates on every PR
 (`make build-wasm`) — if that breaks, you introduced a forbidden dependency.
@@ -68,8 +70,10 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
 - `LayerSink::push(SlicedLayer)` — streaming consumer; encoders implement the bridge.
 - `FormatWriter::{begin, write_layer, finish}` — streaming encoder; bounded memory.
 - `PrintArtifactMeta` — shared intermediate (`PrinterProfile` + `PrintSettings` + resolution + previews).
-- `SupportGenerator::generate(...)` — reserved; zero implementors in v1. Supports are "more
-  triangles to slice" inserted between layout and slicing.
+- `SupportGenerator::generate(...)` — implemented by `oni-support::AutoSupportGenerator`.
+  Supports are "more triangles to slice" inserted between layout and slicing (`world_triangles`
+  appends `supports.geometry`). In the app each `SceneObject` holds an `Option<SupportStructure>`
+  plus the transform it was built for, so supports auto-invalidate when the object is moved.
 
 ## Profile schema = a versioned public contract
 
@@ -154,10 +158,15 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   Gizmos pivot about the bbox center: `place_on_plate` centers the mesh on its bbox center (then
   `drop_to_plate` re-seats it), so scale/rotate happen in place. Rotate maps each ring to one Euler
   component (simple, no pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window
-  (`Settings` struct / `show_settings`) holds user prefs — first one: **invert vertical orbit**
-  (default **on**). **Settings persist** across sessions via eframe storage (`App::save`/`get_value`).
+  (`Settings` struct / `show_settings`) holds user prefs — **invert vertical orbit** (default on) and
+  **offer resume on startup** (default on). **Settings + a recent-projects list persist** across
+  sessions via eframe storage (`App::save`/`get_value`, keys `settings` + `recent`).
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
-  transforms in standard 3MF parts, our printer/settings/placement in `Metadata/onislicer.json`.
+  transforms in standard 3MF parts, our printer/settings/placement **+ the selected resin &
+  print-profile ids** in `Metadata/onislicer.json` (restored into the resin cascade on load; the
+  embedded `settings` stay authoritative). A **Recent ▾** menu reopens past projects; with resume
+  enabled (Settings, default on), startup shows a dismissable top **banner** offering the most recent
+  project that still exists on disk (`RecentProject`, persisted under the `recent` storage key).
   Placement math is shared via `oni_geo::place_on_plate`. A right-edge **layer-range clip slider**
   (two handles, `clip_lo`/`clip_hi`) dissects the model in the 3D view: the model fragment shader
   discards world-Z outside `[clip_lo, clip_hi] * layer_height` (a **render-only cut**, no re-slice;
@@ -177,7 +186,11 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   center then auto-arrange. Next: golden-file format tests, expanded (Chitubox/Anycubic/Phrozen)
   profiles with `default_format=ctb`.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
-- Phase 4: GPU (`wgpu` compute) slicer. Phase 6: automatic supports.
+- Phase 4: GPU (`wgpu` compute) slicer.
+- Phase 6 (automatic supports — **brought forward, in progress**): `oni-support` does detection
+  (overhang + slice islands) → routing (plate/on-model) → feathered tips + tapered pillars →
+  tessellation, wired into the GUI Supports panel with viewport preview. Remaining: **bracing**
+  (cross-bridges for tall pillars), manual point edit, tree-merge mode, project persistence of supports.
 
 ## Contribution conventions
 

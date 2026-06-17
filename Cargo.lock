@@ -2352,6 +2352,7 @@ dependencies = [
  "oni-profiles",
  "oni-project",
  "oni-slice",
+ "oni-support",
  "oni-types",
  "rfd",
  "serde",
@@ -2441,6 +2442,16 @@ dependencies = [
  "oni-types",
  "rayon",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "oni-support"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "oni-geo",
+ "oni-slice",
+ "oni-types",
 ]
 
 [[package]]

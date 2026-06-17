@@ -16,6 +16,7 @@ oni-core = { workspace = true, features = ["parallel"] }
 oni-project = { workspace = true }
 oni-geo = { workspace = true }
 oni-slice = { workspace = true }
+oni-support = { workspace = true }
 oni-profiles = { workspace = true }
 oni-types = { workspace = true }
 serde = { workspace = true }

@@ -16,7 +16,10 @@ pub use mesh::{Aabb, Mesh, Triangle};
 pub use model::{place_on_plate, PositionedModel};
 pub use slice_plane::{intersect_triangle_z, Segment2};
 pub use stl::{load_stl_bytes, StlError};
-pub use support::{SupportConfig, SupportGenerator, SupportStructure};
+pub use support::{
+    Bracing, Bridge, Pillar, Raft, SupportConfig, SupportError, SupportGenerator, SupportPoint,
+    SupportPointKind, SupportStructure, SupportTip,
+};
 
 /// Errors produced by the geometry layer.
 #[derive(Debug, thiserror::Error)]
