@@ -13,11 +13,14 @@ use oni_geo::{stl::load_stl_path, Aabb, Mesh, PositionedModel, Vec2, Vec3};
 use oni_profiles::{PrinterProfile, PrintSettings, ProfileRegistry};
 use oni_slice::{MultiSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, FormatId, Resolution};
-use viewport::{plate_grid, Camera, LineVertex, Scene, Vertex, Viewport};
+use viewport::{build_volume_box, plate_grid, Camera, LineVertex, Scene, Vertex, Viewport};
 
 const PREVIEW_MAX_PX: u32 = 640;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
+/// Build-volume box edges: muted by default, warning-red when a model overshoots the build height.
+const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
+const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
 
 /// What a viewport drag is currently doing.
 #[derive(Clone, Copy)]
@@ -122,6 +125,8 @@ struct App {
     // no re-slice), so you can strip the model from the top down / bottom up to look inside.
     clip_lo: u32,
     clip_hi: u32,
+    /// True when some object exceeds the printer's build height (Z); drives the red box + warning.
+    over_height: bool,
 
     // 3D viewport.
     viewport: Option<Viewport>,
@@ -174,6 +179,7 @@ impl App {
             needs_rebuild: false,
             clip_lo: 0,
             clip_hi: 0,
+            over_height: false,
             viewport,
             cam: Camera::default(),
             scene_upload: None,
@@ -257,7 +263,9 @@ impl App {
             .iter()
             .map(|m| m.world_aabb().unwrap_or_else(|| Aabb::from_point(Vec3::ZERO)))
             .collect();
-        let mut scene = scene_from_models(&models, self.selected, printer.build_size());
+        let build = printer.build_size();
+        self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
+        let mut scene = scene_from_models(&models, self.selected, build, self.over_height);
         if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
             scene.grid.extend(gizmo_lines(self.gizmo_mode, aabb));
         }
@@ -718,6 +726,17 @@ impl App {
                 "{}\n{}×{} px · {:.0}×{:.0}×{:.0} mm",
                 p.meta.name, p.resolution.x, p.resolution.y, x, y, z
             ));
+            if self.over_height {
+                let top = self
+                    .object_aabbs
+                    .iter()
+                    .map(|bb| bb.max.z)
+                    .fold(0.0_f32, f32::max);
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 72, 61),
+                    format!("⚠ Exceeds build height: {top:.1} mm > {z:.0} mm (Z)"),
+                );
+            }
         }
         ui.separator();
         ui.label(self.status.clone());
@@ -1078,11 +1097,13 @@ impl eframe::App for App {
     }
 }
 
-/// Build viewport geometry from already-positioned models (selected highlighted) + plate grid.
+/// Build viewport geometry from already-positioned models (selected highlighted) + plate grid +
+/// the build-volume box (red when `over_height`, i.e. a model exceeds the printer's Z).
 fn scene_from_models(
     models: &[PositionedModel],
     selected: Option<usize>,
     build: (f32, f32, f32),
+    over_height: bool,
 ) -> Scene {
     let mut model = Vec::new();
     for (i, m) in models.iter().enumerate() {
@@ -1103,10 +1124,14 @@ fn scene_from_models(
             }
         }
     }
-    Scene {
-        model,
-        grid: plate_grid(build.0, build.1),
-    }
+    let box_color = if over_height {
+        BUILD_BOX_OVER_COLOR
+    } else {
+        BUILD_BOX_COLOR
+    };
+    let mut grid = plate_grid(build.0, build.1);
+    grid.extend(build_volume_box(build.0, build.1, build.2, box_color));
+    Scene { model, grid }
 }
 
 /// Slab ray/AABB test; returns the near hit distance if the ray hits the box.

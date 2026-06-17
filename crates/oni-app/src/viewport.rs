@@ -168,6 +168,28 @@ pub struct Scene {
     pub grid: Vec<LineVertex>,
 }
 
+/// Wireframe of the build volume's height: 4 vertical corner edges + the top rectangle, rising to
+/// `bz` mm. (The floor rectangle is already drawn by [`plate_grid`].) Used to visualize the Z
+/// constraint; `color` turns warning-red when a model exceeds the build height.
+pub fn build_volume_box(bx: f32, by: f32, bz: f32, color: [f32; 3]) -> Vec<LineVertex> {
+    let vtx = |x: f32, y: f32, z: f32| LineVertex { pos: [x, y, z], color };
+    let corners = [(0.0, 0.0), (bx, 0.0), (bx, by), (0.0, by)];
+    let mut v = Vec::with_capacity(16);
+    // Vertical edges at each plate corner.
+    for (x, y) in corners {
+        v.push(vtx(x, y, 0.0));
+        v.push(vtx(x, y, bz));
+    }
+    // Top rectangle.
+    for i in 0..4 {
+        let (x0, y0) = corners[i];
+        let (x1, y1) = corners[(i + 1) % 4];
+        v.push(vtx(x0, y0, bz));
+        v.push(vtx(x1, y1, bz));
+    }
+    v
+}
+
 /// Plate grid line vertices on z = 0 spanning `bx` x `by` millimetres.
 pub fn plate_grid(bx: f32, by: f32) -> Vec<LineVertex> {
     let mut v = Vec::new();

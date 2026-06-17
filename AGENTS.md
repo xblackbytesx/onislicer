@@ -155,8 +155,11 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   `Uniforms.clip`), so you can strip layers top-down / bottom-up to inspect interiors, resin traps,
   drain-hole spots. It's a screen-space overlay wired into the drag state machine as
   `DragMode::ClipHandle` (so it doesn't fight orbit/select); resets to full range when the layer count
-  changes. Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping
-  the cut face. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
+  changes. The **build volume** is drawn as a wireframe box up to the printer's Z height
+  (`build_volume_box`, from `PrinterProfile::build_size().2`); it turns **red** with a side-panel
+  warning when any object exceeds the build height (`over_height`). Next GUI steps: gizmo polish
+  (always-on-top pass, mesh-accurate picking), snapping, capping the cut face. GUI graphics:
+  egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
   by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked
