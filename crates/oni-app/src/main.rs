@@ -223,6 +223,15 @@ impl App {
         }
     }
 
+    /// Frame the full build volume (centered on its Z midpoint, sized to the whole envelope). Used
+    /// when the printer changes so the new Z height is fully visible.
+    fn frame_build_volume(&mut self) {
+        if let Some(p) = self.current_printer() {
+            let b = p.build_size();
+            self.cam.frame(b, (0.0, b.2));
+        }
+    }
+
     /// One positioned model per object (sliced together as a union by MultiSlicer).
     fn positioned_models(&self) -> Vec<PositionedModel> {
         self.objects.iter().map(|o| o.positioned()).collect()
@@ -600,6 +609,12 @@ impl App {
         if self.print_idx != prev {
             self.apply_matched_profile();
             changed = true;
+        }
+
+        // If the printer changed (directly or via a matched profile), re-frame so the new build
+        // volume — especially its Z height — is fully visible.
+        if self.printer_idx != prev_printer {
+            self.frame_build_volume();
         }
 
         ui.separator();
