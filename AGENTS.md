@@ -82,6 +82,15 @@ resolves by namespaced `id` with precedence
 (loose coupling), never by embedding. This is what lets the future community library
 (`onislicer-profiles` repo) grow without breaking installed clients.
 
+`ResinProfile` carries the filter facets `(vendor, material, color)` — e.g. `("SUNLU", "ABS-Like",
+"Black")`; `material` is the resin type/category. The GUI selects a `PrintProfile` via a
+**LycheeSlicer-style cascade**: printer (chosen first) → brand → type → color → layer height (µm).
+The candidate set is `prints_for_printer(printer_id)`; each downstream dropdown only offers values
+still reachable, and the choice resolves+applies when exactly one `PrintProfile` remains. Layer
+height is a real facet: the same printer+resin at 50/35/20 µm are **distinct** `PrintProfile`s with
+different exposure. `import_str`/`export_printer` already exist as the groundwork for a future
+dedicated add/import/export resin-profile screen.
+
 ## Build & dev workflow
 
 The host needs **only Docker** — no local Rust. Everything runs in the builder image.

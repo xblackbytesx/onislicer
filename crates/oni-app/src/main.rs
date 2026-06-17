@@ -13,9 +13,12 @@ use oni_geo::{stl::load_stl_path, Aabb, Mesh, PositionedModel, Vec2, Vec3};
 use oni_profiles::{PrinterProfile, PrintSettings, ProfileRegistry};
 use oni_slice::{MultiSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, FormatId, Resolution};
+use std::path::{Path, PathBuf};
 use viewport::{build_volume_box, plate_grid, Camera, LineVertex, Scene, Vertex, Viewport};
 
 const PREVIEW_MAX_PX: u32 = 640;
+/// How many entries the recent-projects list / resume offer keeps.
+const MAX_RECENT: usize = 8;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
 /// Build-volume box edges: muted by default, warning-red when a model overshoots the build height.
@@ -49,14 +52,26 @@ enum GizmoMode {
 struct Settings {
     /// Invert the vertical axis when orbiting the camera. On by default.
     invert_orbit_y: bool,
+    /// On startup, offer to resume the most recent not-yet-sliced project. On by default.
+    offer_resume: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             invert_orbit_y: true,
+            offer_resume: true,
         }
     }
+}
+
+/// One entry in the recent-projects list (persisted). `sliced` is set once the project has been
+/// sliced to disk, which suppresses it from the startup resume offer.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct RecentProject {
+    path: String,
+    #[serde(default)]
+    sliced: bool,
 }
 
 /// One mesh placed on the build plate with its own transform.
@@ -101,8 +116,14 @@ struct App {
     reg: ProfileRegistry,
     printer_ids: Vec<String>,
     printer_idx: usize,
-    print_choices: Vec<String>,
-    print_idx: usize,
+    // Resin/print-profile filter — a printer → brand → type → color → layer-height cascade that
+    // resolves to a matched PrintProfile. `applied_print` is the id currently resolved (None = the
+    // settings are custom / nothing uniquely matched).
+    resin_brand: Option<String>,
+    resin_material: Option<String>,
+    resin_color: Option<String>,
+    resin_layer_um: Option<u32>,
+    applied_print: Option<String>,
     layer_height_um: u32,
     normal_exposure: f32,
     bottom_exposure: f32,
@@ -138,6 +159,12 @@ struct App {
     gizmo_mode: GizmoMode,
     settings: Settings,
     show_settings: bool,
+
+    // Project session / recents.
+    recent: Vec<RecentProject>,
+    current_project: Option<PathBuf>,
+    /// Set at startup to the project the resume banner offers; cleared once opened or dismissed.
+    resume_offer: Option<PathBuf>,
 }
 
 impl App {
@@ -145,10 +172,6 @@ impl App {
         let reg = ProfileRegistry::with_bundled();
         let mut printer_ids: Vec<String> = reg.printers().map(|p| p.meta.id.0.clone()).collect();
         printer_ids.sort();
-        let mut print_choices = vec!["(custom)".to_string()];
-        let mut prints: Vec<String> = reg.prints().map(|p| p.meta.id.0.clone()).collect();
-        prints.sort();
-        print_choices.extend(prints);
 
         let s = default_settings();
         let viewport = cc.wgpu_render_state.as_ref().map(Viewport::new);
@@ -156,12 +179,29 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value::<Settings>(s, "settings"))
             .unwrap_or_default();
+        let recent: Vec<RecentProject> = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Vec<RecentProject>>(s, "recent"))
+            .unwrap_or_default();
+        // Offer to resume the most recent not-yet-sliced project that still exists on disk.
+        let resume_offer = settings
+            .offer_resume
+            .then(|| {
+                recent
+                    .iter()
+                    .find(|r| !r.sliced && Path::new(&r.path).is_file())
+                    .map(|r| PathBuf::from(&r.path))
+            })
+            .flatten();
         let mut app = Self {
             reg,
             printer_ids,
             printer_idx: 0,
-            print_choices,
-            print_idx: 0,
+            resin_brand: None,
+            resin_material: None,
+            resin_color: None,
+            resin_layer_um: None,
+            applied_print: None,
             layer_height_um: s.layer_height_um,
             normal_exposure: s.exposure.normal_s,
             bottom_exposure: s.exposure.bottom_s,
@@ -189,6 +229,9 @@ impl App {
             gizmo_mode: GizmoMode::Translate,
             settings,
             show_settings: false,
+            recent,
+            current_project: None,
+            resume_offer,
         };
         app.rebuild();
         app.frame_camera();
@@ -445,6 +488,11 @@ impl App {
         else {
             return;
         };
+        let resin_id = self
+            .applied_print
+            .as_deref()
+            .and_then(|id| self.reg.print_profile(id))
+            .map(|pp| pp.resin.0.clone());
         let project = oni_project::Project {
             printer_id: self.printer_ids.get(self.printer_idx).cloned().unwrap_or_default(),
             settings: self.settings_from_ui(),
@@ -460,9 +508,13 @@ impl App {
                     position_mm: o.pos,
                 })
                 .collect(),
+            resin_id,
+            print_profile_id: self.applied_print.clone(),
         };
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
+                self.current_project = Some(path.clone());
+                self.push_recent(&path, false);
                 self.status = format!("Saved {} ({} objects).", file_name(&path), self.objects.len())
             }
             Err(e) => self.status = format!("Save failed: {e}"),
@@ -476,37 +528,94 @@ impl App {
         else {
             return;
         };
-        match oni_project::load_path(&path) {
-            Ok(project) => {
-                self.objects = project
-                    .objects
-                    .into_iter()
-                    .map(|o| SceneObject {
-                        name: o.name,
-                        mesh: o.mesh,
-                        rot: o.rotation_deg,
-                        scale_pct: o.scale_pct,
-                        pos: o.position_mm,
-                    })
-                    .collect();
-                self.selected = if self.objects.is_empty() { None } else { Some(0) };
-                if let Some(i) = self.printer_ids.iter().position(|p| p == &project.printer_id) {
-                    self.printer_idx = i;
-                }
-                self.layer_height_um = project.settings.layer_height_um;
-                self.normal_exposure = project.settings.exposure.normal_s;
-                self.bottom_exposure = project.settings.exposure.bottom_s;
-                self.aa = match project.settings.anti_alias {
-                    AntiAlias::None => 1,
-                    AntiAlias::Grayscale { samples } => samples.max(1),
-                };
-                self.format = project.format;
-                self.status =
-                    format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
-                self.rebuild();
-                self.frame_camera();
+        self.load_project_from(path);
+    }
+
+    /// Load a `.onislicer` from a known path (used by Open, the Recent menu, and resume).
+    fn load_project_from(&mut self, path: PathBuf) {
+        let project = match oni_project::load_path(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("Open failed: {e}");
+                return;
             }
-            Err(e) => self.status = format!("Open failed: {e}"),
+        };
+        self.objects = project
+            .objects
+            .into_iter()
+            .map(|o| SceneObject {
+                name: o.name,
+                mesh: o.mesh,
+                rot: o.rotation_deg,
+                scale_pct: o.scale_pct,
+                pos: o.position_mm,
+            })
+            .collect();
+        self.selected = if self.objects.is_empty() { None } else { Some(0) };
+        if let Some(i) = self.printer_ids.iter().position(|p| p == &project.printer_id) {
+            self.printer_idx = i;
+        }
+        self.layer_height_um = project.settings.layer_height_um;
+        self.normal_exposure = project.settings.exposure.normal_s;
+        self.bottom_exposure = project.settings.exposure.bottom_s;
+        self.aa = match project.settings.anti_alias {
+            AntiAlias::None => 1,
+            AntiAlias::Grayscale { samples } => samples.max(1),
+        };
+        self.format = project.format;
+        // Restore the saved resin/print-profile selection (falls back to "custom" if it's not in
+        // this install's profile registry); the loaded `settings` above remain authoritative.
+        self.restore_resin_filter(project.print_profile_id.as_deref());
+        self.current_project = Some(path.clone());
+        self.push_recent(&path, false);
+        self.status = format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
+        self.rebuild();
+        self.frame_camera();
+    }
+
+    /// Reconstruct the resin-filter facets (brand/type/color/layer) from a saved print-profile id.
+    fn restore_resin_filter(&mut self, print_id: Option<&str>) {
+        self.resin_brand = None;
+        self.resin_material = None;
+        self.resin_color = None;
+        self.resin_layer_um = None;
+        self.applied_print = None;
+        let Some(id) = print_id else {
+            return;
+        };
+        let facets = self.reg.print_profile(id).map(|pp| {
+            let resin = self.reg.resin(&pp.resin.0);
+            (
+                resin.map(|r| r.vendor.clone()).filter(|s| !s.is_empty()),
+                resin.map(|r| r.material.clone()).filter(|s| !s.is_empty()),
+                resin.and_then(|r| r.color.clone()).filter(|s| !s.is_empty()),
+                pp.settings.layer_height_um,
+            )
+        });
+        if let Some((brand, material, color, layer)) = facets {
+            self.resin_brand = brand;
+            self.resin_material = material;
+            self.resin_color = color;
+            self.resin_layer_um = Some(layer);
+            self.applied_print = Some(id.to_string());
+        }
+    }
+
+    /// Move `path` to the front of the recent list (dedup), tagged with its sliced state.
+    fn push_recent(&mut self, path: &Path, sliced: bool) {
+        let p = path.to_string_lossy().to_string();
+        self.recent.retain(|r| r.path != p);
+        self.recent.insert(0, RecentProject { path: p, sliced });
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Mark the current project (if any) as sliced, so it won't be offered for resume.
+    fn mark_current_sliced(&mut self) {
+        let Some(cur) = self.current_project.as_ref().map(|p| p.to_string_lossy().to_string()) else {
+            return;
+        };
+        if let Some(r) = self.recent.iter_mut().find(|r| r.path == cur) {
+            r.sliced = true;
         }
     }
 
@@ -560,6 +669,7 @@ impl App {
         self.status = "Slicing...".to_string();
         match slice_to_path(&models, &cfg, &out, &cancel, &|_, _| {}) {
             Ok(summary) => {
+                self.mark_current_sliced();
                 self.status = format!("Done: {} layers -> {}", summary.layer_count, out.display())
             }
             Err(e) => self.status = format!("Slice failed: {e}"),
@@ -574,6 +684,7 @@ impl App {
                 self.show_settings = true;
             }
         });
+        let mut open_recent: Option<PathBuf> = None;
         ui.horizontal(|ui| {
             if ui.button("Open project").clicked() {
                 self.open_project();
@@ -581,7 +692,30 @@ impl App {
             if ui.button("Save project").clicked() {
                 self.save_project();
             }
+            if !self.recent.is_empty() {
+                let recent = self.recent.clone();
+                ui.menu_button("Recent ▾", |ui| {
+                    for r in &recent {
+                        let name = Path::new(&r.path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| r.path.clone());
+                        let label = if r.sliced {
+                            format!("{name}   · sliced")
+                        } else {
+                            name
+                        };
+                        if ui.button(label).clicked() {
+                            open_recent = Some(PathBuf::from(&r.path));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
         });
+        if let Some(path) = open_recent {
+            self.load_project_from(path);
+        }
         ui.separator();
 
         let printer_ids = self.printer_ids.clone();
@@ -595,27 +729,17 @@ impl App {
             });
         if self.printer_idx != prev_printer {
             changed = true;
-        }
-
-        let choices = self.print_choices.clone();
-        let prev = self.print_idx;
-        egui::ComboBox::from_label("Matched profile")
-            .selected_text(choices.get(self.print_idx).cloned().unwrap_or_default())
-            .show_ui(ui, |ui| {
-                for (i, id) in choices.iter().enumerate() {
-                    ui.selectable_value(&mut self.print_idx, i, id.clone());
-                }
-            });
-        if self.print_idx != prev {
-            self.apply_matched_profile();
-            changed = true;
-        }
-
-        // If the printer changed (directly or via a matched profile), re-frame so the new build
-        // volume — especially its Z height — is fully visible.
-        if self.printer_idx != prev_printer {
+            // New printer = different matched profiles; reset the resin filter and re-frame so the
+            // new build volume (especially its Z height) is fully visible.
+            self.resin_brand = None;
+            self.resin_material = None;
+            self.resin_color = None;
+            self.resin_layer_um = None;
+            self.applied_print = None;
             self.frame_build_volume();
         }
+
+        changed |= self.resin_filter_ui(ui);
 
         ui.separator();
         ui.label("Print settings");
@@ -771,35 +895,251 @@ impl App {
                 ui.label("Camera");
                 ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
                 ui.add_space(6.0);
-                ui.weak("More settings coming soon.");
+                ui.label("Projects");
+                ui.checkbox(
+                    &mut self.settings.offer_resume,
+                    "Offer to resume recent project on startup",
+                );
+                ui.weak("Applies to projects that haven't been sliced yet. Takes effect next launch.");
             });
         self.show_settings = open;
     }
 
-    fn apply_matched_profile(&mut self) {
-        if self.print_idx == 0 {
+    /// A dismissable top banner offering to resume the most recent un-sliced project.
+    fn resume_banner(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.resume_offer.clone() else {
             return;
-        }
-        if let Some(id) = self.print_choices.get(self.print_idx).cloned() {
-            if let Some(pp) = self.reg.print_profile(&id) {
-                self.layer_height_um = pp.settings.layer_height_um;
-                self.normal_exposure = pp.settings.exposure.normal_s;
-                self.bottom_exposure = pp.settings.exposure.bottom_s;
-                if let Some(pos) = self.printer_ids.iter().position(|p| p == &pp.printer.0) {
-                    self.printer_idx = pos;
+        };
+        egui::TopBottomPanel::top("resume-banner")
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(38, 52, 70))
+                    .inner_margin(egui::Margin::same(6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("⟳");
+                    ui.label(format!("Resume “{}”?", file_name(&path)));
+                    if ui.button("Open").clicked() {
+                        self.resume_offer = None;
+                        self.load_project_from(path.clone());
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        self.resume_offer = None;
+                    }
+                });
+            });
+    }
+
+    /// Flatten the matched print profiles for the selected printer into rows joined with their
+    /// resin's facets (brand / type / color / layer height) — the data the cascade filters on.
+    fn printer_print_rows(&self) -> Vec<PrintRow> {
+        let Some(pid) = self.printer_ids.get(self.printer_idx).cloned() else {
+            return Vec::new();
+        };
+        let dash = || "—".to_string();
+        let mut rows: Vec<PrintRow> = self
+            .reg
+            .prints_for_printer(&pid)
+            .map(|pp| {
+                let r = self.reg.resin(&pp.resin.0);
+                PrintRow {
+                    id: pp.meta.id.0.clone(),
+                    brand: r.map(|r| r.vendor.clone()).filter(|s| !s.is_empty()).unwrap_or_else(dash),
+                    material: r.map(|r| r.material.clone()).filter(|s| !s.is_empty()).unwrap_or_else(dash),
+                    color: r.and_then(|r| r.color.clone()).filter(|s| !s.is_empty()).unwrap_or_else(dash),
+                    layer_um: pp.settings.layer_height_um,
                 }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            a.brand
+                .cmp(&b.brand)
+                .then(a.material.cmp(&b.material))
+                .then(a.color.cmp(&b.color))
+                .then(b.layer_um.cmp(&a.layer_um))
+        });
+        rows
+    }
+
+    /// Render the resin-profile cascade (brand → type → color → layer height). Returns whether the
+    /// applied settings changed.
+    fn resin_filter_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let rows = self.printer_print_rows();
+        ui.label("Resin profile");
+        if rows.is_empty() {
+            ui.weak("No bundled profiles for this printer yet — set exposure manually below.");
+            return false;
+        }
+
+        // Available options at each cascade stage, narrowed by the upstream selections.
+        let after_brand: Vec<&PrintRow> =
+            rows.iter().filter(|r| opt_eq(&self.resin_brand, &r.brand)).collect();
+        let after_mat: Vec<&PrintRow> = after_brand
+            .iter()
+            .copied()
+            .filter(|r| opt_eq(&self.resin_material, &r.material))
+            .collect();
+        let after_col: Vec<&PrintRow> = after_mat
+            .iter()
+            .copied()
+            .filter(|r| opt_eq(&self.resin_color, &r.color))
+            .collect();
+        let brands = uniq_str(rows.iter().map(|r| r.brand.as_str()));
+        let materials = uniq_str(after_brand.iter().map(|r| r.material.as_str()));
+        let colors = uniq_str(after_mat.iter().map(|r| r.color.as_str()));
+        let layers = uniq_u32(after_col.iter().map(|r| r.layer_um));
+
+        let mut brand_changed = false;
+        let mut mat_changed = false;
+        let mut col_changed = false;
+        let mut layer_changed = false;
+
+        opt_combo(ui, "Brand", &mut self.resin_brand, &brands, &mut brand_changed);
+        opt_combo(ui, "Type", &mut self.resin_material, &materials, &mut mat_changed);
+        opt_combo(ui, "Color", &mut self.resin_color, &colors, &mut col_changed);
+        layer_combo(ui, "Layer height", &mut self.resin_layer_um, &layers, &mut layer_changed);
+
+        // Cascade reset: changing a facet invalidates everything below it.
+        if brand_changed {
+            self.resin_material = None;
+            self.resin_color = None;
+            self.resin_layer_um = None;
+        }
+        if mat_changed {
+            self.resin_color = None;
+            self.resin_layer_um = None;
+        }
+        if col_changed {
+            self.resin_layer_um = None;
+        }
+        let touched = brand_changed || mat_changed || col_changed || layer_changed;
+
+        // Resolve: the selection counts as "chosen" when exactly one profile remains.
+        let mut changed_settings = false;
+        if touched {
+            let rows = self.printer_print_rows();
+            let cands: Vec<&PrintRow> = rows
+                .iter()
+                .filter(|r| {
+                    opt_eq(&self.resin_brand, &r.brand)
+                        && opt_eq(&self.resin_material, &r.material)
+                        && opt_eq(&self.resin_color, &r.color)
+                        && self.resin_layer_um.map_or(true, |um| um == r.layer_um)
+                })
+                .collect();
+            if cands.len() == 1 {
+                let id = cands[0].id.clone();
+                if self.applied_print.as_deref() != Some(id.as_str()) {
+                    if let Some(s) = self.reg.print_profile(&id).map(|pp| pp.settings) {
+                        self.layer_height_um = s.layer_height_um;
+                        self.normal_exposure = s.exposure.normal_s;
+                        self.bottom_exposure = s.exposure.bottom_s;
+                        changed_settings = true;
+                    }
+                    self.applied_print = Some(id);
+                }
+            } else {
+                self.applied_print = None;
             }
         }
+
+        let label = self
+            .applied_print
+            .as_ref()
+            .and_then(|id| self.reg.print_profile(id))
+            .map(|pp| format!("✓ {}", pp.meta.name))
+            .unwrap_or_else(|| "Custom — narrow the filters to load a profile".to_string());
+        ui.weak(label);
+
+        changed_settings
     }
+}
+
+/// One matched print profile flattened with its resin's filter facets.
+#[derive(Clone)]
+struct PrintRow {
+    id: String,
+    brand: String,
+    material: String,
+    color: String,
+    layer_um: u32,
+}
+
+/// `None` (Any) matches everything; `Some(x)` matches only the value `x`.
+fn opt_eq(sel: &Option<String>, val: &str) -> bool {
+    sel.as_deref().map_or(true, |s| s == val)
+}
+
+/// Sorted-unique strings.
+fn uniq_str<'a>(it: impl Iterator<Item = &'a str>) -> Vec<String> {
+    it.collect::<std::collections::BTreeSet<&str>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Unique layer heights, coarsest first.
+fn uniq_u32(it: impl Iterator<Item = u32>) -> Vec<u32> {
+    it.collect::<std::collections::BTreeSet<u32>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// A string-facet dropdown with an "Any" entry; sets `*changed` when the selection moves.
+fn opt_combo(
+    ui: &mut egui::Ui,
+    label: &str,
+    sel: &mut Option<String>,
+    opts: &[String],
+    changed: &mut bool,
+) {
+    egui::ComboBox::from_label(label)
+        .selected_text(sel.clone().unwrap_or_else(|| "Any".to_string()))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(sel.is_none(), "Any").clicked() && sel.is_some() {
+                *sel = None;
+                *changed = true;
+            }
+            for o in opts {
+                let picked = sel.as_deref() == Some(o.as_str());
+                if ui.selectable_label(picked, o.as_str()).clicked() && !picked {
+                    *sel = Some(o.clone());
+                    *changed = true;
+                }
+            }
+        });
+}
+
+/// A layer-height dropdown (µm) with an "Any" entry.
+fn layer_combo(ui: &mut egui::Ui, label: &str, sel: &mut Option<u32>, opts: &[u32], changed: &mut bool) {
+    egui::ComboBox::from_label(label)
+        .selected_text(sel.map(|u| format!("{u} µm")).unwrap_or_else(|| "Any".to_string()))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(sel.is_none(), "Any").clicked() && sel.is_some() {
+                *sel = None;
+                *changed = true;
+            }
+            for &u in opts {
+                let picked = *sel == Some(u);
+                if ui.selectable_label(picked, format!("{u} µm")).clicked() && !picked {
+                    *sel = Some(u);
+                    *changed = true;
+                }
+            }
+        });
 }
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "settings", &self.settings);
+        eframe::set_value(storage, "recent", &self.recent);
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.settings_window(ctx);
+        self.resume_banner(ctx);
         egui::SidePanel::left("controls")
             .min_width(300.0)
             .show(ctx, |ui| self.controls(ui));

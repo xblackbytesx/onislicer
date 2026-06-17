@@ -46,6 +46,10 @@ pub struct Project {
     pub settings: PrintSettings,
     pub format: FormatId,
     pub objects: Vec<ProjectObject>,
+    /// The matched print profile + its resin that the user had selected, for restoring the UI on
+    /// load. `settings` above stays authoritative for slicing; these are `None` for custom settings.
+    pub resin_id: Option<String>,
+    pub print_profile_id: Option<String>,
 }
 
 /// A mesh imported from a generic `.3mf`, with its `<build>` transform baked in (world coords).
@@ -90,6 +94,10 @@ struct Meta {
     settings: PrintSettings,
     format: FormatId,
     objects: Vec<MetaObject>,
+    #[serde(default)]
+    resin_id: Option<String>,
+    #[serde(default)]
+    print_profile_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +115,8 @@ impl Meta {
             printer_id: p.printer_id.clone(),
             settings: p.settings,
             format: p.format,
+            resin_id: p.resin_id.clone(),
+            print_profile_id: p.print_profile_id.clone(),
             objects: p
                 .objects
                 .iter()
@@ -233,6 +243,8 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
         settings: meta.settings,
         format: meta.format,
         objects,
+        resin_id: meta.resin_id,
+        print_profile_id: meta.print_profile_id,
     })
 }
 
@@ -432,6 +444,8 @@ mod tests {
                 scale_pct: 120.0,
                 position_mm: [50.0, 30.0, 0.0],
             }],
+            resin_id: Some("elegoo/standard-grey".into()),
+            print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
         }
     }
 
@@ -453,6 +467,11 @@ mod tests {
         assert!((o.scale_pct - 120.0).abs() < 1e-3);
         assert!((o.position_mm[0] - 50.0).abs() < 1e-3);
         assert!((o.rotation_deg[2] - 45.0).abs() < 1e-3);
+        assert_eq!(loaded.resin_id.as_deref(), Some("elegoo/standard-grey"));
+        assert_eq!(
+            loaded.print_profile_id.as_deref(),
+            Some("elegoo/saturn-3-ultra+standard-grey-50")
+        );
     }
 
     #[test]

@@ -131,12 +131,16 @@ impl PrinterProfile {
     }
 }
 
-/// MATERIAL profile, independent of any printer.
+/// MATERIAL profile, independent of any printer. The `vendor` / `material` / `color` triple is the
+/// facet set the UI filters on (brand → type → color), e.g. `("SUNLU", "ABS-Like", "Black")`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResinProfile {
     pub meta: ProfileMeta,
     #[serde(default)]
     pub vendor: String,
+    /// Resin type/category: `"Standard"`, `"ABS-Like"`, `"Water-Washable"`, `"Tough"`, `"Fast"`, …
+    #[serde(default)]
+    pub material: String,
     #[serde(default)]
     pub color: Option<String>,
     pub base: PrintSettings,
@@ -272,6 +276,15 @@ impl ProfileRegistry {
     }
     pub fn prints(&self) -> impl Iterator<Item = &PrintProfile> {
         self.prints.values()
+    }
+
+    /// Matched print profiles whose `printer` references `printer_id` — the candidate set the resin
+    /// brand/type/color/layer-height filter narrows down.
+    pub fn prints_for_printer<'a>(
+        &'a self,
+        printer_id: &'a str,
+    ) -> impl Iterator<Item = &'a PrintProfile> + 'a {
+        self.prints.values().filter(move |p| p.printer.0 == printer_id)
     }
 
     /// Resolve a matched print profile and its referenced printer + resin, validating the links.
