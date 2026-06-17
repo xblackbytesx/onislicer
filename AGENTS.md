@@ -149,9 +149,14 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   (default **on**). **Settings persist** across sessions via eframe storage (`App::save`/`get_value`).
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
   transforms in standard 3MF parts, our printer/settings/placement in `Metadata/onislicer.json`.
-  Placement math is shared via `oni_geo::place_on_plate`. Next GUI steps: gizmo polish (always-on-top
-  pass, mesh-accurate picking), snapping. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1
-  (see `oni-app/src/viewport.rs`).
+  Placement math is shared via `oni_geo::place_on_plate`. A right-edge **layer-range clip slider**
+  (two handles, `clip_lo`/`clip_hi`) dissects the model in the 3D view: the model fragment shader
+  discards world-Z outside `[clip_lo, clip_hi] * layer_height` (a **render-only cut**, no re-slice;
+  `Uniforms.clip`), so you can strip layers top-down / bottom-up to inspect interiors, resin traps,
+  drain-hole spots. It's a screen-space overlay wired into the drag state machine as
+  `DragMode::ClipHandle` (so it doesn't fight orbit/select); resets to full range when the layer count
+  changes. Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping
+  the cut face. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
   by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked

@@ -28,6 +28,8 @@ enum DragMode {
     GizmoTranslate { axis: usize, s_grab: f32, pos_grab: [f32; 3], origin: Vec3 },
     GizmoScale { axis: usize, s_grab: f32, scale_grab: f32, origin: Vec3 },
     GizmoRotate { axis: usize, origin: Vec3, last_angle: f32 },
+    /// Dragging a clip-range handle (`top` = the upper handle that strips from the top down).
+    ClipHandle { top: bool },
 }
 
 /// Which transform gizmo is active (mutually exclusive).
@@ -116,6 +118,11 @@ struct App {
     preview_dirty: bool,
     needs_rebuild: bool,
 
+    // 3D-view layer-range clip: only layers in `[clip_lo, clip_hi]` are drawn (a render-only cut,
+    // no re-slice), so you can strip the model from the top down / bottom up to look inside.
+    clip_lo: u32,
+    clip_hi: u32,
+
     // 3D viewport.
     viewport: Option<Viewport>,
     cam: Camera,
@@ -165,6 +172,8 @@ impl App {
             texture: None,
             preview_dirty: false,
             needs_rebuild: false,
+            clip_lo: 0,
+            clip_hi: 0,
             viewport,
             cam: Camera::default(),
             scene_upload: None,
@@ -258,6 +267,8 @@ impl App {
             self.slicer = None;
             self.preview_params = None;
             self.layer_count = 0;
+            self.clip_lo = 0;
+            self.clip_hi = 0;
             self.texture = None;
         } else {
             let slicer = MultiSlicer::new(&models);
@@ -269,11 +280,65 @@ impl App {
             } else {
                 (zmax / full.layer_height_mm()).ceil() as u32
             };
+            let prev_count = self.layer_count;
             self.layer_count = count;
             self.layer_idx = self.layer_idx.min(count.saturating_sub(1));
+            // Reset the clip band to "show everything" whenever the layer count changes (model or
+            // settings edited); otherwise keep the user's current cut.
+            if count != prev_count {
+                self.clip_lo = 0;
+                self.clip_hi = count;
+            } else {
+                self.clip_lo = self.clip_lo.min(count);
+                self.clip_hi = self.clip_hi.clamp(self.clip_lo, count);
+            }
             self.preview_params = Some(downscale_params(full, PREVIEW_MAX_PX));
             self.slicer = Some(slicer);
             self.preview_dirty = true;
+        }
+    }
+
+    /// Draw the right-edge two-handle layer-range slider over the viewport.
+    fn draw_clip_slider(&self, ui: &egui::Ui, rect: egui::Rect) {
+        if self.layer_count == 0 {
+            return;
+        }
+        let max = self.layer_count;
+        let (top, bottom, cx) = clip_track(rect);
+        let p = ui.painter_at(rect);
+
+        // Track.
+        let track = egui::Rect::from_min_max(egui::pos2(cx - 3.0, top), egui::pos2(cx + 3.0, bottom));
+        p.rect_filled(track, 3.0, egui::Color32::from_black_alpha(150));
+        p.rect_stroke(track, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)));
+
+        // Active (visible) band between the two handles.
+        let y_lo = clip_val_to_y(self.clip_lo, max, top, bottom);
+        let y_hi = clip_val_to_y(self.clip_hi, max, top, bottom);
+        let band = egui::Rect::from_min_max(egui::pos2(cx - 3.0, y_hi), egui::pos2(cx + 3.0, y_lo));
+        p.rect_filled(band, 3.0, egui::Color32::from_rgb(86, 152, 235));
+
+        // Handles + their layer numbers (drawn to the left of the track).
+        let dragging = matches!(self.drag_mode, DragMode::ClipHandle { .. });
+        let face = if dragging {
+            egui::Color32::from_rgb(120, 180, 255)
+        } else {
+            egui::Color32::from_gray(235)
+        };
+        for (y, label) in [(y_hi, self.clip_hi), (y_lo, self.clip_lo)] {
+            p.circle(
+                egui::pos2(cx, y),
+                6.5,
+                face,
+                egui::Stroke::new(1.5, egui::Color32::from_gray(30)),
+            );
+            p.text(
+                egui::pos2(cx - 12.0, y),
+                egui::Align2::RIGHT_CENTER,
+                label.to_string(),
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_gray(220),
+            );
         }
     }
 
@@ -780,20 +845,34 @@ impl eframe::App for App {
             // Click selects the object under the cursor, or deselects on blank space.
             if response.clicked() {
                 if let Some(pp) = response.interact_pointer_pos() {
-                    let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                    let on_gizmo = self
-                        .selected
-                        .and_then(|s| self.object_aabbs.get(s))
-                        .is_some_and(|aabb| {
-                            let (origin, len) = gizmo_geom(aabb);
-                            match self.gizmo_mode {
-                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
-                                _ => pick_gizmo_axis(origin, len, o, d).is_some(),
-                            }
-                        });
-                    if !on_gizmo {
-                        self.selected = pick_object(&self.object_aabbs, o, d);
-                        self.needs_rebuild = true;
+                    if let Some(top) =
+                        clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count)
+                    {
+                        // Clicking the clip track jumps the nearer handle; leave selection alone.
+                        set_clip_from_y(
+                            &mut self.clip_lo,
+                            &mut self.clip_hi,
+                            self.layer_count,
+                            top,
+                            pp.y,
+                            rect,
+                        );
+                    } else {
+                        let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                        let on_gizmo = self
+                            .selected
+                            .and_then(|s| self.object_aabbs.get(s))
+                            .is_some_and(|aabb| {
+                                let (origin, len) = gizmo_geom(aabb);
+                                match self.gizmo_mode {
+                                    GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
+                                    _ => pick_gizmo_axis(origin, len, o, d).is_some(),
+                                }
+                            });
+                        if !on_gizmo {
+                            self.selected = pick_object(&self.object_aabbs, o, d);
+                            self.needs_rebuild = true;
+                        }
                     }
                 }
             }
@@ -803,6 +882,19 @@ impl eframe::App for App {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 self.drag_mode = DragMode::Orbit;
                 if let Some(pp) = response.interact_pointer_pos() {
+                    if let Some(top) =
+                        clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count)
+                    {
+                        self.drag_mode = DragMode::ClipHandle { top };
+                        set_clip_from_y(
+                            &mut self.clip_lo,
+                            &mut self.clip_hi,
+                            self.layer_count,
+                            top,
+                            pp.y,
+                            rect,
+                        );
+                    } else {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                     let mut handled = false;
                     if let Some(s) = self.selected {
@@ -851,6 +943,7 @@ impl eframe::App for App {
                                 .unwrap_or(Vec2::ZERO);
                             self.drag_mode = DragMode::Move { index: i, grab };
                         }
+                    }
                     }
                 }
             }
@@ -936,6 +1029,18 @@ impl eframe::App for App {
                             }
                         }
                     }
+                    DragMode::ClipHandle { top } => {
+                        if let Some(pp) = response.interact_pointer_pos() {
+                            set_clip_from_y(
+                                &mut self.clip_lo,
+                                &mut self.clip_hi,
+                                self.layer_count,
+                                top,
+                                pp.y,
+                                rect,
+                            );
+                        }
+                    }
                     DragMode::None => {}
                 }
             }
@@ -946,7 +1051,13 @@ impl eframe::App for App {
             if let Some(scene) = self.scene_upload.take() {
                 vp.set_scene(&scene);
             }
-            let uniforms = self.cam.uniforms(aspect);
+            let clip_z = if self.layer_count == 0 {
+                (f32::MIN, f32::MAX)
+            } else {
+                let lh = self.layer_height_um as f32 / 1000.0;
+                (self.clip_lo as f32 * lh, self.clip_hi as f32 * lh)
+            };
+            let uniforms = self.cam.uniforms(aspect, clip_z);
 
             if let Some(rs) = frame.wgpu_render_state() {
                 let mut renderer = rs.renderer.write();
@@ -960,6 +1071,9 @@ impl eframe::App for App {
                     );
                 }
             }
+
+            // Overlay the layer-range clip slider on the right edge (drawn last = on top).
+            self.draw_clip_slider(ui, rect);
         });
     }
 }
@@ -1011,6 +1125,61 @@ fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     } else {
         None
     }
+}
+
+// --- Layer-range clip slider (right-edge overlay) geometry ---
+
+/// Vertical clip-slider track within the viewport `rect`: `(track_top_y, track_bottom_y, center_x)`.
+/// Value 0 maps to the bottom, `max` to the top.
+fn clip_track(rect: egui::Rect) -> (f32, f32, f32) {
+    let margin = 18.0;
+    let cx = (rect.right() - 26.0).max(rect.left());
+    (rect.top() + margin, rect.bottom() - margin, cx)
+}
+
+/// Layer value -> track Y (0 at the bottom, `max` at the top).
+fn clip_val_to_y(v: u32, max: u32, top: f32, bottom: f32) -> f32 {
+    let t = if max == 0 { 0.0 } else { v as f32 / max as f32 };
+    bottom + (top - bottom) * t
+}
+
+/// Track Y -> layer value, clamped to `0..=max`.
+fn clip_y_to_val(y: f32, max: u32, top: f32, bottom: f32) -> u32 {
+    if (bottom - top).abs() < 1e-3 {
+        return 0;
+    }
+    let t = ((bottom - y) / (bottom - top)).clamp(0.0, 1.0);
+    (t * max as f32).round() as u32
+}
+
+/// Move a clip handle to the pointer Y (`top` = upper handle), keeping `lo <= hi`. Free function
+/// (mutates the two fields directly) so it can run while the viewport holds `&mut self.viewport`.
+fn set_clip_from_y(clip_lo: &mut u32, clip_hi: &mut u32, max: u32, top: bool, y: f32, rect: egui::Rect) {
+    if max == 0 {
+        return;
+    }
+    let (t, b, _) = clip_track(rect);
+    let v = clip_y_to_val(y, max, t, b);
+    if top {
+        *clip_hi = v.max(*clip_lo);
+    } else {
+        *clip_lo = v.min(*clip_hi);
+    }
+}
+
+/// If the pointer is over the clip track, which handle it grabs: `Some(true)` = upper (top-down)
+/// handle, `Some(false)` = lower (bottom-up) handle, picking the nearer one. `None` otherwise.
+fn clip_handle_hit(rect: egui::Rect, pp: egui::Pos2, lo: u32, hi: u32, max: u32) -> Option<bool> {
+    if max == 0 {
+        return None;
+    }
+    let (top, bottom, cx) = clip_track(rect);
+    if (pp.x - cx).abs() > 14.0 || pp.y < top - 14.0 || pp.y > bottom + 14.0 {
+        return None;
+    }
+    let y_lo = clip_val_to_y(lo, max, top, bottom);
+    let y_hi = clip_val_to_y(hi, max, top, bottom);
+    Some((pp.y - y_hi).abs() <= (pp.y - y_lo).abs())
 }
 
 /// Ray / horizontal-plane (z = z0) intersection point.
