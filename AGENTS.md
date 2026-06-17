@@ -132,8 +132,10 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   blank space **deselects** (`selected: Option<usize>`). **Transform gizmos** on the selected object
   with a mutually-exclusive Move/Rotate/Scale toggle (`gizmo_mode`): translate/scale arms (ray-vs-axis,
   `closest_axis_param`) and rotate rings (ray-vs-ring-plane, `ray_ring_angle`/`pick_gizmo_ring`),
-  drawn via per-vertex-colored lines. Rotate maps each ring to one Euler component (simple, no
-  pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window
+  drawn via per-vertex-colored lines (Move arms wear wireframe arrowheads, Scale arms wireframe cubes).
+  Gizmos pivot about the bbox center: `place_on_plate` centers the mesh on its bbox center (then
+  `drop_to_plate` re-seats it), so scale/rotate happen in place. Rotate maps each ring to one Euler
+  component (simple, no pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window
   (`Settings` struct / `show_settings`) holds user prefs — first one: **invert vertical orbit**
   (default **on**). **Settings persist** across sessions via eframe storage (`App::save`/`get_value`).
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build

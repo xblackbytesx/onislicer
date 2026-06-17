@@ -1031,7 +1031,7 @@ fn pick_gizmo_axis(origin: Vec3, len: f32, ro: Vec3, rd: Vec3) -> Option<(usize,
     let mut best: Option<(f32, usize, f32)> = None;
     for (i, &u) in axes.iter().enumerate() {
         if let Some((s, t, dist)) = closest_axis_param(origin, u, ro, rd) {
-            if t >= 0.0 && (0.0..=len).contains(&s) && dist < thresh {
+            if t >= 0.0 && (0.0..=len * 1.25).contains(&s) && dist < thresh {
                 if best.map_or(true, |(bd, _, _)| dist < bd) {
                     best = Some((dist, i, s));
                 }
@@ -1100,19 +1100,29 @@ fn wrap_angle(a: f32) -> f32 {
 
 const GIZMO_COLORS: [[f32; 3]; 3] = [[0.90, 0.25, 0.25], [0.25, 0.80, 0.30], [0.35, 0.45, 0.95]];
 
+fn line(v: &mut Vec<LineVertex>, a: Vec3, b: Vec3, color: [f32; 3]) {
+    v.push(LineVertex { pos: [a.x, a.y, a.z], color });
+    v.push(LineVertex { pos: [b.x, b.y, b.z], color });
+}
+
 /// Gizmo geometry for the selected object, depending on the active mode.
 fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
     let (origin, len) = gizmo_geom(aabb);
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut v = Vec::new();
-    let push = |v: &mut Vec<LineVertex>, a: Vec3, b: Vec3, color: [f32; 3]| {
-        v.push(LineVertex { pos: [a.x, a.y, a.z], color });
-        v.push(LineVertex { pos: [b.x, b.y, b.z], color });
-    };
     match mode {
-        GizmoMode::Translate | GizmoMode::Scale => {
-            let dirs = [Vec3::X, Vec3::Y, Vec3::Z];
+        GizmoMode::Translate => {
             for axis in 0..3 {
-                push(&mut v, origin, origin + dirs[axis] * len, GIZMO_COLORS[axis]);
+                let tip = origin + axes[axis] * len;
+                line(&mut v, origin, tip, GIZMO_COLORS[axis]);
+                arrowhead(&mut v, tip, axes[axis], axis, len * 0.18, len * 0.07, GIZMO_COLORS[axis]);
+            }
+        }
+        GizmoMode::Scale => {
+            for axis in 0..3 {
+                let tip = origin + axes[axis] * len;
+                line(&mut v, origin, tip, GIZMO_COLORS[axis]);
+                wire_cube(&mut v, tip, len * 0.06, GIZMO_COLORS[axis]);
             }
         }
         GizmoMode::Rotate => {
@@ -1123,13 +1133,58 @@ fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
                 for k in 1..=segs {
                     let th = std::f32::consts::TAU * k as f32 / segs as f32;
                     let p = origin + (u * th.cos() + w * th.sin()) * len;
-                    push(&mut v, prev, p, GIZMO_COLORS[axis]);
+                    line(&mut v, prev, p, GIZMO_COLORS[axis]);
                     prev = p;
                 }
             }
         }
     }
     v
+}
+
+/// A small wireframe arrowhead (pyramid) at the tip of a translate-gizmo arm.
+fn arrowhead(
+    v: &mut Vec<LineVertex>,
+    tip: Vec3,
+    dir: Vec3,
+    axis: usize,
+    head_len: f32,
+    head_rad: f32,
+    color: [f32; 3],
+) {
+    let apex = tip + dir * head_len;
+    let (u, w) = ring_basis(axis);
+    let base = [
+        tip + u * head_rad,
+        tip + w * head_rad,
+        tip - u * head_rad,
+        tip - w * head_rad,
+    ];
+    for i in 0..4 {
+        line(v, apex, base[i], color);
+        line(v, base[i], base[(i + 1) % 4], color);
+    }
+}
+
+/// A small wireframe cube centered at `center` (scale-gizmo handle).
+fn wire_cube(v: &mut Vec<LineVertex>, center: Vec3, half: f32, color: [f32; 3]) {
+    let mut corners = [Vec3::ZERO; 8];
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                let s = |b: usize| if b == 1 { half } else { -half };
+                corners[x * 4 + y * 2 + z] = center + Vec3::new(s(x), s(y), s(z));
+            }
+        }
+    }
+    const EDGES: [(usize, usize); 12] = [
+        (0, 4), (1, 5), (2, 6), (3, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 1), (2, 3), (4, 5), (6, 7),
+    ];
+    for &(a, b) in &EDGES {
+        line(v, corners[a], corners[b], color);
+    }
 }
 
 /// Downscale slice params so the longest side is at most `max_px`, preserving physical scale.
