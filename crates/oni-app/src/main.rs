@@ -102,7 +102,7 @@ struct App {
     normal_exposure: f32,
     bottom_exposure: f32,
     aa: u8,
-    export_svg: bool,
+    format: FormatId,
     objects: Vec<SceneObject>,
     selected: Option<usize>,
     status: String,
@@ -154,7 +154,7 @@ impl App {
             normal_exposure: s.exposure.normal_s,
             bottom_exposure: s.exposure.bottom_s,
             aa: 1,
-            export_svg: false,
+            format: FormatId::Goo,
             objects: Vec::new(),
             selected: None,
             status: "Add a model to begin.".to_string(),
@@ -278,41 +278,80 @@ impl App {
     }
 
     fn add_object(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Model (STL / 3MF)", &["stl", "3mf", "onislicer"])
             .add_filter("STL mesh", &["stl"])
+            .add_filter("3MF model", &["3mf", "onislicer"])
             .pick_file()
-        {
-            match load_stl_path(&path) {
-                Ok(mesh) => {
-                    let (cx, cy) = self
-                        .current_printer()
-                        .map(|p| {
-                            let b = p.build_size();
-                            (b.0 * 0.5, b.1 * 0.5)
-                        })
-                        .unwrap_or((50.0, 50.0));
+        else {
+            return;
+        };
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_3mf = ext == "3mf" || ext == "onislicer";
+
+        // STL = one mesh; 3MF = any number of meshes with their build transforms baked in.
+        let loaded: Result<Vec<(String, Mesh)>, String> = if is_3mf {
+            oni_project::import_3mf_path(&path)
+                .map(|v| v.into_iter().map(|im| (im.name, im.mesh)).collect())
+                .map_err(|e| e.to_string())
+        } else {
+            load_stl_path(&path)
+                .map(|m| vec![(file_name(&path), m)])
+                .map_err(|e| e.to_string())
+        };
+
+        match loaded {
+            Err(e) => self.status = format!("Failed to load: {e}"),
+            Ok(meshes) if meshes.is_empty() => {
+                self.status = format!("No objects found in {}.", file_name(&path))
+            }
+            Ok(meshes) => {
+                let (cx, cy) = self
+                    .current_printer()
+                    .map(|p| {
+                        let b = p.build_size();
+                        (b.0 * 0.5, b.1 * 0.5)
+                    })
+                    .unwrap_or((50.0, 50.0));
+                let added = meshes.len();
+                for (name, mesh) in meshes {
+                    // 3MF meshes carry their source placement (transform baked in): keep that XY
+                    // layout and just drop to the plate. STL meshes have no placement → plate center.
+                    let pos = if is_3mf {
+                        let c = mesh.aabb().map(|bb| bb.center()).unwrap_or(Vec3::ZERO);
+                        [c.x, c.y, 0.0]
+                    } else {
+                        [cx, cy, 0.0]
+                    };
                     self.objects.push(SceneObject {
-                        name: file_name(&path),
+                        name,
                         mesh,
                         rot: [0.0; 3],
                         scale_pct: 100.0,
-                        pos: [cx, cy, 0.0],
+                        pos,
                     });
-                    self.selected = Some(self.objects.len() - 1);
-                    self.status =
-                        format!("Added {} ({} object(s)).", file_name(&path), self.objects.len());
+                }
+                self.selected = Some(self.objects.len() - 1);
+                self.status =
+                    format!("Added {} ({added} object(s)).", file_name(&path));
+                // Preserve the source layout for 3MF imports; auto-arrange single STL adds.
+                if is_3mf {
+                    self.needs_rebuild = true;
+                } else {
                     self.arrange();
                 }
-                Err(e) => self.status = format!("Failed to load STL: {e}"),
             }
         }
     }
 
     fn save_project(&mut self) {
-        let Some(printer) = self.current_printer() else {
+        if self.current_printer().is_none() {
             self.status = "No printer selected.".to_string();
             return;
-        };
+        }
         if self.objects.is_empty() {
             self.status = "Nothing to save.".to_string();
             return;
@@ -327,11 +366,7 @@ impl App {
         let project = oni_project::Project {
             printer_id: self.printer_ids.get(self.printer_idx).cloned().unwrap_or_default(),
             settings: self.settings_from_ui(),
-            format: if self.export_svg {
-                FormatId::Svg
-            } else {
-                printer.default_format
-            },
+            format: self.format,
             objects: self
                 .objects
                 .iter()
@@ -383,7 +418,7 @@ impl App {
                     AntiAlias::None => 1,
                     AntiAlias::Grayscale { samples } => samples.max(1),
                 };
-                self.export_svg = project.format == FormatId::Svg;
+                self.format = project.format;
                 self.status =
                     format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
                 self.rebuild();
@@ -428,11 +463,7 @@ impl App {
             self.status = "No objects to slice.".to_string();
             return;
         }
-        let format = if self.export_svg {
-            FormatId::Svg
-        } else {
-            printer.default_format
-        };
+        let format = self.format;
         let default_name = format!("plate.{}", format.extension());
         let Some(out) = rfd::FileDialog::new().set_file_name(&default_name).save_file() else {
             return;
@@ -517,12 +548,26 @@ impl App {
             changed |= ui.add(egui::DragValue::new(&mut self.aa).speed(1.0)).changed();
         });
         self.aa = self.aa.clamp(1, 8);
-        ui.checkbox(&mut self.export_svg, "Export .svg (debug) instead of printer format");
+        ui.horizontal(|ui| {
+            ui.label("Output");
+            egui::ComboBox::from_id_salt("output-format")
+                .selected_text(self.format.display_name())
+                .show_ui(ui, |ui| {
+                    for f in [
+                        FormatId::Goo,
+                        FormatId::Ctb,
+                        FormatId::NanoDlp,
+                        FormatId::Svg,
+                    ] {
+                        ui.selectable_value(&mut self.format, f, f.display_name());
+                    }
+                });
+        });
 
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Objects");
-            if ui.button("➕ Add STL…").clicked() {
+            if ui.button("➕ Add model…").clicked() {
                 self.add_object();
             }
             if !self.objects.is_empty() && ui.button("Arrange").clicked() {

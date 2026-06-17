@@ -15,6 +15,7 @@ path = "src/main.rs"
 oni-core = { workspace = true, features = ["parallel"] }
 oni-geo = { workspace = true }
 oni-profiles = { workspace = true }
+oni-project = { workspace = true }
 oni-types = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }

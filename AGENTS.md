@@ -114,8 +114,17 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   convention (currently marker+data+checksum) and lift-speed units (mm/min vs mm/s) are the likely tweaks.
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
-- **`.ctb`** (Phase 2): RLE7 layers + RLE15 previews + optional `u32` "86 cipher". **Do NOT ship
-  the DRM-locked/fully-encrypted tier** (legal + brittle). Validate against catibo/UVtools/sl1toctb.
+- **`.ctb`**: `oni-formats/src/ctb.rs` writes **unencrypted** CTB (magic `0x12FD0086` v2,
+  `encryption_key=0`; little-endian header + ExtConfig/ExtConfig2 + two RLE15 previews + 36-byte layer
+  table + **RLE7** layers). Clean-room from catibo (BSD-2) + UVtools. CTB needs file offsets, so the
+  writer **buffers all layers** and emits in `finish`. RLE7 codec is round-trip tested; the container
+  has `debug_assert` offset self-checks but **must be validated in UVtools** (open questions: LayerHeader
+  size 36 vs 44, RLE7 bit-0 precision). We do **not** ship the encrypted/DRM-locked tier.
+- **NanoDLP** (`oni-formats/src/nanodlp.rs`): a ZIP of 8-bit grayscale layer PNGs (1-indexed
+  `N.png`) + `meta.json` + best-effort `plate/info/profile/override.json` + a `3d.png` preview
+  (zip+png+serde_json deps; PNGs `Stored`). meta.json + PNGs are well-defined; the other JSON schemas
+  are sparse — **validate by importing into NanoDLP**. Buffers layers, builds the archive in `finish`.
+- The GUI output-format picker lists Goo/Ctb/NanoDLP/Svg; CLI uses `--format` (or the output extension).
 
 ## Roadmap / phase status
 
@@ -143,7 +152,13 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   Placement math is shared via `oni_geo::place_on_plate`. Next GUI steps: gizmo polish (always-on-top
   pass, mesh-accurate picking), snapping. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1
   (see `oni-app/src/viewport.rs`).
-- Phase 2: `.ctb` + NanoDLP, 3MF import, golden-file format tests, expanded profiles.
+- Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
+  by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
+  parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked
+  into the returned mesh), and the GUI's **"➕ Add model…"** loads STL *or* 3MF — 3MF imports keep
+  their source XY layout (each object's baked centroid) and just drop to the plate; STL adds plate-
+  center then auto-arrange. Next: golden-file format tests, expanded (Chitubox/Anycubic/Phrozen)
+  profiles with `default_format=ctb`.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
 - Phase 4: GPU (`wgpu` compute) slicer. Phase 6: automatic supports.
 

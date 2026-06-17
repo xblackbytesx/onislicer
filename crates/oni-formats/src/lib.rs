@@ -8,7 +8,9 @@
 //! v1 ships [`goo::GooWriter`] (Elegoo) and [`svg::SvgWriter`] (visual debug). `.ctb` and
 //! NanoDLP land in Phase 2 behind the same trait.
 
+pub mod ctb;
 pub mod goo;
+pub mod nanodlp;
 pub mod svg;
 
 use oni_profiles::{PrinterProfile, PrintSettings};
@@ -69,12 +71,13 @@ pub trait FormatWriter {
 pub fn writer_for(id: FormatId) -> Result<Box<dyn FormatWriter>, FormatError> {
     match id {
         FormatId::Goo => Ok(Box::new(goo::GooWriter::new())),
+        FormatId::Ctb => Ok(Box::new(ctb::CtbWriter::new())),
+        FormatId::NanoDlp => Ok(Box::new(nanodlp::NanoDlpWriter::new())),
         FormatId::Svg => Ok(Box::new(svg::SvgWriter::new())),
-        other => Err(FormatError::Unsupported(other)),
     }
 }
 
 /// Formats that have a v1 encoder.
 pub fn supported_formats() -> &'static [FormatId] {
-    &[FormatId::Goo, FormatId::Svg]
+    &[FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg]
 }

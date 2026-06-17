@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! OniSlicer CLI — slice an STL to a printer format, or inspect bundled profiles.
+//! OniSlicer CLI — slice an STL or 3MF to a printer format, or inspect bundled profiles.
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use oni_core::{default_settings, prepare_model, slice_to_path, CancelToken, JobConfig};
-use oni_geo::{stl::load_stl_path, PositionedModel};
-use oni_profiles::ProfileRegistry;
+use oni_geo::{stl::load_stl_path, Aabb, PositionedModel, Vec3};
+use oni_profiles::{PrinterProfile, ProfileRegistry};
 use oni_types::{AntiAlias, FormatId};
 use std::io::Write;
 use std::path::PathBuf;
@@ -27,7 +27,7 @@ enum Cmd {
 
 #[derive(Args)]
 struct SliceArgs {
-    /// Input mesh (STL, binary or ASCII).
+    /// Input model: STL (binary or ASCII) or 3MF (`.3mf` / `.onislicer`; all objects imported).
     input: PathBuf,
     /// Output file. The format is inferred from its extension unless --format is given.
     #[arg(short, long)]
@@ -127,16 +127,44 @@ fn run_slice(a: SliceArgs) -> Result<()> {
             .unwrap_or(printer.default_format),
     };
 
-    let mesh = load_stl_path(&a.input)
-        .with_context(|| format!("loading STL `{}`", a.input.display()))?;
-    println!(
-        "Loaded {} ({} triangles)",
-        a.input.display(),
-        mesh.triangle_count()
-    );
+    let ext = a
+        .input
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
 
-    let mut model = PositionedModel::new(mesh);
-    prepare_model(&mut model, &printer);
+    let models: Vec<PositionedModel> = if ext == "3mf" || ext == "onislicer" {
+        let imported = oni_project::import_3mf_path(&a.input)
+            .with_context(|| format!("importing 3MF `{}`", a.input.display()))?;
+        if imported.is_empty() {
+            return Err(anyhow!("no objects found in `{}`", a.input.display()));
+        }
+        let tris: usize = imported.iter().map(|im| im.mesh.triangle_count()).sum();
+        println!(
+            "Loaded {} ({} object(s), {tris} triangles)",
+            a.input.display(),
+            imported.len(),
+        );
+        let mut models: Vec<PositionedModel> = imported
+            .into_iter()
+            .map(|im| PositionedModel::new(im.mesh))
+            .collect();
+        // 3MF meshes carry their source layout (transform baked in); center + drop the group as a
+        // whole so the relative placement is preserved.
+        prepare_group(&mut models, &printer);
+        models
+    } else {
+        let mesh = load_stl_path(&a.input)
+            .with_context(|| format!("loading STL `{}`", a.input.display()))?;
+        println!(
+            "Loaded {} ({} triangles)",
+            a.input.display(),
+            mesh.triangle_count()
+        );
+        let mut model = PositionedModel::new(mesh);
+        prepare_model(&mut model, &printer);
+        vec![model]
+    };
 
     let cfg = JobConfig {
         printer,
@@ -158,7 +186,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         let _ = std::io::stdout().flush();
     };
 
-    let summary = slice_to_path(&[model], &cfg, &a.output, &cancel, &progress)
+    let summary = slice_to_path(&models, &cfg, &a.output, &cancel, &progress)
         .with_context(|| "slicing failed")?;
     println!(
         "\nDone: {} layers written to {}",
@@ -171,6 +199,32 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Center already-placed (world-coordinate) models on the plate and drop them onto z = 0 together,
+/// preserving their relative layout. Used for multi-object 3MF imports.
+fn prepare_group(models: &mut [PositionedModel], printer: &PrinterProfile) {
+    let mut combined: Option<Aabb> = None;
+    for m in models.iter() {
+        if let Some(bb) = m.world_aabb() {
+            match &mut combined {
+                Some(c) => {
+                    c.expand(bb.min);
+                    c.expand(bb.max);
+                }
+                None => combined = Some(bb),
+            }
+        }
+    }
+    let Some(bb) = combined else {
+        return;
+    };
+    let (bx, by, _bz) = printer.build_size();
+    let c = bb.center();
+    let shift = Vec3::new(bx * 0.5 - c.x, by * 0.5 - c.y, -bb.min.z);
+    for m in models.iter_mut() {
+        m.translate(shift);
+    }
 }
 
 fn list_profiles() -> Result<()> {

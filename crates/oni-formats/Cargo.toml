@@ -12,6 +12,9 @@ oni-types = { workspace = true }
 oni-slice = { workspace = true }
 oni-profiles = { workspace = true }
 thiserror = { workspace = true }
+serde_json = "1"
+png = "0.17"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 # MIT-licensed reference encoder, used ONLY to byte-diff our GOO output in tests.

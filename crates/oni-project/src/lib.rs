@@ -15,6 +15,10 @@
 //!
 //! Our own round-trip uses the JSON for placements (robust); the 3MF `<build>` transforms are for
 //! interop (validate in PrusaSlicer/Orca).
+//!
+//! [`import_3mf`] goes the other way: it reads *any* `.3mf` (no `onislicer.json` required) — every
+//! `<object>`'s mesh, with its `<build>` item transform baked in — so models authored elsewhere can be
+//! dropped onto the plate.
 
 use glam::{Mat4, Vec3};
 use oni_geo::{place_on_plate, Mesh, Triangle};
@@ -42,6 +46,13 @@ pub struct Project {
     pub settings: PrintSettings,
     pub format: FormatId,
     pub objects: Vec<ProjectObject>,
+}
+
+/// A mesh imported from a generic `.3mf`, with its `<build>` transform baked in (world coords).
+#[derive(Clone, Debug)]
+pub struct ImportedMesh {
+    pub name: String,
+    pub mesh: Mesh,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -231,6 +242,20 @@ pub fn load_path(path: impl AsRef<std::path::Path>) -> Result<Project, ProjectEr
     load(file)
 }
 
+/// Import meshes from a generic 3MF package (or our `.onislicer`), with `<build>` transforms
+/// baked into the returned meshes (world coordinates).
+pub fn import_3mf<R: Read + Seek>(reader: R) -> Result<Vec<ImportedMesh>, ProjectError> {
+    let mut archive = ZipArchive::new(reader).map_err(|e| ProjectError::Zip(e.to_string()))?;
+    let model = read_model_part(&mut archive)?;
+    parse_3mf_objects(&model)
+}
+
+/// Convenience: import from a filesystem path.
+pub fn import_3mf_path(path: impl AsRef<std::path::Path>) -> Result<Vec<ImportedMesh>, ProjectError> {
+    let file = std::fs::File::open(path).map_err(|e| ProjectError::Io(e.to_string()))?;
+    import_3mf(file)
+}
+
 fn read_part<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result<String, ProjectError> {
     let mut file = archive
         .by_name(name)
@@ -241,43 +266,119 @@ fn read_part<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result<
     Ok(s)
 }
 
+/// Locate the 3MF model part (`3D/3dmodel.model`, or any `*.model`) and read it.
+fn read_model_part<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<String, ProjectError> {
+    let names: Vec<String> = archive.file_names().map(|s| s.to_string()).collect();
+    let model = names
+        .iter()
+        .find(|n| n.as_str() == "3D/3dmodel.model")
+        .or_else(|| names.iter().find(|n| n.ends_with(".model")))
+        .cloned()
+        .ok_or_else(|| ProjectError::Zip("no 3MF model part found".into()))?;
+    read_part(archive, &model)
+}
+
+/// Parse one `<object>`'s `<mesh>` into a Mesh (local coordinates).
+fn object_to_mesh(object: &roxmltree::Node<'_, '_>) -> Option<Mesh> {
+    let mesh_node = object
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "mesh")?;
+    let mut verts: Vec<Vec3> = Vec::new();
+    if let Some(vs) = mesh_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "vertices")
+    {
+        for v in vs.children().filter(|n| n.is_element() && n.tag_name().name() == "vertex") {
+            verts.push(Vec3::new(attr_f32(&v, "x"), attr_f32(&v, "y"), attr_f32(&v, "z")));
+        }
+    }
+    let mut tris = Vec::new();
+    if let Some(ts) = mesh_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "triangles")
+    {
+        for t in ts.children().filter(|n| n.is_element() && n.tag_name().name() == "triangle") {
+            let (a, b, c) = (attr_usize(&t, "v1"), attr_usize(&t, "v2"), attr_usize(&t, "v3"));
+            if let (Some(va), Some(vb), Some(vc)) = (verts.get(a), verts.get(b), verts.get(c)) {
+                tris.push(Triangle::new(*va, *vb, *vc));
+            }
+        }
+    }
+    Some(Mesh::new(tris))
+}
+
 fn parse_meshes(xml: &str) -> Result<Vec<Mesh>, ProjectError> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| ProjectError::Xml(e.to_string()))?;
-    let mut meshes = Vec::new();
+    Ok(doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "object")
+        .filter_map(|o| object_to_mesh(&o))
+        .collect())
+}
+
+/// Parse objects + `<build>` item transforms; returns meshes with their transforms baked in.
+fn parse_3mf_objects(xml: &str) -> Result<Vec<ImportedMesh>, ProjectError> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| ProjectError::Xml(e.to_string()))?;
+    let mut by_id: std::collections::HashMap<u32, Mesh> = std::collections::HashMap::new();
+    let mut order: Vec<u32> = Vec::new();
     for object in doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "object")
     {
-        let Some(mesh_node) = object
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "mesh")
-        else {
-            continue;
-        };
-        let mut verts: Vec<Vec3> = Vec::new();
-        if let Some(vs) = mesh_node
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "vertices")
-        {
-            for v in vs.children().filter(|n| n.is_element() && n.tag_name().name() == "vertex") {
-                verts.push(Vec3::new(attr_f32(&v, "x"), attr_f32(&v, "y"), attr_f32(&v, "z")));
-            }
-        }
-        let mut tris = Vec::new();
-        if let Some(ts) = mesh_node
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "triangles")
-        {
-            for t in ts.children().filter(|n| n.is_element() && n.tag_name().name() == "triangle") {
-                let (a, b, c) = (attr_usize(&t, "v1"), attr_usize(&t, "v2"), attr_usize(&t, "v3"));
-                if let (Some(va), Some(vb), Some(vc)) = (verts.get(a), verts.get(b), verts.get(c)) {
-                    tris.push(Triangle::new(*va, *vb, *vc));
+        if let Some(id) = object.attribute("id").and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(mesh) = object_to_mesh(&object) {
+                if !mesh.is_empty() {
+                    by_id.insert(id, mesh);
+                    order.push(id);
                 }
             }
         }
-        meshes.push(Mesh::new(tris));
     }
-    Ok(meshes)
+
+    let mut out = Vec::new();
+    let mut had_items = false;
+    for item in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "item")
+    {
+        had_items = true;
+        if let Some(oid) = item.attribute("objectid").and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(mesh) = by_id.get(&oid) {
+                let xform = item
+                    .attribute("transform")
+                    .map(parse_transform)
+                    .unwrap_or(Mat4::IDENTITY);
+                out.push(ImportedMesh {
+                    name: format!("object {oid}"),
+                    mesh: mesh.transformed(&xform),
+                });
+            }
+        }
+    }
+    if !had_items {
+        for id in order {
+            if let Some(mesh) = by_id.remove(&id) {
+                out.push(ImportedMesh {
+                    name: format!("object {id}"),
+                    mesh,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a 3MF `transform` attribute (12 row-vector floats) into a glam matrix.
+fn parse_transform(s: &str) -> Mat4 {
+    let v: Vec<f32> = s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    if v.len() == 12 {
+        Mat4::from_cols_array(&[
+            v[0], v[1], v[2], 0.0, v[3], v[4], v[5], 0.0, v[6], v[7], v[8], 0.0, v[9], v[10], v[11],
+            1.0,
+        ])
+    } else {
+        Mat4::IDENTITY
+    }
 }
 
 fn attr_f32(node: &roxmltree::Node<'_, '_>, name: &str) -> f32 {
@@ -352,5 +453,24 @@ mod tests {
         assert!((o.scale_pct - 120.0).abs() < 1e-3);
         assert!((o.position_mm[0] - 50.0).abs() < 1e-3);
         assert!((o.rotation_deg[2] - 45.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn import_3mf_bakes_build_transform() {
+        let project = sample_project();
+        let mut cursor = Cursor::new(Vec::new());
+        save(&project, &mut cursor).unwrap();
+
+        let imported = import_3mf(Cursor::new(cursor.into_inner())).unwrap();
+        assert_eq!(imported.len(), 1);
+        let mesh = &imported[0].mesh;
+        assert_eq!(mesh.triangle_count(), 2);
+
+        // The object sits at position_mm=[50,30,0]; with the build transform baked in,
+        // the imported mesh must live around there rather than at the origin.
+        let bb = mesh.aabb().expect("non-empty mesh");
+        let c = bb.center();
+        assert!(c.x > 30.0, "expected baked X near 50, got {}", c.x);
+        assert!(c.y > 10.0, "expected baked Y near 30, got {}", c.y);
     }
 }
