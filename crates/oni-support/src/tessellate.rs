@@ -8,6 +8,8 @@ use oni_geo::{Mesh, Triangle};
 
 /// Radial segments per column. Low-poly is plenty: a 0.6 mm pillar is a few pixels wide.
 const SEG: usize = 8;
+/// Height of the flared foot at a plate-anchored pillar's base (mm).
+const FOOT_HEIGHT_MM: f32 = 1.0;
 
 /// Build the support mesh from realized tips, pillars and bridges.
 pub fn tessellate(
@@ -19,13 +21,23 @@ pub fn tessellate(
     let mut tris = Vec::new();
 
     for pil in pillars {
-        // Plate-anchored pillars get a wider foot; on-model pillars stay slim to minimise marks.
-        let r_base = if pil.on_plate {
-            cfg.base_radius_mm.max(cfg.pillar_radius_mm)
-        } else {
-            cfg.pillar_radius_mm
-        };
-        frustum(pil.base, r_base, pil.top, pil.radius_mm, &mut tris);
+        // The body is a straight constant-radius column. Plate-anchored pillars also get a short
+        // flared foot (a flat cone from `base_radius` up to the body radius) for adhesion/stability;
+        // on-model pillars stay slim to minimise marks.
+        let mut body_base = pil.base;
+        if pil.on_plate {
+            let r_foot = cfg.base_radius_mm.max(cfg.pillar_radius_mm);
+            let foot_top = Vec3::new(
+                pil.base.x,
+                pil.base.y,
+                (pil.base.z + FOOT_HEIGHT_MM).min(pil.top.z),
+            );
+            frustum(pil.base, r_foot, foot_top, pil.radius_mm, &mut tris);
+            body_base = foot_top;
+        }
+        if (pil.top - body_base).length() > 1e-3 {
+            frustum(body_base, pil.radius_mm, pil.top, pil.radius_mm, &mut tris);
+        }
     }
 
     for tip in tips {

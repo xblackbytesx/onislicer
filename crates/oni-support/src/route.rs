@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Turn detected contact points into anchored supports: a feathered tip at each contact and a
-//! pillar routed straight down to its landing — a lower model surface (if `allow_on_model`) or the
-//! build plate. Landing is found by casting a vertical ray down through the model.
+//! Turn detected contact points into anchored supports without driving pillars through the model.
+//!
+//! For each contact we scan the vertical column **below** it. If that column is clear we drop a
+//! straight pillar to the plate; if the model is in the way we stop at the first surface and land
+//! on it (never passing through). Anything that still can't reach ground branches onto the nearest
+//! pillar. Pillars are straight (constant radius); the foot/tip shaping happens in tessellation.
 
 use glam::Vec3;
 use oni_geo::support::{Pillar, SupportConfig, SupportPoint, SupportTip};
 use oni_geo::PositionedModel;
+use std::cmp::Ordering;
 
 /// Tips + pillars produced from a set of contact points.
 pub struct Routed {
@@ -17,51 +21,96 @@ pub fn route(model: &PositionedModel, points: &[SupportPoint], cfg: &SupportConf
     let tris = model.world_triangles();
     let mut tips = Vec::with_capacity(points.len());
     let mut pillars = Vec::new();
+    // Tops of pillars that successfully reached ground — branch targets for anything stranded.
+    let mut grounded_tops: Vec<Vec3> = Vec::new();
+    let mut deferred: Vec<Vec3> = Vec::new();
+
     for p in points {
         let contact = p.pos;
-        let landing_z = if cfg.allow_on_model {
-            land_on_model(&tris, contact).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let on_plate = landing_z <= 1e-3;
-
         tips.push(SupportTip {
             contact,
             radius_mm: cfg.contact_radius_mm,
         });
+        // The pillar body starts just under the tip cone.
+        let top = Vec3::new(contact.x, contact.y, contact.z - cfg.tip_length_mm);
 
-        // The tip cone occupies the top `tip_length` mm; the pillar body fills the rest down to the
-        // landing. Short supports have no body (the cone reaches the landing on its own).
-        let pillar_top_z = (contact.z - cfg.tip_length_mm).max(landing_z);
-        if pillar_top_z > landing_z + 0.05 {
-            pillars.push(Pillar {
-                base: Vec3::new(contact.x, contact.y, landing_z),
-                top: Vec3::new(contact.x, contact.y, pillar_top_z),
-                radius_mm: cfg.pillar_radius_mm,
-                on_plate,
-            });
-        }
-    }
-    Routed { tips, pillars }
-}
-
-/// Highest up-facing model surface strictly below `p` along -Z (above the plate), or `None`.
-fn land_on_model(tris: &[[Vec3; 3]], p: Vec3) -> Option<f32> {
-    let mut best: Option<f32> = None;
-    for tri in tris {
-        let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
-        if n.z <= 0.1 {
-            continue; // must be an up-facing surface to rest on
-        }
-        if let Some(z) = height_in_triangle(tri, p.x, p.y) {
-            // Strictly below the contact (skip the overhang P sits on) and above the plate.
-            if z < p.z - 0.2 && z > 1e-3 {
-                best = Some(best.map_or(z, |b| b.max(z)));
+        let crossings = column_below(&tris, contact);
+        match crossings.first() {
+            // Clear column → straight pillar to the plate.
+            None => {
+                if top.z > 0.05 {
+                    pillars.push(Pillar {
+                        base: Vec3::new(contact.x, contact.y, 0.0),
+                        top,
+                        radius_mm: cfg.pillar_radius_mm,
+                        on_plate: true,
+                    });
+                    grounded_tops.push(top);
+                }
+            }
+            Some(&(z_top, nz_top)) => {
+                if z_top >= top.z - 0.05 {
+                    // Model sits right under the contact; the short tip cone covers it, no pillar.
+                    continue;
+                }
+                if cfg.allow_on_model && nz_top > 0.1 {
+                    // Land on the first solid surface below — the segment above it is clear air.
+                    pillars.push(Pillar {
+                        base: Vec3::new(contact.x, contact.y, z_top),
+                        top,
+                        radius_mm: cfg.pillar_radius_mm,
+                        on_plate: false,
+                    });
+                    grounded_tops.push(top);
+                } else {
+                    deferred.push(top);
+                }
             }
         }
     }
-    best
+
+    // Branch pass: stranded tops (a blocked column with on-model disabled) join the nearest pillar
+    // rather than ever cutting through the model. If there's no neighbour in reach, we drop it.
+    for d in deferred {
+        if let Some(n) = nearest_xy(&grounded_tops, d, cfg.bracing.max_span_mm.max(8.0)) {
+            pillars.push(Pillar {
+                base: n,
+                top: d,
+                radius_mm: cfg.pillar_radius_mm,
+                on_plate: false,
+            });
+        }
+    }
+
+    Routed { tips, pillars }
+}
+
+/// Nearest grounded top to `from` within `max_dist` (measured horizontally), if any.
+fn nearest_xy(tops: &[Vec3], from: Vec3, max_dist: f32) -> Option<Vec3> {
+    let mut best: Option<(f32, Vec3)> = None;
+    for &t in tops {
+        let d = ((t.x - from.x).powi(2) + (t.y - from.y).powi(2)).sqrt();
+        if d > 1e-3 && d <= max_dist && best.map_or(true, |(bd, _)| d < bd) {
+            best = Some((d, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// All model surfaces the vertical line through `p` crosses below it: `(z, normal.z)`, highest
+/// first. Skips the contact's own face (within 0.05 mm) and the plate.
+fn column_below(tris: &[[Vec3; 3]], p: Vec3) -> Vec<(f32, f32)> {
+    let mut hits = Vec::new();
+    for tri in tris {
+        if let Some(z) = height_in_triangle(tri, p.x, p.y) {
+            if z < p.z - 0.05 && z > 1e-3 {
+                let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
+                hits.push((z, n.z));
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    hits
 }
 
 /// Z of the triangle plane at `(x, y)`, if that point is inside the triangle's XY projection.

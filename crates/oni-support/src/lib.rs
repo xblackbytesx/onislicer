@@ -228,6 +228,11 @@ mod tests {
                 .any(|p| !p.on_plate && (p.base.z - 2.0).abs() < 0.3),
             "expected a pillar landing on the platform top (z=2)"
         );
+        // Anti-poke: nothing should drive straight to the plate through the platform.
+        assert!(
+            !s.pillars.is_empty() && s.pillars.iter().all(|p| !p.on_plate && p.base.z > 1.5),
+            "no pillar may pass through the platform to reach the plate"
+        );
     }
 
     #[test]
