@@ -1,139 +1,101 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Turn detected contact points into anchored supports without driving pillars through the model.
+//! Anchor contact points without cutting through the model, using the rasterized [`SolidGrid`] for
+//! all collision queries (robust on imperfect meshes).
 //!
-//! For each contact we scan the vertical column **below** it. If that column is clear we drop a
-//! straight pillar to the plate; if the model is in the way we stop at the first surface and land
-//! on it (never passing through). Anything that still can't reach ground branches onto the nearest
-//! pillar. Pillars are straight (constant radius); the foot/tip shaping happens in tessellation.
+//! The **base pillar is always vertical**. If a straight drop from the contact is clear we go to the
+//! plate; if "support on model" is on we rest on the first solid below; otherwise we shift the
+//! vertical pillar sideways to a nearby clear column and the **tip angles up** to the contact — and
+//! that angled tip is collision-checked so it can't run through the model. No downward struts, no
+//! tip ever points down.
 
+use crate::solid::SolidGrid;
 use glam::Vec3;
-use oni_geo::support::{Pillar, SupportConfig, SupportPoint, SupportTip};
-use oni_geo::PositionedModel;
-use std::cmp::Ordering;
+use oni_geo::support::{Bridge, Pillar, SupportConfig, SupportPoint, SupportTip};
 
-/// Tips + pillars produced from a set of contact points.
 pub struct Routed {
     pub tips: Vec<SupportTip>,
     pub pillars: Vec<Pillar>,
+    pub bridges: Vec<Bridge>,
+    pub unsupported: Vec<SupportPoint>,
 }
 
-pub fn route(model: &PositionedModel, points: &[SupportPoint], cfg: &SupportConfig) -> Routed {
-    let tris = model.world_triangles();
+pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> Routed {
     let mut tips = Vec::with_capacity(points.len());
     let mut pillars = Vec::new();
-    // Tops of pillars that successfully reached ground — branch targets for anything stranded.
-    let mut grounded_tops: Vec<Vec3> = Vec::new();
-    let mut deferred: Vec<Vec3> = Vec::new();
 
     for p in points {
         let contact = p.pos;
+        let below = grid.highest_solid_below(contact.x, contact.y, contact.z);
+
+        // Pick the (always vertical) base column and where it lands.
+        let (col_x, col_y, landing_z, on_plate) = match below {
+            None => (contact.x, contact.y, 0.0, true), // clear straight down to the plate
+            Some(z) if cfg.allow_on_model => (contact.x, contact.y, z, false), // rest on the model
+            Some(z) => match find_clear_column(grid, contact, cfg) {
+                // Plate-only: shift sideways to a clear column; the tip angles up to the contact.
+                Some((qx, qy)) => (qx, qy, 0.0, true),
+                // Nothing reachable cleanly — rest vertically on the model rather than pierce.
+                None => (contact.x, contact.y, z, false),
+            },
+        };
+
+        // Joint where the vertical pillar meets the (possibly angled-up) tip.
+        let joint_z = (contact.z - cfg.tip_length_mm).max(landing_z);
+        let tip_base = Vec3::new(col_x, col_y, joint_z);
         tips.push(SupportTip {
             contact,
+            base: tip_base,
             radius_mm: cfg.contact_radius_mm,
         });
-        // The pillar body starts just under the tip cone.
-        let top = Vec3::new(contact.x, contact.y, contact.z - cfg.tip_length_mm);
-
-        let crossings = column_below(&tris, contact);
-        match crossings.first() {
-            // Clear column → straight pillar to the plate.
-            None => {
-                if top.z > 0.05 {
-                    pillars.push(Pillar {
-                        base: Vec3::new(contact.x, contact.y, 0.0),
-                        top,
-                        radius_mm: cfg.pillar_radius_mm,
-                        on_plate: true,
-                    });
-                    grounded_tops.push(top);
-                }
-            }
-            Some(&(z_top, nz_top)) => {
-                if z_top >= top.z - 0.05 {
-                    // Model sits right under the contact; the short tip cone covers it, no pillar.
-                    continue;
-                }
-                if cfg.allow_on_model && nz_top > 0.1 {
-                    // Land on the first solid surface below — the segment above it is clear air.
-                    pillars.push(Pillar {
-                        base: Vec3::new(contact.x, contact.y, z_top),
-                        top,
-                        radius_mm: cfg.pillar_radius_mm,
-                        on_plate: false,
-                    });
-                    grounded_tops.push(top);
-                } else {
-                    deferred.push(top);
-                }
-            }
-        }
-    }
-
-    // Branch pass: stranded tops (a blocked column with on-model disabled) join the nearest pillar
-    // rather than ever cutting through the model. If there's no neighbour in reach, we drop it.
-    for d in deferred {
-        if let Some(n) = nearest_xy(&grounded_tops, d, cfg.bracing.max_span_mm.max(8.0)) {
+        if joint_z > landing_z + 0.05 {
             pillars.push(Pillar {
-                base: n,
-                top: d,
+                base: Vec3::new(col_x, col_y, landing_z),
+                top: tip_base,
                 radius_mm: cfg.pillar_radius_mm,
-                on_plate: false,
+                on_plate,
             });
         }
     }
 
-    Routed { tips, pillars }
-}
-
-/// Nearest grounded top to `from` within `max_dist` (measured horizontally), if any.
-fn nearest_xy(tops: &[Vec3], from: Vec3, max_dist: f32) -> Option<Vec3> {
-    let mut best: Option<(f32, Vec3)> = None;
-    for &t in tops {
-        let d = ((t.x - from.x).powi(2) + (t.y - from.y).powi(2)).sqrt();
-        if d > 1e-3 && d <= max_dist && best.map_or(true, |(bd, _)| d < bd) {
-            best = Some((d, t));
-        }
+    Routed {
+        tips,
+        pillars,
+        bridges: Vec::new(),
+        unsupported: Vec::new(),
     }
-    best.map(|(_, t)| t)
 }
 
-/// All model surfaces the vertical line through `p` crosses below it: `(z, normal.z)`, highest
-/// first. Skips the contact's own face (within 0.05 mm) and the plate.
-fn column_below(tris: &[[Vec3; 3]], p: Vec3) -> Vec<(f32, f32)> {
-    let mut hits = Vec::new();
-    for tri in tris {
-        if let Some(z) = height_in_triangle(tri, p.x, p.y) {
-            if z < p.z - 0.05 && z > 1e-3 {
-                let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
-                hits.push((z, n.z));
+/// Nearest `(x, y)` near the contact whose vertical column is clear to the plate **and** whose
+/// angled tip up to the contact clears the model. Bounded so the bend stays "within reason".
+fn find_clear_column(grid: &SolidGrid, contact: Vec3, cfg: &SupportConfig) -> Option<(f32, f32)> {
+    let max_off = (cfg.tip_length_mm * 1.5).clamp(2.0, 8.0);
+    const DIRS: usize = 12;
+    const STEPS: usize = 4;
+    let joint_z = (contact.z - cfg.tip_length_mm).max(0.0);
+    for s in 1..=STEPS {
+        let r = max_off * s as f32 / STEPS as f32;
+        for d in 0..DIRS {
+            let a = std::f32::consts::TAU * d as f32 / DIRS as f32;
+            let (qx, qy) = (contact.x + r * a.cos(), contact.y + r * a.sin());
+            if grid.highest_solid_below(qx, qy, contact.z).is_some() {
+                continue; // column not clear to the plate
+            }
+            let base = Vec3::new(qx, qy, joint_z);
+            if segment_clear(grid, base, contact) {
+                return Some((qx, qy));
             }
         }
     }
-    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-    hits
+    None
 }
 
-/// Z of the triangle plane at `(x, y)`, if that point is inside the triangle's XY projection.
-fn height_in_triangle(tri: &[Vec3; 3], x: f32, y: f32) -> Option<f32> {
-    let (a, b, c) = (tri[0], tri[1], tri[2]);
-    let (v0x, v0y) = (b.x - a.x, b.y - a.y);
-    let (v1x, v1y) = (c.x - a.x, c.y - a.y);
-    let (v2x, v2y) = (x - a.x, y - a.y);
-    let d00 = v0x * v0x + v0y * v0y;
-    let d01 = v0x * v1x + v0y * v1y;
-    let d11 = v1x * v1x + v1y * v1y;
-    let d20 = v2x * v0x + v2y * v0y;
-    let d21 = v2x * v1x + v2y * v1y;
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() < 1e-9 {
-        return None;
+/// True if the open segment `a..b` stays outside the model (sampled against the occupancy grid).
+fn segment_clear(grid: &SolidGrid, a: Vec3, b: Vec3) -> bool {
+    let steps = ((a - b).length() / grid.cell()).ceil().max(4.0) as usize;
+    for i in 1..steps {
+        if grid.solid_at(a.lerp(b, i as f32 / steps as f32)) {
+            return false;
+        }
     }
-    let v = (d11 * d20 - d01 * d21) / denom;
-    let w = (d00 * d21 - d01 * d20) / denom;
-    let u = 1.0 - v - w;
-    if u >= -1e-4 && v >= -1e-4 && w >= -1e-4 {
-        Some(u * a.z + v * b.z + w * c.z)
-    } else {
-        None
-    }
+    true
 }

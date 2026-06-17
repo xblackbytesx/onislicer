@@ -3,23 +3,16 @@
 //!
 //! 1. **Overhang faces** — downward-facing triangles shallower than the overhang angle, sampled on
 //!    a grid so large flats get even coverage (geometry-based, fast).
-//! 2. **Islands** — re-slice the model and flag per-layer connected components that nothing
-//!    supports from below (slice-based; the robust catch-all for mid-air features and spike tips).
+//! 2. **Islands** — connected components in the occupancy grid with nothing supporting them from
+//!    below (the robust catch-all for mid-air features and spike tips).
 
+use crate::solid::SolidGrid;
 use glam::{Vec2, Vec3};
 use oni_geo::support::{SupportConfig, SupportPoint, SupportPointKind};
 use oni_geo::PositionedModel;
-use oni_slice::{CpuSlicer, SliceParams, Slicer};
-use oni_types::{AntiAlias, Mirror, Resolution};
 
 /// Points at or below this world Z are treated as resting on the plate (no support needed).
 const PLATE_EPS_MM: f32 = 0.2;
-
-// Bounds so island detection on a huge model stays affordable (it's an explicit user action).
-const DETECT_MAX_PX: f32 = 700.0;
-const DETECT_MIN_PIXEL_UM: f32 = 150.0;
-const DETECT_MAX_LAYERS: f32 = 1500.0;
-const DETECT_MIN_LAYER_UM: f32 = 80.0;
 
 /// Grid-sampled contact points on downward overhang faces (world space).
 pub fn overhang_points(model: &PositionedModel, cfg: &SupportConfig) -> Vec<SupportPoint> {
@@ -89,65 +82,35 @@ fn sample_triangle(tri: &[Vec3; 3], spacing: f32) -> Vec<Vec3> {
     out
 }
 
-/// Islands: re-slice the model and flag per-layer components with no supported pixel beneath them.
-/// One point per island (its centroid at that layer's Z), in world space.
-pub fn island_points(model: &PositionedModel, _cfg: &SupportConfig) -> Vec<SupportPoint> {
-    let Some(bb) = model.world_aabb() else {
-        return Vec::new();
-    };
-    let size = bb.size();
-    if size.z <= 0.0 {
+/// Islands from the occupancy grid: per-layer connected components with nothing supporting them
+/// from below. One anchor per island, snapped to a solid cell near the centroid (so ring/hollow
+/// cross-sections anchor on the wall, not in the cavity).
+pub fn island_points(grid: &SolidGrid) -> Vec<SupportPoint> {
+    let (nx, ny, nz) = grid.dims();
+    if nx == 0 || ny == 0 || nz == 0 {
         return Vec::new();
     }
+    let cell = grid.cell();
+    let (ox, oy) = grid.origin_xy();
+    let n = nx * ny;
 
-    // Adaptive detection grid: fine enough to catch real islands, bounded for big models.
-    let max_xy = size.x.max(size.y).max(1.0);
-    let pixel_mm = (DETECT_MIN_PIXEL_UM / 1000.0).max(max_xy / DETECT_MAX_PX);
-    let layer_mm = (DETECT_MIN_LAYER_UM / 1000.0).max(size.z / DETECT_MAX_LAYERS);
-
-    let pad = pixel_mm * 2.0;
-    let origin = Vec2::new(bb.min.x - pad, bb.min.y - pad);
-    let res_x = (((size.x + 2.0 * pad) / pixel_mm).ceil() as u32 + 1).max(1);
-    let res_y = (((size.y + 2.0 * pad) / pixel_mm).ceil() as u32 + 1).max(1);
-    let params = SliceParams {
-        resolution: Resolution::new(res_x, res_y),
-        pixel_size_um: (pixel_mm * 1000.0, pixel_mm * 1000.0),
-        layer_height_um: (layer_mm * 1000.0).round().max(1.0) as u32,
-        plate_origin_mm: origin,
-        mirror: Mirror::None,
-        antialias: AntiAlias::None,
-    };
-
-    let slicer = CpuSlicer::new(model);
-    let (w, h) = (res_x as usize, res_y as usize);
-    let plate_contact = bb.min.z <= 0.05;
-    let z0 = (bb.min.z / layer_mm).floor().max(0.0) as u32;
-    let z1 = (bb.max.z / layer_mm).ceil() as u32;
-
-    let mut grounded = vec![false; w * h]; // grounded mask carried up from the layer below
-    let mut pts = Vec::new();
-    let mut visited = vec![false; w * h];
+    let mut grounded = vec![false; n]; // grounded mask carried up from the layer below
+    let mut visited = vec![false; n];
     let mut stack: Vec<usize> = Vec::new();
     let mut comp: Vec<usize> = Vec::new();
+    let mut pts = Vec::new();
 
-    for zi in z0..=z1 {
-        let Ok(layer) = slicer.slice_layer(zi, &params) else {
-            continue;
-        };
-        let solid: Vec<bool> = layer.bitmap.pixels.iter().map(|&p| p != 0).collect();
-        let plane_z = (zi as f32 + 0.5) * layer_mm;
-        let on_plate_layer = plate_contact && plane_z <= bb.min.z + layer_mm * 1.5;
+    for k in 0..nz {
+        let solid = grid.layer(k);
+        let plane_z = grid.layer_z(k);
+        let on_plate_layer = plane_z <= cell * 1.5;
+        let mut new_grounded = vec![false; n];
+        visited.iter_mut().for_each(|v| *v = false);
 
-        let mut new_grounded = vec![false; w * h];
-        for v in visited.iter_mut() {
-            *v = false;
-        }
-
-        for start in 0..w * h {
+        for start in 0..n {
             if !solid[start] || visited[start] {
                 continue;
             }
-            // Flood-fill one 4-connected component.
             comp.clear();
             stack.clear();
             stack.push(start);
@@ -158,39 +121,46 @@ pub fn island_points(model: &PositionedModel, _cfg: &SupportConfig) -> Vec<Suppo
                 if grounded[i] {
                     comp_grounded = true;
                 }
-                let (x, y) = (i % w, i / w);
+                let (x, y) = (i % nx, i / nx);
                 if x > 0 && solid[i - 1] && !visited[i - 1] {
                     visited[i - 1] = true;
                     stack.push(i - 1);
                 }
-                if x + 1 < w && solid[i + 1] && !visited[i + 1] {
+                if x + 1 < nx && solid[i + 1] && !visited[i + 1] {
                     visited[i + 1] = true;
                     stack.push(i + 1);
                 }
-                if y > 0 && solid[i - w] && !visited[i - w] {
-                    visited[i - w] = true;
-                    stack.push(i - w);
+                if y > 0 && solid[i - nx] && !visited[i - nx] {
+                    visited[i - nx] = true;
+                    stack.push(i - nx);
                 }
-                if y + 1 < h && solid[i + w] && !visited[i + w] {
-                    visited[i + w] = true;
-                    stack.push(i + w);
+                if y + 1 < ny && solid[i + nx] && !visited[i + nx] {
+                    visited[i + nx] = true;
+                    stack.push(i + nx);
                 }
             }
 
-            // Once a component is grounded (resting on supported material below or the plate) it
-            // grounds everything above it. An ungrounded component is a fresh island → support it,
-            // which also grounds it for the layers above.
             if !comp_grounded {
                 let (mut sx, mut sy) = (0.0f64, 0.0f64);
                 for &i in &comp {
-                    sx += (i % w) as f64;
-                    sy += (i / w) as f64;
+                    sx += (i % nx) as f64;
+                    sy += (i / nx) as f64;
                 }
-                let n = comp.len() as f64;
-                let cx = (sx / n) as f32 + 0.5;
-                let cy = (sy / n) as f32 + 0.5;
+                let m = comp.len() as f64;
+                let (ccx, ccy) = (sx / m, sy / m);
+                let mut best = comp[0];
+                let mut best_d = f64::MAX;
+                for &i in &comp {
+                    let d = ((i % nx) as f64 - ccx).powi(2) + ((i / nx) as f64 - ccy).powi(2);
+                    if d < best_d {
+                        best_d = d;
+                        best = i;
+                    }
+                }
+                let px = (best % nx) as f32 + 0.5;
+                let py = (best / nx) as f32 + 0.5;
                 pts.push(SupportPoint {
-                    pos: Vec3::new(origin.x + cx * pixel_mm, origin.y + cy * pixel_mm, plane_z),
+                    pos: Vec3::new(ox + px * cell, oy + py * cell, plane_z),
                     kind: SupportPointKind::Island,
                 });
             }

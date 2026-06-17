@@ -27,6 +27,8 @@ const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
 /// Support geometry in the viewport (distinct teal so it reads against the model).
 const COLOR_SUPPORT: [f32; 3] = [0.25, 0.72, 0.66];
+/// Islands the auto-supporter couldn't anchor — drawn as red markers so the user can fix them.
+const COLOR_UNSUPPORTED: [f32; 3] = [0.95, 0.25, 0.22];
 /// Build-volume box edges: muted by default, warning-red when a model overshoots the build height.
 const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
@@ -50,6 +52,78 @@ enum GizmoMode {
     Translate,
     Rotate,
     Scale,
+}
+
+/// How many supports — maps to point spacing (smaller spacing = more, denser supports).
+#[derive(Clone, Copy, PartialEq)]
+enum SupportDensity {
+    Low,
+    Medium,
+    High,
+    VeryHigh,
+}
+
+impl SupportDensity {
+    const ALL: [SupportDensity; 4] = [
+        SupportDensity::Low,
+        SupportDensity::Medium,
+        SupportDensity::High,
+        SupportDensity::VeryHigh,
+    ];
+    fn spacing_mm(self) -> f32 {
+        match self {
+            SupportDensity::Low => 6.0,
+            SupportDensity::Medium => 3.0,
+            SupportDensity::High => 2.0,
+            SupportDensity::VeryHigh => 1.3,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SupportDensity::Low => "Low",
+            SupportDensity::Medium => "Medium",
+            SupportDensity::High => "High",
+            SupportDensity::VeryHigh => "Very high",
+        }
+    }
+}
+
+/// How beefy each support is — maps to pillar/tip/foot sizing. Combine with density: e.g. dense +
+/// Light = many gentle supports (little scarring), sparse + Heavy = a few strong ones.
+#[derive(Clone, Copy, PartialEq)]
+enum SupportStrength {
+    Light,
+    Medium,
+    Heavy,
+}
+
+impl SupportStrength {
+    const ALL: [SupportStrength; 3] = [
+        SupportStrength::Light,
+        SupportStrength::Medium,
+        SupportStrength::Heavy,
+    ];
+    /// `(pillar_radius, contact_radius, base_radius)` in mm.
+    fn radii(self) -> (f32, f32, f32) {
+        match self {
+            SupportStrength::Light => (0.4, 0.10, 1.0),
+            SupportStrength::Medium => (0.6, 0.15, 1.5),
+            SupportStrength::Heavy => (0.9, 0.25, 2.2),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SupportStrength::Light => "Light",
+            SupportStrength::Medium => "Medium",
+            SupportStrength::Heavy => "Heavy",
+        }
+    }
+    fn apply(self, cfg: &mut SupportConfig) {
+        let (p, c, b) = self.radii();
+        cfg.pillar_radius_mm = p;
+        cfg.contact_radius_mm = c;
+        cfg.base_radius_mm = b;
+    }
 }
 
 /// User preferences shown in the Settings window. Persisted across sessions via eframe storage.
@@ -193,6 +267,8 @@ struct App {
 
     /// Auto-support tunables, applied when generating supports for the selected object.
     support_cfg: SupportConfig,
+    support_density: SupportDensity,
+    support_strength: SupportStrength,
 
     // Project session / recents.
     recent: Vec<RecentProject>,
@@ -263,6 +339,8 @@ impl App {
             settings,
             show_settings: false,
             support_cfg: SupportConfig::default(),
+            support_density: SupportDensity::Medium,
+            support_strength: SupportStrength::Medium,
             recent,
             resume_offer,
         };
@@ -327,11 +405,18 @@ impl App {
         match AutoSupportGenerator.generate(&pm, &cfg) {
             Ok(s) => {
                 let n = s.tips.len();
+                let unsupported = s.unsupported.len();
                 let key = self.objects[idx].xform_key();
                 self.objects[idx].supports = Some(s);
                 self.objects[idx].support_xform = Some(key);
                 self.needs_rebuild = true;
-                self.status = format!("Generated {n} supports.");
+                self.status = if unsupported > 0 {
+                    format!(
+                        "Generated {n} supports · ⚠ {unsupported} island(s) couldn't attach (shown red) — support manually or enable on-model."
+                    )
+                } else {
+                    format!("Generated {n} supports.")
+                };
             }
             Err(e) => self.status = format!("Support generation failed: {e}"),
         }
@@ -902,6 +987,28 @@ impl App {
             // --- Supports (selected object) ---
             ui.separator();
             ui.label("Supports");
+            let prev_density = self.support_density;
+            egui::ComboBox::from_label("Density")
+                .selected_text(self.support_density.label())
+                .show_ui(ui, |ui| {
+                    for d in SupportDensity::ALL {
+                        ui.selectable_value(&mut self.support_density, d, d.label());
+                    }
+                });
+            if self.support_density != prev_density {
+                self.support_cfg.point_spacing_mm = self.support_density.spacing_mm();
+            }
+            let prev_strength = self.support_strength;
+            egui::ComboBox::from_label("Strength")
+                .selected_text(self.support_strength.label())
+                .show_ui(ui, |ui| {
+                    for s in SupportStrength::ALL {
+                        ui.selectable_value(&mut self.support_strength, s, s.label());
+                    }
+                });
+            if self.support_strength != prev_strength {
+                self.support_strength.apply(&mut self.support_cfg);
+            }
             ui.horizontal(|ui| {
                 ui.label("Overhang °");
                 ui.add(egui::DragValue::new(&mut self.support_cfg.overhang_angle_deg).speed(1.0));
@@ -1590,20 +1697,32 @@ fn scene_from_models(
     Scene { model, grid }
 }
 
-/// Overlay each object's realized support geometry into the scene, in the distinct support colour.
+/// Overlay each object's realized support geometry into the scene, in the distinct support colour,
+/// plus red cross markers for any island the auto-supporter couldn't anchor.
 fn add_supports_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     for obj in objects {
-        let Some(geom) = obj.supports.as_ref().and_then(|s| s.geometry.as_ref()) else {
+        let Some(sup) = obj.supports.as_ref() else {
             continue;
         };
-        for t in &geom.triangles {
-            let normal = [t.normal.x, t.normal.y, t.normal.z];
-            for v in t.vertices {
-                scene.model.push(Vertex {
-                    pos: [v.x, v.y, v.z],
-                    normal,
-                    color: COLOR_SUPPORT,
-                });
+        if let Some(geom) = sup.geometry.as_ref() {
+            for t in &geom.triangles {
+                let normal = [t.normal.x, t.normal.y, t.normal.z];
+                for v in t.vertices {
+                    scene.model.push(Vertex {
+                        pos: [v.x, v.y, v.z],
+                        normal,
+                        color: COLOR_SUPPORT,
+                    });
+                }
+            }
+        }
+        // Red 3D cross at each unsupported island.
+        for p in &sup.unsupported {
+            let c = p.pos;
+            let r = 1.2;
+            for d in [Vec3::X, Vec3::Y, Vec3::Z] {
+                scene.grid.push(LineVertex { pos: [(c - d * r).x, (c - d * r).y, (c - d * r).z], color: COLOR_UNSUPPORTED });
+                scene.grid.push(LineVertex { pos: [(c + d * r).x, (c + d * r).y, (c + d * r).z], color: COLOR_UNSUPPORTED });
             }
         }
     }

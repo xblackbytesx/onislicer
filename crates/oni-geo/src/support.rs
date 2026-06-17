@@ -33,6 +33,9 @@ pub struct SupportPoint {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SupportTip {
     pub contact: Vec3,
+    /// Bottom of the tip cone (and the top of the pillar, if any). Routing clamps this so the tip
+    /// never extends below the support's landing surface — the anti-pierce guarantee.
+    pub base: Vec3,
     pub radius_mm: f32,
 }
 
@@ -69,6 +72,9 @@ pub struct SupportStructure {
     pub tips: Vec<SupportTip>,
     pub pillars: Vec<Pillar>,
     pub bridges: Vec<Bridge>,
+    /// Islands the generator could not anchor without cutting through the model — surfaced to the
+    /// user (e.g. highlighted) rather than supported by a piercing pillar.
+    pub unsupported: Vec<SupportPoint>,
     pub raft: Option<Raft>,
     /// Realized world-space mesh for the supports; sliced together with the model.
     pub geometry: Option<Mesh>,

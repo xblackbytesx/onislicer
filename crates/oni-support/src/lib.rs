@@ -11,9 +11,11 @@
 
 pub mod detect;
 pub mod route;
+pub mod solid;
 pub mod tessellate;
 
 pub use detect::{island_points, overhang_points};
+pub use solid::SolidGrid;
 
 use oni_geo::support::{
     SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportPointKind, SupportStructure,
@@ -34,18 +36,23 @@ impl SupportGenerator for AutoSupportGenerator {
         if model.mesh.is_empty() {
             return Err(SupportError::EmptyModel);
         }
+        // Voxelize once: islands + all routing collision queries run against this (robust on
+        // imperfect meshes), so nothing slips through the model.
+        let grid = SolidGrid::build(model);
         let mut points = overhang_points(model, config);
-        points.extend(island_points(model, config));
+        points.extend(island_points(&grid));
         let points = thin_points(points, config.point_spacing_mm);
 
-        let routed = route::route(model, &points, config);
-        let geometry = tessellate::tessellate(&routed.tips, &routed.pillars, &[], config);
+        let routed = route::route(&grid, &points, config);
+        let geometry =
+            tessellate::tessellate(&routed.tips, &routed.pillars, &routed.bridges, config);
 
         Ok(SupportStructure {
             points,
             tips: routed.tips,
             pillars: routed.pillars,
-            bridges: Vec::new(),
+            bridges: routed.bridges,
+            unsupported: routed.unsupported,
             raft: config.raft,
             geometry: Some(geometry),
         })
@@ -140,7 +147,7 @@ mod tests {
         let oh = overhang_points(&model, &cfg);
         assert!(!oh.is_empty(), "overhang detection missed the floating slab");
 
-        let isl = island_points(&model, &cfg);
+        let isl = island_points(&SolidGrid::build(&model));
         assert!(!isl.is_empty(), "island detection missed the floating slab");
 
         let s = AutoSupportGenerator.generate(&model, &cfg).unwrap();

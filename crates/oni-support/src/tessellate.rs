@@ -41,23 +41,26 @@ pub fn tessellate(
     }
 
     for tip in tips {
-        // Feathered cone: a tiny contact (penetrating the model by `contact_depth`) widening down
-        // to the pillar body over `tip_length`.
-        let apex = Vec3::new(
-            tip.contact.x,
-            tip.contact.y,
-            tip.contact.z + cfg.contact_depth_mm,
-        );
-        let base = Vec3::new(
-            tip.contact.x,
-            tip.contact.y,
-            tip.contact.z - cfg.tip_length_mm,
-        );
-        frustum(apex, tip.radius_mm.max(0.02), base, cfg.pillar_radius_mm, &mut tris);
+        // Feathered cone from the routed base (top of the vertical pillar) up to the contact. The
+        // base may be offset from the contact, so the tip can angle across; it penetrates the model
+        // by `contact_depth` along its own approach direction.
+        let dir = (tip.contact - tip.base).normalize_or_zero();
+        let apex = tip.contact + dir * cfg.contact_depth_mm;
+        if (apex - tip.base).length() > 1e-3 {
+            frustum(apex, tip.radius_mm.max(0.02), tip.base, cfg.pillar_radius_mm, &mut tris);
+        }
+        // Smooth the pillar→tip junction when the tip is angled (a kink) with a small blend sphere.
+        let off = (tip.contact.x - tip.base.x).hypot(tip.contact.y - tip.base.y);
+        if off > 0.05 {
+            sphere(tip.base, cfg.pillar_radius_mm, &mut tris);
+        }
     }
 
     for br in bridges {
         frustum(br.a, br.radius_mm, br.b, br.radius_mm, &mut tris);
+        // Blend the strut into the tip/pillar at both ends so the joints are seamless.
+        sphere(br.a, br.radius_mm, &mut tris);
+        sphere(br.b, br.radius_mm, &mut tris);
     }
 
     Mesh::new(tris)
@@ -100,5 +103,33 @@ fn frustum(a: Vec3, ra: f32, b: Vec3, rb: f32, out: &mut Vec<Triangle>) {
         // End caps (fans).
         out.push(Triangle::new(a, ring_a[k1], ring_a[k]));
         out.push(Triangle::new(b, ring_b[k], ring_b[k1]));
+    }
+}
+
+/// A small UV sphere, used to blend an angled tip into its vertical pillar.
+fn sphere(center: Vec3, radius: f32, out: &mut Vec<Triangle>) {
+    const RINGS: usize = 4; // latitude bands
+    const SEGS: usize = 8; // longitude
+    let r = radius.max(0.01);
+    let mut grid: Vec<Vec<Vec3>> = Vec::with_capacity(RINGS + 1);
+    for i in 0..=RINGS {
+        let lat = std::f32::consts::PI * i as f32 / RINGS as f32;
+        let (slat, clat) = lat.sin_cos();
+        let mut row = Vec::with_capacity(SEGS);
+        for j in 0..SEGS {
+            let lon = std::f32::consts::TAU * j as f32 / SEGS as f32;
+            let (slon, clon) = lon.sin_cos();
+            row.push(center + Vec3::new(r * slat * clon, r * slat * slon, r * clat));
+        }
+        grid.push(row);
+    }
+    for i in 0..RINGS {
+        for j in 0..SEGS {
+            let j1 = (j + 1) % SEGS;
+            let (a, b) = (grid[i][j], grid[i][j1]);
+            let (c, d) = (grid[i + 1][j1], grid[i + 1][j]);
+            out.push(Triangle::new(a, b, c));
+            out.push(Triangle::new(a, c, d));
+        }
     }
 }
