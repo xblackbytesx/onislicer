@@ -13,7 +13,7 @@ use oni_geo::{stl::load_stl_path, Aabb, Mesh, PositionedModel, Vec2, Vec3};
 use oni_profiles::{PrinterProfile, PrintSettings, ProfileRegistry};
 use oni_slice::{MultiSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, FormatId, Resolution};
-use viewport::{plate_grid, Camera, Scene, Vertex, Viewport};
+use viewport::{plate_grid, Camera, LineVertex, Scene, Vertex, Viewport};
 
 const PREVIEW_MAX_PX: u32 = 640;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
@@ -25,6 +25,17 @@ enum DragMode {
     None,
     Orbit,
     Move { index: usize, grab: Vec2 },
+    GizmoTranslate { axis: usize, s_grab: f32, pos_grab: [f32; 3], origin: Vec3 },
+    GizmoScale { axis: usize, s_grab: f32, scale_grab: f32, origin: Vec3 },
+    GizmoRotate { axis: usize, origin: Vec3, last_angle: f32 },
+}
+
+/// Which transform gizmo is active (mutually exclusive).
+#[derive(Clone, Copy, PartialEq)]
+enum GizmoMode {
+    Translate,
+    Rotate,
+    Scale,
 }
 
 /// User preferences shown in the Settings window. Persisted across sessions via eframe storage.
@@ -93,7 +104,7 @@ struct App {
     aa: u8,
     export_svg: bool,
     objects: Vec<SceneObject>,
-    selected: usize,
+    selected: Option<usize>,
     status: String,
 
     // Layer preview.
@@ -112,6 +123,7 @@ struct App {
     object_aabbs: Vec<Aabb>,
     drag_mode: DragMode,
     panning: bool,
+    gizmo_mode: GizmoMode,
     settings: Settings,
     show_settings: bool,
 }
@@ -144,7 +156,7 @@ impl App {
             aa: 1,
             export_svg: false,
             objects: Vec::new(),
-            selected: 0,
+            selected: None,
             status: "Add a model to begin.".to_string(),
             slicer: None,
             preview_params: None,
@@ -159,6 +171,7 @@ impl App {
             object_aabbs: Vec::new(),
             drag_mode: DragMode::None,
             panning: false,
+            gizmo_mode: GizmoMode::Translate,
             settings,
             show_settings: false,
         };
@@ -235,7 +248,11 @@ impl App {
             .iter()
             .map(|m| m.world_aabb().unwrap_or_else(|| Aabb::from_point(Vec3::ZERO)))
             .collect();
-        self.scene_upload = Some(scene_from_models(&models, self.selected, printer.build_size()));
+        let mut scene = scene_from_models(&models, self.selected, printer.build_size());
+        if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
+            scene.grid.extend(gizmo_lines(self.gizmo_mode, aabb));
+        }
+        self.scene_upload = Some(scene);
 
         if models.is_empty() {
             self.slicer = None;
@@ -281,7 +298,7 @@ impl App {
                         scale_pct: 100.0,
                         pos: [cx, cy, 0.0],
                     });
-                    self.selected = self.objects.len() - 1;
+                    self.selected = Some(self.objects.len() - 1);
                     self.status =
                         format!("Added {} ({} object(s)).", file_name(&path), self.objects.len());
                     self.arrange();
@@ -355,7 +372,7 @@ impl App {
                         pos: o.position_mm,
                     })
                     .collect();
-                self.selected = 0;
+                self.selected = if self.objects.is_empty() { None } else { Some(0) };
                 if let Some(i) = self.printer_ids.iter().position(|p| p == &project.printer_id) {
                     self.printer_idx = i;
                 }
@@ -518,7 +535,7 @@ impl App {
         let mut to_remove = None;
         for (i, name) in names.iter().enumerate() {
             ui.horizontal(|ui| {
-                if ui.selectable_label(i == sel, name.clone()).clicked() {
+                if ui.selectable_label(Some(i) == sel, name.clone()).clicked() {
                     new_selected = Some(i);
                 }
                 if ui.small_button("✕").clicked() {
@@ -527,37 +544,54 @@ impl App {
             });
         }
         if let Some(i) = new_selected {
-            self.selected = i;
+            self.selected = Some(i);
             changed = true;
         }
         if let Some(i) = to_remove {
             self.objects.remove(i);
-            if self.selected >= self.objects.len() {
-                self.selected = self.objects.len().saturating_sub(1);
-            }
+            self.selected = match self.selected {
+                _ if self.objects.is_empty() => None,
+                Some(s) if s == i => None,
+                Some(s) if s > i => Some(s - 1),
+                other => other,
+            };
             changed = true;
         }
 
-        if let Some(o) = self.objects.get_mut(self.selected) {
+        if let Some(s) = self.selected {
             ui.separator();
-            ui.label("Placement (selected)");
             ui.horizontal(|ui| {
-                ui.label("Rotate °");
-                changed |= ui.add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X ")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y ")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z ")).changed();
+                ui.label("Gizmo:");
+                changed |= ui
+                    .selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move")
+                    .changed();
+                changed |= ui
+                    .selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate")
+                    .changed();
+                changed |= ui
+                    .selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale")
+                    .changed();
             });
-            ui.horizontal(|ui| {
-                ui.label("Scale %");
-                changed |= ui.add(egui::DragValue::new(&mut o.scale_pct).speed(0.5)).changed();
-            });
-            o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
-            ui.horizontal(|ui| {
-                ui.label("Position mm");
-                changed |= ui.add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X ")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y ")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z ")).changed();
-            });
+            if let Some(o) = self.objects.get_mut(s) {
+                ui.label("Placement (selected)");
+                ui.horizontal(|ui| {
+                    ui.label("Rotate °");
+                    changed |= ui.add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X ")).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y ")).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z ")).changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Scale %");
+                    changed |= ui.add(egui::DragValue::new(&mut o.scale_pct).speed(0.5)).changed();
+                });
+                o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
+                ui.horizontal(|ui| {
+                    ui.label("Position mm");
+                    changed |= ui.add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X ")).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y ")).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z ")).changed();
+                });
+            }
         }
 
         ui.separator();
@@ -698,33 +732,80 @@ impl eframe::App for App {
                 self.cam.target += (-pdelta.x * right + pdelta.y * up) * world_per_pt;
             }
 
-            // Click selects the object under the cursor.
+            // Click selects the object under the cursor, or deselects on blank space.
             if response.clicked() {
                 if let Some(pp) = response.interact_pointer_pos() {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                    if let Some(i) = pick_object(&self.object_aabbs, o, d) {
-                        self.selected = i;
+                    let on_gizmo = self
+                        .selected
+                        .and_then(|s| self.object_aabbs.get(s))
+                        .is_some_and(|aabb| {
+                            let (origin, len) = gizmo_geom(aabb);
+                            match self.gizmo_mode {
+                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
+                                _ => pick_gizmo_axis(origin, len, o, d).is_some(),
+                            }
+                        });
+                    if !on_gizmo {
+                        self.selected = pick_object(&self.object_aabbs, o, d);
                         self.needs_rebuild = true;
                     }
                 }
             }
 
-            // A LEFT drag starting on an object moves it on the plate; elsewhere it orbits.
-            // (Scoped to Primary so right-drag is left entirely to panning, above.)
+            // A LEFT drag on the selected object's gizmo manipulates it; on a body it moves on the
+            // plate; on empty space it orbits. (Right-drag is panning, handled above.)
             if response.drag_started_by(egui::PointerButton::Primary) {
                 self.drag_mode = DragMode::Orbit;
                 if let Some(pp) = response.interact_pointer_pos() {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                    if let Some(i) = pick_object(&self.object_aabbs, o, d) {
-                        self.selected = i;
-                        self.needs_rebuild = true;
-                        let z0 = self.object_aabbs.get(i).map(|b| b.min.z).unwrap_or(0.0);
-                        let grab = ray_plane_z(o, d, z0)
-                            .map(|hit| {
-                                Vec2::new(self.objects[i].pos[0] - hit.x, self.objects[i].pos[1] - hit.y)
-                            })
-                            .unwrap_or(Vec2::ZERO);
-                        self.drag_mode = DragMode::Move { index: i, grab };
+                    let mut handled = false;
+                    if let Some(s) = self.selected {
+                        if let Some(aabb) = self.object_aabbs.get(s) {
+                            let (origin, len) = gizmo_geom(aabb);
+                            let gizmo = match self.gizmo_mode {
+                                GizmoMode::Translate => pick_gizmo_axis(origin, len, o, d).map(
+                                    |(axis, sp)| DragMode::GizmoTranslate {
+                                        axis,
+                                        s_grab: sp,
+                                        pos_grab: self.objects[s].pos,
+                                        origin,
+                                    },
+                                ),
+                                GizmoMode::Scale => pick_gizmo_axis(origin, len, o, d).map(
+                                    |(axis, sp)| DragMode::GizmoScale {
+                                        axis,
+                                        s_grab: sp,
+                                        scale_grab: self.objects[s].scale_pct,
+                                        origin,
+                                    },
+                                ),
+                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).map(
+                                    |(axis, angle)| DragMode::GizmoRotate {
+                                        axis,
+                                        origin,
+                                        last_angle: angle,
+                                    },
+                                ),
+                            };
+                            if let Some(m) = gizmo {
+                                self.drag_mode = m;
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(i) = pick_object(&self.object_aabbs, o, d) {
+                            self.selected = Some(i);
+                            self.needs_rebuild = true;
+                            let z0 = self.object_aabbs.get(i).map(|b| b.min.z).unwrap_or(0.0);
+                            let grab = ray_plane_z(o, d, z0)
+                                .map(|hit| {
+                                    Vec2::new(self.objects[i].pos[0] - hit.x, self.objects[i].pos[1] - hit.y)
+                                })
+                                .unwrap_or(Vec2::ZERO);
+                            self.drag_mode = DragMode::Move { index: i, grab };
+                        }
                     }
                 }
             }
@@ -747,6 +828,66 @@ impl eframe::App for App {
                                     obj.pos[1] = hit.y + grab.y;
                                     self.needs_rebuild = true;
                                 }
+                            }
+                        }
+                    }
+                    DragMode::GizmoTranslate {
+                        axis,
+                        s_grab,
+                        pos_grab,
+                        origin,
+                    } => {
+                        if let Some(pp) = response.interact_pointer_pos() {
+                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                            let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+                            if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
+                                if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
+                                    obj.pos[axis] = pos_grab[axis] + (s - s_grab);
+                                    self.needs_rebuild = true;
+                                }
+                            }
+                        }
+                    }
+                    DragMode::GizmoScale {
+                        axis,
+                        s_grab,
+                        scale_grab,
+                        origin,
+                    } => {
+                        if let Some(pp) = response.interact_pointer_pos() {
+                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                            let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+                            if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
+                                if s_grab.abs() > 1e-3 {
+                                    if let Some(obj) =
+                                        self.selected.and_then(|i| self.objects.get_mut(i))
+                                    {
+                                        obj.scale_pct =
+                                            (scale_grab * (s / s_grab)).clamp(1.0, 2000.0);
+                                        self.needs_rebuild = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DragMode::GizmoRotate {
+                        axis,
+                        origin,
+                        last_angle,
+                    } => {
+                        if let Some(pp) = response.interact_pointer_pos() {
+                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                            if let Some(angle) = ray_ring_angle(origin, axis, o, d) {
+                                let delta = wrap_angle(angle - last_angle).to_degrees();
+                                if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
+                                    obj.rot[axis] += delta;
+                                    self.needs_rebuild = true;
+                                }
+                                self.drag_mode = DragMode::GizmoRotate {
+                                    axis,
+                                    origin,
+                                    last_angle: angle,
+                                };
                             }
                         }
                     }
@@ -779,10 +920,14 @@ impl eframe::App for App {
 }
 
 /// Build viewport geometry from already-positioned models (selected highlighted) + plate grid.
-fn scene_from_models(models: &[PositionedModel], selected: usize, build: (f32, f32, f32)) -> Scene {
+fn scene_from_models(
+    models: &[PositionedModel],
+    selected: Option<usize>,
+    build: (f32, f32, f32),
+) -> Scene {
     let mut model = Vec::new();
     for (i, m) in models.iter().enumerate() {
-        let color = if i == selected {
+        let color = if Some(i) == selected {
             COLOR_SELECTED
         } else {
             COLOR_NORMAL
@@ -853,6 +998,138 @@ fn pointer_ray(cam: &Camera, rect: egui::Rect, pp: egui::Pos2, aspect: f32) -> (
         1.0 - 2.0 * local.y / rect.height(),
     );
     cam.ray(aspect, ndc)
+}
+
+/// Gizmo origin (object center) and axis-arm length, sized to the object.
+fn gizmo_geom(aabb: &Aabb) -> (Vec3, f32) {
+    let len = (aabb.size().max_element() * 0.6).max(5.0);
+    (aabb.center(), len)
+}
+
+/// Closest-point parameters between an axis line (`origin + s*axis`, `axis` unit) and a ray.
+/// Returns `(s, t, distance)`.
+fn closest_axis_param(origin: Vec3, axis: Vec3, ro: Vec3, rd: Vec3) -> Option<(f32, f32, f32)> {
+    let w0 = origin - ro;
+    let b = axis.dot(rd);
+    let denom = 1.0 - b * b;
+    if denom.abs() < 1e-6 {
+        return None; // axis and ray nearly parallel
+    }
+    let d = axis.dot(w0);
+    let e = rd.dot(w0);
+    let s = (b * e - d) / denom;
+    let t = (e - b * d) / denom;
+    let p_axis = origin + axis * s;
+    let p_ray = ro + rd * t;
+    Some((s, t, (p_axis - p_ray).length()))
+}
+
+/// Pick the translate-gizmo axis (0=X,1=Y,2=Z) the ray is closest to, with its `s` parameter.
+fn pick_gizmo_axis(origin: Vec3, len: f32, ro: Vec3, rd: Vec3) -> Option<(usize, f32)> {
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let thresh = len * 0.2;
+    let mut best: Option<(f32, usize, f32)> = None;
+    for (i, &u) in axes.iter().enumerate() {
+        if let Some((s, t, dist)) = closest_axis_param(origin, u, ro, rd) {
+            if t >= 0.0 && (0.0..=len).contains(&s) && dist < thresh {
+                if best.map_or(true, |(bd, _, _)| dist < bd) {
+                    best = Some((dist, i, s));
+                }
+            }
+        }
+    }
+    best.map(|(_, i, s)| (i, s))
+}
+
+fn ring_basis(axis: usize) -> (Vec3, Vec3) {
+    match axis {
+        0 => (Vec3::Y, Vec3::Z), // X ring lies in the YZ plane
+        1 => (Vec3::Z, Vec3::X), // Y ring lies in the ZX plane
+        _ => (Vec3::X, Vec3::Y), // Z ring lies in the XY plane
+    }
+}
+
+/// Angle of the ray's hit on the rotate-gizmo ring plane (through `origin`, normal = axis).
+fn ray_ring_angle(origin: Vec3, axis: usize, ro: Vec3, rd: Vec3) -> Option<f32> {
+    let normal = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+    let denom = rd.dot(normal);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = (origin - ro).dot(normal) / denom;
+    if t < 0.0 {
+        return None;
+    }
+    let rel = (ro + rd * t) - origin;
+    let (u, w) = ring_basis(axis);
+    Some(rel.dot(w).atan2(rel.dot(u)))
+}
+
+/// Pick the rotate-gizmo ring (axis + grab angle) the ray crosses near its radius.
+fn pick_gizmo_ring(origin: Vec3, radius: f32, ro: Vec3, rd: Vec3) -> Option<(usize, f32)> {
+    let tol = radius * 0.18;
+    let mut best: Option<(f32, usize, f32)> = None;
+    for axis in 0..3 {
+        let normal = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+        let denom = rd.dot(normal);
+        if denom.abs() < 1e-6 {
+            continue;
+        }
+        let t = (origin - ro).dot(normal) / denom;
+        if t < 0.0 {
+            continue;
+        }
+        let rel = (ro + rd * t) - origin;
+        let err = (rel.length() - radius).abs();
+        if err < tol {
+            let (u, w) = ring_basis(axis);
+            let angle = rel.dot(w).atan2(rel.dot(u));
+            if best.map_or(true, |(be, _, _)| err < be) {
+                best = Some((err, axis, angle));
+            }
+        }
+    }
+    best.map(|(_, axis, angle)| (axis, angle))
+}
+
+/// Wrap an angle to (-π, π].
+fn wrap_angle(a: f32) -> f32 {
+    use std::f32::consts::PI;
+    (a + PI).rem_euclid(2.0 * PI) - PI
+}
+
+const GIZMO_COLORS: [[f32; 3]; 3] = [[0.90, 0.25, 0.25], [0.25, 0.80, 0.30], [0.35, 0.45, 0.95]];
+
+/// Gizmo geometry for the selected object, depending on the active mode.
+fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
+    let (origin, len) = gizmo_geom(aabb);
+    let mut v = Vec::new();
+    let push = |v: &mut Vec<LineVertex>, a: Vec3, b: Vec3, color: [f32; 3]| {
+        v.push(LineVertex { pos: [a.x, a.y, a.z], color });
+        v.push(LineVertex { pos: [b.x, b.y, b.z], color });
+    };
+    match mode {
+        GizmoMode::Translate | GizmoMode::Scale => {
+            let dirs = [Vec3::X, Vec3::Y, Vec3::Z];
+            for axis in 0..3 {
+                push(&mut v, origin, origin + dirs[axis] * len, GIZMO_COLORS[axis]);
+            }
+        }
+        GizmoMode::Rotate => {
+            let segs = 48;
+            for axis in 0..3 {
+                let (u, w) = ring_basis(axis);
+                let mut prev = origin + u * len;
+                for k in 1..=segs {
+                    let th = std::f32::consts::TAU * k as f32 / segs as f32;
+                    let p = origin + (u * th.cos() + w * th.sin()) * len;
+                    push(&mut v, prev, p, GIZMO_COLORS[axis]);
+                    prev = p;
+                }
+            }
+        }
+    }
+    v
 }
 
 /// Downscale slice params so the longest side is at most `max_px`, preserving physical scale.

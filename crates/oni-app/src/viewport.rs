@@ -39,16 +39,26 @@ fn fs_model(in: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color * d, 1.0);
 }
 
+struct LineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
 @vertex
-fn vs_line(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-    return u.view_proj * vec4<f32>(pos, 1.0);
+fn vs_line(@location(0) pos: vec3<f32>, @location(1) color: vec3<f32>) -> LineOut {
+    var o: LineOut;
+    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    o.color = color;
+    return o;
 }
 
 @fragment
-fn fs_line() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.34, 0.37, 0.45, 1.0);
+fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
 }
 "#;
+
+const GRID_COLOR: [f32; 3] = [0.30, 0.33, 0.40];
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -62,6 +72,7 @@ pub struct Vertex {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LineVertex {
     pub pos: [f32; 3],
+    pub color: [f32; 3],
 }
 
 #[repr(C)]
@@ -151,13 +162,13 @@ pub fn plate_grid(bx: f32, by: f32) -> Vec<LineVertex> {
     let n = 10u32;
     for i in 0..=n {
         let x = bx * i as f32 / n as f32;
-        v.push(LineVertex { pos: [x, 0.0, 0.0] });
-        v.push(LineVertex { pos: [x, by, 0.0] });
+        v.push(LineVertex { pos: [x, 0.0, 0.0], color: GRID_COLOR });
+        v.push(LineVertex { pos: [x, by, 0.0], color: GRID_COLOR });
     }
     for j in 0..=n {
         let y = by * j as f32 / n as f32;
-        v.push(LineVertex { pos: [0.0, y, 0.0] });
-        v.push(LineVertex { pos: [bx, y, 0.0] });
+        v.push(LineVertex { pos: [0.0, y, 0.0], color: GRID_COLOR });
+        v.push(LineVertex { pos: [bx, y, 0.0], color: GRID_COLOR });
     }
     v
 }
@@ -244,13 +255,20 @@ impl Viewport {
             ],
         };
         let line_vbl = wgpu::VertexBufferLayout {
-            array_stride: 12,
+            array_stride: 24,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            }],
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+            ],
         };
 
         let model_pipeline = make_pipeline(

@@ -128,14 +128,19 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   overlapping/touching objects are correct. New objects grid-**auto-arrange** so they don't stack.
   The `slice_to_*` APIs take `&[PositionedModel]`. The viewport supports **click-to-select** and
   **drag-to-move** on the plate via AABB ray-picking (`Camera::ray` unprojects; left drag-on-object
-  moves, left drag-on-empty orbits, **right-drag pans** via `Camera::basis`, scroll zooms); cached
-  per-object world AABBs in `object_aabbs`. A **Settings** window
+  moves, left drag-on-empty orbits, **right-drag pans** via `Camera::basis`, scroll zooms); clicking
+  blank space **deselects** (`selected: Option<usize>`). **Transform gizmos** on the selected object
+  with a mutually-exclusive Move/Rotate/Scale toggle (`gizmo_mode`): translate/scale arms (ray-vs-axis,
+  `closest_axis_param`) and rotate rings (ray-vs-ring-plane, `ray_ring_angle`/`pick_gizmo_ring`),
+  drawn via per-vertex-colored lines. Rotate maps each ring to one Euler component (simple, no
+  pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window
   (`Settings` struct / `show_settings`) holds user prefs — first one: **invert vertical orbit**
   (default **on**). **Settings persist** across sessions via eframe storage (`App::save`/`get_value`).
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
   transforms in standard 3MF parts, our printer/settings/placement in `Metadata/onislicer.json`.
-  Placement math is shared via `oni_geo::place_on_plate`. Next GUI steps: rotate/scale *gizmos*,
-  snapping. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
+  Placement math is shared via `oni_geo::place_on_plate`. Next GUI steps: gizmo polish (always-on-top
+  pass, mesh-accurate picking), snapping. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1
+  (see `oni-app/src/viewport.rs`).
 - Phase 2: `.ctb` + NanoDLP, 3MF import, golden-file format tests, expanded profiles.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
 - Phase 4: GPU (`wgpu` compute) slicer. Phase 6: automatic supports.
