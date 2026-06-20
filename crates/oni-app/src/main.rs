@@ -16,10 +16,12 @@ use oni_geo::{
 use oni_profiles::{
     PrinterProfile, PrintSettings, ProfileFile, ProfileRegistry, ProfileSource, ResinProfile,
 };
-use oni_slice::{MultiSlicer, SliceParams, Slicer};
+use oni_slice::{MultiSlicer, SliceParams, SliceSummary, Slicer};
 use oni_support::AutoSupportGenerator;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
 use viewport::{
     build_volume_box, plate_grid, Camera, LineVertex, Projection, Scene, Vertex, Viewport,
 };
@@ -48,6 +50,22 @@ mod icons {
         ARROW_CLOCKWISE as RESUME, CUBE as BRAND, GEAR_SIX as SETTINGS, PENCIL_SIMPLE as EDIT,
         PLUS as ADD, TRASH as DELETE, WARNING as WARN, X as REMOVE,
     };
+}
+
+/// The final outcome of a background slice job, sent back to the UI thread once.
+enum SliceDone {
+    Ok(SliceSummary, PathBuf),
+    Err(String),
+}
+
+/// A slice running on a background thread. Slicing every layer is heavy, so it must not block the
+/// egui event loop (that's what makes the window "not responding"). Progress is shared via atomics;
+/// the result arrives on `rx`.
+struct SliceJob {
+    rx: mpsc::Receiver<SliceDone>,
+    done: Arc<AtomicU32>,
+    total: Arc<AtomicU32>,
+    cancel: CancelToken,
 }
 
 /// What a viewport drag is currently doing.
@@ -294,6 +312,11 @@ struct App {
     /// Whether the central workspace shows the 3D view or the 2D mask of the active layer.
     view_mode: ViewMode,
 
+    /// A clone of the egui context, so background jobs can request repaints.
+    egui_ctx: egui::Context,
+    /// The in-flight background slice job, if any (keeps the UI responsive while slicing).
+    slice_job: Option<SliceJob>,
+
     // Layer preview (the 2D mask of the active/cut layer = `clip_hi`).
     slicer: Option<MultiSlicer>,
     preview_params: Option<SliceParams>,
@@ -387,6 +410,8 @@ impl App {
             status: "Add a model to begin.".to_string(),
             tab: Tab::Prepare,
             view_mode: ViewMode::Solid3D,
+            egui_ctx: cc.egui_ctx.clone(),
+            slice_job: None,
             slicer: None,
             preview_params: None,
             layer_count: 0,
@@ -1190,6 +1215,9 @@ impl App {
     }
 
     fn slice(&mut self) {
+        if self.slice_job.is_some() {
+            return; // a slice is already running
+        }
         let Some(printer) = self.current_printer() else {
             self.status = "No printer selected.".to_string();
             return;
@@ -1211,13 +1239,67 @@ impl App {
             settings: self.settings_from_ui(),
             format,
         };
+
+        // Slice on a background thread so the UI loop stays responsive (otherwise GNOME flags the
+        // window "not responding" for the whole slice). Progress is shared via atomics; the result
+        // comes back on a channel. Each tick wakes the UI with `request_repaint`.
         let cancel = CancelToken::new();
-        self.status = "Slicing...".to_string();
-        match slice_to_path(&models, &cfg, &out, &cancel, &|_, _| {}) {
-            Ok(summary) => {
-                self.status = format!("Done: {} layers -> {}", summary.layer_count, out.display())
+        let done = Arc::new(AtomicU32::new(0));
+        let total = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.egui_ctx.clone();
+        let (cancel_t, done_t, total_t) = (cancel.clone(), done.clone(), total.clone());
+        std::thread::spawn(move || {
+            let ctx_p = ctx.clone();
+            let progress = move |d: u32, t: u32| {
+                done_t.store(d, Ordering::Relaxed);
+                total_t.store(t, Ordering::Relaxed);
+                ctx_p.request_repaint();
+            };
+            let msg = match slice_to_path(&models, &cfg, &out, &cancel_t, &progress) {
+                Ok(summary) => SliceDone::Ok(summary, out),
+                Err(e) => SliceDone::Err(e.to_string()),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+        self.slice_job = Some(SliceJob { rx, done, total, cancel });
+        self.status = "Slicing…".to_string();
+    }
+
+    /// Drain a finished/ongoing background slice. Called once per frame from `update`.
+    fn poll_slice(&mut self, ctx: &egui::Context) {
+        // Take the message first so the immutable borrow of `slice_job` ends before we mutate it.
+        let Some(result) = self.slice_job.as_ref().map(|j| j.rx.try_recv()) else {
+            return;
+        };
+        match result {
+            Ok(SliceDone::Ok(summary, path)) => {
+                self.status = format!("Done: {} layers → {}", summary.layer_count, path.display());
+                self.slice_job = None;
             }
-            Err(e) => self.status = format!("Slice failed: {e}"),
+            Ok(SliceDone::Err(e)) => {
+                self.status = format!("Slice failed: {e}");
+                self.slice_job = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.status = "Slice aborted.".to_string();
+                self.slice_job = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                let dt = self
+                    .slice_job
+                    .as_ref()
+                    .map(|j| (j.done.load(Ordering::Relaxed), j.total.load(Ordering::Relaxed)));
+                if let Some((d, t)) = dt {
+                    self.status = if t > 0 {
+                        format!("Slicing… {d}/{t} layers")
+                    } else {
+                        "Slicing…".to_string()
+                    };
+                }
+                ctx.request_repaint(); // keep the loop alive until the job finishes
+            }
         }
     }
 
@@ -1582,12 +1664,26 @@ impl App {
         });
 
         ui.add_space(6.0);
-        ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
-            let btn = egui::Button::new(egui::RichText::new("Slice…").strong()).fill(ACCENT.gamma_multiply(0.85));
-            if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
-                do_slice = true;
+        if let Some(job) = &self.slice_job {
+            // A slice is running on a background thread — show progress + a cancel, not the button.
+            let (d, t) = (job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed));
+            let frac = if t > 0 { d as f32 / t as f32 } else { 0.0 };
+            ui.add(egui::ProgressBar::new(frac).text(if t > 0 {
+                format!("Slicing… {d}/{t}")
+            } else {
+                "Slicing…".to_string()
+            }));
+            if ui.button("Cancel").clicked() {
+                job.cancel.cancel();
             }
-        });
+        } else {
+            ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
+                let btn = egui::Button::new(egui::RichText::new("Slice…").strong()).fill(ACCENT.gamma_multiply(0.85));
+                if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                    do_slice = true;
+                }
+            });
+        }
 
         // Deferred side effects (avoid borrowing self inside the closures above).
         if self.printer_idx != prev_printer {
@@ -1962,6 +2058,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_slice(ctx);
         self.settings_window(ctx);
         self.printer_editor(ctx);
         self.resin_editor(ctx);
