@@ -47,6 +47,22 @@ pixel_size_um = [51.0, 51.0]
 mirror = "none"
 default_format = "goo"
 
+[[printers]]
+meta = { id = "elegoo/mars-3-pro", schema_version = 1, name = "Elegoo Mars 3 Pro", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [143.43, 89.60, 175.0]
+resolution = { x = 4098, y = 2560 }
+pixel_size_um = [35.0, 35.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/saturn-4-ultra", schema_version = 1, name = "Elegoo Saturn 4 Ultra", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [218.88, 122.88, 220.0]
+resolution = { x = 11520, y = 5120 }
+pixel_size_um = [19.0, 24.0]
+mirror = "none"
+default_format = "goo"
+
 # ----------------------------------------------------------------------------- resins
 #
 # Material catalog: each resin is a (vendor, material, color) facet triple. Exposure here is only a
@@ -347,6 +363,42 @@ bottom_layers = 5
 normal_s = 2.5
 bottom_s = 28.0
 transition_layers = 3
+light_off_delay_s = 0.5
+[prints.settings.lift]
+lift_height_mm = 6.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 150.0
+rest_after_lift_s = 0.5
+
+[[prints]]
+meta = { id = "elegoo/mars-3-pro+sunlu-abs-like-black-50", schema_version = 1, name = "Mars 3 Pro — SUNLU ABS-Like Black 50µm", source = "bundled", license = "CC0-1.0" }
+printer = "elegoo/mars-3-pro"
+resin = "sunlu/abs-like-black"
+[prints.settings]
+layer_height_um = 50
+bottom_layers = 5
+[prints.settings.exposure]
+normal_s = 2.5
+bottom_s = 30.0
+transition_layers = 4
+light_off_delay_s = 0.5
+[prints.settings.lift]
+lift_height_mm = 6.0
+lift_speed_mm_min = 60.0
+retract_speed_mm_min = 150.0
+rest_after_lift_s = 0.5
+
+[[prints]]
+meta = { id = "elegoo/saturn-4-ultra+sunlu-abs-like-black-50", schema_version = 1, name = "Saturn 4 Ultra — SUNLU ABS-Like Black 50µm", source = "bundled", license = "CC0-1.0" }
+printer = "elegoo/saturn-4-ultra"
+resin = "sunlu/abs-like-black"
+[prints.settings]
+layer_height_um = 50
+bottom_layers = 5
+[prints.settings.exposure]
+normal_s = 2.8
+bottom_s = 28.0
+transition_layers = 4
 light_off_delay_s = 0.5
 [prints.settings.lift]
 lift_height_mm = 6.0

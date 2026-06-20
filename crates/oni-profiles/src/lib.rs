@@ -258,6 +258,67 @@ impl ProfileRegistry {
         }
     }
 
+    /// Insert or replace a profile by id, ignoring source precedence (used by the editor + import to
+    /// commit user edits). Unlike `insert_*`, this always overwrites.
+    pub fn upsert_printer(&mut self, p: PrinterProfile) {
+        self.printers.insert(p.meta.id.0.clone(), p);
+    }
+    pub fn upsert_resin(&mut self, p: ResinProfile) {
+        self.resins.insert(p.meta.id.0.clone(), p);
+    }
+    pub fn upsert_print(&mut self, p: PrintProfile) {
+        self.prints.insert(p.meta.id.0.clone(), p);
+    }
+
+    pub fn remove_printer(&mut self, id: &str) {
+        self.printers.remove(id);
+    }
+    pub fn remove_resin(&mut self, id: &str) {
+        self.resins.remove(id);
+    }
+    pub fn remove_print(&mut self, id: &str) {
+        self.prints.remove(id);
+    }
+
+    /// All `User`-sourced profiles, gathered into a file for persistence/export. This is exactly the
+    /// delta the app saves (bundled/community come back from their own sources on load).
+    pub fn user_profiles(&self) -> ProfileFile {
+        let is_user = |s: ProfileSource| s == ProfileSource::User;
+        ProfileFile {
+            printers: self
+                .printers
+                .values()
+                .filter(|p| is_user(p.meta.source))
+                .cloned()
+                .collect(),
+            resins: self
+                .resins
+                .values()
+                .filter(|p| is_user(p.meta.source))
+                .cloned()
+                .collect(),
+            prints: self
+                .prints
+                .values()
+                .filter(|p| is_user(p.meta.source))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Export a single resin profile as TOML (mirrors [`Self::export_printer`]).
+    pub fn export_resin(&self, id: &str) -> Result<String, ProfileError> {
+        let resin = self
+            .resin(id)
+            .ok_or_else(|| ProfileError::NotFound(id.to_string()))?
+            .clone();
+        let file = ProfileFile {
+            resins: vec![resin],
+            ..Default::default()
+        };
+        toml::to_string_pretty(&file).map_err(|e| ProfileError::Serialize(e.to_string()))
+    }
+
     pub fn printer(&self, id: &str) -> Option<&PrinterProfile> {
         self.printers.get(id)
     }
@@ -351,5 +412,40 @@ default_format = "goo"
         );
         reg.import_str(&toml, ProfileSource::User).unwrap();
         assert_eq!(reg.printer(&first).unwrap().meta.name, "Custom Override");
+    }
+
+    #[test]
+    fn user_profiles_roundtrip_through_toml() {
+        // Edit a bundled resin into a User copy, snapshot the user delta, and reload it into a fresh
+        // bundled registry — the override must survive the TOML round-trip and win precedence.
+        let mut reg = ProfileRegistry::with_bundled();
+        let rid = reg.resins().next().unwrap().meta.id.0.clone();
+        let mut edited = reg.resin(&rid).unwrap().clone();
+        edited.meta.source = ProfileSource::User;
+        edited.base.exposure.normal_s = 9.99;
+        reg.upsert_resin(edited);
+
+        // Only the edited resin is a User profile.
+        let delta = reg.user_profiles();
+        assert_eq!(delta.resins.len(), 1);
+        assert!(delta.printers.is_empty() && delta.prints.is_empty());
+
+        let toml = toml::to_string_pretty(&delta).unwrap();
+        let mut fresh = ProfileRegistry::with_bundled();
+        fresh.import_str(&toml, ProfileSource::User).unwrap();
+        assert_eq!(fresh.resin(&rid).unwrap().base.exposure.normal_s, 9.99);
+    }
+
+    #[test]
+    fn remove_user_resin_restores_nothing_but_clears_entry() {
+        let mut reg = ProfileRegistry::with_bundled();
+        let rid = reg.resins().next().unwrap().meta.id.0.clone();
+        let mut edited = reg.resin(&rid).unwrap().clone();
+        edited.meta.id = ProfileId("user/scratch-resin".to_string());
+        edited.meta.source = ProfileSource::User;
+        reg.upsert_resin(edited);
+        assert!(reg.resin("user/scratch-resin").is_some());
+        reg.remove_resin("user/scratch-resin");
+        assert!(reg.resin("user/scratch-resin").is_none());
     }
 }

@@ -86,14 +86,28 @@ resolves by namespaced `id` with precedence
 (loose coupling), never by embedding. This is what lets the future community library
 (`onislicer-profiles` repo) grow without breaking installed clients.
 
-`ResinProfile` carries the filter facets `(vendor, material, color)` — e.g. `("SUNLU", "ABS-Like",
-"Black")`; `material` is the resin type/category. The GUI selects a `PrintProfile` via a
-**LycheeSlicer-style cascade**: printer (chosen first) → brand → type → color → layer height (µm).
-The candidate set is `prints_for_printer(printer_id)`; each downstream dropdown only offers values
-still reachable, and the choice resolves+applies when exactly one `PrintProfile` remains. Layer
-height is a real facet: the same printer+resin at 50/35/20 µm are **distinct** `PrintProfile`s with
-different exposure. `import_str`/`export_printer` already exist as the groundwork for a future
-dedicated add/import/export resin-profile screen.
+**Separation of concerns (decided):** the **printer profile is pure hardware** (build volume,
+resolution, pixel pitch, mirror, default format, name); the **resin profile owns all print settings**
+— exposure (normal/bottom/transition/light-off), bottom-layer count, and lift/retract/rest motion (in
+`base: PrintSettings`). A slice = selected printer (hardware) + selected resin (`base`). `ResinProfile`
+still carries the `(vendor, material, color)` facets for display/library grouping. `PrintProfile`
+(printer+resin+tuned-settings join) remains in the schema for bundled per-µm presets and export/compat,
+but is **not** on the app's active path.
+
+**GUI selection + editing.** The Print tab is a slim **selectors + summary** panel: a Printer dropdown
+and a Resin dropdown (flat, by name), each with a ✎ that opens a management modal, plus a read-only
+summary, output format, and Slice. The old brand→type→color→µm cascade was retired in favour of the
+flat resin selector. Editors (`printer_editor`/`resin_editor`, modeled on `settings_window`) are
+**clone-on-edit**: opening one on a bundled/community profile forks a `User` copy (`fork_printer`/
+`fork_resin`, id/name suffixed `-custom`) so built-ins stay pristine; edits apply live
+(`needs_rebuild`) and support Duplicate/Revert(snapshot)/Delete/Export…/Import…. Registry mutation API:
+`upsert_*`/`remove_*`/`user_profiles()`/`export_resin` (alongside `import_str`/`export_printer`).
+
+**User-profile persistence** rides eframe storage (like `settings`/`recent`): `App::save` writes the
+`reg.user_profiles()` delta under key `"user_profiles"`; `App::new` re-loads it after `with_bundled()`
+via `merge_file(.., User)`, so user edits override bundled and survive restarts. Layer height is no
+longer a separate cascade facet — it's a field on the resin's `base` (duplicate a resin to make a
+35/20 µm variant).
 
 ## Build & dev workflow
 
@@ -160,11 +174,11 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   component (simple, no pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window
   (`Settings` struct / `show_settings`) holds user prefs — **invert vertical orbit** (default on) and
   **offer resume on startup** (default on). **Settings + a recent-projects list persist** across
-  sessions via eframe storage (`App::save`/`get_value`, keys `settings` + `recent`).
+  sessions via eframe storage (`App::save`/`get_value`, keys `settings` + `recent` + `user_profiles`).
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
-  transforms in standard 3MF parts, our printer/settings/placement **+ the selected resin &
-  print-profile ids** in `Metadata/onislicer.json` (restored into the resin cascade on load; the
-  embedded `settings` stay authoritative). A **Recent ▾** menu reopens past projects; with resume
+  transforms in standard 3MF parts, our printer/settings/placement **+ the selected resin id** in
+  `Metadata/onislicer.json` (the saved resin is re-selected on load if present; its `base` is then
+  the active settings). A **Recent ▾** menu reopens past projects; with resume
   enabled (Settings, default on), startup shows a dismissable top **banner** offering the most recent
   project that still exists on disk (`RecentProject`, persisted under the `recent` storage key).
   Placement math is shared via `oni_geo::place_on_plate`. A right-edge **layer-range clip slider**
