@@ -64,6 +64,34 @@ fn vs_line(@location(0) pos: vec3<f32>, @location(1) color: vec3<f32>) -> LineOu
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color, 1.0);
 }
+
+// Clip-plane cap: a flat quad at the cut height, textured with the rasterized slice. Lit texels are
+// drawn as a solid cross-section; empty texels are discarded so hollows/holes show through.
+@group(1) @binding(0) var cap_tex: texture_2d<f32>;
+@group(1) @binding(1) var cap_samp: sampler;
+
+struct CapOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_cap(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>) -> CapOut {
+    var o: CapOut;
+    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+@fragment
+fn fs_cap(in: CapOut) -> @location(0) vec4<f32> {
+    let s = textureSample(cap_tex, cap_samp, in.uv).r;
+    if (s < 0.5) {
+        discard;
+    }
+    // Flat, opaque cross-section fill (neutral resin grey), lit as if from straight above.
+    return vec4<f32>(0.72, 0.70, 0.66, 1.0);
+}
 "#;
 
 const GRID_COLOR: [f32; 3] = [0.30, 0.33, 0.40];
@@ -91,6 +119,19 @@ pub struct Uniforms {
     clip: [f32; 4],
 }
 
+/// Vertical field of view (perspective) and, equivalently, the angle whose half-tangent sets the
+/// orthographic frustum height — so toggling projection keeps the on-screen scale at the target plane.
+/// NOTE: the pan math in `main.rs` hard-codes the half-angle (22.5°); keep the two in sync.
+const FOV: f32 = std::f32::consts::FRAC_PI_4; // 45°
+
+/// How the 3D scene is projected.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Projection {
+    #[default]
+    Perspective,
+    Orthographic,
+}
+
 /// Orbit camera (yaw/pitch around a target, with a zoom distance). World Z is up.
 #[derive(Clone, Copy)]
 pub struct Camera {
@@ -98,6 +139,7 @@ pub struct Camera {
     pub pitch: f32,
     pub distance: f32,
     pub target: Vec3,
+    pub projection: Projection,
 }
 
 impl Default for Camera {
@@ -107,6 +149,7 @@ impl Default for Camera {
             pitch: 0.6,
             distance: 250.0,
             target: Vec3::new(100.0, 60.0, 20.0),
+            projection: Projection::Perspective,
         }
     }
 }
@@ -129,7 +172,18 @@ impl Camera {
     fn view_proj(&self, aspect: f32) -> Mat4 {
         let eye = self.target + self.eye_dir() * self.distance;
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
-        let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, 0.5, self.distance * 4.0 + 2000.0);
+        let far = self.distance * 4.0 + 2000.0;
+        let proj = match self.projection {
+            Projection::Perspective => Mat4::perspective_rh(FOV, aspect, 0.5, far),
+            Projection::Orthographic => {
+                // Half-height = distance·tan(½·FOV): the perspective view's apparent size at the
+                // target plane, so the model doesn't jump in size when toggling, and `distance`
+                // (zoom) and the pan math keep working unchanged.
+                let half_h = self.distance * (FOV * 0.5).tan();
+                let half_w = half_h * aspect;
+                Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.5, far)
+            }
+        };
         proj * view
     }
 
@@ -218,6 +272,17 @@ pub struct Viewport {
     model_count: u32,
     grid_vbuf: Option<wgpu::Buffer>,
     grid_count: u32,
+    // Clip-plane cap (the solid cross-section at the cut). `cap_tex`/`cap_bind_group` are recreated
+    // only when the slice resolution changes; the quad VB is rebuilt whenever the cut moves.
+    cap_pipeline: wgpu::RenderPipeline,
+    cap_bgl: wgpu::BindGroupLayout,
+    cap_sampler: wgpu::Sampler,
+    cap_tex: Option<wgpu::Texture>,
+    cap_bind_group: Option<wgpu::BindGroup>,
+    cap_size: (u32, u32),
+    cap_vbuf: Option<wgpu::Buffer>,
+    cap_count: u32,
+    cap_visible: bool,
     color_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
     tex_id: Option<egui::TextureId>,
@@ -326,6 +391,70 @@ impl Viewport {
             format,
         );
 
+        // Cap pipeline: group 0 reuses the camera uniforms; group 1 is the slice texture + sampler.
+        let cap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewport-cap-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let cap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewport-cap-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let cap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewport-cap-pl"),
+            bind_group_layouts: &[&bgl, &cap_bgl],
+            push_constant_ranges: &[],
+        });
+        let cap_vbl = wgpu::VertexBufferLayout {
+            array_stride: 20,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x2,
+                    offset: 12,
+                    shader_location: 1,
+                },
+            ],
+        };
+        let cap_pipeline = make_pipeline(
+            &device,
+            &cap_layout,
+            &shader,
+            "vs_cap",
+            "fs_cap",
+            cap_vbl,
+            wgpu::PrimitiveTopology::TriangleList,
+            format,
+        );
+
         Self {
             device,
             queue: rs.queue.clone(),
@@ -337,6 +466,15 @@ impl Viewport {
             model_count: 0,
             grid_vbuf: None,
             grid_count: 0,
+            cap_pipeline,
+            cap_bgl,
+            cap_sampler,
+            cap_tex: None,
+            cap_bind_group: None,
+            cap_size: (0, 0),
+            cap_vbuf: None,
+            cap_count: 0,
+            cap_visible: false,
             color_view: None,
             depth_view: None,
             tex_id: None,
@@ -362,6 +500,111 @@ impl Viewport {
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
+    }
+
+    /// Show the clip-plane cap: a quad over the world `rect` = `[x0, y0, x1, y1]` (mm) at height `z`
+    /// (mm), textured with the `w`×`h` single-channel slice raster `pixels` (row-major, row 0 = world
+    /// y≈0, value 255 = solid). Lit texels render as a solid cross-section; empty texels are discarded.
+    pub fn set_cap(&mut self, w: u32, h: u32, pixels: &[u8], rect: [f32; 4], z: f32) {
+        if w == 0 || h == 0 || pixels.len() < (w * h) as usize {
+            self.cap_visible = false;
+            return;
+        }
+        // (Re)create the texture + bind group only when the slice resolution changes.
+        if self.cap_size != (w, h) || self.cap_tex.is_none() {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewport-cap-tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            self.cap_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewport-cap-bg"),
+                layout: &self.cap_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.cap_sampler),
+                    },
+                ],
+            }));
+            self.cap_tex = Some(tex);
+            self.cap_size = (w, h);
+        }
+
+        // `write_texture` requires `bytes_per_row` aligned to 256; pad rows when the width isn't.
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = w.div_ceil(align) * align;
+        let staging: std::borrow::Cow<[u8]> = if padded_bpr == w {
+            std::borrow::Cow::Borrowed(pixels)
+        } else {
+            let mut buf = vec![0u8; (padded_bpr * h) as usize];
+            for row in 0..h as usize {
+                let src = row * w as usize;
+                let dst = row * padded_bpr as usize;
+                buf[dst..dst + w as usize].copy_from_slice(&pixels[src..src + w as usize]);
+            }
+            std::borrow::Cow::Owned(buf)
+        };
+        if let Some(tex) = &self.cap_tex {
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &staging,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        // Quad over the world rect at the cut height. UV maps straight (no flip): texel row 0 / col 0
+        // is world (y0, x0), so uv = (world - min) / size.
+        let [x0, y0, x1, y1] = rect;
+        #[rustfmt::skip]
+        let verts: [f32; 30] = [
+            x0, y0, z, 0.0, 0.0,
+            x1, y0, z, 1.0, 0.0,
+            x1, y1, z, 1.0, 1.0,
+            x0, y0, z, 0.0, 0.0,
+            x1, y1, z, 1.0, 1.0,
+            x0, y1, z, 0.0, 1.0,
+        ];
+        self.cap_vbuf = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("viewport-cap-vb"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        }));
+        self.cap_count = 6;
+        self.cap_visible = true;
+    }
+
+    /// Hide the clip-plane cap (no active cut).
+    pub fn clear_cap(&mut self) {
+        self.cap_visible = false;
     }
 
     fn ensure_targets(&mut self, renderer: &mut egui_wgpu::Renderer, w: u32, h: u32) {
@@ -476,6 +719,15 @@ impl Viewport {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.draw(0..self.model_count, 0..1);
+            }
+            if self.cap_visible {
+                if let (Some(vb), Some(bg)) = (&self.cap_vbuf, &self.cap_bind_group) {
+                    pass.set_pipeline(&self.cap_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.draw(0..self.cap_count, 0..1);
+                }
             }
         }
         self.queue.submit(std::iter::once(encoder.finish()));

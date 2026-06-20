@@ -16,11 +16,14 @@ use oni_geo::{
 use oni_profiles::{PrinterProfile, PrintSettings, ProfileRegistry};
 use oni_slice::{MultiSlicer, SliceParams, Slicer};
 use oni_support::AutoSupportGenerator;
-use oni_types::{AntiAlias, FormatId, Resolution};
+use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
 use std::path::{Path, PathBuf};
-use viewport::{build_volume_box, plate_grid, Camera, LineVertex, Scene, Vertex, Viewport};
+use viewport::{
+    build_volume_box, plate_grid, Camera, LineVertex, Projection, Scene, Vertex, Viewport,
+};
 
-const PREVIEW_MAX_PX: u32 = 640;
+/// Max raster size for the 2D mask preview (it now fills the central workspace, so go crisp).
+const PREVIEW_MAX_PX: u32 = 1024;
 /// How many entries the recent-projects list / resume offer keeps.
 const MAX_RECENT: usize = 8;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
@@ -32,6 +35,9 @@ const COLOR_UNSUPPORTED: [f32; 3] = [0.95, 0.25, 0.22];
 /// Build-volume box edges: muted by default, warning-red when a model overshoots the build height.
 const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
+/// UI accent (amber) — active tab, selections, focus. Mirrors the viewport's selected-object colour.
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(238, 158, 64);
+const WARN: egui::Color32 = egui::Color32::from_rgb(230, 110, 60);
 
 /// What a viewport drag is currently doing.
 #[derive(Clone, Copy)]
@@ -123,6 +129,41 @@ impl SupportStrength {
         cfg.pillar_radius_mm = p;
         cfg.contact_radius_mm = c;
         cfg.base_radius_mm = b;
+    }
+}
+
+/// Which workflow tab the left tools panel is showing.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Prepare,
+    Supports,
+    Print,
+}
+
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::Print, Tab::Prepare, Tab::Supports];
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Prepare => "Prepare",
+            Tab::Supports => "Supports",
+            Tab::Print => "Print",
+        }
+    }
+}
+
+/// What the central workspace shows: the 3D solid view or the 2D mask of the active layer.
+#[derive(Clone, Copy, PartialEq)]
+enum ViewMode {
+    Solid3D,
+    Mask2D,
+}
+
+impl ViewMode {
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::Solid3D => "3D",
+            ViewMode::Mask2D => "2D mask",
+        }
     }
 }
 
@@ -237,12 +278,15 @@ struct App {
     objects: Vec<SceneObject>,
     selected: Option<usize>,
     status: String,
+    /// Active workflow tab in the left tools panel.
+    tab: Tab,
+    /// Whether the central workspace shows the 3D view or the 2D mask of the active layer.
+    view_mode: ViewMode,
 
-    // Layer preview.
+    // Layer preview (the 2D mask of the active/cut layer = `clip_hi`).
     slicer: Option<MultiSlicer>,
     preview_params: Option<SliceParams>,
     layer_count: u32,
-    layer_idx: u32,
     texture: Option<egui::TextureHandle>,
     preview_dirty: bool,
     needs_rebuild: bool,
@@ -251,6 +295,9 @@ struct App {
     // no re-slice), so you can strip the model from the top down / bottom up to look inside.
     clip_lo: u32,
     clip_hi: u32,
+    /// Layer index currently uploaded as the 3D solid cross-section cap (so we re-slice it only when
+    /// the cut moves). `None` = no cap / needs refresh.
+    cap_idx: Option<u32>,
     /// True when some object exceeds the printer's build height (Z); drives the red box + warning.
     over_height: bool,
 
@@ -278,6 +325,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
         let reg = ProfileRegistry::with_bundled();
         let mut printer_ids: Vec<String> = reg.printers().map(|p| p.meta.id.0.clone()).collect();
         printer_ids.sort();
@@ -319,15 +367,17 @@ impl App {
             objects: Vec::new(),
             selected: None,
             status: "Add a model to begin.".to_string(),
+            tab: Tab::Prepare,
+            view_mode: ViewMode::Solid3D,
             slicer: None,
             preview_params: None,
             layer_count: 0,
-            layer_idx: 0,
             texture: None,
             preview_dirty: false,
             needs_rebuild: false,
             clip_lo: 0,
             clip_hi: 0,
+            cap_idx: None,
             over_height: false,
             viewport,
             cam: Camera::default(),
@@ -503,7 +553,6 @@ impl App {
             };
             let prev_count = self.layer_count;
             self.layer_count = count;
-            self.layer_idx = self.layer_idx.min(count.saturating_sub(1));
             // Reset the clip band to "show everything" whenever the layer count changes (model or
             // settings edited); otherwise keep the user's current cut.
             if count != prev_count {
@@ -516,11 +565,14 @@ impl App {
             self.preview_params = Some(downscale_params(full, PREVIEW_MAX_PX));
             self.slicer = Some(slicer);
             self.preview_dirty = true;
+            self.cap_idx = None; // force the 3D cross-section cap to re-slice
         }
     }
 
     /// Draw the right-edge two-handle layer-range slider over the viewport.
-    fn draw_clip_slider(&self, ui: &egui::Ui, rect: egui::Rect) {
+    /// Right-edge layer slider. `single` = just the top (`clip_hi`) handle for the 2D mask; otherwise
+    /// the two-handle range that clips the 3D view.
+    fn draw_clip_slider(&self, ui: &egui::Ui, rect: egui::Rect, single: bool) {
         if self.layer_count == 0 {
             return;
         }
@@ -533,34 +585,378 @@ impl App {
         p.rect_filled(track, 3.0, egui::Color32::from_black_alpha(150));
         p.rect_stroke(track, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)));
 
-        // Active (visible) band between the two handles.
-        let y_lo = clip_val_to_y(self.clip_lo, max, top, bottom);
         let y_hi = clip_val_to_y(self.clip_hi, max, top, bottom);
-        let band = egui::Rect::from_min_max(egui::pos2(cx - 3.0, y_hi), egui::pos2(cx + 3.0, y_lo));
-        p.rect_filled(band, 3.0, egui::Color32::from_rgb(86, 152, 235));
+        let y_lo = clip_val_to_y(self.clip_lo, max, top, bottom);
+        if !single {
+            // Active (visible) band between the two handles.
+            let band = egui::Rect::from_min_max(egui::pos2(cx - 3.0, y_hi), egui::pos2(cx + 3.0, y_lo));
+            p.rect_filled(band, 3.0, egui::Color32::from_rgb(86, 152, 235));
+        }
 
-        // Handles + their layer numbers (drawn to the left of the track).
         let dragging = matches!(self.drag_mode, DragMode::ClipHandle { .. });
         let face = if dragging {
             egui::Color32::from_rgb(120, 180, 255)
         } else {
             egui::Color32::from_gray(235)
         };
-        for (y, label) in [(y_hi, self.clip_hi), (y_lo, self.clip_lo)] {
+        // In single mode only the top (active-layer) handle; in range mode both.
+        let handles: &[(f32, u32)] = if single {
+            &[(y_hi, self.clip_hi)]
+        } else {
+            &[(y_hi, self.clip_hi), (y_lo, self.clip_lo)]
+        };
+        for &(y, label) in handles {
             p.circle(
                 egui::pos2(cx, y),
                 6.5,
                 face,
                 egui::Stroke::new(1.5, egui::Color32::from_gray(30)),
             );
+            let text = if single {
+                format!("{label} / {max}")
+            } else {
+                label.to_string()
+            };
             p.text(
                 egui::pos2(cx - 12.0, y),
                 egui::Align2::RIGHT_CENTER,
-                label.to_string(),
+                text,
                 egui::FontId::proportional(11.0),
                 egui::Color32::from_gray(220),
             );
         }
+    }
+
+    /// The 3D solid workspace: orbit/pan/gizmos, range clip slider, and the rendered viewport.
+    fn workspace_3d(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        rect: egui::Rect,
+        response: &egui::Response,
+    ) {
+        let Some(vp) = self.viewport.as_mut() else {
+            ui.centered_and_justified(|ui| {
+                ui.weak("3D viewport unavailable (wgpu backend not active).");
+            });
+            return;
+        };
+        let ppp = ctx.pixels_per_point();
+        let w = ((rect.width() * ppp) as u32).max(1);
+        let h = ((rect.height() * ppp) as u32).max(1);
+        let aspect = w as f32 / h as f32;
+
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                self.cam.distance = (self.cam.distance * (1.0 - scroll * 0.002)).clamp(5.0, 8000.0);
+            }
+        }
+
+        // Right-drag pans the scene. A latch keeps panning going even if the cursor leaves mid-drag.
+        let (sec_down, sec_pressed, pdelta) = ui.input(|i| {
+            (
+                i.pointer.secondary_down(),
+                i.pointer.button_pressed(egui::PointerButton::Secondary),
+                i.pointer.delta(),
+            )
+        });
+        if sec_pressed && response.contains_pointer() {
+            self.panning = true;
+        }
+        if !sec_down {
+            self.panning = false;
+        }
+        if self.panning && pdelta != egui::Vec2::ZERO {
+            let world_per_pt =
+                2.0 * self.cam.distance * 22.5f32.to_radians().tan() / rect.height().max(1.0);
+            let (right, up) = self.cam.basis();
+            self.cam.target += (-pdelta.x * right + pdelta.y * up) * world_per_pt;
+        }
+
+        // Click selects the object under the cursor, or deselects on blank space.
+        if response.clicked() {
+            if let Some(pp) = response.interact_pointer_pos() {
+                if let Some(top) =
+                    clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, false)
+                {
+                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                } else {
+                    let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                    let on_gizmo = self
+                        .selected
+                        .and_then(|s| self.object_aabbs.get(s))
+                        .is_some_and(|aabb| {
+                            let (origin, len) = gizmo_geom(aabb);
+                            match self.gizmo_mode {
+                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
+                                _ => pick_gizmo_axis(origin, len, o, d).is_some(),
+                            }
+                        });
+                    if !on_gizmo {
+                        self.selected = pick_object(&self.object_aabbs, o, d);
+                        self.needs_rebuild = true;
+                    }
+                }
+            }
+        }
+
+        // A LEFT drag on the selected object's gizmo manipulates it; on a body it moves on the plate;
+        // on empty space it orbits. (Right-drag is panning, handled above.)
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.drag_mode = DragMode::Orbit;
+            if let Some(pp) = response.interact_pointer_pos() {
+                if let Some(top) =
+                    clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, false)
+                {
+                    self.drag_mode = DragMode::ClipHandle { top };
+                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                } else {
+                    let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                    let mut handled = false;
+                    if let Some(s) = self.selected {
+                        if let Some(aabb) = self.object_aabbs.get(s) {
+                            let (origin, len) = gizmo_geom(aabb);
+                            let gizmo = match self.gizmo_mode {
+                                GizmoMode::Translate => pick_gizmo_axis(origin, len, o, d).map(
+                                    |(axis, sp)| DragMode::GizmoTranslate {
+                                        axis,
+                                        s_grab: sp,
+                                        pos_grab: self.objects[s].pos,
+                                        origin,
+                                    },
+                                ),
+                                GizmoMode::Scale => pick_gizmo_axis(origin, len, o, d).map(
+                                    |(axis, sp)| DragMode::GizmoScale {
+                                        axis,
+                                        s_grab: sp,
+                                        scale_grab: self.objects[s].scale_pct,
+                                        origin,
+                                    },
+                                ),
+                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).map(
+                                    |(axis, angle)| DragMode::GizmoRotate {
+                                        axis,
+                                        origin,
+                                        last_angle: angle,
+                                    },
+                                ),
+                            };
+                            if let Some(m) = gizmo {
+                                self.drag_mode = m;
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(i) = pick_object(&self.object_aabbs, o, d) {
+                            self.selected = Some(i);
+                            self.needs_rebuild = true;
+                            let z0 = self.object_aabbs.get(i).map(|b| b.min.z).unwrap_or(0.0);
+                            let grab = ray_plane_z(o, d, z0)
+                                .map(|hit| {
+                                    Vec2::new(self.objects[i].pos[0] - hit.x, self.objects[i].pos[1] - hit.y)
+                                })
+                                .unwrap_or(Vec2::ZERO);
+                            self.drag_mode = DragMode::Move { index: i, grab };
+                        }
+                    }
+                }
+            }
+        }
+
+        if response.dragged_by(egui::PointerButton::Primary) {
+            match self.drag_mode {
+                DragMode::Orbit => {
+                    let dd = response.drag_delta();
+                    self.cam.yaw -= dd.x * 0.01;
+                    let s = if self.settings.invert_orbit_y { 1.0 } else { -1.0 };
+                    self.cam.pitch = (self.cam.pitch + s * dd.y * 0.01).clamp(-1.4, 1.4);
+                }
+                DragMode::Move { index, grab } => {
+                    if let Some(pp) = response.interact_pointer_pos() {
+                        let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                        let z0 = self.object_aabbs.get(index).map(|b| b.min.z).unwrap_or(0.0);
+                        if let Some(hit) = ray_plane_z(o, d, z0) {
+                            if let Some(obj) = self.objects.get_mut(index) {
+                                obj.pos[0] = hit.x + grab.x;
+                                obj.pos[1] = hit.y + grab.y;
+                                self.needs_rebuild = true;
+                            }
+                        }
+                    }
+                }
+                DragMode::GizmoTranslate { axis, s_grab, pos_grab, origin } => {
+                    if let Some(pp) = response.interact_pointer_pos() {
+                        let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                        let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+                        if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
+                            if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
+                                obj.pos[axis] = pos_grab[axis] + (s - s_grab);
+                                self.needs_rebuild = true;
+                            }
+                        }
+                    }
+                }
+                DragMode::GizmoScale { axis, s_grab, scale_grab, origin } => {
+                    if let Some(pp) = response.interact_pointer_pos() {
+                        let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                        let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+                        if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
+                            if s_grab.abs() > 1e-3 {
+                                if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
+                                    obj.scale_pct = (scale_grab * (s / s_grab)).clamp(1.0, 2000.0);
+                                    self.needs_rebuild = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                DragMode::GizmoRotate { axis, origin, last_angle } => {
+                    if let Some(pp) = response.interact_pointer_pos() {
+                        let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                        if let Some(angle) = ray_ring_angle(origin, axis, o, d) {
+                            let delta = wrap_angle(angle - last_angle).to_degrees();
+                            if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
+                                obj.rot[axis] += delta;
+                                self.needs_rebuild = true;
+                            }
+                            self.drag_mode = DragMode::GizmoRotate { axis, origin, last_angle: angle };
+                        }
+                    }
+                }
+                DragMode::ClipHandle { top } => {
+                    if let Some(pp) = response.interact_pointer_pos() {
+                        set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                    }
+                }
+                DragMode::None => {}
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            self.drag_mode = DragMode::None;
+        }
+
+        if let Some(scene) = self.scene_upload.take() {
+            vp.set_scene(&scene);
+        }
+        let clip_z = if self.layer_count == 0 {
+            (f32::MIN, f32::MAX)
+        } else {
+            let lh = self.layer_height_um as f32 / 1000.0;
+            (self.clip_lo as f32 * lh, self.clip_hi as f32 * lh)
+        };
+        let uniforms = self.cam.uniforms(aspect, clip_z);
+
+        // Cap the top cut with the rasterized cross-section so the cut reads as solid (matches 2D).
+        // Re-slice only when the cut layer changes; otherwise the stored cap is just redrawn.
+        let cut = self.layer_count > 0 && self.clip_hi < self.layer_count && !self.objects.is_empty();
+        if cut {
+            let idx = self.clip_hi.saturating_sub(1).min(self.layer_count - 1);
+            if self.cap_idx != Some(idx) {
+                if let (Some(slicer), Some(params)) = (&self.slicer, &self.preview_params) {
+                    let mut p = params.clone();
+                    p.mirror = Mirror::None; // 3D cap is world space, not LCD-mirrored
+                    if let Ok(layer) = slicer.slice_layer(idx, &p) {
+                        let (bw, bh) = p.build_size_mm();
+                        let z = self.clip_hi as f32 * self.layer_height_um as f32 / 1000.0;
+                        vp.set_cap(
+                            layer.bitmap.width,
+                            layer.bitmap.height,
+                            &layer.bitmap.pixels,
+                            [0.0, 0.0, bw, bh],
+                            z,
+                        );
+                        self.cap_idx = Some(idx);
+                    }
+                }
+            }
+        } else {
+            vp.clear_cap();
+            self.cap_idx = None;
+        }
+
+        if let Some(rs) = frame.wgpu_render_state() {
+            let mut renderer = rs.renderer.write();
+            if let Some(id) = vp.render(&mut renderer, w, h, uniforms) {
+                drop(renderer);
+                ui.painter().image(
+                    id,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+
+        self.draw_clip_slider(ui, rect, false);
+    }
+
+    /// The 2D mask workspace: a full-size raster of the active (cut) layer + a single-handle slider.
+    fn workspace_2d(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        response: &egui::Response,
+    ) {
+        if self.layer_count == 0 {
+            ui.painter_at(rect).text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Add a model to preview layers.",
+                egui::FontId::proportional(16.0),
+                egui::Color32::from_gray(150),
+            );
+            return;
+        }
+
+        // Single-handle slider: grab/drag the active layer (latched via DragMode::ClipHandle).
+        if response.clicked() {
+            if let Some(pp) = response.interact_pointer_pos() {
+                if clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, true).is_some()
+                {
+                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, true, pp.y, rect);
+                    self.preview_dirty = true;
+                }
+            }
+        }
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.drag_mode = DragMode::None;
+            if let Some(pp) = response.interact_pointer_pos() {
+                if clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, true).is_some()
+                {
+                    self.drag_mode = DragMode::ClipHandle { top: true };
+                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, true, pp.y, rect);
+                    self.preview_dirty = true;
+                }
+            }
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let DragMode::ClipHandle { top } = self.drag_mode {
+                if let Some(pp) = response.interact_pointer_pos() {
+                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                    self.preview_dirty = true;
+                }
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            self.drag_mode = DragMode::None;
+        }
+
+        self.update_texture(ctx);
+        if let Some(tex) = &self.texture {
+            let img = tex.size_vec2();
+            // Fit the mask into the area left of the slider, preserving aspect.
+            let avail = egui::vec2((rect.width() - 44.0).max(1.0), (rect.height() - 16.0).max(1.0));
+            let scale = (avail.x / img.x).min(avail.y / img.y);
+            let draw = img * scale;
+            let center = egui::pos2(rect.left() + (rect.width() - 44.0) * 0.5, rect.center().y);
+            let img_rect = egui::Rect::from_center_size(center, draw);
+            egui::Image::new(tex).paint_at(ui, img_rect);
+        }
+        self.draw_clip_slider(ui, rect, true);
     }
 
     fn add_object(&mut self) {
@@ -765,7 +1161,8 @@ impl App {
         let (Some(slicer), Some(params)) = (&self.slicer, &self.preview_params) else {
             return;
         };
-        let idx = self.layer_idx.min(self.layer_count - 1);
+        // The active layer is the top clip handle (`clip_hi`) — the cut surface in 3D.
+        let idx = self.clip_hi.saturating_sub(1).min(self.layer_count - 1);
         if let Ok(layer) = slicer.slice_layer(idx, params) {
             let pixels: Vec<egui::Color32> = layer
                 .bitmap
@@ -815,178 +1212,209 @@ impl App {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.heading("OniSlicer");
-            if ui.button("⚙ Settings").clicked() {
-                self.show_settings = true;
-            }
-        });
+    /// Persistent top bar: File menu, printer selector + build info/warning, Settings.
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let mut do_open = false;
+        let mut do_save = false;
+        let mut do_add = false;
         let mut open_recent: Option<PathBuf> = None;
+        let mut open_settings = false;
+        let recent = self.recent.clone();
+
         ui.horizontal(|ui| {
-            if ui.button("Open project").clicked() {
-                self.open_project();
-            }
-            if ui.button("Save project").clicked() {
-                self.save_project();
-            }
-            if !self.recent.is_empty() {
-                let recent = self.recent.clone();
-                ui.menu_button("Recent ▾", |ui| {
-                    for r in &recent {
-                        let name = Path::new(&r.path)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| r.path.clone());
-                        if ui.button(name).clicked() {
-                            open_recent = Some(PathBuf::from(&r.path));
-                            ui.close_menu();
+            ui.label(egui::RichText::new("✦ OniSlicer").strong().color(ACCENT));
+            ui.separator();
+            ui.menu_button("File", |ui| {
+                if ui.button("Open project…").clicked() {
+                    do_open = true;
+                    ui.close_menu();
+                }
+                if ui.button("Save project…").clicked() {
+                    do_save = true;
+                    ui.close_menu();
+                }
+                ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        for r in &recent {
+                            let name = Path::new(&r.path)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| r.path.clone());
+                            if ui.button(name).clicked() {
+                                open_recent = Some(PathBuf::from(&r.path));
+                                ui.close_menu();
+                            }
                         }
-                    }
+                    });
                 });
-            }
+                ui.separator();
+                if ui.button("➕ Add model…").clicked() {
+                    do_add = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("⚙ Settings…").clicked() {
+                    open_settings = true;
+                    ui.close_menu();
+                }
+            });
+
+            // View controls live where the ⚙ button used to: right-aligned, so they read
+            // "… [Projection] [3D/2D]" (right_to_left adds the rightmost item first).
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let prev_view = self.view_mode;
+                egui::ComboBox::from_id_salt("view-mode-combo")
+                    .selected_text(self.view_mode.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Solid3D, "3D");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Mask2D, "2D mask");
+                    })
+                    .response
+                    .on_hover_text("Workspace view");
+                if self.view_mode != prev_view && self.view_mode == ViewMode::Mask2D {
+                    self.preview_dirty = true;
+                }
+                // Projection only applies to the 3D view; greyed (not hidden) in 2D so nothing reflows.
+                ui.add_enabled_ui(self.view_mode == ViewMode::Solid3D, |ui| {
+                    egui::ComboBox::from_id_salt("projection-combo")
+                        .selected_text(match self.cam.projection {
+                            Projection::Perspective => "Perspective",
+                            Projection::Orthographic => "Orthographic",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.cam.projection,
+                                Projection::Perspective,
+                                "Perspective",
+                            );
+                            ui.selectable_value(
+                                &mut self.cam.projection,
+                                Projection::Orthographic,
+                                "Orthographic",
+                            );
+                        })
+                        .response
+                        .on_hover_text("Projection");
+                });
+            });
         });
+
+        if do_open {
+            self.open_project();
+        }
+        if do_save {
+            self.save_project();
+        }
+        if do_add {
+            self.add_object();
+        }
         if let Some(path) = open_recent {
             self.load_project_from(path);
         }
-        ui.separator();
+        if open_settings {
+            self.show_settings = true;
+        }
+    }
 
-        let printer_ids = self.printer_ids.clone();
-        let prev_printer = self.printer_idx;
-        egui::ComboBox::from_label("Printer")
-            .selected_text(printer_ids.get(self.printer_idx).cloned().unwrap_or_default())
-            .show_ui(ui, |ui| {
-                for (i, id) in printer_ids.iter().enumerate() {
-                    ui.selectable_value(&mut self.printer_idx, i, id.clone());
+    /// Workflow tabs at the top of the tools panel.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for t in Tab::ALL {
+                if ui.selectable_label(self.tab == t, t.label()).clicked() {
+                    self.tab = t;
+                }
+            }
+        });
+    }
+
+    /// Prepare tab: objects on the plate + the selected object's transform.
+    fn prepare_tab(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        section(ui, "Objects", |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("➕ Add model…").clicked() {
+                    self.add_object();
+                }
+                if !self.objects.is_empty() && ui.button("Arrange").clicked() {
+                    self.arrange();
                 }
             });
-        if self.printer_idx != prev_printer {
-            changed = true;
-            // New printer = different matched profiles; reset the resin filter and re-frame so the
-            // new build volume (especially its Z height) is fully visible.
-            self.resin_brand = None;
-            self.resin_material = None;
-            self.resin_color = None;
-            self.resin_layer_um = None;
-            self.applied_print = None;
-            self.frame_build_volume();
-        }
-
-        changed |= self.resin_filter_ui(ui);
-
-        ui.separator();
-        ui.label("Print settings");
-        ui.horizontal(|ui| {
-            ui.label("Layer height (µm)");
-            changed |= ui.add(egui::DragValue::new(&mut self.layer_height_um).speed(1.0)).changed();
-        });
-        ui.horizontal(|ui| {
-            ui.label("Normal exposure (s)");
-            ui.add(egui::DragValue::new(&mut self.normal_exposure).speed(0.1));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Bottom exposure (s)");
-            ui.add(egui::DragValue::new(&mut self.bottom_exposure).speed(0.5));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Anti-alias (×)");
-            changed |= ui.add(egui::DragValue::new(&mut self.aa).speed(1.0)).changed();
-        });
-        self.aa = self.aa.clamp(1, 8);
-        ui.horizontal(|ui| {
-            ui.label("Output");
-            egui::ComboBox::from_id_salt("output-format")
-                .selected_text(self.format.display_name())
-                .show_ui(ui, |ui| {
-                    for f in [
-                        FormatId::Goo,
-                        FormatId::Ctb,
-                        FormatId::NanoDlp,
-                        FormatId::Svg,
-                    ] {
-                        ui.selectable_value(&mut self.format, f, f.display_name());
+            let names: Vec<String> = self.objects.iter().map(|o| o.name.clone()).collect();
+            if names.is_empty() {
+                ui.weak("No models yet — Add a model to begin.");
+            }
+            let sel = self.selected;
+            let mut new_selected = None;
+            let mut to_remove = None;
+            for (i, name) in names.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(Some(i) == sel, name.clone()).clicked() {
+                        new_selected = Some(i);
+                    }
+                    if ui.small_button("✕").clicked() {
+                        to_remove = Some(i);
                     }
                 });
-        });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Objects");
-            if ui.button("➕ Add model…").clicked() {
-                self.add_object();
             }
-            if !self.objects.is_empty() && ui.button("Arrange").clicked() {
-                self.arrange();
+            if let Some(i) = new_selected {
+                self.selected = Some(i);
+                changed = true;
+            }
+            if let Some(i) = to_remove {
+                self.objects.remove(i);
+                self.selected = match self.selected {
+                    _ if self.objects.is_empty() => None,
+                    Some(s) if s == i => None,
+                    Some(s) if s > i => Some(s - 1),
+                    other => other,
+                };
+                changed = true;
             }
         });
-        let names: Vec<String> = self.objects.iter().map(|o| o.name.clone()).collect();
-        let sel = self.selected;
-        let mut new_selected = None;
-        let mut to_remove = None;
-        for (i, name) in names.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.selectable_label(Some(i) == sel, name.clone()).clicked() {
-                    new_selected = Some(i);
-                }
-                if ui.small_button("✕").clicked() {
-                    to_remove = Some(i);
-                }
-            });
-        }
-        if let Some(i) = new_selected {
-            self.selected = Some(i);
-            changed = true;
-        }
-        if let Some(i) = to_remove {
-            self.objects.remove(i);
-            self.selected = match self.selected {
-                _ if self.objects.is_empty() => None,
-                Some(s) if s == i => None,
-                Some(s) if s > i => Some(s - 1),
-                other => other,
-            };
-            changed = true;
-        }
 
         if let Some(s) = self.selected {
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Gizmo:");
-                changed |= ui
-                    .selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move")
-                    .changed();
-                changed |= ui
-                    .selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate")
-                    .changed();
-                changed |= ui
-                    .selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale")
-                    .changed();
+            section(ui, "Transform", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Gizmo");
+                    changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move").changed();
+                    changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate").changed();
+                    changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale").changed();
+                });
+                if let Some(o) = self.objects.get_mut(s) {
+                    ui.horizontal(|ui| {
+                        ui.label("Rotate °");
+                        changed |= ui.add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X ")).changed();
+                        changed |= ui.add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y ")).changed();
+                        changed |= ui.add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z ")).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Scale %");
+                        changed |= ui.add(egui::DragValue::new(&mut o.scale_pct).speed(0.5)).changed();
+                    });
+                    o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Position mm");
+                        changed |= ui.add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X ")).changed();
+                        changed |= ui.add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y ")).changed();
+                        changed |= ui.add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z ")).changed();
+                    });
+                }
             });
-            if let Some(o) = self.objects.get_mut(s) {
-                ui.label("Placement (selected)");
-                ui.horizontal(|ui| {
-                    ui.label("Rotate °");
-                    changed |= ui.add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X ")).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y ")).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z ")).changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Scale %");
-                    changed |= ui.add(egui::DragValue::new(&mut o.scale_pct).speed(0.5)).changed();
-                });
-                o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
-                ui.horizontal(|ui| {
-                    ui.label("Position mm");
-                    changed |= ui.add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X ")).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y ")).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z ")).changed();
-                });
-            }
+        }
+        if changed {
+            self.needs_rebuild = true;
+        }
+    }
 
-            // --- Supports (selected object) ---
-            ui.separator();
-            ui.label("Supports");
+    /// Supports tab: auto-support settings + generate/clear for the selected object.
+    fn supports_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.selected else {
+            ui.weak("Select an object in the Prepare tab to add supports.");
+            return;
+        };
+        let mut do_generate = false;
+        let mut do_clear = false;
+        section(ui, "Auto-support", |ui| {
             let prev_density = self.support_density;
             egui::ComboBox::from_label("Density")
                 .selected_text(self.support_density.label())
@@ -1002,8 +1430,8 @@ impl App {
             egui::ComboBox::from_label("Strength")
                 .selected_text(self.support_strength.label())
                 .show_ui(ui, |ui| {
-                    for s in SupportStrength::ALL {
-                        ui.selectable_value(&mut self.support_strength, s, s.label());
+                    for st in SupportStrength::ALL {
+                        ui.selectable_value(&mut self.support_strength, st, st.label());
                     }
                 });
             if self.support_strength != prev_strength {
@@ -1034,8 +1462,7 @@ impl App {
                 .and_then(|o| o.supports.as_ref())
                 .map(|x| x.tips.len())
                 .unwrap_or(0);
-            let mut do_generate = false;
-            let mut do_clear = false;
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 if ui.button("Generate supports").clicked() {
                     do_generate = true;
@@ -1049,46 +1476,99 @@ impl App {
             } else {
                 ui.weak("No supports yet — Generate to analyze overhangs + islands.");
             }
-            if do_generate {
-                self.generate_supports(s);
-            }
-            if do_clear {
-                self.clear_supports(s);
-            }
+        });
+        if do_generate {
+            self.generate_supports(s);
         }
+        if do_clear {
+            self.clear_supports(s);
+        }
+    }
 
-        ui.separator();
-        ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
-            if ui.button("Slice…").clicked() {
-                self.slice();
+    /// Print tab: resin profile, print settings, output format, and the Slice action.
+    fn print_tab(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        let prev_printer = self.printer_idx;
+        let printer_ids = self.printer_ids.clone();
+        section(ui, "Printer", |ui| {
+            egui::ComboBox::from_id_salt("printer-combo")
+                .width(ui.available_width())
+                .selected_text(printer_ids.get(self.printer_idx).cloned().unwrap_or_default())
+                .show_ui(ui, |ui| {
+                    for (i, id) in printer_ids.iter().enumerate() {
+                        ui.selectable_value(&mut self.printer_idx, i, id.clone());
+                    }
+                });
+            if let Some(p) = self.current_printer() {
+                let (x, y, z) = p.build_size();
+                ui.weak(format!("Build volume · {x:.0}×{y:.0}×{z:.0} mm"));
+                if self.over_height {
+                    let top = self.object_aabbs.iter().map(|bb| bb.max.z).fold(0.0_f32, f32::max);
+                    ui.colored_label(WARN, format!("⚠ {top:.0} > {z:.0} mm Z"));
+                }
             }
         });
-
-        if let Some(p) = self.current_printer() {
-            let (x, y, z) = p.build_size();
-            ui.separator();
-            ui.label(format!(
-                "{}\n{}×{} px · {:.0}×{:.0}×{:.0} mm",
-                p.meta.name, p.resolution.x, p.resolution.y, x, y, z
-            ));
-            if self.over_height {
-                let top = self
-                    .object_aabbs
-                    .iter()
-                    .map(|bb| bb.max.z)
-                    .fold(0.0_f32, f32::max);
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 72, 61),
-                    format!("⚠ Exceeds build height: {top:.1} mm > {z:.0} mm (Z)"),
-                );
-            }
+        if self.printer_idx != prev_printer {
+            // New printer = different matched profiles; reset the resin filter and re-frame.
+            self.resin_brand = None;
+            self.resin_material = None;
+            self.resin_color = None;
+            self.resin_layer_um = None;
+            self.applied_print = None;
+            self.frame_build_volume();
+            self.needs_rebuild = true;
         }
-        ui.separator();
-        ui.label(self.status.clone());
-
+        section(ui, "Resin profile", |ui| {
+            changed |= self.resin_filter_ui(ui);
+        });
+        section(ui, "Print settings", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Layer height (µm)");
+                changed |= ui.add(egui::DragValue::new(&mut self.layer_height_um).speed(1.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Normal exposure (s)");
+                ui.add(egui::DragValue::new(&mut self.normal_exposure).speed(0.1));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bottom exposure (s)");
+                ui.add(egui::DragValue::new(&mut self.bottom_exposure).speed(0.5));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Anti-alias (×)");
+                changed |= ui.add(egui::DragValue::new(&mut self.aa).speed(1.0)).changed();
+            });
+            self.aa = self.aa.clamp(1, 8);
+            ui.horizontal(|ui| {
+                ui.label("Output");
+                egui::ComboBox::from_id_salt("output-format")
+                    .selected_text(self.format.display_name())
+                    .show_ui(ui, |ui| {
+                        for f in [FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg] {
+                            ui.selectable_value(&mut self.format, f, f.display_name());
+                        }
+                    });
+            });
+        });
+        ui.add_space(6.0);
+        let mut do_slice = false;
+        ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
+            let btn = egui::Button::new(egui::RichText::new("Slice…").strong()).fill(ACCENT.gamma_multiply(0.85));
+            if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                do_slice = true;
+            }
+        });
+        if do_slice {
+            self.slice();
+        }
         if changed {
             self.needs_rebuild = true;
         }
+    }
+
+    /// Status line pinned to the bottom of the tools panel.
+    fn status_footer(&mut self, ui: &mut egui::Ui) {
+        ui.label(self.status.clone());
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1098,15 +1578,16 @@ impl App {
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label("Camera");
-                ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
-                ui.add_space(6.0);
-                ui.label("Projects");
-                ui.checkbox(
-                    &mut self.settings.offer_resume,
-                    "Offer to resume recent project on startup",
-                );
-                ui.weak("Takes effect on next launch.");
+                section(ui, "Camera", |ui| {
+                    ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
+                });
+                section(ui, "Projects", |ui| {
+                    ui.checkbox(
+                        &mut self.settings.offer_resume,
+                        "Offer to resume recent project on startup",
+                    );
+                    ui.weak("Takes effect on next launch.");
+                });
             });
         self.show_settings = open;
     }
@@ -1174,7 +1655,6 @@ impl App {
     /// applied settings changed.
     fn resin_filter_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let rows = self.printer_print_rows();
-        ui.label("Resin profile");
         if rows.is_empty() {
             ui.weak("No bundled profiles for this printer yet — set exposure manually below.");
             return false;
@@ -1347,317 +1827,74 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.settings_window(ctx);
+        egui::TopBottomPanel::top("menubar").show(ctx, |ui| self.menu_bar(ui));
         self.resume_banner(ctx);
-        egui::SidePanel::left("controls")
+        egui::SidePanel::left("tools")
             .min_width(300.0)
-            .show(ctx, |ui| self.controls(ui));
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                self.tab_bar(ui);
+                ui.separator();
+                // Status pinned to the bottom; the active tab fills the rest (scrollable).
+                egui::TopBottomPanel::bottom("status-footer")
+                    .show_inside(ui, |ui| self.status_footer(ui));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::Prepare => self.prepare_tab(ui),
+                        Tab::Supports => self.supports_tab(ui),
+                        Tab::Print => self.print_tab(ui),
+                    });
+            });
 
         if self.needs_rebuild {
             self.rebuild();
         }
 
-        egui::TopBottomPanel::bottom("layer-preview")
-            .resizable(true)
-            .default_height(230.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Layer preview");
-                    ui.label(format!("· {} object(s)", self.objects.len()));
-                });
-                if self.layer_count > 0 {
-                    let max_idx = self.layer_count - 1;
-                    let resp =
-                        ui.add(egui::Slider::new(&mut self.layer_idx, 0..=max_idx).text("layer"));
-                    if resp.changed() {
-                        self.preview_dirty = true;
-                    }
-                    ui.label(format!("layer {} / {}", self.layer_idx + 1, self.layer_count));
-                    self.update_texture(ctx);
-                    if let Some(tex) = &self.texture {
-                        ui.add(egui::Image::new(tex).max_height(150.0));
-                    }
-                } else {
-                    ui.weak("Add a model to preview sliced layers.");
-                }
-            });
-
         egui::CentralPanel::default().show(ctx, |ui| {
-            let Some(vp) = self.viewport.as_mut() else {
-                ui.centered_and_justified(|ui| {
-                    ui.weak("3D viewport unavailable (wgpu backend not active).");
-                });
-                return;
-            };
             let size = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-            let ppp = ctx.pixels_per_point();
-            let w = ((rect.width() * ppp) as u32).max(1);
-            let h = ((rect.height() * ppp) as u32).max(1);
-            let aspect = w as f32 / h as f32;
-
-            if response.hovered() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0 {
-                    self.cam.distance = (self.cam.distance * (1.0 - scroll * 0.002)).clamp(5.0, 8000.0);
-                }
+            match self.view_mode {
+                ViewMode::Solid3D => self.workspace_3d(ui, ctx, frame, rect, &response),
+                ViewMode::Mask2D => self.workspace_2d(ui, ctx, rect, &response),
             }
-
-            // Right-drag pans the scene (screen-space translate of the look-at target). A latch
-            // keeps panning going even if the cursor leaves the viewport mid-drag.
-            let (sec_down, sec_pressed, pdelta) = ui.input(|i| {
-                (
-                    i.pointer.secondary_down(),
-                    i.pointer.button_pressed(egui::PointerButton::Secondary),
-                    i.pointer.delta(),
-                )
-            });
-            if sec_pressed && response.contains_pointer() {
-                self.panning = true;
-            }
-            if !sec_down {
-                self.panning = false;
-            }
-            if self.panning && pdelta != egui::Vec2::ZERO {
-                let world_per_pt =
-                    2.0 * self.cam.distance * 22.5f32.to_radians().tan() / rect.height().max(1.0);
-                let (right, up) = self.cam.basis();
-                self.cam.target += (-pdelta.x * right + pdelta.y * up) * world_per_pt;
-            }
-
-            // Click selects the object under the cursor, or deselects on blank space.
-            if response.clicked() {
-                if let Some(pp) = response.interact_pointer_pos() {
-                    if let Some(top) =
-                        clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count)
-                    {
-                        // Clicking the clip track jumps the nearer handle; leave selection alone.
-                        set_clip_from_y(
-                            &mut self.clip_lo,
-                            &mut self.clip_hi,
-                            self.layer_count,
-                            top,
-                            pp.y,
-                            rect,
-                        );
-                    } else {
-                        let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                        let on_gizmo = self
-                            .selected
-                            .and_then(|s| self.object_aabbs.get(s))
-                            .is_some_and(|aabb| {
-                                let (origin, len) = gizmo_geom(aabb);
-                                match self.gizmo_mode {
-                                    GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
-                                    _ => pick_gizmo_axis(origin, len, o, d).is_some(),
-                                }
-                            });
-                        if !on_gizmo {
-                            self.selected = pick_object(&self.object_aabbs, o, d);
-                            self.needs_rebuild = true;
-                        }
-                    }
-                }
-            }
-
-            // A LEFT drag on the selected object's gizmo manipulates it; on a body it moves on the
-            // plate; on empty space it orbits. (Right-drag is panning, handled above.)
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                self.drag_mode = DragMode::Orbit;
-                if let Some(pp) = response.interact_pointer_pos() {
-                    if let Some(top) =
-                        clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count)
-                    {
-                        self.drag_mode = DragMode::ClipHandle { top };
-                        set_clip_from_y(
-                            &mut self.clip_lo,
-                            &mut self.clip_hi,
-                            self.layer_count,
-                            top,
-                            pp.y,
-                            rect,
-                        );
-                    } else {
-                    let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                    let mut handled = false;
-                    if let Some(s) = self.selected {
-                        if let Some(aabb) = self.object_aabbs.get(s) {
-                            let (origin, len) = gizmo_geom(aabb);
-                            let gizmo = match self.gizmo_mode {
-                                GizmoMode::Translate => pick_gizmo_axis(origin, len, o, d).map(
-                                    |(axis, sp)| DragMode::GizmoTranslate {
-                                        axis,
-                                        s_grab: sp,
-                                        pos_grab: self.objects[s].pos,
-                                        origin,
-                                    },
-                                ),
-                                GizmoMode::Scale => pick_gizmo_axis(origin, len, o, d).map(
-                                    |(axis, sp)| DragMode::GizmoScale {
-                                        axis,
-                                        s_grab: sp,
-                                        scale_grab: self.objects[s].scale_pct,
-                                        origin,
-                                    },
-                                ),
-                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).map(
-                                    |(axis, angle)| DragMode::GizmoRotate {
-                                        axis,
-                                        origin,
-                                        last_angle: angle,
-                                    },
-                                ),
-                            };
-                            if let Some(m) = gizmo {
-                                self.drag_mode = m;
-                                handled = true;
-                            }
-                        }
-                    }
-                    if !handled {
-                        if let Some(i) = pick_object(&self.object_aabbs, o, d) {
-                            self.selected = Some(i);
-                            self.needs_rebuild = true;
-                            let z0 = self.object_aabbs.get(i).map(|b| b.min.z).unwrap_or(0.0);
-                            let grab = ray_plane_z(o, d, z0)
-                                .map(|hit| {
-                                    Vec2::new(self.objects[i].pos[0] - hit.x, self.objects[i].pos[1] - hit.y)
-                                })
-                                .unwrap_or(Vec2::ZERO);
-                            self.drag_mode = DragMode::Move { index: i, grab };
-                        }
-                    }
-                    }
-                }
-            }
-
-            if response.dragged_by(egui::PointerButton::Primary) {
-                match self.drag_mode {
-                    DragMode::Orbit => {
-                        let dd = response.drag_delta();
-                        self.cam.yaw -= dd.x * 0.01;
-                        let s = if self.settings.invert_orbit_y { 1.0 } else { -1.0 };
-                        self.cam.pitch = (self.cam.pitch + s * dd.y * 0.01).clamp(-1.4, 1.4);
-                    }
-                    DragMode::Move { index, grab } => {
-                        if let Some(pp) = response.interact_pointer_pos() {
-                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                            let z0 = self.object_aabbs.get(index).map(|b| b.min.z).unwrap_or(0.0);
-                            if let Some(hit) = ray_plane_z(o, d, z0) {
-                                if let Some(obj) = self.objects.get_mut(index) {
-                                    obj.pos[0] = hit.x + grab.x;
-                                    obj.pos[1] = hit.y + grab.y;
-                                    self.needs_rebuild = true;
-                                }
-                            }
-                        }
-                    }
-                    DragMode::GizmoTranslate {
-                        axis,
-                        s_grab,
-                        pos_grab,
-                        origin,
-                    } => {
-                        if let Some(pp) = response.interact_pointer_pos() {
-                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                            let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
-                            if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
-                                if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
-                                    obj.pos[axis] = pos_grab[axis] + (s - s_grab);
-                                    self.needs_rebuild = true;
-                                }
-                            }
-                        }
-                    }
-                    DragMode::GizmoScale {
-                        axis,
-                        s_grab,
-                        scale_grab,
-                        origin,
-                    } => {
-                        if let Some(pp) = response.interact_pointer_pos() {
-                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                            let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
-                            if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
-                                if s_grab.abs() > 1e-3 {
-                                    if let Some(obj) =
-                                        self.selected.and_then(|i| self.objects.get_mut(i))
-                                    {
-                                        obj.scale_pct =
-                                            (scale_grab * (s / s_grab)).clamp(1.0, 2000.0);
-                                        self.needs_rebuild = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    DragMode::GizmoRotate {
-                        axis,
-                        origin,
-                        last_angle,
-                    } => {
-                        if let Some(pp) = response.interact_pointer_pos() {
-                            let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                            if let Some(angle) = ray_ring_angle(origin, axis, o, d) {
-                                let delta = wrap_angle(angle - last_angle).to_degrees();
-                                if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
-                                    obj.rot[axis] += delta;
-                                    self.needs_rebuild = true;
-                                }
-                                self.drag_mode = DragMode::GizmoRotate {
-                                    axis,
-                                    origin,
-                                    last_angle: angle,
-                                };
-                            }
-                        }
-                    }
-                    DragMode::ClipHandle { top } => {
-                        if let Some(pp) = response.interact_pointer_pos() {
-                            set_clip_from_y(
-                                &mut self.clip_lo,
-                                &mut self.clip_hi,
-                                self.layer_count,
-                                top,
-                                pp.y,
-                                rect,
-                            );
-                        }
-                    }
-                    DragMode::None => {}
-                }
-            }
-            if response.drag_stopped_by(egui::PointerButton::Primary) {
-                self.drag_mode = DragMode::None;
-            }
-
-            if let Some(scene) = self.scene_upload.take() {
-                vp.set_scene(&scene);
-            }
-            let clip_z = if self.layer_count == 0 {
-                (f32::MIN, f32::MAX)
-            } else {
-                let lh = self.layer_height_um as f32 / 1000.0;
-                (self.clip_lo as f32 * lh, self.clip_hi as f32 * lh)
-            };
-            let uniforms = self.cam.uniforms(aspect, clip_z);
-
-            if let Some(rs) = frame.wgpu_render_state() {
-                let mut renderer = rs.renderer.write();
-                if let Some(id) = vp.render(&mut renderer, w, h, uniforms) {
-                    drop(renderer);
-                    ui.painter().image(
-                        id,
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                }
-            }
-
-            // Overlay the layer-range clip slider on the right edge (drawn last = on top).
-            self.draw_clip_slider(ui, rect);
         });
     }
+}
+
+/// Apply the app's visual theme: refined dark visuals, one accent colour, gentle rounding + spacing.
+fn setup_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    let mut v = egui::Visuals::dark();
+    v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
+    v.window_rounding = egui::Rounding::same(6.0);
+    v.menu_rounding = egui::Rounding::same(6.0);
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.rounding = egui::Rounding::same(4.0);
+    }
+    style.visuals = v;
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    ctx.set_style(style);
+}
+
+/// A titled "card": an accent header label above a bordered, full-width group frame.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(title).strong().color(ACCENT));
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+    ui.add_space(4.0);
 }
 
 /// Build viewport geometry from already-positioned models (selected highlighted) + plate grid +
@@ -1787,14 +2024,25 @@ fn set_clip_from_y(clip_lo: &mut u32, clip_hi: &mut u32, max: u32, top: bool, y:
 }
 
 /// If the pointer is over the clip track, which handle it grabs: `Some(true)` = upper (top-down)
-/// handle, `Some(false)` = lower (bottom-up) handle, picking the nearer one. `None` otherwise.
-fn clip_handle_hit(rect: egui::Rect, pp: egui::Pos2, lo: u32, hi: u32, max: u32) -> Option<bool> {
+/// handle, `Some(false)` = lower (bottom-up) handle, picking the nearer one. `None` otherwise. In
+/// `single` mode only the upper handle exists, so any grab on the track returns `Some(true)`.
+fn clip_handle_hit(
+    rect: egui::Rect,
+    pp: egui::Pos2,
+    lo: u32,
+    hi: u32,
+    max: u32,
+    single: bool,
+) -> Option<bool> {
     if max == 0 {
         return None;
     }
     let (top, bottom, cx) = clip_track(rect);
     if (pp.x - cx).abs() > 14.0 || pp.y < top - 14.0 || pp.y > bottom + 14.0 {
         return None;
+    }
+    if single {
+        return Some(true);
     }
     let y_lo = clip_val_to_y(lo, max, top, bottom);
     let y_hi = clip_val_to_y(hi, max, top, bottom);
