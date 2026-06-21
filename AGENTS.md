@@ -97,8 +97,21 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   cross-section for free. UI: a Hollow section in the Prepare tab (default wall **1.9 mm**). **Persisted**
   by storing just the wall thickness per object (`ProjectObject.hollow_wall_mm`) and **re-hollowing
   deterministically on load** — the inner shell is never written to the project, keeping the 3MF model
-  mesh interop-clean. (Hollowing runs synchronously like support-gen; backgrounding via the slice-job
-  pattern is a noted follow-up.)
+  mesh interop-clean. Hollowing runs on a **background thread** (`HollowActive`/`hollow_queue`, polled in
+  `update`; results map back via a stable `SceneObject.id` so list edits mid-compute are safe), so the
+  Hollow action *and* the multi-object re-hollow on load never freeze the UI.
+- **Drain holes** — break resin traps/suction by cutting a channel through the wall. **Raster
+  subtraction, not mesh CSG**: `PositionedModel.drain_holes: Vec<DrainHole>` (world capsule a→b + radius)
+  are erased from the composited bitmap in `MultiSlicer::slice_layer` (after the OR loop, via
+  `world_to_pixel` + distance-to-segment) — robust on any mesh, and one place covers preview *and*
+  export. The hole cuts both the outer wall and the inner-shell rings → cavity connected out; the
+  clip-cap shows it for free. **Manual placement**: a "Place drain holes" tool (`placing_drain`) — click
+  the outer surface (new `ray_mesh_hit` Möller–Trumbore picker) to add along the inward normal, click a
+  hole to remove; **depth auto-derives** from the hollow wall so a hole always reaches the cavity (one
+  knob: diameter). Stored **local** on `SceneObject.drain_holes` (follow move/rotate/scale/lift; no
+  invalidation), drawn as orange ring markers, and **persisted verbatim** in the project
+  (`ProjectObject.drain_holes`). UI: a Drain holes section in the Prepare tab. (Auto lowest-point
+  placement + conical holes are noted follow-ups.)
 
 ## Profile schema = a versioned public contract
 
@@ -187,13 +200,24 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   (offscreen color+depth texture shown as an egui image; selected object highlighted). Slicing the
   union uses `oni_slice::MultiSlicer` (slice each object, OR-composite the layers, Z-cull), so
   overlapping/touching objects are correct. New objects grid-**auto-arrange** so they don't stack.
-  The `slice_to_*` APIs take `&[PositionedModel]`. The viewport supports **click-to-select** and
-  **drag-to-move** on the plate via AABB ray-picking (`Camera::ray` unprojects; left drag-on-object
-  moves, left drag-on-empty orbits, **right-drag pans** via `Camera::basis`, scroll zooms); clicking
-  blank space **deselects** (`selected: Option<usize>`). **Transform gizmos** on the selected object
-  with a mutually-exclusive Move/Rotate/Scale toggle (`gizmo_mode`): translate/scale arms (ray-vs-axis,
-  `closest_axis_param`) and rotate rings (ray-vs-ring-plane, `ray_ring_angle`/`pick_gizmo_ring`),
-  drawn via per-vertex-colored lines (Move arms wear wireframe arrowheads, Scale arms wireframe cubes).
+  The `slice_to_*` APIs take `&[PositionedModel]`. The viewport supports **click-to-select**
+  (`Camera::ray` unprojects + AABB ray-picking; **right-drag pans** via `Camera::basis`, scroll zooms);
+  clicking blank space **deselects** (`selected: Option<usize>`).
+  **Workflow stages (`enum Tab`): Layout → Prepare → Export** (Lychee-style), gating what a left-drag
+  does so the model never moves by accident:
+  - **Layout** (`layout_tab`): Objects list + the selected object's Transform. The **only** stage with
+    active **transform gizmos** (`gizmo_mode`: None/Move/Rotate/Scale toggle) — translate/scale arms
+    (ray-vs-axis, `closest_axis_param`) + rotate rings (ray-vs-ring-plane, `ray_ring_angle`/
+    `pick_gizmo_ring`), per-vertex-colored lines (Move arms = wireframe arrowheads, Scale = cubes).
+    **Gizmo-only manipulation**: a left-drag moves/rotates/scales **only** when it grabs a gizmo arm;
+    a drag on the body or empty space **orbits** (there is no drag-to-move-on-plate — removed). `None`
+    hides the gizmo and locks transforms (drag just orbits). Precise nudging via the Rotate/Scale/
+    Position DragValues.
+  - **Prepare** (`prepare_tab`): Hollow + Drain holes + Supports + Rafts (calls `supports_tab`). No
+    gizmos drawn/picked, so working on holes/supports can't nudge the model.
+  - **Export** (`export_tab`): printer/resin selectors + Slice.
+  Gizmo draw + pick are gated on `self.tab == Tab::Layout`; switching stage sets `needs_rebuild`
+  (refreshes gizmo visibility) and cancels the drain tool (`placing_drain`).
   Gizmos pivot about the bbox center: `place_on_plate` centers the mesh on its bbox center (then
   `drop_to_plate` re-seats it), so scale/rotate happen in place. Rotate maps each ring to one Euler
   component (simple, no pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window

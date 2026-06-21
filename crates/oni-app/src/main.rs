@@ -10,8 +10,8 @@ mod viewport;
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
 use oni_geo::{
-    stl::load_stl_path, Aabb, Mesh, PositionedModel, RaftFootprint, RaftStyle, SupportConfig,
-    SupportGenerator, SupportStructure, Vec2, Vec3,
+    stl::load_stl_path, Aabb, DrainHole, Mesh, PositionedModel, RaftFootprint, RaftStyle,
+    SupportConfig, SupportGenerator, SupportStructure, Vec2, Vec3,
 };
 use oni_profiles::{
     PrinterProfile, PrintSettings, ProfileFile, ProfileRegistry, ProfileSource, ResinProfile,
@@ -41,6 +41,10 @@ const COLOR_UNSUPPORTED: [f32; 3] = [0.95, 0.25, 0.22];
 /// Build-volume box edges: muted by default, warning-red when a model overshoots the build height.
 const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
+/// Drain-hole markers — a vivid orange that pops against the model + supports.
+const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
+/// How far a drain hole reaches past the wall into the cavity (mm), added to the hollow wall.
+const DRAIN_PENETRATION_MM: f32 = 5.0;
 /// UI accent (amber) — active tab, selections, focus. Mirrors the viewport's selected-object colour.
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(238, 158, 64);
 const WARN: egui::Color32 = egui::Color32::from_rgb(230, 110, 60);
@@ -103,7 +107,6 @@ struct HollowActive {
 enum DragMode {
     None,
     Orbit,
-    Move { index: usize, grab: Vec2 },
     GizmoTranslate { axis: usize, s_grab: f32, pos_grab: [f32; 3], origin: Vec3 },
     GizmoScale { axis: usize, s_grab: f32, scale_grab: f32, origin: Vec3 },
     GizmoRotate { axis: usize, origin: Vec3, last_angle: f32 },
@@ -111,9 +114,11 @@ enum DragMode {
     ClipHandle { top: bool },
 }
 
-/// Which transform gizmo is active (mutually exclusive).
+/// Which transform gizmo is active (mutually exclusive). `None` locks transforms off — the arms are
+/// hidden and a drag on the object orbits instead (handy for inspecting without nudging the model).
 #[derive(Clone, Copy, PartialEq)]
 enum GizmoMode {
+    None,
     Translate,
     Rotate,
     Scale,
@@ -191,21 +196,23 @@ impl SupportStrength {
     }
 }
 
-/// Which workflow tab the left tools panel is showing.
+/// Which workflow stage the left tools panel is showing. The stages run left→right: **Layout**
+/// (place/orient — the only stage with active transform gizmos), **Prepare** (hollow, drain holes,
+/// supports, rafts — model-prep tools, no transforms so nothing moves by accident), **Export** (slice).
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Layout,
     Prepare,
-    Supports,
-    Print,
+    Export,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Print, Tab::Prepare, Tab::Supports];
+    const ALL: [Tab; 3] = [Tab::Layout, Tab::Prepare, Tab::Export];
     fn label(self) -> &'static str {
         match self {
+            Tab::Layout => "Layout",
             Tab::Prepare => "Prepare",
-            Tab::Supports => "Supports",
-            Tab::Print => "Print",
+            Tab::Export => "Export",
         }
     }
 }
@@ -255,6 +262,16 @@ struct RecentProject {
 }
 
 /// One mesh placed on the build plate with its own transform.
+/// A drain hole stored in the object's **local** frame (so it follows move/rotate/scale/lift). The
+/// slicer-facing world `DrainHole` is derived in `positioned_for_slice`.
+#[derive(Clone, Copy)]
+struct DrainHoleLocal {
+    point: Vec3,   // surface hit (local)
+    dir: Vec3,     // unit inward direction (local)
+    radius_mm: f32,
+    length_mm: f32,
+}
+
 struct SceneObject {
     /// Stable id (monotonic), so background jobs can map results back across list edits.
     id: u64,
@@ -276,6 +293,8 @@ struct SceneObject {
     /// `(scale_pct, wall_mm)` the shell was built at — survives move/rotate/lift, invalidated on scale
     /// change (which would distort the wall thickness).
     hollow_key: Option<(f32, f32)>,
+    /// Drain holes (local frame); subtracted from the slice to drain the cavity.
+    drain_holes: Vec<DrainHoleLocal>,
 }
 
 impl SceneObject {
@@ -292,6 +311,7 @@ impl SceneObject {
             support_lift_mm: 0.0,
             hollow_shell: None,
             hollow_key: None,
+            drain_holes: Vec::new(),
         }
     }
 
@@ -310,11 +330,28 @@ impl SceneObject {
         )
     }
 
-    /// Positioned model with its supports + hollow shell attached, so the slicer/preview include them.
+    /// Positioned model with its supports + hollow shell + drain holes attached, so the slicer/preview
+    /// include them.
     fn positioned_for_slice(&self) -> PositionedModel {
         let mut pm = self.positioned();
         pm.supports = self.supports.clone();
         pm.hollow_shell = self.hollow_shell.clone();
+        if !self.drain_holes.is_empty() {
+            let t = pm.transform;
+            pm.drain_holes = self
+                .drain_holes
+                .iter()
+                .map(|h| {
+                    let surf = t.transform_point3(h.point);
+                    let dir = t.transform_vector3(h.dir).normalize_or_zero();
+                    DrainHole {
+                        a: surf - dir * 0.5, // start just outside the surface so the rim opens
+                        b: surf + dir * h.length_mm,
+                        radius_mm: h.radius_mm,
+                    }
+                })
+                .collect();
+        }
         pm
     }
 
@@ -409,6 +446,10 @@ struct App {
     /// responsive, and load-time multi-object re-hollows don't freeze).
     hollow_active: Option<HollowActive>,
     hollow_queue: VecDeque<HollowReq>,
+    /// Drain-hole placement: when true, clicks in the 3D view add/remove holes on the selected object.
+    placing_drain: bool,
+    /// Diameter (mm) of newly placed drain holes.
+    drain_diameter_mm: f32,
 
     // Project session / recents.
     recent: Vec<RecentProject>,
@@ -467,7 +508,7 @@ impl App {
             objects: Vec::new(),
             selected: None,
             status: "Add a model to begin.".to_string(),
-            tab: Tab::Prepare,
+            tab: Tab::Layout,
             view_mode: ViewMode::Solid3D,
             egui_ctx: cc.egui_ctx.clone(),
             slice_job: None,
@@ -497,6 +538,8 @@ impl App {
             hollow_wall_mm: 1.9,
             hollow_active: None,
             hollow_queue: VecDeque::new(),
+            placing_drain: false,
+            drain_diameter_mm: 3.0,
             recent,
             resume_offer,
         };
@@ -621,12 +664,12 @@ impl App {
     /// Hollow the object to a uniform `hollow_wall_mm` wall (synchronous, like support generation).
     fn hollow_object(&mut self, idx: usize) {
         let wall = self.hollow_wall_mm;
-        self.hollow_object_with(idx, wall, true);
+        self.enqueue_hollow(idx, wall, true);
     }
 
-    /// Hollow object `idx` to a `wall_world` mm wall. `report` updates the status line (suppressed when
-    /// re-hollowing on project load, where the "Opened…" status should stand).
-    fn hollow_object_with(&mut self, idx: usize, wall_world: f32, report: bool) {
+    /// Queue a hollow for object `idx` at `wall_world` mm. `report` updates the status line (off for
+    /// load-time re-hollows, where the "Opened…" status should stand). Runs on a background thread.
+    fn enqueue_hollow(&mut self, idx: usize, wall_world: f32, report: bool) {
         let Some(obj) = self.objects.get(idx) else {
             return;
         };
@@ -636,43 +679,194 @@ impl App {
             }
             return;
         }
-        let scale_pct = obj.scale_pct;
-        let scale = (scale_pct / 100.0).max(1e-3);
-        // Wall is specified in world mm; the shell is built on the un-scaled local mesh and scaled by
-        // `place_on_plate`, so compensate. (Cells-per-axis is scale-invariant — see oni-hollow.)
-        let local_wall = (wall_world / scale).max(0.05);
-        let out = hollow_mesh(&obj.mesh, local_wall); // owns its result; `obj` borrow ends here
-        match out.shell {
+        let req = HollowReq {
+            id: obj.id,
+            wall: wall_world,
+            scale: obj.scale_pct,
+            report,
+        };
+        // Supersede any older queued request for the same object (latest wall wins).
+        self.hollow_queue.retain(|r| r.id != req.id);
+        self.hollow_queue.push_back(req);
+        if report {
+            self.status = "Hollowing…".to_string();
+        }
+        self.pump_hollow_queue();
+    }
+
+    /// Start the next queued hollow if none is running.
+    fn pump_hollow_queue(&mut self) {
+        if self.hollow_active.is_some() {
+            return;
+        }
+        while let Some(req) = self.hollow_queue.pop_front() {
+            let Some(obj) = self.objects.iter().find(|o| o.id == req.id) else {
+                continue; // object gone — skip
+            };
+            let mesh = obj.mesh.clone();
+            let local_wall = (req.wall / (req.scale / 100.0).max(1e-3)).max(0.05);
+            let (tx, rx) = mpsc::channel();
+            let ctx = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let out = hollow_mesh(&mesh, local_wall);
+                let _ = tx.send(HollowDone {
+                    req,
+                    shell: out.shell,
+                    under_resolved: out.under_resolved,
+                });
+                ctx.request_repaint();
+            });
+            self.hollow_active = Some(HollowActive { req, rx });
+            return;
+        }
+    }
+
+    /// Drain a finished background hollow and start the next. Called once per frame from `update`.
+    fn poll_hollow(&mut self) {
+        // Take the message first so the borrow of `hollow_active` ends before we mutate it.
+        let result = match &self.hollow_active {
+            Some(a) => a.rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(done) => {
+                self.hollow_active = None;
+                self.apply_hollow(done);
+                self.pump_hollow_queue();
+            }
+            Err(mpsc::TryRecvError::Empty) => {} // still running
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.hollow_active = None;
+                self.pump_hollow_queue();
+            }
+        }
+    }
+
+    /// Apply a finished hollow to its object (by stable id; ignored if the object is gone).
+    fn apply_hollow(&mut self, done: HollowDone) {
+        let Some(idx) = self.objects.iter().position(|o| o.id == done.req.id) else {
+            return;
+        };
+        match done.shell {
             Some(shell) => {
                 self.objects[idx].hollow_shell = Some(shell);
-                self.objects[idx].hollow_key = Some((scale_pct, wall_world));
+                // A scale change since the request makes the wall wrong → the rebuild stale-drop will
+                // catch it (key holds the request's scale).
+                self.objects[idx].hollow_key = Some((done.req.scale, done.req.wall));
                 self.needs_rebuild = true;
-                if report {
-                    self.status = if out.under_resolved {
+                if done.req.report {
+                    self.status = if done.under_resolved {
                         format!(
                             "Hollowed (wall {:.1} mm) · {} inner shell under-resolved at this size (outer surface unchanged).",
-                            wall_world, icons::WARN
+                            done.req.wall, icons::WARN
                         )
                     } else {
-                        format!("Hollowed (wall {:.1} mm).", wall_world)
+                        format!("Hollowed (wall {:.1} mm).", done.req.wall)
                     };
                 }
             }
             None => {
-                if report {
-                    self.status = format!("Too thin to hollow at a {:.1} mm wall.", wall_world);
+                self.objects[idx].hollow_shell = None;
+                self.objects[idx].hollow_key = None;
+                if done.req.report {
+                    self.status =
+                        format!("Too thin to hollow at a {:.1} mm wall.", done.req.wall);
                 }
             }
         }
     }
 
+    /// True if a hollow is queued or running for the object with this stable id.
+    fn hollow_pending(&self, id: u64) -> bool {
+        self.hollow_active.as_ref().is_some_and(|a| a.req.id == id)
+            || self.hollow_queue.iter().any(|r| r.id == id)
+    }
+
     fn solidify_object(&mut self, idx: usize) {
+        let Some(id) = self.objects.get(idx).map(|o| o.id) else {
+            return;
+        };
+        // Cancel any pending/in-flight hollow for this object so a late result can't re-apply.
+        self.hollow_queue.retain(|r| r.id != id);
+        if self.hollow_active.as_ref().is_some_and(|a| a.req.id == id) {
+            self.hollow_active = None; // abandon the worker; its result is dropped
+        }
         if let Some(obj) = self.objects.get_mut(idx) {
             obj.hollow_shell = None;
             obj.hollow_key = None;
             self.needs_rebuild = true;
             self.status = "Solid (hollow removed).".to_string();
         }
+        self.pump_hollow_queue();
+    }
+
+    /// A click in drain-placement mode: remove a hole the ray hits, else add one on the selected
+    /// object's outer surface (along the inward normal, auto-deep enough to reach the cavity).
+    fn place_or_remove_drain(&mut self, o: Vec3, d: Vec3) {
+        let Some(sel) = self.selected else {
+            self.status = "Select an object first, then place drain holes.".to_string();
+            return;
+        };
+        let Some(obj) = self.objects.get(sel) else {
+            return;
+        };
+        let pm = obj.positioned();
+        let t = pm.transform;
+        // Owned snapshots so the immutable borrow of `obj` ends before we mutate the object below.
+        let hole_surfs: Vec<(Vec3, f32)> = obj
+            .drain_holes
+            .iter()
+            .map(|h| (t.transform_point3(h.point), h.radius_mm))
+            .collect();
+        let wall = obj.hollow_key.map(|k| k.1).unwrap_or(0.0);
+        let tris: Vec<[Vec3; 3]> = pm
+            .mesh
+            .triangles
+            .iter()
+            .map(|tri| {
+                [
+                    t.transform_point3(tri.vertices[0]),
+                    t.transform_point3(tri.vertices[1]),
+                    t.transform_point3(tri.vertices[2]),
+                ]
+            })
+            .collect();
+
+        // 1) Removal: the click landed near an existing hole's surface point.
+        let mut remove: Option<(f32, usize)> = None;
+        for (i, (ps, r)) in hole_surfs.iter().enumerate() {
+            let along = (*ps - o).dot(d);
+            if along <= 0.0 {
+                continue;
+            }
+            let dist = (*ps - (o + d * along)).length();
+            if dist <= (r * 1.5).max(1.0) && remove.map_or(true, |(bt, _)| along < bt) {
+                remove = Some((along, i));
+            }
+        }
+        if let Some((_, i)) = remove {
+            self.objects[sel].drain_holes.remove(i);
+            self.needs_rebuild = true;
+            self.status = "Removed drain hole.".to_string();
+            return;
+        }
+
+        // 2) Add: ray vs the outer surface.
+        let Some((hit, n, _)) = ray_mesh_hit(o, d, &tris) else {
+            self.status = "Click the model surface to place a drain hole.".to_string();
+            return;
+        };
+        let outward = if n.dot(d) < 0.0 { n } else { -n };
+        let inv = t.inverse();
+        let hole = DrainHoleLocal {
+            point: inv.transform_point3(hit),
+            dir: inv.transform_vector3(-outward).normalize_or_zero(),
+            radius_mm: (self.drain_diameter_mm * 0.5).max(0.1),
+            length_mm: wall + DRAIN_PENETRATION_MM,
+        };
+        self.objects[sel].drain_holes.push(hole);
+        self.needs_rebuild = true;
+        self.status = format!("Added drain hole ({:.1} mm).", self.drain_diameter_mm);
     }
 
     /// Lay all objects out in a grid on the plate so they don't stack.
@@ -735,8 +929,12 @@ impl App {
         self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
         let mut scene = scene_from_models(&models, self.selected, build, self.over_height);
         add_supports_to_scene(&mut scene, &self.objects);
-        if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
-            scene.grid.extend(gizmo_lines(self.gizmo_mode, aabb));
+        add_drain_markers_to_scene(&mut scene, &self.objects);
+        // Transform gizmos live only in the Layout stage (so Prepare/Export can't move the model).
+        if self.tab == Tab::Layout {
+            if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
+                scene.grid.extend(gizmo_lines(self.gizmo_mode, aabb));
+            }
         }
         self.scene_upload = Some(scene);
 
@@ -885,24 +1083,32 @@ impl App {
         }
 
         // Click selects the object under the cursor, or deselects on blank space.
+        // Drain placement is deferred (it needs `&mut self`, but `vp` borrows `self.viewport` here).
+        let mut drain_click: Option<(Vec3, Vec3)> = None;
         if response.clicked() {
             if let Some(pp) = response.interact_pointer_pos() {
                 if let Some(top) =
                     clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, false)
                 {
                     set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                } else if self.placing_drain {
+                    // Drain-hole tool: add on the surface / remove an existing hole. (Drag still orbits.)
+                    drain_click = Some(pointer_ray(&self.cam, rect, pp, aspect));
                 } else {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                    let on_gizmo = self
-                        .selected
-                        .and_then(|s| self.object_aabbs.get(s))
-                        .is_some_and(|aabb| {
-                            let (origin, len) = gizmo_geom(aabb);
-                            match self.gizmo_mode {
-                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
-                                _ => pick_gizmo_axis(origin, len, o, d).is_some(),
-                            }
-                        });
+                    // A click on the (Layout-only) gizmo shouldn't change the selection.
+                    let on_gizmo = self.tab == Tab::Layout
+                        && self
+                            .selected
+                            .and_then(|s| self.object_aabbs.get(s))
+                            .is_some_and(|aabb| {
+                                let (origin, len) = gizmo_geom(aabb);
+                                match self.gizmo_mode {
+                                    GizmoMode::None => false,
+                                    GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
+                                    _ => pick_gizmo_axis(origin, len, o, d).is_some(),
+                                }
+                            });
                     if !on_gizmo {
                         self.selected = pick_object(&self.object_aabbs, o, d);
                         self.needs_rebuild = true;
@@ -911,8 +1117,10 @@ impl App {
             }
         }
 
-        // A LEFT drag on the selected object's gizmo manipulates it; on a body it moves on the plate;
-        // on empty space it orbits. (Right-drag is panning, handled above.)
+        // Gizmo-only manipulation: in the Layout stage, a LEFT drag that grabs a gizmo arm moves/rotates/
+        // scales the selection; anything else (object body or empty space) orbits — so the model never
+        // moves by accident. Outside Layout there are no gizmos, so every left-drag orbits.
+        // (Right-drag is panning, handled above.)
         if response.drag_started_by(egui::PointerButton::Primary) {
             self.drag_mode = DragMode::Orbit;
             if let Some(pp) = response.interact_pointer_pos() {
@@ -921,13 +1129,13 @@ impl App {
                 {
                     self.drag_mode = DragMode::ClipHandle { top };
                     set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
-                } else {
+                } else if self.tab == Tab::Layout {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                    let mut handled = false;
                     if let Some(s) = self.selected {
                         if let Some(aabb) = self.object_aabbs.get(s) {
                             let (origin, len) = gizmo_geom(aabb);
                             let gizmo = match self.gizmo_mode {
+                                GizmoMode::None => None,
                                 GizmoMode::Translate => pick_gizmo_axis(origin, len, o, d).map(
                                     |(axis, sp)| DragMode::GizmoTranslate {
                                         axis,
@@ -954,21 +1162,7 @@ impl App {
                             };
                             if let Some(m) = gizmo {
                                 self.drag_mode = m;
-                                handled = true;
                             }
-                        }
-                    }
-                    if !handled {
-                        if let Some(i) = pick_object(&self.object_aabbs, o, d) {
-                            self.selected = Some(i);
-                            self.needs_rebuild = true;
-                            let z0 = self.object_aabbs.get(i).map(|b| b.min.z).unwrap_or(0.0);
-                            let grab = ray_plane_z(o, d, z0)
-                                .map(|hit| {
-                                    Vec2::new(self.objects[i].pos[0] - hit.x, self.objects[i].pos[1] - hit.y)
-                                })
-                                .unwrap_or(Vec2::ZERO);
-                            self.drag_mode = DragMode::Move { index: i, grab };
                         }
                     }
                 }
@@ -982,19 +1176,6 @@ impl App {
                     self.cam.yaw -= dd.x * 0.01;
                     let s = if self.settings.invert_orbit_y { 1.0 } else { -1.0 };
                     self.cam.pitch = (self.cam.pitch + s * dd.y * 0.01).clamp(-1.4, 1.4);
-                }
-                DragMode::Move { index, grab } => {
-                    if let Some(pp) = response.interact_pointer_pos() {
-                        let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
-                        let z0 = self.object_aabbs.get(index).map(|b| b.min.z).unwrap_or(0.0);
-                        if let Some(hit) = ray_plane_z(o, d, z0) {
-                            if let Some(obj) = self.objects.get_mut(index) {
-                                obj.pos[0] = hit.x + grab.x;
-                                obj.pos[1] = hit.y + grab.y;
-                                self.needs_rebuild = true;
-                            }
-                        }
-                    }
                 }
                 DragMode::GizmoTranslate { axis, s_grab, pos_grab, origin } => {
                     if let Some(pp) = response.interact_pointer_pos() {
@@ -1097,6 +1278,11 @@ impl App {
                     egui::Color32::WHITE,
                 );
             }
+        }
+
+        // `vp`'s borrow has ended — now safe to take the full `&mut self` for drain placement.
+        if let Some((o, d)) = drain_click {
+            self.place_or_remove_drain(o, d);
         }
 
         self.draw_clip_slider(ui, rect, false);
@@ -1265,6 +1451,16 @@ impl App {
                     position_mm: o.pos,
                     // Persist the wall (deterministic re-hollow on load); None when solid.
                     hollow_wall_mm: o.hollow_key.map(|k| k.1),
+                    drain_holes: o
+                        .drain_holes
+                        .iter()
+                        .map(|h| oni_project::DrainHoleData {
+                            point: h.point.to_array(),
+                            dir: h.dir.to_array(),
+                            radius_mm: h.radius_mm,
+                            length_mm: h.length_mm,
+                        })
+                        .collect(),
                 })
                 .collect(),
             resin_id,
@@ -1300,16 +1496,31 @@ impl App {
         };
         let hollow_walls: Vec<Option<f32>> =
             project.objects.iter().map(|o| o.hollow_wall_mm).collect();
+        let drains: Vec<Vec<oni_project::DrainHoleData>> =
+            project.objects.iter().map(|o| o.drain_holes.clone()).collect();
         self.objects = project
             .objects
             .into_iter()
             .map(|o| SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm))
             .collect();
+        // Drain holes are stored verbatim (explicit placements) — restore them onto each object.
+        for (obj, ds) in self.objects.iter_mut().zip(drains) {
+            obj.drain_holes = ds
+                .iter()
+                .map(|d| DrainHoleLocal {
+                    point: Vec3::from_array(d.point),
+                    dir: Vec3::from_array(d.dir),
+                    radius_mm: d.radius_mm,
+                    length_mm: d.length_mm,
+                })
+                .collect();
+        }
         // Re-generate hollow shells deterministically from the saved wall (they're not stored, keeping
-        // the project's model mesh interop-clean). Brief, like the Hollow action itself.
+        // the project's model mesh interop-clean). Queued onto background threads so the load doesn't
+        // freeze; the shells pop in as they finish.
         for (i, wall) in hollow_walls.iter().enumerate() {
             if let Some(w) = wall {
-                self.hollow_object_with(i, *w, false);
+                self.enqueue_hollow(i, *w, false);
             }
         }
         self.selected = if self.objects.is_empty() { None } else { Some(0) };
@@ -1589,22 +1800,24 @@ impl App {
         }
     }
 
-    /// Workflow tabs at the top of the tools panel.
+    /// Workflow-stage tabs at the top of the tools panel.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for t in Tab::ALL {
-                if ui.selectable_label(self.tab == t, t.label()).clicked() {
+                if ui.selectable_label(self.tab == t, t.label()).clicked() && self.tab != t {
                     self.tab = t;
+                    // Gizmo visibility depends on the stage, and leaving a stage cancels its active tool.
+                    self.placing_drain = false;
+                    self.needs_rebuild = true;
                 }
             }
         });
     }
 
-    /// Prepare tab: objects on the plate + the selected object's transform.
-    fn prepare_tab(&mut self, ui: &mut egui::Ui) {
+    /// Layout stage: objects on the plate + the selected object's transform (the only stage with
+    /// active gizmos — drag a gizmo arm to move/rotate/scale; the body and empty space orbit).
+    fn layout_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        let mut do_hollow = false;
-        let mut do_solid = false;
         section(ui, "Objects", |ui| {
             ui.horizontal(|ui| {
                 if ui.button(format!("{} Add model…", icons::ADD)).clicked() {
@@ -1654,6 +1867,10 @@ impl App {
                     changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move").changed();
                     changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate").changed();
                     changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale").changed();
+                    changed |= ui
+                        .selectable_value(&mut self.gizmo_mode, GizmoMode::None, "None")
+                        .on_hover_text("Hide the gizmo and lock transforms (drag just orbits).")
+                        .changed();
                 });
                 if let Some(o) = self.objects.get_mut(s) {
                     ui.horizontal(|ui| {
@@ -1675,25 +1892,70 @@ impl App {
                     });
                 }
             });
+        } else if !self.objects.is_empty() {
+            ui.weak("Select an object to move, rotate or scale it.");
+        }
+        if changed {
+            self.needs_rebuild = true;
+        }
+    }
 
+    /// Prepare stage: model-prep tools for the selected object — hollow, drain holes, supports, rafts.
+    /// No transform gizmos here, so working on holes/supports never nudges the model.
+    fn prepare_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.selected else {
+            ui.weak("Select an object in the Layout stage to prepare it.");
+            return;
+        };
+        let mut do_hollow = false;
+        let mut do_solid = false;
+        {
+            let pending = self.objects.get(s).is_some_and(|o| self.hollow_pending(o.id));
             section(ui, "Hollow", |ui| {
                 let has = self.objects.get(s).map(|o| o.hollow_shell.is_some()).unwrap_or(false);
                 ui.horizontal(|ui| {
                     ui.label("Wall thickness mm");
                     ui.add(egui::DragValue::new(&mut self.hollow_wall_mm).speed(0.1).range(0.2..=10.0));
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("Hollow").clicked() {
-                        do_hollow = true;
-                    }
-                    if has && ui.button("Solid").clicked() {
-                        do_solid = true;
-                    }
+                ui.add_enabled_ui(!pending, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Hollow").clicked() {
+                            do_hollow = true;
+                        }
+                        if has && ui.button("Solid").clicked() {
+                            do_solid = true;
+                        }
+                    });
                 });
-                if has {
+                if pending {
+                    ui.weak("Hollowing… (running in the background)");
+                } else if has {
                     ui.weak("Hollow · outer surface unchanged; the cap / 2D preview show the cavity.");
                 } else {
                     ui.weak("Solid · Hollow offsets an inner shell inward by the wall thickness.");
+                }
+            });
+
+            let mut do_clear_drain = false;
+            section(ui, "Drain holes", |ui| {
+                let count = self.objects.get(s).map(|o| o.drain_holes.len()).unwrap_or(0);
+                ui.horizontal(|ui| {
+                    let label = if self.placing_drain { "Placing… (click to finish)" } else { "Place drain holes" };
+                    if ui.selectable_label(self.placing_drain, label).clicked() {
+                        self.placing_drain = !self.placing_drain;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Diameter mm");
+                    ui.add(egui::DragValue::new(&mut self.drain_diameter_mm).speed(0.1).range(1.0..=8.0));
+                    if count > 0 && ui.button("Clear").clicked() {
+                        do_clear_drain = true;
+                    }
+                });
+                if self.placing_drain {
+                    ui.weak("Click the surface to add a hole; click a hole to remove it. (Drag still orbits.)");
+                } else {
+                    ui.weak(format!("{count} hole(s) · drains the cavity through the wall."));
                 }
             });
 
@@ -1703,16 +1965,22 @@ impl App {
             if do_solid {
                 self.solidify_object(s);
             }
+            if do_clear_drain {
+                if let Some(o) = self.objects.get_mut(s) {
+                    o.drain_holes.clear();
+                }
+                self.needs_rebuild = true;
+                self.status = "Cleared drain holes.".to_string();
+            }
         }
-        if changed {
-            self.needs_rebuild = true;
-        }
+        self.supports_tab(ui);
     }
 
-    /// Supports tab: auto-support settings + generate/clear for the selected object.
+    /// Auto-support settings + generate/clear for the selected object — a sub-section of the Prepare
+    /// stage (rendered after Hollow + Drain holes).
     fn supports_tab(&mut self, ui: &mut egui::Ui) {
         let Some(s) = self.selected else {
-            ui.weak("Select an object in the Prepare tab to add supports.");
+            ui.weak("Select an object in the Layout stage to add supports.");
             return;
         };
         let mut do_generate = false;
@@ -1797,7 +2065,7 @@ impl App {
         }
     }
 
-    /// The raft sub-panel of the Supports tab (applied on the next Generate).
+    /// The raft sub-panel of the Prepare stage's supports section (applied on the next Generate).
     fn raft_section(&mut self, ui: &mut egui::Ui) {
         section(ui, "Raft", |ui| {
             let mut style_sel: Option<RaftStyle> = self.support_cfg.raft.map(|r| r.style);
@@ -1872,8 +2140,8 @@ impl App {
         });
     }
 
-    /// Print tab: resin profile, print settings, output format, and the Slice action.
-    fn print_tab(&mut self, ui: &mut egui::Ui) {
+    /// Export stage: resin profile, print settings, output format, and the Slice action.
+    fn export_tab(&mut self, ui: &mut egui::Ui) {
         let prev_printer = self.printer_idx;
         let prev_resin = self.resin_idx;
         let mut open_printer_editor = false;
@@ -2357,6 +2625,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_slice(ctx);
+        self.poll_hollow();
         self.settings_window(ctx);
         self.printer_editor(ctx);
         self.resin_editor(ctx);
@@ -2374,9 +2643,9 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
+                        Tab::Layout => self.layout_tab(ui),
                         Tab::Prepare => self.prepare_tab(ui),
-                        Tab::Supports => self.supports_tab(ui),
-                        Tab::Print => self.print_tab(ui),
+                        Tab::Export => self.export_tab(ui),
                     });
             });
 
@@ -2546,6 +2815,42 @@ fn add_supports_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     }
 }
 
+/// Mark each drain hole with a **solid filled disc** the size of the hole, sat on the surface — so you
+/// see exactly where and how big each hole is (no outline).
+fn add_drain_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+    const SEG: usize = 24;
+    for obj in objects {
+        if obj.drain_holes.is_empty() {
+            continue;
+        }
+        let t = obj.positioned().transform;
+        for h in &obj.drain_holes {
+            let surf = t.transform_point3(h.point);
+            let outward = -t.transform_vector3(h.dir).normalize_or_zero();
+            // Basis perpendicular to the hole axis.
+            let mut u = outward.cross(Vec3::Z);
+            if u.length_squared() < 1e-6 {
+                u = outward.cross(Vec3::X);
+            }
+            let u = u.normalize_or_zero();
+            let v = outward.cross(u).normalize_or_zero();
+            let r = h.radius_mm;
+            let center = surf + outward * 0.2; // lift off the surface to avoid z-fighting
+            let normal = [outward.x, outward.y, outward.z];
+            let ring = |k: usize| {
+                let a = std::f32::consts::TAU * k as f32 / SEG as f32;
+                center + (u * a.cos() + v * a.sin()) * r
+            };
+            // Filled disc (triangle fan; the model pipeline draws no backfaces, so one winding suffices).
+            for k in 0..SEG {
+                for p in [center, ring(k), ring((k + 1) % SEG)] {
+                    scene.model.push(Vertex { pos: [p.x, p.y, p.z], normal, color: COLOR_DRAIN });
+                }
+            }
+        }
+    }
+}
+
 /// Slab ray/AABB test; returns the near hit distance if the ray hits the box.
 fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     let inv = Vec3::new(
@@ -2562,6 +2867,42 @@ fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Nearest ray↔triangle hit over world-space triangles → (hit point, geometric normal, distance).
+fn ray_mesh_hit(o: Vec3, d: Vec3, tris: &[[Vec3; 3]]) -> Option<(Vec3, Vec3, f32)> {
+    let mut best: Option<(f32, Vec3)> = None;
+    for tri in tris {
+        if let Some((t, n)) = ray_triangle(o, d, tri[0], tri[1], tri[2]) {
+            if best.map_or(true, |(bt, _)| t < bt) {
+                best = Some((t, n));
+            }
+        }
+    }
+    best.map(|(t, n)| (o + d * t, n, t))
+}
+
+/// Möller–Trumbore ray↔triangle (two-sided) → (distance, geometric normal).
+fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, Vec3)> {
+    let (e1, e2) = (b - a, c - a);
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let tv = o - a;
+    let u = tv.dot(p) * inv;
+    if !(-1e-5..=1.0 + 1e-5).contains(&u) {
+        return None;
+    }
+    let q = tv.cross(e1);
+    let v = d.dot(q) * inv;
+    if v < -1e-5 || u + v > 1.0 + 1e-5 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t > 1e-4).then(|| (t, e1.cross(e2).normalize_or_zero()))
 }
 
 // --- Layer-range clip slider (right-edge overlay) geometry ---
@@ -2628,15 +2969,6 @@ fn clip_handle_hit(
     let y_lo = clip_val_to_y(lo, max, top, bottom);
     let y_hi = clip_val_to_y(hi, max, top, bottom);
     Some((pp.y - y_hi).abs() <= (pp.y - y_lo).abs())
-}
-
-/// Ray / horizontal-plane (z = z0) intersection point.
-fn ray_plane_z(o: Vec3, d: Vec3, z0: f32) -> Option<Vec3> {
-    if d.z.abs() < 1e-6 {
-        return None;
-    }
-    let t = (z0 - o.z) / d.z;
-    (t >= 0.0).then(|| o + d * t)
 }
 
 /// Nearest object whose AABB the ray hits.
@@ -2773,6 +3105,7 @@ fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut v = Vec::new();
     match mode {
+        GizmoMode::None => {}
         GizmoMode::Translate => {
             for axis in 0..3 {
                 let tip = origin + axes[axis] * len;

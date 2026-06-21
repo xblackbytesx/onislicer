@@ -29,6 +29,15 @@ use std::io::{Read, Seek, Write};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
+/// A drain hole in the object's local frame (stored verbatim — explicit user placement).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct DrainHoleData {
+    pub point: [f32; 3],
+    pub dir: [f32; 3],
+    pub radius_mm: f32,
+    pub length_mm: f32,
+}
+
 /// One object in a project: a mesh plus its editable placement.
 #[derive(Clone, Debug)]
 pub struct ProjectObject {
@@ -40,6 +49,8 @@ pub struct ProjectObject {
     /// World wall thickness (mm) the object was hollowed at, or `None` if solid. The inner shell is
     /// re-generated deterministically on load (it's not stored — the model mesh stays interop-clean).
     pub hollow_wall_mm: Option<f32>,
+    /// Drain holes (local frame); stored verbatim and restored on load.
+    pub drain_holes: Vec<DrainHoleData>,
 }
 
 /// A full slicing project.
@@ -111,6 +122,8 @@ struct MetaObject {
     position_mm: [f32; 3],
     #[serde(default)]
     hollow_wall_mm: Option<f32>,
+    #[serde(default)]
+    drain_holes: Vec<DrainHoleData>,
 }
 
 impl Meta {
@@ -131,6 +144,7 @@ impl Meta {
                     scale_pct: o.scale_pct,
                     position_mm: o.position_mm,
                     hollow_wall_mm: o.hollow_wall_mm,
+                    drain_holes: o.drain_holes.clone(),
                 })
                 .collect(),
         }
@@ -242,6 +256,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             scale_pct: m.scale_pct,
             position_mm: m.position_mm,
             hollow_wall_mm: m.hollow_wall_mm,
+            drain_holes: m.drain_holes,
         })
         .collect();
 
@@ -451,6 +466,12 @@ mod tests {
                 scale_pct: 120.0,
                 position_mm: [50.0, 30.0, 0.0],
                 hollow_wall_mm: Some(1.9),
+                drain_holes: vec![DrainHoleData {
+                    point: [1.0, 0.5, 0.2],
+                    dir: [0.0, 0.0, -1.0],
+                    radius_mm: 1.5,
+                    length_mm: 6.9,
+                }],
             }],
             resin_id: Some("elegoo/standard-grey".into()),
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
@@ -476,6 +497,9 @@ mod tests {
         assert!((o.position_mm[0] - 50.0).abs() < 1e-3);
         assert!((o.rotation_deg[2] - 45.0).abs() < 1e-3);
         assert_eq!(o.hollow_wall_mm, Some(1.9));
+        assert_eq!(o.drain_holes.len(), 1);
+        assert!((o.drain_holes[0].radius_mm - 1.5).abs() < 1e-3);
+        assert!((o.drain_holes[0].point[0] - 1.0).abs() < 1e-3);
         assert_eq!(loaded.resin_id.as_deref(), Some("elegoo/standard-grey"));
         assert_eq!(
             loaded.print_profile_id.as_deref(),

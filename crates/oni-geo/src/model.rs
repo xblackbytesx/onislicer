@@ -9,6 +9,16 @@ use crate::mesh::{Aabb, Mesh};
 use crate::support::SupportStructure;
 use glam::{Mat4, Quat, Vec3};
 
+/// A cylindrical drain hole, as a **world-space** capsule segment `a → b` of radius `radius_mm`. The
+/// slicer erases this volume from each layer's bitmap (raster subtraction), connecting a hollow cavity
+/// to the outside. `a` sits just outside the surface, `b` inside the cavity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrainHole {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius_mm: f32,
+}
+
 /// A mesh with a placement transform and an (optional, v1-empty) support structure.
 #[derive(Debug, Clone)]
 pub struct PositionedModel {
@@ -19,6 +29,9 @@ pub struct PositionedModel {
     /// Inner shell from hollowing, in the **same (local) frame as `mesh`** — so it's transformed by
     /// `transform` alongside the base mesh (unlike `supports.geometry`, which is already world-space).
     pub hollow_shell: Option<Mesh>,
+    /// Drain holes (world space) to subtract from the sliced layers. Not geometry — `world_triangles`
+    /// ignores them; the slicer reads them directly.
+    pub drain_holes: Vec<DrainHole>,
 }
 
 impl PositionedModel {
@@ -28,6 +41,7 @@ impl PositionedModel {
             transform: Mat4::IDENTITY,
             supports: None,
             hollow_shell: None,
+            drain_holes: Vec::new(),
         }
     }
 

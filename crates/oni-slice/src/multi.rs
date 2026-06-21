@@ -7,10 +7,13 @@
 use crate::bitmap::LayerBitmap;
 use crate::cpu::CpuSlicer;
 use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
-use oni_geo::PositionedModel;
+use glam::Vec3;
+use oni_geo::{DrainHole, PositionedModel};
 
 pub struct MultiSlicer {
     slicers: Vec<CpuSlicer>,
+    /// Drain holes from every model (world space), subtracted from each composited layer.
+    drain_holes: Vec<DrainHole>,
     z_min: f32,
     z_max: f32,
 }
@@ -18,6 +21,8 @@ pub struct MultiSlicer {
 impl MultiSlicer {
     pub fn new(models: &[PositionedModel]) -> Self {
         let slicers: Vec<CpuSlicer> = models.iter().map(CpuSlicer::new).collect();
+        let drain_holes: Vec<DrainHole> =
+            models.iter().flat_map(|m| m.drain_holes.iter().copied()).collect();
         let mut z_min = f32::INFINITY;
         let mut z_max = f32::NEG_INFINITY;
         for s in &slicers {
@@ -31,6 +36,7 @@ impl MultiSlicer {
         }
         Self {
             slicers,
+            drain_holes,
             z_min,
             z_max,
         }
@@ -60,13 +66,19 @@ impl Slicer for MultiSlicer {
                 Some(a) => or_into(&mut a.bitmap, &layer.bitmap),
             }
         }
-        Ok(acc.unwrap_or_else(|| SlicedLayer {
+        let mut layer = acc.unwrap_or_else(|| SlicedLayer {
             index: z_index,
             z_um: z_index
                 .saturating_add(1)
                 .saturating_mul(params.layer_height_um),
             bitmap: LayerBitmap::new(params.resolution.x, params.resolution.y),
-        }))
+        });
+        // Drain holes carve through the composited bitmap (so a hole can't be re-filled by another
+        // object's union).
+        if !self.drain_holes.is_empty() {
+            erase_drain_holes(&mut layer.bitmap, plane_z, params, &self.drain_holes);
+        }
+        Ok(layer)
     }
 
     fn capabilities(&self) -> SlicerCaps {
@@ -83,6 +95,52 @@ fn or_into(dst: &mut LayerBitmap, src: &LayerBitmap) {
     for (d, s) in dst.pixels.iter_mut().zip(src.pixels.iter()) {
         *d = (*d).max(*s);
     }
+}
+
+/// Erase (set to 0) every pixel of `bm` whose world point at height `plane_z` lies within a drain
+/// hole's capsule. Bounded to each hole's XY bounding box → cheap.
+fn erase_drain_holes(bm: &mut LayerBitmap, plane_z: f32, params: &SliceParams, holes: &[DrainHole]) {
+    let (mx, my) = params.pixel_mm();
+    if mx <= 0.0 || my <= 0.0 || bm.width == 0 || bm.height == 0 {
+        return;
+    }
+    let (ox, oy) = (params.plate_origin_mm.x, params.plate_origin_mm.y);
+    for h in holes {
+        let r = h.radius_mm.max(0.0);
+        if plane_z < h.a.z.min(h.b.z) - r || plane_z > h.a.z.max(h.b.z) + r {
+            continue; // hole doesn't reach this layer
+        }
+        // World XY bbox of the capsule → pixel range.
+        let to_px = |w: f32, o: f32, m: f32| (w - o) / m;
+        let px0 = to_px(h.a.x.min(h.b.x) - r, ox, mx).floor();
+        let px1 = to_px(h.a.x.max(h.b.x) + r, ox, mx).ceil();
+        let py0 = to_px(h.a.y.min(h.b.y) - r, oy, my).floor();
+        let py1 = to_px(h.a.y.max(h.b.y) + r, oy, my).ceil();
+        let px0 = px0.max(0.0) as u32;
+        let py0 = py0.max(0.0) as u32;
+        let px1 = (px1.max(0.0) as u32).min(bm.width - 1);
+        let py1 = (py1.max(0.0) as u32).min(bm.height - 1);
+        let r2 = r * r;
+        for py in py0..=py1 {
+            for px in px0..=px1 {
+                let p = Vec3::new(ox + (px as f32 + 0.5) * mx, oy + (py as f32 + 0.5) * my, plane_z);
+                if (p - closest_point_on_segment(p, h.a, h.b)).length_squared() <= r2 {
+                    bm.set(px, py, 0);
+                }
+            }
+        }
+    }
+}
+
+/// Closest point on segment `a→b` to `p`.
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 < 1e-12 {
+        return a;
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    a + ab * t
 }
 
 #[cfg(test)]
@@ -141,5 +199,39 @@ mod tests {
             lit_two > lit_one + 100,
             "two boxes should light far more than one ({lit_two} vs {lit_one})"
         );
+    }
+
+    #[test]
+    fn drain_hole_erases_a_circle() {
+        let params = SliceParams {
+            resolution: Resolution::new(40, 40),
+            pixel_size_um: (100.0, 100.0), // 0.1 mm pixels
+            layer_height_um: 100,
+            plate_origin_mm: Vec2::ZERO,
+            mirror: Mirror::None,
+            antialias: AntiAlias::None,
+        };
+        // A 2mm box at the origin; layer 9 (plane_z = 0.95) cuts through it.
+        let solid = MultiSlicer::new(&[PositionedModel::new(unit_box())]);
+        let solid_layer = solid.slice_layer(9, &params).unwrap().bitmap;
+        let center = (10, 10); // world ≈ (1.05, 1.05) mm — inside the box
+        assert_eq!(solid_layer.get(center.0, center.1), 255, "box should fill the centre");
+
+        // A vertical drain hole through the box centre (radius 0.4 mm).
+        let mut holed = PositionedModel::new(unit_box());
+        holed.drain_holes.push(DrainHole {
+            a: Vec3::new(1.0, 1.0, 2.5),
+            b: Vec3::new(1.0, 1.0, -0.5),
+            radius_mm: 0.4,
+        });
+        let holed = MultiSlicer::new(&[holed]);
+        let holed_layer = holed.slice_layer(9, &params).unwrap().bitmap;
+        assert_eq!(holed_layer.get(center.0, center.1), 0, "drain hole should erase the centre");
+        assert!(
+            holed_layer.lit_pixels() < solid_layer.lit_pixels(),
+            "hole removes pixels"
+        );
+        // A layer far above the box (plane_z ≈ 9.95) is unaffected — both blank there.
+        assert_eq!(holed.slice_layer(99, &params).unwrap().bitmap.lit_pixels(), 0);
     }
 }
