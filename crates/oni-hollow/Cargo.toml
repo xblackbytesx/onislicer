@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "oni-hollow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "3D model hollowing for OniSlicer (slice-based voxelization + distance transform + surface nets inner shell)."
+
+[dependencies]
+oni-geo = { workspace = true }
+oni-slice = { workspace = true }
+oni-types = { workspace = true }
+glam = { workspace = true }

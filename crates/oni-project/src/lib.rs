@@ -37,6 +37,9 @@ pub struct ProjectObject {
     pub rotation_deg: [f32; 3],
     pub scale_pct: f32,
     pub position_mm: [f32; 3],
+    /// World wall thickness (mm) the object was hollowed at, or `None` if solid. The inner shell is
+    /// re-generated deterministically on load (it's not stored — the model mesh stays interop-clean).
+    pub hollow_wall_mm: Option<f32>,
 }
 
 /// A full slicing project.
@@ -106,6 +109,8 @@ struct MetaObject {
     rotation_deg: [f32; 3],
     scale_pct: f32,
     position_mm: [f32; 3],
+    #[serde(default)]
+    hollow_wall_mm: Option<f32>,
 }
 
 impl Meta {
@@ -125,6 +130,7 @@ impl Meta {
                     rotation_deg: o.rotation_deg,
                     scale_pct: o.scale_pct,
                     position_mm: o.position_mm,
+                    hollow_wall_mm: o.hollow_wall_mm,
                 })
                 .collect(),
         }
@@ -235,6 +241,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             rotation_deg: m.rotation_deg,
             scale_pct: m.scale_pct,
             position_mm: m.position_mm,
+            hollow_wall_mm: m.hollow_wall_mm,
         })
         .collect();
 
@@ -443,6 +450,7 @@ mod tests {
                 rotation_deg: [10.0, 0.0, 45.0],
                 scale_pct: 120.0,
                 position_mm: [50.0, 30.0, 0.0],
+                hollow_wall_mm: Some(1.9),
             }],
             resin_id: Some("elegoo/standard-grey".into()),
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
@@ -467,6 +475,7 @@ mod tests {
         assert!((o.scale_pct - 120.0).abs() < 1e-3);
         assert!((o.position_mm[0] - 50.0).abs() < 1e-3);
         assert!((o.rotation_deg[2] - 45.0).abs() < 1e-3);
+        assert_eq!(o.hollow_wall_mm, Some(1.9));
         assert_eq!(loaded.resin_id.as_deref(), Some("elegoo/standard-grey"));
         assert_eq!(
             loaded.print_profile_id.as_deref(),

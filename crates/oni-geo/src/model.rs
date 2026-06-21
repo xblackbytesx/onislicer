@@ -16,6 +16,9 @@ pub struct PositionedModel {
     pub transform: Mat4,
     /// Reserved for Phase 6. `None` in v1. Pre-supported imported meshes need nothing here.
     pub supports: Option<SupportStructure>,
+    /// Inner shell from hollowing, in the **same (local) frame as `mesh`** — so it's transformed by
+    /// `transform` alongside the base mesh (unlike `supports.geometry`, which is already world-space).
+    pub hollow_shell: Option<Mesh>,
 }
 
 impl PositionedModel {
@@ -24,6 +27,7 @@ impl PositionedModel {
             mesh,
             transform: Mat4::IDENTITY,
             supports: None,
+            hollow_shell: None,
         }
     }
 
@@ -82,6 +86,17 @@ impl PositionedModel {
                 ]
             })
             .collect();
+        // Hollow inner shell is in local space → transform it like the base mesh (it offsets the mesh).
+        if let Some(shell) = self.hollow_shell.as_ref() {
+            tris.extend(shell.triangles.iter().map(|t| {
+                [
+                    self.transform.transform_point3(t.vertices[0]),
+                    self.transform.transform_point3(t.vertices[1]),
+                    self.transform.transform_point3(t.vertices[2]),
+                ]
+            }));
+        }
+        // Support geometry is *already* world-space (built in the positioned frame) → appended raw.
         if let Some(geom) = self.supports.as_ref().and_then(|s| s.geometry.as_ref()) {
             tris.extend(geom.triangles.iter().map(|t| t.vertices));
         }

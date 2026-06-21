@@ -58,8 +58,8 @@ Only `cli`, `app` (and future `server`) are native-only.
 
 ## The downward-only dependency rule (enforced)
 
-Dependencies point **down the table only**: `app/cli → core → {formats, profiles, support, slice, geo} → types`
-(and `support → {slice, geo}`).
+Dependencies point **down the table only**: `app/cli → core → {formats, profiles, support, hollow, slice, geo} → types`
+(and `support → {slice, geo}`, `hollow → {slice, geo}`).
 Never let a native-only dep (tokio, winit, wgpu, rfd, …) leak into a wasm-clean crate.
 CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates on every PR
 (`make build-wasm`) — if that breaks, you introduced a forbidden dependency.
@@ -84,6 +84,21 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   **Rectangle** (bbox); styles **Solid / Grid / Lip / Voronoi** (jittered-seed Bowyer–Watson Delaunay →
   cell-wall web, clipped to footprint; hex-web is the documented fallback). Sparse patterns rely on the
   existing per-pillar feet as coverage pads. UI: a Raft sub-section in the Supports tab.
+- **3D hollowing** (`oni-hollow`). `hollow(mesh, wall_mm) -> {shell: Option<Mesh>, under_resolved}`:
+  slice-based **voxelize** (robust, like `SolidGrid`, padded all 6 faces) → 3D **Borgefors chamfer**
+  interior distance transform → **surface-nets** isosurface at `dist = wall` = the inner shell. The
+  even-odd, winding-independent slicer carves the cavity from the nested shell with **no slicer change**;
+  the outer mesh stays the exact original triangles. **Resolution is deterministic + device-independent**:
+  `cell = max(wall/4, model_max_dim/400, 0.05mm)` — same input → identical geometry on every machine
+  (a weaker device is only slower); thin-wall-on-huge-model warns (`under_resolved`) but proceeds. The
+  shell is stored **local** on `SceneObject.hollow_shell` (so it moves/rotates/**lifts** with the object
+  and is transformed by `PositionedModel::world_triangles` — distinct from world-space `supports.geometry`);
+  invalidated only on **scale** change (`hollow_key`). The existing clip-plane **cap** visualizes the
+  cross-section for free. UI: a Hollow section in the Prepare tab (default wall **1.9 mm**). **Persisted**
+  by storing just the wall thickness per object (`ProjectObject.hollow_wall_mm`) and **re-hollowing
+  deterministically on load** — the inner shell is never written to the project, keeping the 3MF model
+  mesh interop-clean. (Hollowing runs synchronously like support-gen; backgrounding via the slice-job
+  pattern is a noted follow-up.)
 
 ## Profile schema = a versioned public contract
 

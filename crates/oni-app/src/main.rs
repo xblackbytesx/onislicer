@@ -18,9 +18,11 @@ use oni_profiles::{
 };
 use oni_slice::{MultiSlicer, SliceParams, SliceSummary, Slicer};
 use oni_support::AutoSupportGenerator;
+use oni_hollow::hollow as hollow_mesh;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use viewport::{
     build_volume_box, plate_grid, Camera, LineVertex, Projection, Scene, Vertex, Viewport,
@@ -66,6 +68,34 @@ struct SliceJob {
     done: Arc<AtomicU32>,
     total: Arc<AtomicU32>,
     cancel: CancelToken,
+}
+
+/// Monotonic object ids — stable across list edits, so a background hollow result maps back to the
+/// right object even if the object list changed while it computed.
+static NEXT_OBJ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A queued/in-flight hollow request (one object). `scale` is captured at request time for the
+/// wall-thickness compensation; `report` updates the status line (off for load-time re-hollows).
+#[derive(Clone, Copy)]
+struct HollowReq {
+    id: u64,
+    wall: f32,
+    scale: f32,
+    report: bool,
+}
+
+/// Result of a background hollow, sent back once.
+struct HollowDone {
+    req: HollowReq,
+    shell: Option<Mesh>,
+    under_resolved: bool,
+}
+
+/// The in-flight hollow job (hollowing voxelizes + distance-transforms + surface-nets — heavy, so it
+/// runs off the UI thread). One at a time; the rest wait in `hollow_queue`.
+struct HollowActive {
+    req: HollowReq,
+    rx: mpsc::Receiver<HollowDone>,
 }
 
 /// What a viewport drag is currently doing.
@@ -226,6 +256,8 @@ struct RecentProject {
 
 /// One mesh placed on the build plate with its own transform.
 struct SceneObject {
+    /// Stable id (monotonic), so background jobs can map results back across list edits.
+    id: u64,
     name: String,
     mesh: Mesh,
     rot: [f32; 3],  // degrees
@@ -239,11 +271,17 @@ struct SceneObject {
     /// raft) have room underneath. Set on Generate from `support_cfg.lift_mm`; reset to 0 when supports
     /// are cleared or dropped.
     support_lift_mm: f32,
+    /// Hollow inner shell in **local** mesh coordinates (transforms with the object). `None` = solid.
+    hollow_shell: Option<Mesh>,
+    /// `(scale_pct, wall_mm)` the shell was built at — survives move/rotate/lift, invalidated on scale
+    /// change (which would distort the wall thickness).
+    hollow_key: Option<(f32, f32)>,
 }
 
 impl SceneObject {
     fn new(name: String, mesh: Mesh, rot: [f32; 3], scale_pct: f32, pos: [f32; 3]) -> Self {
         Self {
+            id: NEXT_OBJ_ID.fetch_add(1, Ordering::Relaxed),
             name,
             mesh,
             rot,
@@ -252,6 +290,8 @@ impl SceneObject {
             supports: None,
             support_xform: None,
             support_lift_mm: 0.0,
+            hollow_shell: None,
+            hollow_key: None,
         }
     }
 
@@ -270,10 +310,11 @@ impl SceneObject {
         )
     }
 
-    /// Positioned model with its supports attached, so the slicer/preview include them.
+    /// Positioned model with its supports + hollow shell attached, so the slicer/preview include them.
     fn positioned_for_slice(&self) -> PositionedModel {
         let mut pm = self.positioned();
         pm.supports = self.supports.clone();
+        pm.hollow_shell = self.hollow_shell.clone();
         pm
     }
 
@@ -362,6 +403,12 @@ struct App {
     support_cfg: SupportConfig,
     support_density: SupportDensity,
     support_strength: SupportStrength,
+    /// Wall thickness (mm) used by the Hollow action.
+    hollow_wall_mm: f32,
+    /// Background hollowing: the in-flight job and the queue of pending requests (so the UI stays
+    /// responsive, and load-time multi-object re-hollows don't freeze).
+    hollow_active: Option<HollowActive>,
+    hollow_queue: VecDeque<HollowReq>,
 
     // Project session / recents.
     recent: Vec<RecentProject>,
@@ -447,6 +494,9 @@ impl App {
             support_cfg: SupportConfig::default(),
             support_density: SupportDensity::Medium,
             support_strength: SupportStrength::Medium,
+            hollow_wall_mm: 1.9,
+            hollow_active: None,
+            hollow_queue: VecDeque::new(),
             recent,
             resume_offer,
         };
@@ -568,6 +618,63 @@ impl App {
         }
     }
 
+    /// Hollow the object to a uniform `hollow_wall_mm` wall (synchronous, like support generation).
+    fn hollow_object(&mut self, idx: usize) {
+        let wall = self.hollow_wall_mm;
+        self.hollow_object_with(idx, wall, true);
+    }
+
+    /// Hollow object `idx` to a `wall_world` mm wall. `report` updates the status line (suppressed when
+    /// re-hollowing on project load, where the "Opened…" status should stand).
+    fn hollow_object_with(&mut self, idx: usize, wall_world: f32, report: bool) {
+        let Some(obj) = self.objects.get(idx) else {
+            return;
+        };
+        if obj.mesh.is_empty() {
+            if report {
+                self.status = "Object has no geometry to hollow.".to_string();
+            }
+            return;
+        }
+        let scale_pct = obj.scale_pct;
+        let scale = (scale_pct / 100.0).max(1e-3);
+        // Wall is specified in world mm; the shell is built on the un-scaled local mesh and scaled by
+        // `place_on_plate`, so compensate. (Cells-per-axis is scale-invariant — see oni-hollow.)
+        let local_wall = (wall_world / scale).max(0.05);
+        let out = hollow_mesh(&obj.mesh, local_wall); // owns its result; `obj` borrow ends here
+        match out.shell {
+            Some(shell) => {
+                self.objects[idx].hollow_shell = Some(shell);
+                self.objects[idx].hollow_key = Some((scale_pct, wall_world));
+                self.needs_rebuild = true;
+                if report {
+                    self.status = if out.under_resolved {
+                        format!(
+                            "Hollowed (wall {:.1} mm) · {} inner shell under-resolved at this size (outer surface unchanged).",
+                            wall_world, icons::WARN
+                        )
+                    } else {
+                        format!("Hollowed (wall {:.1} mm).", wall_world)
+                    };
+                }
+            }
+            None => {
+                if report {
+                    self.status = format!("Too thin to hollow at a {:.1} mm wall.", wall_world);
+                }
+            }
+        }
+    }
+
+    fn solidify_object(&mut self, idx: usize) {
+        if let Some(obj) = self.objects.get_mut(idx) {
+            obj.hollow_shell = None;
+            obj.hollow_key = None;
+            self.needs_rebuild = true;
+            self.status = "Solid (hollow removed).".to_string();
+        }
+    }
+
     /// Lay all objects out in a grid on the plate so they don't stack.
     fn arrange(&mut self) {
         let n = self.objects.len();
@@ -606,12 +713,24 @@ impl App {
                 o.support_xform = None;
                 o.support_lift_mm = 0.0;
             }
+            // The hollow shell is local (moves/rotates/lifts with the object) but a scale change would
+            // distort its wall thickness → drop it so the model goes solid until re-hollowed.
+            if o.hollow_shell.is_some() && o.hollow_key.map(|k| k.0) != Some(o.scale_pct) {
+                o.hollow_shell = None;
+                o.hollow_key = None;
+            }
         }
-        let models = self.positioned_models();
+        let mut models = self.positioned_models();
+        // AABBs/over-height use the outer mesh only (world_aabb ignores the shell). Attaching the
+        // local hollow shell lets `scene_from_models` draw it (via world_triangles) so the layer-clip
+        // reveals interior walls; the cap already shows the cross-section.
         self.object_aabbs = models
             .iter()
             .map(|m| m.world_aabb().unwrap_or_else(|| Aabb::from_point(Vec3::ZERO)))
             .collect();
+        for (m, o) in models.iter_mut().zip(self.objects.iter()) {
+            m.hollow_shell = o.hollow_shell.clone();
+        }
         let build = printer.build_size();
         self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
         let mut scene = scene_from_models(&models, self.selected, build, self.over_height);
@@ -1144,6 +1263,8 @@ impl App {
                     rotation_deg: o.rot,
                     scale_pct: o.scale_pct,
                     position_mm: o.pos,
+                    // Persist the wall (deterministic re-hollow on load); None when solid.
+                    hollow_wall_mm: o.hollow_key.map(|k| k.1),
                 })
                 .collect(),
             resin_id,
@@ -1177,11 +1298,20 @@ impl App {
                 return;
             }
         };
+        let hollow_walls: Vec<Option<f32>> =
+            project.objects.iter().map(|o| o.hollow_wall_mm).collect();
         self.objects = project
             .objects
             .into_iter()
             .map(|o| SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm))
             .collect();
+        // Re-generate hollow shells deterministically from the saved wall (they're not stored, keeping
+        // the project's model mesh interop-clean). Brief, like the Hollow action itself.
+        for (i, wall) in hollow_walls.iter().enumerate() {
+            if let Some(w) = wall {
+                self.hollow_object_with(i, *w, false);
+            }
+        }
         self.selected = if self.objects.is_empty() { None } else { Some(0) };
         if let Some(i) = self.printer_ids.iter().position(|p| p == &project.printer_id) {
             self.printer_idx = i;
@@ -1473,6 +1603,8 @@ impl App {
     /// Prepare tab: objects on the plate + the selected object's transform.
     fn prepare_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let mut do_hollow = false;
+        let mut do_solid = false;
         section(ui, "Objects", |ui| {
             ui.horizontal(|ui| {
                 if ui.button(format!("{} Add model…", icons::ADD)).clicked() {
@@ -1543,6 +1675,34 @@ impl App {
                     });
                 }
             });
+
+            section(ui, "Hollow", |ui| {
+                let has = self.objects.get(s).map(|o| o.hollow_shell.is_some()).unwrap_or(false);
+                ui.horizontal(|ui| {
+                    ui.label("Wall thickness mm");
+                    ui.add(egui::DragValue::new(&mut self.hollow_wall_mm).speed(0.1).range(0.2..=10.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Hollow").clicked() {
+                        do_hollow = true;
+                    }
+                    if has && ui.button("Solid").clicked() {
+                        do_solid = true;
+                    }
+                });
+                if has {
+                    ui.weak("Hollow · outer surface unchanged; the cap / 2D preview show the cavity.");
+                } else {
+                    ui.weak("Solid · Hollow offsets an inner shell inward by the wall thickness.");
+                }
+            });
+
+            if do_hollow {
+                self.hollow_object(s);
+            }
+            if do_solid {
+                self.solidify_object(s);
+            }
         }
         if changed {
             self.needs_rebuild = true;

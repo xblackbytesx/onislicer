@@ -17,6 +17,7 @@ oni-project = { workspace = true }
 oni-geo = { workspace = true }
 oni-slice = { workspace = true }
 oni-support = { workspace = true }
+oni-hollow = { workspace = true }
 oni-profiles = { workspace = true }
 oni-types = { workspace = true }
 serde = { workspace = true }
