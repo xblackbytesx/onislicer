@@ -204,6 +204,8 @@ struct Settings {
     invert_orbit_y: bool,
     /// On startup, offer to resume the most recent project. On by default.
     offer_resume: bool,
+    /// While exporting, climb the 2D mask preview through the layers as they're sliced. On by default.
+    realtime_preview: bool,
 }
 
 impl Default for Settings {
@@ -211,6 +213,7 @@ impl Default for Settings {
         Self {
             invert_orbit_y: true,
             offer_resume: true,
+            realtime_preview: true,
         }
     }
 }
@@ -332,6 +335,9 @@ struct App {
     /// Layer index currently uploaded as the 3D solid cross-section cap (so we re-slice it only when
     /// the cut moves). `None` = no cap / needs refresh.
     cap_idx: Option<u32>,
+    /// While a realtime-preview slice runs, the user's `(clip_lo, clip_hi)` saved here and restored on
+    /// completion (the climb temporarily drives `clip_hi`). `None` = no climb in progress.
+    clip_saved: Option<(u32, u32)>,
     /// True when some object exceeds the printer's build height (Z); drives the red box + warning.
     over_height: bool,
 
@@ -421,6 +427,7 @@ impl App {
             clip_lo: 0,
             clip_hi: 0,
             cap_idx: None,
+            clip_saved: None,
             over_height: false,
             viewport,
             cam: Camera::default(),
@@ -1265,6 +1272,25 @@ impl App {
         });
         self.slice_job = Some(SliceJob { rx, done, total, cancel });
         self.status = "Slicing…".to_string();
+
+        // Realtime preview: switch to 2D and start the layer climb from the plate. `poll_slice` then
+        // drives `clip_hi` from the export's progress; `end_climb` restores the band when it finishes.
+        if self.settings.realtime_preview && self.layer_count > 0 && self.slicer.is_some() {
+            self.clip_saved = Some((self.clip_lo, self.clip_hi));
+            self.clip_lo = 0;
+            self.clip_hi = 0;
+            self.view_mode = ViewMode::Mask2D;
+            self.preview_dirty = true;
+        }
+    }
+
+    /// Restore the user's clip band after a realtime-preview slice ends (success, error, or cancel).
+    fn end_climb(&mut self) {
+        if let Some((lo, hi)) = self.clip_saved.take() {
+            self.clip_lo = lo;
+            self.clip_hi = hi;
+            self.preview_dirty = true;
+        }
     }
 
     /// Drain a finished/ongoing background slice. Called once per frame from `update`.
@@ -1277,14 +1303,17 @@ impl App {
             Ok(SliceDone::Ok(summary, path)) => {
                 self.status = format!("Done: {} layers → {}", summary.layer_count, path.display());
                 self.slice_job = None;
+                self.end_climb();
             }
             Ok(SliceDone::Err(e)) => {
                 self.status = format!("Slice failed: {e}");
                 self.slice_job = None;
+                self.end_climb();
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.status = "Slice aborted.".to_string();
                 self.slice_job = None;
+                self.end_climb();
             }
             Err(mpsc::TryRecvError::Empty) => {
                 let dt = self
@@ -1297,6 +1326,14 @@ impl App {
                     } else {
                         "Slicing…".to_string()
                     };
+                    // Realtime preview: ride the 2D mask up to the latest completed layer.
+                    if self.clip_saved.is_some() {
+                        let hi = d.min(self.layer_count);
+                        if self.clip_hi != hi {
+                            self.clip_hi = hi;
+                            self.preview_dirty = true;
+                        }
+                    }
                 }
                 ctx.request_repaint(); // keep the loop alive until the job finishes
             }
@@ -1664,6 +1701,8 @@ impl App {
         });
 
         ui.add_space(6.0);
+        ui.checkbox(&mut self.settings.realtime_preview, "Realtime preview")
+            .on_hover_text("Watch layers build in the 2D view while exporting — no effect on slice speed.");
         if let Some(job) = &self.slice_job {
             // A slice is running on a background thread — show progress + a cancel, not the button.
             let (d, t) = (job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed));
