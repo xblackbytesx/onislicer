@@ -74,6 +74,16 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   Supports are "more triangles to slice" inserted between layout and slicing (`world_triangles`
   appends `supports.geometry`). In the app each `SceneObject` holds an `Option<SupportStructure>`
   plus the transform it was built for, so supports auto-invalidate when the object is moved.
+- **Rafts + elevation.** Elevation is a *support-generation* setting: Generate lifts the object by
+  `SupportConfig.lift_mm` (default 5 mm, 0 = flat) via `SceneObject.support_lift_mm`, folded into
+  `positioned()`'s Z so the model floats consistently in view + slice (pillars route down to z=0).
+  Reset to 0 on clear / stale-drop. The **raft** (`SupportConfig.raft: Option<Raft>`, default None) is
+  built in `oni-support/src/raft.rs` from the plate-anchored pillar bases and **baked into
+  `supports.geometry`** (so it slices + 3D-draws for free; regenerated with every Generate). Footprint
+  covers all bases + margin via **Hull** (ring-points→convex-hull = Minkowski rounded offset) or
+  **Rectangle** (bbox); styles **Solid / Grid / Lip / Voronoi** (jittered-seed Bowyer–Watson Delaunay →
+  cell-wall web, clipped to footprint; hex-web is the documented fallback). Sparse patterns rely on the
+  existing per-pillar feet as coverage pads. UI: a Raft sub-section in the Supports tab.
 
 ## Profile schema = a versioned public contract
 

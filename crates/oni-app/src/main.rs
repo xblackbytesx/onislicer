@@ -10,8 +10,8 @@ mod viewport;
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
 use oni_geo::{
-    stl::load_stl_path, Aabb, Mesh, PositionedModel, SupportConfig, SupportGenerator,
-    SupportStructure, Vec2, Vec3,
+    stl::load_stl_path, Aabb, Mesh, PositionedModel, RaftFootprint, RaftStyle, SupportConfig,
+    SupportGenerator, SupportStructure, Vec2, Vec3,
 };
 use oni_profiles::{
     PrinterProfile, PrintSettings, ProfileFile, ProfileRegistry, ProfileSource, ResinProfile,
@@ -235,6 +235,10 @@ struct SceneObject {
     /// object moves so stale supports never get sliced.
     supports: Option<SupportStructure>,
     support_xform: Option<([f32; 3], f32, [f32; 3])>,
+    /// Extra Z lift applied while supported, so the model floats off the plate and the pillars (+ a
+    /// raft) have room underneath. Set on Generate from `support_cfg.lift_mm`; reset to 0 when supports
+    /// are cleared or dropped.
+    support_lift_mm: f32,
 }
 
 impl SceneObject {
@@ -247,10 +251,12 @@ impl SceneObject {
             pos,
             supports: None,
             support_xform: None,
+            support_lift_mm: 0.0,
         }
     }
 
-    /// Positioned model: scale + rotate about the mesh centroid, drop onto the plate, then place.
+    /// Positioned model: scale + rotate about the mesh centroid, drop onto the plate, then place
+    /// (including the support elevation, so the model floats consistently in view + slice).
     fn positioned(&self) -> PositionedModel {
         oni_geo::place_on_plate(
             self.mesh.clone(),
@@ -260,7 +266,7 @@ impl SceneObject {
                 self.rot[1].to_radians(),
                 self.rot[2].to_radians(),
             ],
-            Vec3::new(self.pos[0], self.pos[1], self.pos[2]),
+            Vec3::new(self.pos[0], self.pos[1], self.pos[2] + self.support_lift_mm),
         )
     }
 
@@ -523,8 +529,11 @@ impl App {
             self.status = "Object has no geometry to support.".to_string();
             return;
         }
-        let pm = obj.positioned();
         let cfg = self.support_cfg;
+        // Elevate the model first, so supports are generated in the lifted frame (the pillars route
+        // down to the plate and a raft has room underneath).
+        self.objects[idx].support_lift_mm = cfg.lift_mm.max(0.0);
+        let pm = self.objects[idx].positioned();
         match AutoSupportGenerator.generate(&pm, &cfg) {
             Ok(s) => {
                 let n = s.tips.len();
@@ -542,7 +551,10 @@ impl App {
                     format!("Generated {n} supports.")
                 };
             }
-            Err(e) => self.status = format!("Support generation failed: {e}"),
+            Err(e) => {
+                self.objects[idx].support_lift_mm = 0.0; // failed — don't leave the model floating
+                self.status = format!("Support generation failed: {e}");
+            }
         }
     }
 
@@ -550,6 +562,7 @@ impl App {
         if let Some(obj) = self.objects.get_mut(idx) {
             obj.supports = None;
             obj.support_xform = None;
+            obj.support_lift_mm = 0.0;
             self.needs_rebuild = true;
             self.status = "Cleared supports.".to_string();
         }
@@ -585,11 +598,13 @@ impl App {
         let Some(printer) = self.current_printer() else {
             return;
         };
-        // Drop supports left stale by a placement change (they're absolute world geometry).
+        // Drop supports left stale by a placement change (they're absolute world geometry); the model
+        // settles back onto the plate (lift reset).
         for o in self.objects.iter_mut() {
             if o.supports.is_some() && o.support_xform != Some(o.xform_key()) {
                 o.supports = None;
                 o.support_xform = None;
+                o.support_lift_mm = 0.0;
             }
         }
         let models = self.positioned_models();
@@ -1578,39 +1593,123 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.support_cfg.contact_radius_mm).speed(0.01));
             });
             ui.checkbox(&mut self.support_cfg.allow_on_model, "Allow supports on model");
+            ui.horizontal(|ui| {
+                ui.label("Elevation mm");
+                ui.add(egui::DragValue::new(&mut self.support_cfg.lift_mm).speed(0.5).range(0.0..=50.0))
+                    .on_hover_text("Lift the model off the plate when generating supports (0 = flat).");
+            });
             self.support_cfg.overhang_angle_deg = self.support_cfg.overhang_angle_deg.clamp(5.0, 85.0);
             self.support_cfg.point_spacing_mm = self.support_cfg.point_spacing_mm.clamp(0.5, 20.0);
             self.support_cfg.pillar_radius_mm = self.support_cfg.pillar_radius_mm.clamp(0.1, 3.0);
             self.support_cfg.contact_radius_mm = self.support_cfg.contact_radius_mm.clamp(0.05, 1.0);
+        });
 
-            let has = self.objects.get(s).map(|o| o.supports.is_some()).unwrap_or(false);
-            let count = self
-                .objects
-                .get(s)
-                .and_then(|o| o.supports.as_ref())
-                .map(|x| x.tips.len())
-                .unwrap_or(0);
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                if ui.button("Generate supports").clicked() {
-                    do_generate = true;
-                }
-                if has && ui.button("Clear").clicked() {
-                    do_clear = true;
-                }
-            });
-            if has {
-                ui.weak(format!("{count} supports on this object."));
-            } else {
-                ui.weak("No supports yet — Generate to analyze overhangs + islands.");
+        self.raft_section(ui);
+
+        let has = self.objects.get(s).map(|o| o.supports.is_some()).unwrap_or(false);
+        let count = self
+            .objects
+            .get(s)
+            .and_then(|o| o.supports.as_ref())
+            .map(|x| x.tips.len())
+            .unwrap_or(0);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Generate supports").clicked() {
+                do_generate = true;
+            }
+            if has && ui.button("Clear").clicked() {
+                do_clear = true;
             }
         });
+        if has {
+            ui.weak(format!("{count} supports on this object."));
+        } else {
+            ui.weak("No supports yet — Generate to analyze overhangs + islands.");
+        }
+        ui.weak("Raft + elevation apply on the next Generate.");
+
         if do_generate {
             self.generate_supports(s);
         }
         if do_clear {
             self.clear_supports(s);
         }
+    }
+
+    /// The raft sub-panel of the Supports tab (applied on the next Generate).
+    fn raft_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Raft", |ui| {
+            let mut style_sel: Option<RaftStyle> = self.support_cfg.raft.map(|r| r.style);
+            let label = match style_sel {
+                None => "None",
+                Some(RaftStyle::Solid) => "Solid",
+                Some(RaftStyle::Grid) => "Grid",
+                Some(RaftStyle::Lip) => "Lip",
+                Some(RaftStyle::Voronoi) => "Voronoi",
+            };
+            egui::ComboBox::from_label("Type")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut style_sel, None, "None");
+                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Solid), "Solid");
+                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Grid), "Grid");
+                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Lip), "Lip");
+                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Voronoi), "Voronoi");
+                });
+            // Apply the choice, preserving the other params across style switches.
+            match style_sel {
+                None => self.support_cfg.raft = None,
+                Some(style) => {
+                    let mut r = self.support_cfg.raft.unwrap_or_default();
+                    r.style = style;
+                    self.support_cfg.raft = Some(r);
+                }
+            }
+
+            if let Some(r) = self.support_cfg.raft.as_mut() {
+                egui::ComboBox::from_label("Footprint")
+                    .selected_text(match r.footprint {
+                        RaftFootprint::Hull => "Hull (organic)",
+                        RaftFootprint::Rectangle => "Rectangle (square)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut r.footprint, RaftFootprint::Hull, "Hull (organic)");
+                        ui.selectable_value(
+                            &mut r.footprint,
+                            RaftFootprint::Rectangle,
+                            "Rectangle (square)",
+                        );
+                    });
+                ui.horizontal(|ui| {
+                    ui.label("Thickness mm");
+                    ui.add(egui::DragValue::new(&mut r.thickness_mm).speed(0.1).range(0.2..=10.0));
+                    ui.label("Margin mm");
+                    ui.add(egui::DragValue::new(&mut r.margin_mm).speed(0.1).range(0.0..=20.0));
+                });
+                match r.style {
+                    RaftStyle::Grid | RaftStyle::Voronoi => {
+                        ui.horizontal(|ui| {
+                            ui.label("Cell mm");
+                            ui.add(egui::DragValue::new(&mut r.cell_mm).speed(0.1).range(1.0..=15.0));
+                            ui.label("Wall mm");
+                            ui.add(egui::DragValue::new(&mut r.wall_mm).speed(0.05).range(0.2..=3.0));
+                        });
+                    }
+                    RaftStyle::Lip => {
+                        ui.horizontal(|ui| {
+                            ui.label("Rim height mm");
+                            ui.add(egui::DragValue::new(&mut r.lip_height_mm).speed(0.1).range(0.2..=10.0));
+                            ui.label("Rim wall mm");
+                            ui.add(egui::DragValue::new(&mut r.wall_mm).speed(0.05).range(0.2..=3.0));
+                        });
+                    }
+                    RaftStyle::Solid => {}
+                }
+            } else {
+                ui.weak("No raft — supports route straight to the plate.");
+            }
+        });
     }
 
     /// Print tab: resin profile, print settings, output format, and the Slice action.

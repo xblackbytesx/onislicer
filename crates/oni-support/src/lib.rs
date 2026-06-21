@@ -10,6 +10,7 @@
 //! our own slicer, not from any GPL/AGPL slicer source.
 
 pub mod detect;
+pub mod raft;
 pub mod route;
 pub mod solid;
 pub mod tessellate;
@@ -44,8 +45,13 @@ impl SupportGenerator for AutoSupportGenerator {
         let points = thin_points(points, config.point_spacing_mm);
 
         let routed = route::route(&grid, &points, config);
-        let geometry =
+        let mut geometry =
             tessellate::tessellate(&routed.tips, &routed.pillars, &routed.bridges, config);
+        // A raft (if configured) bakes into the same world-space mesh, so it slices + draws with the
+        // supports. Its footprint covers every plate pillar base; the per-pillar feet sit inside it.
+        if let Some(raft_cfg) = &config.raft {
+            geometry.triangles.extend(raft::build(&routed.pillars, raft_cfg));
+        }
 
         Ok(SupportStructure {
             points,
@@ -215,6 +221,36 @@ mod tests {
         let bb = geom.aabb().unwrap();
         assert!(bb.min.z < 0.5, "supports should reach the plate, min.z={}", bb.min.z);
         assert!(bb.max.z > 4.5, "supports should reach the slab, max.z={}", bb.max.z);
+    }
+
+    #[test]
+    fn raft_adds_geometry_under_the_supports() {
+        use oni_geo::{Raft, RaftStyle};
+        let slab = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 0.4));
+        let model = PositionedModel::new(slab);
+
+        let no_raft = AutoSupportGenerator
+            .generate(&model, &SupportConfig::default())
+            .unwrap();
+        let cfg = SupportConfig {
+            raft: Some(Raft {
+                style: RaftStyle::Solid,
+                ..Raft::default()
+            }),
+            ..SupportConfig::default()
+        };
+        let with_raft = AutoSupportGenerator.generate(&model, &cfg).unwrap();
+
+        let g0 = no_raft.geometry.unwrap();
+        let g1 = with_raft.geometry.unwrap();
+        assert!(
+            g1.triangles.len() > g0.triangles.len(),
+            "raft must add triangles ({} vs {})",
+            g1.triangles.len(),
+            g0.triangles.len()
+        );
+        // The raft slab sits at the plate.
+        assert!(g1.aabb().unwrap().min.z < 0.05);
     }
 
     #[test]

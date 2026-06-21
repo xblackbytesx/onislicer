@@ -57,11 +57,57 @@ pub struct Bridge {
     pub radius_mm: f32,
 }
 
-/// A base raft beneath the supports.
+/// Pattern of a raft's base slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaftStyle {
+    /// A filled slab.
+    Solid,
+    /// A lattice of bars (saves resin).
+    Grid,
+    /// A filled slab with a raised perimeter rim.
+    Lip,
+    /// An organic web of cell walls (saves resin).
+    Voronoi,
+}
+
+/// Footprint outline a raft is built on — both always cover every support base + margin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaftFootprint {
+    /// Convex hull of the support bases, rounded-offset by the margin (hugs the supports).
+    Hull,
+    /// Axis-aligned bounding box of the support bases, expanded by the margin (square).
+    Rectangle,
+}
+
+/// A base raft beneath the supports. The footprint is derived from the plate-anchored pillar bases.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Raft {
+    pub style: RaftStyle,
+    pub footprint: RaftFootprint,
+    /// Slab height; the raft occupies world Z in `[0, thickness_mm]`.
     pub thickness_mm: f32,
+    /// How far the footprint extends past the support-base hull/box (mm).
     pub margin_mm: f32,
+    /// Grid spacing / Voronoi seed spacing (mm).
+    pub cell_mm: f32,
+    /// Wall thickness of grid/voronoi bars and the lip rim (mm).
+    pub wall_mm: f32,
+    /// Extra height of the raised rim for [`RaftStyle::Lip`] (mm, above `thickness_mm`).
+    pub lip_height_mm: f32,
+}
+
+impl Default for Raft {
+    fn default() -> Self {
+        Self {
+            style: RaftStyle::Solid,
+            footprint: RaftFootprint::Hull,
+            thickness_mm: 1.5,
+            margin_mm: 2.0,
+            cell_mm: 3.0,
+            wall_mm: 0.8,
+            lip_height_mm: 1.5,
+        }
+    }
 }
 
 /// The realized support structure attached to a [`PositionedModel`].
@@ -126,7 +172,12 @@ pub struct SupportConfig {
     pub base_radius_mm: f32,
     /// Allow pillars to land on lower model surfaces instead of always routing to the plate.
     pub allow_on_model: bool,
+    /// Lift the model this far off the plate when generating supports, leaving room for the pillars
+    /// (and a raft) underneath. `0.0` = model stays on the plate. Applied by the caller before
+    /// generation (the generator works in the already-positioned frame).
+    pub lift_mm: f32,
     pub bracing: Bracing,
+    /// Base raft beneath the supports; `None` = no raft.
     pub raft: Option<Raft>,
 }
 
@@ -142,11 +193,9 @@ impl Default for SupportConfig {
             pillar_radius_mm: 0.6,
             base_radius_mm: 1.5,
             allow_on_model: true,
+            lift_mm: 5.0,
             bracing: Bracing::default(),
-            raft: Some(Raft {
-                thickness_mm: 1.5,
-                margin_mm: 2.0,
-            }),
+            raft: None,
         }
     }
 }
