@@ -15,11 +15,19 @@ to be performant and welcoming to contributions.
 ## Features (Phase 1)
 
 - Load binary/ASCII **STL**, place it on the build plate, set layer height + exposure.
+- Add models the easy way: **drag-and-drop** straight from your file manager, or the **+ Add model**
+  button.<sup>[†](#-drag-and-drop-on-linux)</sup>
 - **CPU slicer** (active-edge-table scanline fill), streaming + RLE so memory stays flat even
   on huge prints.
 - Export **`.goo`** (Elegoo) and **`.svg`** (visual debug).
 - Decoupled, shareable **printer / resin / matched profiles**, with a bundled Elegoo
   Mars / Saturn / Jupiter set.
+
+> <a id="-drag-and-drop-on-linux"></a>**† Drag-and-drop on Linux:** file drops work on Windows, macOS,
+> and X11/XWayland, but **not on a native Wayland session** — the underlying windowing library
+> ([winit](https://github.com/rust-windowing/winit/issues/1881)) doesn't support it yet. On Wayland
+> (e.g. GNOME's default) you'll get a "forbidden" cursor; either use the **+ Add model** button
+> (always works) or launch under XWayland with `env -u WAYLAND_DISPLAY ./dist/oni-app`.
 
 ## Output formats
 

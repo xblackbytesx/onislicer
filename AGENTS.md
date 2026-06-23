@@ -271,7 +271,13 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked
   into the returned mesh), and the GUI's **"➕ Add model…"** loads STL *or* 3MF — 3MF imports keep
   their source XY layout (each object's baked centroid) and just drop to the plate; STL adds plate-
-  center then auto-arrange. Next: golden-file format tests, expanded (Chitubox/Anycubic/Phrozen)
+  center then auto-arrange. The button and **file-manager drag-and-drop** share one path
+  (`add_model_path`); `update` watches `raw.hovered_files` (a dimmed "Drop model to add" overlay) +
+  `raw.dropped_files`, routing each drop through `add_model_path`. **Linux/Wayland caveat:** winit has
+  **no** file DnD on native Wayland (egui#1563 / winit#1881) — `dropped_files` stays empty and the cursor
+  shows "forbidden"; works under **X11/XWayland** only (`env -u WAYLAND_DISPLAY …`). Both eframe
+  `x11`+`wayland` features are on so the XWayland fallback exists; **+ Add model** is the always-works
+  path. Next: golden-file format tests, expanded (Chitubox/Anycubic/Phrozen)
   profiles with `default_format=ctb`.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
 - Phase 4: GPU (`wgpu` compute) slicer.

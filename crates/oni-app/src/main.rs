@@ -1486,27 +1486,37 @@ impl App {
         else {
             return;
         };
+        self.add_model_path(&path);
+    }
+
+    /// Load a model file (STL or 3MF) and add its mesh(es) to the scene. Shared by the **+ Add model**
+    /// button and drag-and-drop. Unknown extensions are reported, not loaded.
+    fn add_model_path(&mut self, path: &Path) {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        if !matches!(ext.as_str(), "stl" | "3mf" | "onislicer") {
+            self.status = format!("{} Unsupported file type: {}", icons::WARN, file_name(path));
+            return;
+        }
         let is_3mf = ext == "3mf" || ext == "onislicer";
 
         // STL = one mesh; 3MF = any number of meshes with their build transforms baked in.
         let loaded: Result<Vec<(String, Mesh)>, String> = if is_3mf {
-            oni_project::import_3mf_path(&path)
+            oni_project::import_3mf_path(path)
                 .map(|v| v.into_iter().map(|im| (im.name, im.mesh)).collect())
                 .map_err(|e| e.to_string())
         } else {
-            load_stl_path(&path)
-                .map(|m| vec![(file_stem(&path), m)])
+            load_stl_path(path)
+                .map(|m| vec![(file_stem(path), m)])
                 .map_err(|e| e.to_string())
         };
 
         match loaded {
             Err(e) => self.status = format!("Failed to load: {e}"),
             Ok(meshes) if meshes.is_empty() => {
-                self.status = format!("No objects found in {}.", file_name(&path))
+                self.status = format!("No objects found in {}.", file_name(path))
             }
             Ok(meshes) => {
                 let (cx, cy) = self
@@ -1530,7 +1540,7 @@ impl App {
                         .push(SceneObject::new(name, mesh, [0.0; 3], 100.0, pos));
                 }
                 self.selected = Some(self.objects.len() - 1);
-                self.status = format!("Added {} ({added} object(s)).", file_name(&path));
+                self.status = format!("Added {} ({added} object(s)).", file_name(path));
                 // Flag any imported mesh that isn't print-ready so the user notices before slicing.
                 if let Some(bad) = self.objects.iter().rev().take(added).find(|o| !o.health.is_clean()) {
                     self.status =
@@ -1542,6 +1552,34 @@ impl App {
                 } else {
                     self.arrange();
                 }
+            }
+        }
+    }
+
+    /// Drag-and-drop from the file manager: a hover hint while files are over the window, and on drop
+    /// each file is routed through [`add_model_path`](Self::add_model_path) (same as **+ Add model**).
+    fn handle_file_drops(&mut self, ctx: &egui::Context) {
+        // While files hover, dim the window and prompt — so it's clear the drop target is the app.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop-overlay"),
+            ));
+            let screen = ctx.screen_rect();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{} Drop model to add", icons::ADD),
+                egui::FontId::proportional(26.0),
+                egui::Color32::WHITE,
+            );
+        }
+        // Add anything dropped this frame (native gives a real path; web has none → skip).
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                self.add_model_path(&path);
             }
         }
     }
@@ -2780,6 +2818,7 @@ impl eframe::App for App {
         self.poll_slice(ctx);
         self.poll_hollow();
         self.poll_support_regen(ctx);
+        self.handle_file_drops(ctx);
         self.settings_window(ctx);
         self.printer_editor(ctx);
         self.resin_editor(ctx);
