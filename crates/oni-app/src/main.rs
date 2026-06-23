@@ -10,8 +10,8 @@ mod viewport;
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
 use oni_geo::{
-    stl::load_stl_path, Aabb, DrainHole, Mat4, Mesh, PositionedModel, RaftFootprint, RaftStyle,
-    SupportConfig, SupportGenerator, SupportStructure, Vec2, Vec3,
+    stl::load_stl_path, Aabb, DrainHole, Mat4, Mesh, MeshHealth, PositionedModel, RaftFootprint,
+    RaftStyle, SupportConfig, SupportGenerator, SupportStructure, Vec2, Vec3,
 };
 use oni_profiles::{
     PrinterProfile, PrintSettings, ProfileFile, ProfileRegistry, ProfileSource, ResinProfile,
@@ -34,6 +34,11 @@ const PREVIEW_MAX_PX: u32 = 1024;
 const MAX_RECENT: usize = 8;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
+/// Models whose mesh isn't watertight (open holes) — tinted red so the user repairs before slicing.
+/// The red wins over the selection amber (a broken object must read as broken), so there's a brighter
+/// variant for the broken-AND-selected case so the selection is still distinguishable.
+const COLOR_UNHEALTHY: [f32; 3] = [0.85, 0.22, 0.20];
+const COLOR_UNHEALTHY_SEL: [f32; 3] = [1.0, 0.40, 0.30];
 /// Support geometry in the viewport (distinct teal so it reads against the model).
 const COLOR_SUPPORT: [f32; 3] = [0.25, 0.72, 0.66];
 /// Islands the auto-supporter couldn't anchor — drawn as red markers so the user can fix them.
@@ -305,10 +310,14 @@ struct SceneObject {
     hollow_key: Option<(f32, f32)>,
     /// Drain holes (local frame); subtracted from the slice to drain the cavity.
     drain_holes: Vec<DrainHoleLocal>,
+    /// Mesh printability check (holes, non-manifold edges, …), computed on construction and refreshed
+    /// after a repair. Drives the build-plate tint and the object-list warning icon.
+    health: MeshHealth,
 }
 
 impl SceneObject {
     fn new(name: String, mesh: Mesh, rot: [f32; 3], scale_pct: f32, pos: [f32; 3]) -> Self {
+        let health = oni_geo::analyze(&mesh);
         Self {
             id: NEXT_OBJ_ID.fetch_add(1, Ordering::Relaxed),
             name,
@@ -325,6 +334,7 @@ impl SceneObject {
             hollow_shell: None,
             hollow_key: None,
             drain_holes: Vec::new(),
+            health,
         }
     }
 
@@ -683,6 +693,32 @@ impl App {
         }
     }
 
+    /// Run the mesh-repair pipeline on object `idx` (weld, drop degenerate/duplicate faces, unify
+    /// winding outward, fill simple holes), replacing its mesh and refreshing its health. The geometry
+    /// changes, so supports and the hollow shell (derived from the old mesh) are dropped as stale.
+    fn repair_object(&mut self, idx: usize) {
+        let Some(obj) = self.objects.get(idx) else {
+            return;
+        };
+        let (mesh, report) = oni_geo::repair(&obj.mesh);
+        let o = &mut self.objects[idx];
+        o.mesh = mesh;
+        o.health = report.after.clone();
+        // Mesh geometry changed → supports + hollow built from the old mesh are no longer valid.
+        o.supports = None;
+        o.support_xform = None;
+        o.support_xform_mat = None;
+        o.support_regen = false;
+        o.support_lift_mm = 0.0;
+        o.hollow_shell = None;
+        o.hollow_key = None;
+        self.status = report.summary();
+        self.needs_rebuild = true;
+        // The object-list rows (icon + tooltip) were already built from the pre-repair health this
+        // frame; repaint so the next frame reflects the refreshed health instead of going stale.
+        self.egui_ctx.request_repaint();
+    }
+
     /// Hollow the object to a uniform `hollow_wall_mm` wall (synchronous, like support generation).
     fn hollow_object(&mut self, idx: usize) {
         let wall = self.hollow_wall_mm;
@@ -1012,7 +1048,9 @@ impl App {
         }
         let build = printer.build_size();
         self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
-        let mut scene = scene_from_models(&models, self.selected, build, self.over_height);
+        // Tint non-watertight (holed) meshes red on the plate; lesser issues only get a list warning.
+        let unhealthy: Vec<bool> = self.objects.iter().map(|o| !o.health.watertight()).collect();
+        let mut scene = scene_from_models(&models, self.selected, &unhealthy, build, self.over_height);
         add_supports_to_scene(&mut scene, &self.objects);
         add_drain_markers_to_scene(&mut scene, &self.objects);
         // Transform gizmos live only in the Layout stage (so Prepare/Export can't move the model).
@@ -1461,7 +1499,7 @@ impl App {
                 .map_err(|e| e.to_string())
         } else {
             load_stl_path(&path)
-                .map(|m| vec![(file_name(&path), m)])
+                .map(|m| vec![(file_stem(&path), m)])
                 .map_err(|e| e.to_string())
         };
 
@@ -1492,8 +1530,12 @@ impl App {
                         .push(SceneObject::new(name, mesh, [0.0; 3], 100.0, pos));
                 }
                 self.selected = Some(self.objects.len() - 1);
-                self.status =
-                    format!("Added {} ({added} object(s)).", file_name(&path));
+                self.status = format!("Added {} ({added} object(s)).", file_name(&path));
+                // Flag any imported mesh that isn't print-ready so the user notices before slicing.
+                if let Some(bad) = self.objects.iter().rev().take(added).find(|o| !o.health.is_clean()) {
+                    self.status =
+                        format!("{} {} — mesh issues: {}; use Repair.", icons::WARN, bad.name, bad.health.summary());
+                }
                 // Preserve the source layout for 3MF imports; auto-arrange single STL adds.
                 if is_3mf {
                     self.needs_rebuild = true;
@@ -1624,6 +1666,10 @@ impl App {
         self.resume_offer = None;
         self.push_recent(&path);
         self.status = format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
+        if let Some(bad) = self.objects.iter().find(|o| !o.health.is_clean()) {
+            self.status =
+                format!("{} {} — mesh issues: {}; use Repair.", icons::WARN, bad.name, bad.health.summary());
+        }
         self.rebuild();
         self.frame_camera();
     }
@@ -1912,26 +1958,48 @@ impl App {
                     self.arrange();
                 }
             });
-            let names: Vec<String> = self.objects.iter().map(|o| o.name.clone()).collect();
-            if names.is_empty() {
+            // Snapshot name + mesh health so the row body can mutate `self.objects` without a borrow clash.
+            let rows: Vec<(String, bool, String)> = self
+                .objects
+                .iter()
+                .map(|o| (o.name.clone(), o.health.is_clean(), o.health.summary()))
+                .collect();
+            if rows.is_empty() {
                 ui.weak("No models yet — Add a model to begin.");
             }
             let sel = self.selected;
             let mut new_selected = None;
             let mut to_remove = None;
-            for (i, name) in names.iter().enumerate() {
+            let mut to_repair = None;
+            for (i, (name, clean, summary)) in rows.iter().enumerate() {
+                let clean = *clean;
                 ui.horizontal(|ui| {
+                    if !clean {
+                        ui.colored_label(WARN, icons::WARN)
+                            .on_hover_text(format!("Mesh issues: {summary}"));
+                    }
                     if ui.selectable_label(Some(i) == sel, name.clone()).clicked() {
                         new_selected = Some(i);
                     }
                     if ui.small_button(icons::REMOVE).clicked() {
                         to_remove = Some(i);
                     }
+                    if !clean
+                        && ui
+                            .small_button("Repair")
+                            .on_hover_text("Weld vertices, drop bad faces, fix normals, fill holes")
+                            .clicked()
+                    {
+                        to_repair = Some(i);
+                    }
                 });
             }
             if let Some(i) = new_selected {
                 self.selected = Some(i);
                 changed = true;
+            }
+            if let Some(i) = to_repair {
+                self.repair_object(i);
             }
             if let Some(i) = to_remove {
                 self.objects.remove(i);
@@ -2838,15 +2906,21 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 fn scene_from_models(
     models: &[PositionedModel],
     selected: Option<usize>,
+    unhealthy: &[bool],
     build: (f32, f32, f32),
     over_height: bool,
 ) -> Scene {
     let mut model = Vec::new();
     for (i, m) in models.iter().enumerate() {
-        let color = if Some(i) == selected {
-            COLOR_SELECTED
-        } else {
-            COLOR_NORMAL
+        // A broken (non-watertight) model must read as red even when it's the selected object — the
+        // freshly-imported object is selected, and that's exactly the one you want flagged.
+        let sel = Some(i) == selected;
+        let bad = unhealthy.get(i).copied().unwrap_or(false);
+        let color = match (bad, sel) {
+            (true, true) => COLOR_UNHEALTHY_SEL,
+            (true, false) => COLOR_UNHEALTHY,
+            (false, true) => COLOR_SELECTED,
+            (false, false) => COLOR_NORMAL,
         };
         for t in m.world_triangles() {
             let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
@@ -3243,6 +3317,10 @@ fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
                     line(&mut v, prev, p, GIZMO_COLORS[axis]);
                     prev = p;
                 }
+                // Grab handle: a diamond bead threaded on the ring at its start angle, poles aligned
+                // to the rotation axis (so it reads as a knob strung on the wire), equator in-plane.
+                let bead = origin + u * len;
+                wire_octahedron(&mut v, bead, axes[axis], u, w, len * 0.09, GIZMO_COLORS[axis]);
             }
         }
     }
@@ -3294,6 +3372,19 @@ fn wire_cube(v: &mut Vec<LineVertex>, center: Vec3, half: f32, color: [f32; 3]) 
     }
 }
 
+/// A small wireframe octahedron (diamond bead) — the rotate-gizmo handle, threaded onto a ring.
+/// `n` is the rotation axis (poles point along it); `r`/`t` span the ring plane (the equator).
+fn wire_octahedron(v: &mut Vec<LineVertex>, center: Vec3, n: Vec3, r: Vec3, t: Vec3, half: f32, color: [f32; 3]) {
+    let top = center + n * half;
+    let bot = center - n * half;
+    let eq = [center + r * half, center + t * half, center - r * half, center - t * half];
+    for i in 0..4 {
+        line(v, top, eq[i], color);          // upper faces
+        line(v, bot, eq[i], color);          // lower faces
+        line(v, eq[i], eq[(i + 1) % 4], color); // equator
+    }
+}
+
 /// Downscale slice params so the longest side is at most `max_px`, preserving physical scale.
 fn downscale_params(mut p: SliceParams, max_px: u32) -> SliceParams {
     let maxdim = p.resolution.x.max(p.resolution.y);
@@ -3312,4 +3403,11 @@ fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+/// File name without its extension (e.g. `cali-dragon.stl` → `cali-dragon`) — used to name objects.
+fn file_stem(path: &std::path::Path) -> String {
+    path.file_stem()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name(path))
 }

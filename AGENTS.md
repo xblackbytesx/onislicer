@@ -46,7 +46,7 @@ Only `cli`, `app` (and future `server`) are native-only.
 | Crate | Responsibility | wasm-clean |
 |---|---|---|
 | `oni-types` | Cross-cutting value types: `Resolution`, `Mirror`, `FormatId`, `AntiAlias`, unit newtypes. (Small foundational crate — a pragmatic addition beyond the original plan list to keep the dep DAG acyclic.) | ✅ |
-| `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (`world_triangles()` includes any realized support geometry), plane↔mesh intersection, the support seam (`SupportGenerator` trait + `SupportStructure`/`SupportConfig`/`SupportPoint`/`Pillar`/`Bridge`). | ✅ |
+| `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (`world_triangles()` includes any realized support geometry), plane↔mesh intersection, the support seam (`SupportGenerator` trait + `SupportStructure`/`SupportConfig`/`SupportPoint`/`Pillar`/`Bridge`), mesh **health + repair** (`repair.rs`: weld-based `analyze`/`repair`). | ✅ |
 | `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. | ✅ |
 | `oni-support` | Auto-support generator (`AutoSupportGenerator`). Voxelizes the model once into a **rasterized occupancy `SolidGrid`** (built by slicing — robust on non-manifold / bad-normal sculpts where triangle ray tests fail); **all** collision (island grounding, "first solid below", bridge clearance) runs against it. Pipeline: overhang-face + grid **island** detection → thinning → **two-pass routing** (pass 1 vertical pillars to plate / first solid below; pass 2 **bridges** stranded contacts to the nearest pillar with a grid-checked strut). Whatever can't attach → `SupportStructure.unsupported` (red markers + status count). Straight pillars + flared foot + feathered tips + sphere-blended joints → `supports.geometry`. App Supports panel: Density + Strength presets + teal preview + red markers. Remaining: feathering, bracing. Implements geo's `SupportGenerator`. | ✅ |
 | `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
@@ -112,6 +112,31 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   invalidation), drawn as orange ring markers, and **persisted verbatim** in the project
   (`ProjectObject.drain_holes`). UI: a Drain holes section in the Prepare tab. (Auto lowest-point
   placement + conical holes are noted follow-ups.)
+- **Mesh health + repair** (`oni-geo/src/repair.rs`). STL is triangle soup with no shared vertices, so
+  both steps first **weld** coincident vertices, then build an **edge→face adjacency** map. Welding uses a
+  spatial hash with a **3×3×3 neighbour search** (`tol = max_dim·1e-5`) so copies of a point that straddle a
+  cell boundary still merge — plain grid-snapping misses those and manufactures phantom boundary edges.
+  `analyze(&Mesh) -> MeshHealth` reports holes (boundary-edge loops), non-manifold edges (>2 faces),
+  degenerate + duplicate faces, shell count (union-find), and winding inconsistency. **Aggressiveness was a
+  real trap** (everything got flagged): (1) "degenerate" is an **aspect-ratio sliver test**
+  (`2·area < 1e-6·longest_edge²`, scale- & vertex-order-invariant), NOT an absolute-area test — the old
+  absolute test flagged every small triangle on a large model, *dropped them from adjacency, and turned
+  their neighbours' edges into false holes* (one bad threshold inflated BOTH counts); (2) `is_clean()` keys
+  only on watertight + manifold + consistent winding — **degenerate slivers and duplicate faces are reported
+  but never flag** (an even-odd raster slicer tolerates them). `repair(&Mesh) -> (Mesh, RepairReport)`:
+  weld → drop degenerate/duplicate → **unify winding** (BFS flood-fill across manifold edges, then per-shell
+  outward flip by signed volume) → **fill holes** (fan-triangulate boundary loops, wound opposite the
+  boundary; a 2nd consistency pass orients patches). Caveat: fan-fill of large, non-planar holes is crude
+  but watertight. Pure std `HashMap`/`HashSet` + glam → **wasm-clean**; unit tests in the module
+  (`make test`). **App wiring** (`oni-app`): `SceneObject.health: MeshHealth` is computed in
+  `SceneObject::new` (the single import chokepoint — covers STL/3MF/project load); imports that aren't clean
+  append a `⚠` hint to the status. Convention mirrors Lychee: **red plate tint (`COLOR_UNHEALTHY`, brighter
+  `COLOR_UNHEALTHY_SEL` when also selected — red wins over selection amber) only when not watertight
+  (holes)**; lesser issues just get a **`⚠` icon + tooltip** in the object list, each with a per-row
+  **Repair** button → `repair_object(idx)` (replaces the mesh, refreshes health, drops now-stale
+  supports/hollow, `request_repaint` so the row updates same-frame). Detection on import + repair on click
+  are both **synchronous** (brief hitch on huge meshes) — backgrounding via the hollow-style job queue is the
+  noted follow-up, along with a "Auto-repair on load" preference.
 
 ## Profile schema = a versioned public contract
 
