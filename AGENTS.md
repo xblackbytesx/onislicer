@@ -266,6 +266,17 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   the active settings). A **Recent ▾** menu reopens past projects; with resume
   enabled (Settings, default on), startup shows a dismissable top **banner** offering the most recent
   project that still exists on disk (`RecentProject`, persisted under the `recent` storage key).
+  **Undo/redo** (menubar **Edit** menu — Undo `Ctrl+Z`, Redo `Ctrl+Y`/`Ctrl+Shift+Z`, each greyed when
+  its stack is empty) uses **full-scene snapshots** (`SceneSnapshot` = cloned `objects` + `selected`;
+  `SceneObject: Clone`; depth `HISTORY_CAP`). Rather than hooking every mutation, `maybe_commit_history`
+  (last thing in `update`) diffs a cheap per-frame `scene_signature` (object ids/transforms, support &
+  hollow presence + `hollow_key`, triangle count + health proxies, drain holes — **not** selection) and
+  commits one entry **only when `scene_settled`** (no pointer/keyboard drag, no `drag_mode`, no pending
+  support-regen or background hollow) — so a whole gizmo drag, or a tilt-that-regenerates-supports,
+  collapses into one undo step. Covers scene edits (add/remove/transform/arrange/supports/hollow/drain/
+  repair); printer/resin/format selection is **not** undoable. Opening a project clears history and
+  reseeds the baseline after the async re-hollows land (`history_seed_pending`). Follow-up: `Arc`-share
+  immutable meshes so deep histories on huge models stay cheap.
   Placement math is shared via `oni_geo::place_on_plate`. A right-edge **layer-range clip slider**
   (two handles, `clip_lo`/`clip_hi`) dissects the model in the 3D view: the model fragment shader
   discards world-Z outside `[clip_lo, clip_hi] * layer_height` (a **render-only cut**, no re-slice;

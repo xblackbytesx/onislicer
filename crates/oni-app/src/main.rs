@@ -281,6 +281,9 @@ struct DrainHoleLocal {
     length_mm: f32,
 }
 
+/// `Clone` so the undo/redo history can snapshot the whole scene. The clone keeps the same `id` (so an
+/// in-flight background job still maps back after an undo).
+#[derive(Clone)]
 struct SceneObject {
     /// Stable id (monotonic), so background jobs can map results back across list edits.
     id: u64,
@@ -398,6 +401,18 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+/// Max undo depth. Each entry is a full clone of the scene (meshes included), so this bounds memory;
+/// Arc-sharing the immutable meshes is the obvious follow-up if deep histories on huge models bite.
+const HISTORY_CAP: usize = 30;
+
+/// A point-in-time copy of the editable scene for undo/redo. Selection is restored but is *not* part of
+/// the change-signature, so merely selecting a different object never creates a history entry.
+#[derive(Default, Clone)]
+struct SceneSnapshot {
+    objects: Vec<SceneObject>,
+    selected: Option<usize>,
+}
+
 struct App {
     reg: ProfileRegistry,
     // Selected printer (hardware) and resin (all print settings); ids are kept sorted + in sync with
@@ -482,6 +497,16 @@ struct App {
     recent: Vec<RecentProject>,
     /// Set at startup to the project the resume banner offers; cleared once opened or dismissed.
     resume_offer: Option<PathBuf>,
+
+    // Undo/redo: full-scene snapshots. `history_baseline`(+`_sig`) is the last committed state; a
+    // settled change different from it commits the baseline to `undo` and clears `redo`.
+    undo: Vec<SceneSnapshot>,
+    redo: Vec<SceneSnapshot>,
+    history_baseline: SceneSnapshot,
+    history_baseline_sig: u64,
+    /// After a project open, the baseline is reseeded once the async re-hollows finish, so their arrival
+    /// isn't mistaken for an undoable edit.
+    history_seed_pending: bool,
 }
 
 impl App {
@@ -570,9 +595,17 @@ impl App {
             drain_diameter_mm: 3.0,
             recent,
             resume_offer,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            history_baseline: SceneSnapshot::default(),
+            history_baseline_sig: 0,
+            history_seed_pending: false,
         };
         app.rebuild();
         app.frame_camera();
+        // Seed the history baseline with the initial (empty) scene so the first edit is undoable.
+        app.history_baseline = app.scene_snapshot();
+        app.history_baseline_sig = app.scene_signature();
         app
     }
 
@@ -617,6 +650,138 @@ impl App {
             self.resin_idx = pos;
             self.needs_rebuild = true;
         }
+    }
+
+    // ---- Undo / redo -------------------------------------------------------------------------
+
+    fn scene_snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot {
+            objects: self.objects.clone(),
+            selected: self.selected,
+        }
+    }
+
+    /// A cheap fingerprint of the *editable* scene (everything undo restores, minus selection). It's
+    /// recomputed every frame to detect edits without hooking every mutation site; it intentionally
+    /// omits raw mesh/geometry bytes and folds in only cheap proxies (triangle count + health) that move
+    /// whenever the geometry meaningfully changes (add/remove/transform/support/hollow/drain/repair).
+    fn scene_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.objects.len().hash(&mut h);
+        for o in &self.objects {
+            o.id.hash(&mut h);
+            for v in o.rot {
+                v.to_bits().hash(&mut h);
+            }
+            o.scale_pct.to_bits().hash(&mut h);
+            for v in o.pos {
+                v.to_bits().hash(&mut h);
+            }
+            o.support_lift_mm.to_bits().hash(&mut h);
+            o.supports.is_some().hash(&mut h);
+            o.hollow_shell.is_some().hash(&mut h);
+            if let Some((s, w)) = o.hollow_key {
+                s.to_bits().hash(&mut h);
+                w.to_bits().hash(&mut h);
+            }
+            o.mesh.triangle_count().hash(&mut h);
+            // Health proxies geometry changes from a repair (holes filled, faces dropped, etc.).
+            o.health.boundary_edges.hash(&mut h);
+            o.health.non_manifold_edges.hash(&mut h);
+            o.health.degenerate_tris.hash(&mut h);
+            o.drain_holes.len().hash(&mut h);
+            for d in &o.drain_holes {
+                for v in [d.point.x, d.point.y, d.point.z, d.dir.x, d.dir.y, d.dir.z, d.radius_mm, d.length_mm] {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// The scene is at rest: no active gizmo/pointer drag, no focused text field, and no pending
+    /// debounced/async edit (support regen or background hollow). History only commits at rest, so a
+    /// whole drag or a tilt-then-regen collapses into one undo step.
+    fn scene_settled(&self, ctx: &egui::Context) -> bool {
+        !ctx.is_using_pointer()
+            && !ctx.wants_keyboard_input()
+            && matches!(self.drag_mode, DragMode::None)
+            && self.support_regen_at.is_none()
+            && self.hollow_active.is_none()
+            && self.hollow_queue.is_empty()
+    }
+
+    /// Commit a history entry when the scene differs from the baseline and has settled.
+    fn maybe_commit_history(&mut self, ctx: &egui::Context) {
+        let sig = self.scene_signature();
+        // After a project open, wait for the async re-hollows to land, then reseed the baseline to the
+        // fully-restored scene (so the load itself is never an undo step).
+        if self.history_seed_pending {
+            if self.scene_settled(ctx) {
+                self.history_baseline = self.scene_snapshot();
+                self.history_baseline_sig = sig;
+                self.history_seed_pending = false;
+            } else {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if sig == self.history_baseline_sig {
+            return;
+        }
+        if !self.scene_settled(ctx) {
+            ctx.request_repaint(); // keep checking until it settles
+            return;
+        }
+        let snap = self.scene_snapshot();
+        let prev = std::mem::replace(&mut self.history_baseline, snap);
+        self.undo.push(prev);
+        if self.undo.len() > HISTORY_CAP {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.history_baseline_sig = sig;
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            let cur = self.scene_snapshot();
+            self.redo.push(cur);
+            self.restore_snapshot(prev);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            let cur = self.scene_snapshot();
+            self.undo.push(cur);
+            self.restore_snapshot(next);
+        }
+    }
+
+    fn restore_snapshot(&mut self, snap: SceneSnapshot) {
+        self.objects = snap.objects.clone();
+        self.selected = snap.selected;
+        self.history_baseline_sig = self.scene_signature();
+        self.history_baseline = snap;
+        self.needs_rebuild = true;
+    }
+
+    /// Clear history and reseed the baseline to the current scene (e.g. after opening a project — you
+    /// can't undo across a load).
+    fn reset_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.history_baseline = self.scene_snapshot();
+        self.history_baseline_sig = self.scene_signature();
     }
 
     /// Re-derive the sorted printer/resin id lists from `reg` after add/edit/delete, keeping the
@@ -1735,6 +1900,10 @@ impl App {
         }
         self.rebuild();
         self.frame_camera();
+        // A project open is a fresh session — you can't undo across it. Clear now and reseed the
+        // baseline once the background re-hollows finish (see `maybe_commit_history`).
+        self.reset_history();
+        self.history_seed_pending = true;
     }
 
     /// Move `path` to the front of the recent list (dedup).
@@ -1897,6 +2066,8 @@ impl App {
         let mut do_add = false;
         let mut open_recent: Option<PathBuf> = None;
         let mut open_settings = false;
+        let (mut do_undo, mut do_redo) = (false, false);
+        let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
         let recent = self.recent.clone();
 
         ui.horizontal(|ui| {
@@ -1933,6 +2104,23 @@ impl App {
                 ui.separator();
                 if ui.button(format!("{} Settings…", icons::SETTINGS)).clicked() {
                     open_settings = true;
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button("Edit", |ui| {
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("Undo").shortcut_text("Ctrl+Z"))
+                    .clicked()
+                {
+                    do_undo = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("Redo").shortcut_text("Ctrl+Y"))
+                    .clicked()
+                {
+                    do_redo = true;
                     ui.close_menu();
                 }
             });
@@ -1977,6 +2165,12 @@ impl App {
             });
         });
 
+        if do_undo {
+            self.undo();
+        }
+        if do_redo {
+            self.redo();
+        }
         if do_open {
             self.open_project();
         }
@@ -2897,6 +3091,28 @@ impl eframe::App for App {
         self.poll_slice(ctx);
         self.poll_hollow();
         self.poll_support_regen(ctx);
+        // Undo/redo keyboard shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z). COMMAND = Ctrl/⌘ per platform.
+        // Skipped while a text field is focused so it keeps its own text-undo.
+        let (mut do_undo, mut do_redo) = (false, false);
+        if !ctx.wants_keyboard_input() {
+            ctx.input_mut(|i| {
+                use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
+                if i.consume_shortcut(&Sc::new(M::COMMAND, Key::Z)) {
+                    do_undo = true;
+                }
+                if i.consume_shortcut(&Sc::new(M::COMMAND, Key::Y))
+                    || i.consume_shortcut(&Sc::new(M::COMMAND | M::SHIFT, Key::Z))
+                {
+                    do_redo = true;
+                }
+            });
+        }
+        if do_undo {
+            self.undo();
+        }
+        if do_redo {
+            self.redo();
+        }
         self.handle_file_drops(ctx);
         self.settings_window(ctx);
         self.printer_editor(ctx);
@@ -2933,6 +3149,9 @@ impl eframe::App for App {
                 ViewMode::Mask2D => self.workspace_2d(ui, ctx, rect, &response),
             }
         });
+
+        // Capture an undo entry once a scene edit has settled (last thing each frame).
+        self.maybe_commit_history(ctx);
     }
 }
 
