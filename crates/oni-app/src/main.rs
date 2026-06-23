@@ -10,7 +10,7 @@ mod viewport;
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
 use oni_geo::{
-    stl::load_stl_path, Aabb, DrainHole, Mesh, PositionedModel, RaftFootprint, RaftStyle,
+    stl::load_stl_path, Aabb, DrainHole, Mat4, Mesh, PositionedModel, RaftFootprint, RaftStyle,
     SupportConfig, SupportGenerator, SupportStructure, Vec2, Vec3,
 };
 use oni_profiles::{
@@ -45,6 +45,9 @@ const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
 const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
 /// How far a drain hole reaches past the wall into the cavity (mm), added to the hollow wall.
 const DRAIN_PENETRATION_MM: f32 = 5.0;
+/// Idle delay (seconds) before auto-regenerating supports after a tilt/scale, so a continuous drag
+/// triggers a single regen on settle rather than one per frame.
+const SUPPORT_REGEN_DEBOUNCE: f64 = 0.25;
 /// UI accent (amber) — active tab, selections, focus. Mirrors the viewport's selected-object colour.
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(238, 158, 64);
 const WARN: egui::Color32 = egui::Color32::from_rgb(230, 110, 60);
@@ -284,6 +287,13 @@ struct SceneObject {
     /// object moves so stale supports never get sliced.
     supports: Option<SupportStructure>,
     support_xform: Option<([f32; 3], f32, [f32; 3])>,
+    /// The world placement transform the supports were built at, so a plain move / Z-spin can rigidly
+    /// transform them to follow the model instead of dropping them.
+    support_xform_mat: Option<Mat4>,
+    /// Set when supports were dropped by a tilt/scale change and an auto-regeneration is pending.
+    support_regen: bool,
+    /// Last-seen `xform_key`, to debounce auto-regen while a tilt/scale is still changing.
+    prev_xform: ([f32; 3], f32, [f32; 3]),
     /// Extra Z lift applied while supported, so the model floats off the plate and the pillars (+ a
     /// raft) have room underneath. Set on Generate from `support_cfg.lift_mm`; reset to 0 when supports
     /// are cleared or dropped.
@@ -308,6 +318,9 @@ impl SceneObject {
             pos,
             supports: None,
             support_xform: None,
+            support_xform_mat: None,
+            support_regen: false,
+            prev_xform: (rot, scale_pct, pos),
             support_lift_mm: 0.0,
             hollow_shell: None,
             hollow_key: None,
@@ -440,6 +453,9 @@ struct App {
     support_cfg: SupportConfig,
     support_density: SupportDensity,
     support_strength: SupportStrength,
+    /// When a tilt/scale invalidated supports, the egui-time deadline to auto-regenerate (debounced so
+    /// it fires once after the transform settles, never mid-drag).
+    support_regen_at: Option<f64>,
     /// Wall thickness (mm) used by the Hollow action.
     hollow_wall_mm: f32,
     /// Background hollowing: the in-flight job and the queue of pending requests (so the UI stays
@@ -533,6 +549,7 @@ impl App {
             settings,
             show_settings: false,
             support_cfg: SupportConfig::default(),
+            support_regen_at: None,
             support_density: SupportDensity::Medium,
             support_strength: SupportStrength::Medium,
             hollow_wall_mm: 1.9,
@@ -627,6 +644,7 @@ impl App {
         // down to the plate and a raft has room underneath).
         self.objects[idx].support_lift_mm = cfg.lift_mm.max(0.0);
         let pm = self.objects[idx].positioned();
+        let xform_mat = pm.transform;
         match AutoSupportGenerator.generate(&pm, &cfg) {
             Ok(s) => {
                 let n = s.tips.len();
@@ -634,6 +652,8 @@ impl App {
                 let key = self.objects[idx].xform_key();
                 self.objects[idx].supports = Some(s);
                 self.objects[idx].support_xform = Some(key);
+                self.objects[idx].support_xform_mat = Some(xform_mat);
+                self.objects[idx].support_regen = false;
                 self.needs_rebuild = true;
                 self.status = if unsupported > 0 {
                     format!(
@@ -655,6 +675,8 @@ impl App {
         if let Some(obj) = self.objects.get_mut(idx) {
             obj.supports = None;
             obj.support_xform = None;
+            obj.support_xform_mat = None;
+            obj.support_regen = false;
             obj.support_lift_mm = 0.0;
             self.needs_rebuild = true;
             self.status = "Cleared supports.".to_string();
@@ -738,6 +760,32 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.hollow_active = None;
                 self.pump_hollow_queue();
+            }
+        }
+    }
+
+    /// Auto-regenerate supports invalidated by a tilt/scale, once the transform has settled (debounced)
+    /// and no gizmo drag is active. Called once per frame from `update`.
+    fn poll_support_regen(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.support_regen_at else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        if now < at || !matches!(self.drag_mode, DragMode::None) {
+            ctx.request_repaint(); // keep waiting for the transform to settle / drag to end
+            return;
+        }
+        self.support_regen_at = None;
+        let ids: Vec<u64> = self
+            .objects
+            .iter()
+            .filter(|o| o.support_regen)
+            .map(|o| o.id)
+            .collect();
+        for id in ids {
+            if let Some(idx) = self.objects.iter().position(|o| o.id == id) {
+                self.objects[idx].support_regen = false;
+                self.generate_supports(idx);
             }
         }
     }
@@ -899,19 +947,56 @@ impl App {
         let Some(printer) = self.current_printer() else {
             return;
         };
-        // Drop supports left stale by a placement change (they're absolute world geometry); the model
-        // settles back onto the plate (lift reset).
+        // React to placement changes: a plain move or Z-spin keeps supports/rafts (rigidly transformed
+        // to follow the model); a tilt (X/Y rotation) or scale invalidates them → debounced auto-regen.
+        let now = self.egui_ctx.input(|i| i.time);
+        let mut rehollow: Vec<(u64, f32)> = Vec::new();
         for o in self.objects.iter_mut() {
-            if o.supports.is_some() && o.support_xform != Some(o.xform_key()) {
-                o.supports = None;
-                o.support_xform = None;
-                o.support_lift_mm = 0.0;
+            let cur = o.xform_key();
+            let moved = cur != o.prev_xform;
+            o.prev_xform = cur;
+
+            if o.supports.is_some() {
+                let built = o.support_xform.unwrap_or(cur);
+                if built != cur {
+                    let tilt_or_scale = built.0[0] != cur.0[0]
+                        || built.0[1] != cur.0[1]
+                        || (built.1 - cur.1).abs() > 1e-4;
+                    if tilt_or_scale {
+                        // Overhangs/spacing changed → invalidate now, regenerate once it settles.
+                        o.supports = None;
+                        o.support_xform = None;
+                        o.support_xform_mat = None;
+                        o.support_lift_mm = 0.0;
+                        o.support_regen = true;
+                        self.support_regen_at = Some(now + SUPPORT_REGEN_DEBOUNCE);
+                    } else {
+                        // Pure move and/or Z-spin → rigidly transform the world-space supports to follow.
+                        let t1 = o.positioned().transform;
+                        if let (Some(t0), Some(sup)) = (o.support_xform_mat, o.supports.as_mut()) {
+                            transform_supports(sup, t1 * t0.inverse());
+                        }
+                        o.support_xform = Some(cur);
+                        o.support_xform_mat = Some(t1);
+                    }
+                }
+            } else if o.support_regen && moved {
+                // Keep deferring the regen while a tilt/scale is still being adjusted.
+                self.support_regen_at = Some(now + SUPPORT_REGEN_DEBOUNCE);
             }
-            // The hollow shell is local (moves/rotates/lifts with the object) but a scale change would
-            // distort its wall thickness → drop it so the model goes solid until re-hollowed.
+
+            // The hollow shell is local (follows move/rotate/lift) but a scale change distorts its wall;
+            // re-hollow at the same wall (backgrounded) instead of just going solid.
             if o.hollow_shell.is_some() && o.hollow_key.map(|k| k.0) != Some(o.scale_pct) {
+                let wall = o.hollow_key.map(|k| k.1).unwrap_or(1.9);
+                rehollow.push((o.id, wall));
                 o.hollow_shell = None;
                 o.hollow_key = None;
+            }
+        }
+        for (id, wall) in rehollow {
+            if let Some(idx) = self.objects.iter().position(|o| o.id == id) {
+                self.enqueue_hollow(idx, wall, false);
             }
         }
         let mut models = self.positioned_models();
@@ -2626,6 +2711,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_slice(ctx);
         self.poll_hollow();
+        self.poll_support_regen(ctx);
         self.settings_window(ctx);
         self.printer_editor(ctx);
         self.resin_editor(ctx);
@@ -2782,6 +2868,32 @@ fn scene_from_models(
     let mut grid = plate_grid(build.0, build.1);
     grid.extend(build_volume_box(build.0, build.1, build.2, box_color));
     Scene { model, grid }
+}
+
+/// Rigidly transform a support structure's world-space geometry by `m` (used to make supports/rafts
+/// follow a plain move or Z-spin without regenerating).
+fn transform_supports(sup: &mut SupportStructure, m: Mat4) {
+    if let Some(g) = sup.geometry.as_mut() {
+        *g = g.transformed(&m);
+    }
+    for p in &mut sup.points {
+        p.pos = m.transform_point3(p.pos);
+    }
+    for p in &mut sup.unsupported {
+        p.pos = m.transform_point3(p.pos);
+    }
+    for t in &mut sup.tips {
+        t.contact = m.transform_point3(t.contact);
+        t.base = m.transform_point3(t.base);
+    }
+    for p in &mut sup.pillars {
+        p.base = m.transform_point3(p.base);
+        p.top = m.transform_point3(p.top);
+    }
+    for b in &mut sup.bridges {
+        b.a = m.transform_point3(b.a);
+        b.b = m.transform_point3(b.b);
+    }
 }
 
 /// Overlay each object's realized support geometry into the scene, in the distinct support colour,
