@@ -14,7 +14,8 @@ use oni_geo::{
     RaftStyle, SupportConfig, SupportGenerator, SupportStructure, Vec2, Vec3,
 };
 use oni_profiles::{
-    PrinterProfile, PrintSettings, ProfileFile, ProfileRegistry, ProfileSource, ResinProfile,
+    PrinterProfile, PrintSettings, ProfileFile, ProfileId, ProfileRegistry, ProfileSource,
+    ResinProfile,
 };
 use oni_slice::{MultiSlicer, SliceParams, SliceSummary, Slicer};
 use oni_support::AutoSupportGenerator;
@@ -592,6 +593,30 @@ impl App {
     /// The active print settings = the selected resin's `base` (printer supplies hardware separately).
     fn settings_from_ui(&self) -> PrintSettings {
         self.current_resin().map(|r| r.base).unwrap_or_else(default_settings)
+    }
+
+    /// After a printer change, if the selected resin isn't tuned for (or generic to) the new printer,
+    /// move the selection to the first resin that is. Generics always qualify, so a match always exists.
+    fn ensure_valid_resin(&mut self) {
+        let Some(pid) = self.printer_ids.get(self.printer_idx).cloned() else {
+            return;
+        };
+        let ok = self
+            .resin_ids
+            .get(self.resin_idx)
+            .and_then(|id| self.reg.resin(id))
+            .is_some_and(|r| self.reg.resin_targets_printer(r, &pid));
+        if ok {
+            return;
+        }
+        if let Some(pos) = self
+            .resin_ids
+            .iter()
+            .position(|id| self.reg.resin(id).is_some_and(|r| self.reg.resin_targets_printer(r, &pid)))
+        {
+            self.resin_idx = pos;
+            self.needs_rebuild = true;
+        }
     }
 
     /// Re-derive the sorted printer/resin id lists from `reg` after add/edit/delete, keeping the
@@ -2352,6 +2377,25 @@ impl App {
             .collect();
         let cur_printer = self.current_printer();
         let cur_resin = self.current_resin();
+        // Resin picker filters by the selected printer: show generics + resins tuned for this printer.
+        let printer_id: Option<String> = cur_printer.as_ref().map(|p| p.meta.id.0.clone());
+        let resin_visible: Vec<bool> = self
+            .resin_ids
+            .iter()
+            .map(|id| match &printer_id {
+                Some(pid) => self
+                    .reg
+                    .resin(id)
+                    .map_or(true, |r| self.reg.resin_targets_printer(r, pid.as_str())),
+                None => true,
+            })
+            .collect();
+        let resin_tuned_label: Option<String> = cur_resin.as_ref().map(|r| {
+            match r.tuned_for.as_ref().and_then(|pid| self.reg.printer(&pid.0)) {
+                Some(p) => format!("Tuned for {}", p.meta.name),
+                None => "Generic · any printer".to_string(),
+            }
+        });
         let over_height = self.over_height;
         let top_z = self.object_aabbs.iter().map(|bb| bb.max.z).fold(0.0_f32, f32::max);
 
@@ -2383,7 +2427,11 @@ impl App {
                     .selected_text(resin_names.get(self.resin_idx).cloned().unwrap_or_else(|| "—".into()))
                     .show_ui(ui, |ui| {
                         for (i, name) in resin_names.iter().enumerate() {
-                            ui.selectable_value(&mut self.resin_idx, i, name.clone());
+                            // Only this printer's resins (+ generics); always keep the current
+                            // selection visible so it's never silently lost after a retag.
+                            if resin_visible[i] || i == self.resin_idx {
+                                ui.selectable_value(&mut self.resin_idx, i, name.clone());
+                            }
                         }
                     });
                 if ui.button(icons::EDIT).on_hover_text("Edit resin").clicked() {
@@ -2392,6 +2440,9 @@ impl App {
             });
             if let Some(r) = &cur_resin {
                 let s = &r.base;
+                if let Some(lbl) = &resin_tuned_label {
+                    ui.weak(lbl.as_str());
+                }
                 ui.weak(format!(
                     "{} µm · {:.1}s / {:.0}s · {} bottom",
                     s.layer_height_um, s.exposure.normal_s, s.exposure.bottom_s, s.bottom_layers
@@ -2445,6 +2496,7 @@ impl App {
         // Deferred side effects (avoid borrowing self inside the closures above).
         if self.printer_idx != prev_printer {
             self.frame_build_volume();
+            self.ensure_valid_resin();
             self.needs_rebuild = true;
         }
         if self.resin_idx != prev_resin {
@@ -2635,6 +2687,16 @@ impl App {
         let mut aa = r.base.anti_alias.factor().max(1) as u8;
         let (mut do_delete, mut do_revert, mut do_export, mut do_import, mut do_duplicate) =
             (false, false, false, false, false);
+        // "Tuned for" choices — built before the window so the closure (which holds `&mut r`) never
+        // borrows `self`. Index 0 = generic; the rest are the available printers.
+        let printer_choices: Vec<(Option<ProfileId>, String)> =
+            std::iter::once((None, "Generic / any printer".to_string()))
+                .chain(self.printer_ids.iter().map(|id| {
+                    let name = self.reg.printer(id).map(|p| p.meta.name.clone()).unwrap_or_else(|| id.clone());
+                    (Some(ProfileId(id.clone())), name)
+                }))
+                .collect();
+        let mut tuned_idx = printer_choices.iter().position(|(pid, _)| pid == &r.tuned_for).unwrap_or(0);
         egui::Window::new("Edit resin")
             .open(&mut open)
             .resizable(true)
@@ -2656,6 +2718,18 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("Color");
                         changed |= ui.text_edit_singleline(&mut color).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Tuned for");
+                        egui::ComboBox::from_id_salt("resin-tuned-for")
+                            .selected_text(printer_choices.get(tuned_idx).map(|(_, n)| n.as_str()).unwrap_or(""))
+                            .show_ui(ui, |ui| {
+                                for (i, (_, name)) in printer_choices.iter().enumerate() {
+                                    ui.selectable_value(&mut tuned_idx, i, name.clone());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Which printer this resin was tuned for (filters the resin list). Generic = any printer.");
                     });
                 });
                 section(ui, "Layers", |ui| {
@@ -2730,6 +2804,11 @@ impl App {
         } else {
             AntiAlias::Grayscale { samples: aa }
         };
+        let new_tuned = printer_choices.get(tuned_idx).and_then(|(pid, _)| pid.clone());
+        if new_tuned != r.tuned_for {
+            r.tuned_for = new_tuned;
+            changed = true;
+        }
 
         let id = r.meta.id.0.clone();
         if do_delete {

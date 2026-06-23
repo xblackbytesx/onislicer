@@ -157,10 +157,21 @@ still carries the `(vendor, material, color)` facets for display/library groupin
 (printer+resin+tuned-settings join) remains in the schema for bundled per-µm presets and export/compat,
 but is **not** on the app's active path.
 
+**Resin↔printer affinity (soft):** since exposure/lift genuinely differ per printer, `ResinProfile` has an
+optional `tuned_for: Option<ProfileId>` (`#[serde(default)]`; `None` = generic/any printer; bundled resins
+stay generic). It is a **UI hint + picker filter, never a slice constraint** — `build_params` still pairs
+any resin with any printer. The Export-tab resin dropdown shows only generics + resins targeting the
+selected printer (`reg.resin_targets_printer`, which treats a dangling ref as generic), always keeps the
+current selection visible, labels the active resin ("Tuned for …" / "Generic · any printer"), and re-pins
+to a valid resin on printer change (`ensure_valid_resin`, only there — not mid-edit). The resin editor's
+Identity card has a "Tuned for" combo. Distinct roles: `tuned_for` = soft per-resin hint; `PrintProfile` =
+the (still-unused) hard printer+resin combo.
+
 **GUI selection + editing.** The Print tab is a slim **selectors + summary** panel: a Printer dropdown
-and a Resin dropdown (flat, by name), each with a ✎ that opens a management modal, plus a read-only
-summary, output format, and Slice. The old brand→type→color→µm cascade was retired in favour of the
-flat resin selector. Editors (`printer_editor`/`resin_editor`, modeled on `settings_window`) are
+and a Resin dropdown (by name, **filtered to the selected printer** — generics + that printer's tuned
+resins, see "Resin↔printer affinity" above), each with a ✎ that opens a management modal, plus a
+read-only summary, output format, and Slice. The old brand→type→color→µm cascade was retired in favour of
+the flat resin selector. Editors (`printer_editor`/`resin_editor`, modeled on `settings_window`) are
 **clone-on-edit**: opening one on a bundled/community profile forks a `User` copy (`fork_printer`/
 `fork_resin`, id/name suffixed `-custom`) so built-ins stay pristine; edits apply live
 (`needs_rebuild`) and support Duplicate/Revert(snapshot)/Delete/Export…/Import…. Registry mutation API:

@@ -143,6 +143,11 @@ pub struct ResinProfile {
     pub material: String,
     #[serde(default)]
     pub color: Option<String>,
+    /// Printer this resin's settings were tuned for. `None` = generic / any printer. Loose coupling by
+    /// id (same convention as [`PrintProfile::printer`]); never a hard slice constraint — it only filters
+    /// the resin picker and labels the resin in the UI.
+    #[serde(default)]
+    pub tuned_for: Option<ProfileId>,
     pub base: PrintSettings,
 }
 
@@ -339,6 +344,16 @@ impl ProfileRegistry {
         self.prints.values()
     }
 
+    /// Whether `resin` should appear for `printer_id`: a generic resin (`tuned_for` is `None`), an exact
+    /// match, or a **dangling** reference to a printer that no longer exists (treated as generic so the
+    /// resin is never permanently hidden). This is a soft picker filter, not a slice constraint.
+    pub fn resin_targets_printer(&self, resin: &ResinProfile, printer_id: &str) -> bool {
+        match &resin.tuned_for {
+            None => true,
+            Some(t) => t.0 == printer_id || self.printer(&t.0).is_none(),
+        }
+    }
+
     /// Matched print profiles whose `printer` references `printer_id` — the candidate set the resin
     /// brand/type/color/layer-height filter narrows down.
     pub fn prints_for_printer<'a>(
@@ -447,5 +462,49 @@ default_format = "goo"
         assert!(reg.resin("user/scratch-resin").is_some());
         reg.remove_resin("user/scratch-resin");
         assert!(reg.resin("user/scratch-resin").is_none());
+    }
+
+    #[test]
+    fn resin_tuned_for_is_optional_and_roundtrips() {
+        // Bundled resins (and any older file) omit `tuned_for` → loads as None (generic).
+        let reg = ProfileRegistry::with_bundled();
+        assert!(reg.resins().all(|r| r.tuned_for.is_none()), "bundled resins are generic");
+
+        // A resin TOML that sets `tuned_for` round-trips.
+        let toml = r#"
+[[resins]]
+meta = { id = "user/grey-saturn", schema_version = 1, name = "Grey (Saturn)" }
+tuned_for = "elegoo/saturn-4-ultra"
+base = { layer_height_um = 50, exposure = { normal_s = 2.5, bottom_s = 30.0 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 180.0 } }
+"#;
+        let mut reg2 = ProfileRegistry::with_bundled();
+        reg2.import_str(toml, ProfileSource::User).unwrap();
+        let r = reg2.resin("user/grey-saturn").unwrap();
+        assert_eq!(r.tuned_for.as_ref().map(|p| p.0.as_str()), Some("elegoo/saturn-4-ultra"));
+    }
+
+    #[test]
+    fn resin_targets_printer_filter() {
+        let reg = ProfileRegistry::with_bundled();
+        let printer = reg.printers().next().unwrap().meta.id.0.clone();
+
+        let mut generic = reg.resins().next().unwrap().clone();
+        generic.tuned_for = None;
+        assert!(reg.resin_targets_printer(&generic, &printer), "generic matches any printer");
+
+        let mut exact = generic.clone();
+        exact.tuned_for = Some(ProfileId(printer.clone()));
+        assert!(reg.resin_targets_printer(&exact, &printer), "exact id matches");
+        assert!(
+            !reg.resin_targets_printer(&exact, "elegoo/some-other-printer"),
+            "a real-but-different printer does not match"
+        );
+
+        let mut dangling = generic.clone();
+        dangling.tuned_for = Some(ProfileId("elegoo/deleted-printer".to_string()));
+        assert!(
+            reg.resin_targets_printer(&dangling, &printer),
+            "dangling reference falls back to generic"
+        );
     }
 }
