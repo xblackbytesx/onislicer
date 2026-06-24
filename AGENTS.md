@@ -331,9 +331,18 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   the plate faces. It's a **fixed reference**, deliberately *not* coupled to `PrinterProfile.mirror` or
   the camera: the viewport is world-space/un-mirrored and the LCD mirror is compensated in slicing, so
   whatever you orient toward the marker is what prints at the printer's front (Lychee/Chitubox
-  semantics). Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping,
-  capping the cut face. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see
-  `oni-app/src/viewport.rs`).
+  semantics). **Tools ▸ Simulator** (`enter_simulator`/`poll_simulator`/`simulator_bar`, gated on
+  `layer_count>0`) plays the print back **physically upside-down** — plate slab on top, the part hanging
+  and growing downward, the plate **lifting** as it builds — with a bottom transport (play/pause/scrub/
+  speed) and an **estimated print-time** readout (`estimate_layer_times`, from the resin's exposure +
+  lift/retract/rest settings) the playback is paced against. It **reuses the layer clip + cap + on-demand
+  `MultiSlicer`**; the only new renderer piece is a `Uniforms.model` matrix (identity normally; the sim's
+  `display_z = N·h − slicer_z` flip+lift, applied in all three vertex shaders — `world_z` stays pre-model
+  so the clip band remains in slicer space). It's **world-space** (no LCD mirror, like the cap) and
+  `sim_active` swaps the scene dressing (`sim_scene`: part + plate slab, no grid/box/marker), drops the
+  clip floor below the slab, and gates gizmos/tools off. *Island/print-failure flagging is deferred.*
+  Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping the cut
+  face. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
   by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked

@@ -52,6 +52,9 @@ const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
 /// "Front of the printer" marker — a warm accent so it reads as an orientation cue, distinct from the
 /// cool grid/build-box. A fixed reference: whatever you face toward it is what prints at the printer's front.
 const FRONT_MARKER_COLOR: [f32; 3] = [0.85, 0.60, 0.25];
+/// Build-plate slab in the print simulator — a metallic grey so the upside-down part reads as hanging
+/// from a plate.
+const COLOR_PLATE: [f32; 3] = [0.55, 0.57, 0.60];
 /// How far a drain hole reaches past the wall into the cavity (mm), added to the hollow wall.
 const DRAIN_PENETRATION_MM: f32 = 5.0;
 /// Idle delay (seconds) before auto-regenerating supports after a tilt/scale, so a continuous drag
@@ -65,8 +68,8 @@ const WARN: egui::Color32 = egui::Color32::from_rgb(230, 110, 60);
 /// call sites read intent, not codepoints.
 mod icons {
     pub use egui_phosphor::regular::{
-        ARROW_CLOCKWISE as RESUME, CUBE as BRAND, GEAR_SIX as SETTINGS, PENCIL_SIMPLE as EDIT,
-        PLUS as ADD, TRASH as DELETE, WARNING as WARN, X as REMOVE,
+        ARROW_CLOCKWISE as RESUME, CUBE as BRAND, GEAR_SIX as SETTINGS, PAUSE, PENCIL_SIMPLE as EDIT,
+        PLAY, PLUS as ADD, TRASH as DELETE, WARNING as WARN, X as REMOVE,
     };
 }
 
@@ -491,6 +494,22 @@ struct App {
     /// True when some object exceeds the printer's build height (Z); drives the red box + warning.
     over_height: bool,
 
+    // Print simulator (Tools ▸ Simulator): an upside-down, plate-lifting layer-by-layer playback that
+    // reuses the layer clip + cap. `sim_active` swaps the scene dressing and applies the flip transform.
+    sim_active: bool,
+    sim_playing: bool,
+    /// Simulated print-seconds elapsed (paced against the per-layer time estimate).
+    sim_elapsed_s: f32,
+    /// Cumulative print-time at the end of each layer (`sim_layer_cum[i]` = time after layer `i` is
+    /// done); `last()` = total estimated print time. Empty when no print is loaded.
+    sim_layer_cum: Vec<f32>,
+    /// Wall-clock seconds to play the whole print (the speed control).
+    sim_play_dur_s: f32,
+    /// Last frame's egui time, for the play-loop dt. `None` between sessions.
+    sim_last_t: Option<f64>,
+    /// Saved `(view_mode, clip_lo, clip_hi)` to restore when the simulator closes.
+    sim_saved: Option<(ViewMode, u32, u32)>,
+
     // 3D viewport.
     viewport: Option<Viewport>,
     cam: Camera,
@@ -610,6 +629,13 @@ impl App {
             cap_idx: None,
             clip_saved: None,
             over_height: false,
+            sim_active: false,
+            sim_playing: false,
+            sim_elapsed_s: 0.0,
+            sim_layer_cum: Vec::new(),
+            sim_play_dur_s: 15.0,
+            sim_last_t: None,
+            sim_saved: None,
             viewport,
             cam: Camera::default(),
             scene_upload: None,
@@ -1112,6 +1138,206 @@ impl App {
         }
     }
 
+    // ---- Print simulator ---------------------------------------------------------------------
+
+    /// Open the print simulator: save the current view/clip, force the 3D view, build the upside-down
+    /// "as it prints" scene (a plate slab + the part, no layout dressing), estimate the per-layer print
+    /// time, frame the camera, and start playing from the first layer.
+    fn enter_simulator(&mut self) {
+        if self.layer_count == 0 {
+            return;
+        }
+        self.sim_saved = Some((self.view_mode, self.clip_lo, self.clip_hi));
+        self.view_mode = ViewMode::Solid3D;
+        self.sim_active = true;
+        self.sim_playing = true;
+        self.sim_elapsed_s = 0.0;
+        self.sim_last_t = None;
+        self.clip_lo = 0;
+        self.clip_hi = 0;
+        self.cap_idx = None;
+        self.preview_dirty = true;
+        self.sim_layer_cum = self.estimate_layer_times();
+        self.scene_upload = Some(self.build_sim_scene());
+        let build = self.current_printer().map(|p| p.build_size()).unwrap_or((0.0, 0.0, 0.0));
+        let h = self.layer_height_um as f32 / 1000.0;
+        self.cam.frame(build, (0.0, self.layer_count as f32 * h));
+    }
+
+    /// Close the simulator, restoring the previous (right-side-up) view + clip band and rebuilding the
+    /// normal scene.
+    fn exit_simulator(&mut self) {
+        if let Some((vm, lo, hi)) = self.sim_saved.take() {
+            self.view_mode = vm;
+            self.clip_lo = lo;
+            self.clip_hi = hi;
+        }
+        self.sim_active = false;
+        self.sim_playing = false;
+        self.sim_last_t = None;
+        self.cap_idx = None;
+        self.preview_dirty = true;
+        self.needs_rebuild = true;
+    }
+
+    /// The model transform for the simulator: flip the part upside-down about the build plate and lift
+    /// it as it prints, so `display_z = N·h − slicer_z` (layer 0 just under the plate at the top, the
+    /// newest layer `N` at the vat surface `display_z = 0`). Identity when not simulating, so normal
+    /// rendering is unchanged. The clip band stays in slicer space (the shader keeps `world_z = pos.z`).
+    fn sim_model_matrix(&self) -> Mat4 {
+        if !self.sim_active {
+            return Mat4::IDENTITY;
+        }
+        let h = self.layer_height_um as f32 / 1000.0;
+        let lift = self.clip_hi as f32 * h;
+        Mat4::from_translation(Vec3::new(0.0, 0.0, lift)) * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
+    }
+
+    /// Cumulative print time (seconds) at the end of each layer, from the active resin's exposure +
+    /// lift/retract + rest settings; `last()` is the total estimated print time.
+    fn estimate_layer_times(&self) -> Vec<f32> {
+        let s = self.settings_from_ui();
+        let n = self.layer_count as usize;
+        let bottom = s.bottom_layers as usize;
+        let trans = s.exposure.transition_layers as usize;
+        let per_min = |v: f32| if v > 0.0 { 60.0 / v } else { 0.0 }; // mm-per-min speed → s-per-mm
+        let lift_up = s.lift.lift_height_mm * per_min(s.lift.lift_speed_mm_min);
+        let lift_down = s.lift.lift_height_mm * per_min(s.lift.retract_speed_mm_min);
+        let motion = lift_up
+            + lift_down
+            + s.lift.rest_before_lift_s
+            + s.lift.rest_after_lift_s
+            + s.exposure.light_off_delay_s;
+        let mut cum = Vec::with_capacity(n);
+        let mut t = 0.0f32;
+        for i in 0..n {
+            let exposure = if i < bottom {
+                s.exposure.bottom_s
+            } else if trans > 0 && i < bottom + trans {
+                let k = (i - bottom + 1) as f32 / (trans + 1) as f32;
+                s.exposure.bottom_s + (s.exposure.normal_s - s.exposure.bottom_s) * k
+            } else {
+                s.exposure.normal_s
+            };
+            t += exposure + motion;
+            cum.push(t);
+        }
+        cum
+    }
+
+    /// Number of layers printed by `sim_elapsed_s` (drives the clip reveal).
+    fn sim_layer_for_elapsed(&self) -> u32 {
+        self.sim_layer_cum.partition_point(|&t| t <= self.sim_elapsed_s) as u32
+    }
+
+    /// Build the simulator scene: the part (neutral colour) + a build-plate slab, no grid/box/marker.
+    fn build_sim_scene(&self) -> Scene {
+        let mut models = self.positioned_models();
+        for (m, o) in models.iter_mut().zip(self.objects.iter()) {
+            m.hollow_shell = o.hollow_shell.clone();
+        }
+        let build = self.current_printer().map(|p| p.build_size()).unwrap_or((0.0, 0.0, 0.0));
+        sim_scene(&models, build)
+    }
+
+    /// Advance the playback clock and drive the layer reveal. Runs every frame while the simulator is
+    /// open (egui-time clock, like `poll_support_regen`).
+    fn poll_simulator(&mut self, ctx: &egui::Context) {
+        if !self.sim_active {
+            return;
+        }
+        let total = self.sim_layer_cum.last().copied().unwrap_or(0.0);
+        if self.sim_playing && total > 0.0 {
+            let now = ctx.input(|i| i.time);
+            let dt = self.sim_last_t.map(|p| (now - p).max(0.0) as f32).unwrap_or(0.0);
+            self.sim_last_t = Some(now);
+            let rate = total / self.sim_play_dur_s.max(0.1); // simulated seconds per wall-clock second
+            self.sim_elapsed_s = (self.sim_elapsed_s + dt * rate).min(total);
+            if self.sim_elapsed_s >= total {
+                self.sim_playing = false;
+            }
+            ctx.request_repaint(); // keep animating
+        } else {
+            self.sim_last_t = None;
+        }
+        let n = self.sim_layer_for_elapsed();
+        if self.clip_hi != n || self.clip_lo != 0 {
+            self.clip_lo = 0;
+            self.clip_hi = n;
+            self.preview_dirty = true;
+            self.cap_idx = None;
+        }
+    }
+
+    /// Bottom transport bar for the simulator (play/pause/scrub/speed + readouts). Esc / ✕ closes it.
+    fn simulator_bar(&mut self, ctx: &egui::Context) {
+        if !self.sim_active {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.exit_simulator();
+            return;
+        }
+        let total = self.sim_layer_cum.last().copied().unwrap_or(0.0);
+        let h = self.layer_height_um as f32 / 1000.0;
+        let max_layer = self.layer_count;
+        let mut exit = false;
+        egui::TopBottomPanel::bottom("simulator-transport").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.strong("Simulator");
+                ui.separator();
+                if ui.button(icons::RESUME).on_hover_text("Restart from layer 0").clicked() {
+                    self.sim_elapsed_s = 0.0;
+                    self.sim_last_t = None;
+                }
+                let play_label = if self.sim_playing { icons::PAUSE } else { icons::PLAY };
+                if ui.button(play_label).on_hover_text("Play / pause").clicked() {
+                    if self.sim_elapsed_s >= total {
+                        self.sim_elapsed_s = 0.0; // replay from the start
+                    }
+                    self.sim_playing = !self.sim_playing;
+                    self.sim_last_t = None;
+                }
+                let mut layer = self.clip_hi;
+                if ui.add(egui::Slider::new(&mut layer, 0..=max_layer).text("layer")).changed() {
+                    self.sim_playing = false;
+                    self.sim_last_t = None;
+                    self.clip_lo = 0;
+                    self.clip_hi = layer;
+                    self.cap_idx = None;
+                    self.preview_dirty = true;
+                    self.sim_elapsed_s = if layer == 0 {
+                        0.0
+                    } else {
+                        self.sim_layer_cum.get(layer as usize - 1).copied().unwrap_or(total)
+                    };
+                }
+                ui.separator();
+                ui.add(
+                    egui::Slider::new(&mut self.sim_play_dur_s, 3.0..=60.0)
+                        .text("play (s)")
+                        .fixed_decimals(0),
+                )
+                .on_hover_text("Wall-clock seconds to play the whole print");
+                ui.separator();
+                ui.label(format!("Layer {}/{}", self.clip_hi, max_layer));
+                ui.label(format!("Z {:.2} mm", self.clip_hi as f32 * h));
+                ui.label(format!("{} / {}", fmt_duration(self.sim_elapsed_s), fmt_duration(total)))
+                    .on_hover_text("Elapsed / total estimated print time");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(format!("{} Close", icons::REMOVE)).on_hover_text("Close (Esc)").clicked() {
+                        exit = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+        if exit {
+            self.exit_simulator();
+        }
+    }
+
     /// Apply a finished hollow to its object (by stable id; ignored if the object is gone).
     fn apply_hollow(&mut self, done: HollowDone) {
         let Some(idx) = self.objects.iter().position(|o| o.id == done.req.id) else {
@@ -1452,6 +1678,8 @@ impl App {
         rect: egui::Rect,
         response: &egui::Response,
     ) {
+        // Computed before `vp` borrows `self.viewport` (a whole-`&self` call can't run while it's held).
+        let sim_model = self.sim_model_matrix();
         let Some(vp) = self.viewport.as_mut() else {
             ui.centered_and_justified(|ui| {
                 ui.weak("3D viewport unavailable (wgpu backend not active).");
@@ -1494,7 +1722,7 @@ impl App {
         // Click selects the object under the cursor, or deselects on blank space.
         // Drain placement is deferred (it needs `&mut self`, but `vp` borrows `self.viewport` here).
         let mut drain_click: Option<(Vec3, Vec3)> = None;
-        if response.clicked() {
+        if response.clicked() && !self.sim_active {
             if let Some(pp) = response.interact_pointer_pos() {
                 if let Some(top) =
                     clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, false)
@@ -1532,7 +1760,8 @@ impl App {
         // (Right-drag is panning, handled above.)
         if response.drag_started_by(egui::PointerButton::Primary) {
             self.drag_mode = DragMode::Orbit;
-            if let Some(pp) = response.interact_pointer_pos() {
+            // During simulation the viewport only orbits/pans (the transport bar drives the layers).
+            if let Some(pp) = response.interact_pointer_pos().filter(|_| !self.sim_active) {
                 if let Some(top) =
                     clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, false)
                 {
@@ -1644,9 +1873,12 @@ impl App {
             (f32::MIN, f32::MAX)
         } else {
             let lh = self.layer_height_um as f32 / 1000.0;
-            (self.clip_lo as f32 * lh, self.clip_hi as f32 * lh)
+            // In the simulator the clip floor drops below the plate slab (world_z ∈ [−2, 0]) so the
+            // plate always shows; the printed layers live at z ≥ 0, so the reveal is unaffected.
+            let lo = if self.sim_active { -10.0 } else { self.clip_lo as f32 * lh };
+            (lo, self.clip_hi as f32 * lh)
         };
-        let uniforms = self.cam.uniforms(aspect, clip_z);
+        let uniforms = self.cam.uniforms(aspect, clip_z, sim_model);
 
         // Cap the top cut with the rasterized cross-section so the cut reads as solid (matches 2D).
         // Re-slice only when the cut layer changes; otherwise the stored cap is just redrawn.
@@ -1694,7 +1926,10 @@ impl App {
             self.place_or_remove_drain(o, d);
         }
 
-        self.draw_clip_slider(ui, rect, false);
+        // The simulator's transport scrubber replaces the manual clip slider while it's open.
+        if !self.sim_active {
+            self.draw_clip_slider(ui, rect, false);
+        }
     }
 
     /// The 2D mask workspace: a full-size raster of the active (cut) layer + a single-handle slider.
@@ -2169,9 +2404,11 @@ impl App {
         let mut open_recent: Option<PathBuf> = None;
         let mut open_settings = false;
         let mut open_manage: Option<ManageTab> = None;
+        let mut open_simulator = false;
         let (mut do_undo, mut do_redo) = (false, false);
         let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
         let recent = self.recent.clone();
+        let can_simulate = self.layer_count > 0;
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("{} OniSlicer", icons::BRAND)).strong().color(ACCENT));
@@ -2235,6 +2472,17 @@ impl App {
                 }
                 if ui.button("Resins…").clicked() {
                     open_manage = Some(ManageTab::Resins);
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button("Tools", |ui| {
+                if ui
+                    .add_enabled(can_simulate, egui::Button::new("Simulator…"))
+                    .on_hover_text("Play back the print layer-by-layer, as it prints (upside-down)")
+                    .clicked()
+                {
+                    open_simulator = true;
                     ui.close_menu();
                 }
             });
@@ -2308,6 +2556,11 @@ impl App {
             // Snapshot the current selections so the detail pane's Revert has a baseline.
             self.begin_edit_printer();
             self.begin_edit_resin();
+        }
+        if open_simulator {
+            self.show_settings = false;
+            self.show_manage = false;
+            self.enter_simulator();
         }
     }
 
@@ -3517,6 +3770,7 @@ impl eframe::App for App {
         self.poll_slice(ctx);
         self.poll_hollow();
         self.poll_support_regen(ctx);
+        self.poll_simulator(ctx);
         // Undo/redo keyboard shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z). COMMAND = Ctrl/⌘ per platform.
         // Skipped while a text field is focused so it keeps its own text-undo.
         let (mut do_undo, mut do_redo) = (false, false);
@@ -3562,7 +3816,14 @@ impl eframe::App for App {
                     });
             });
 
-        if self.needs_rebuild {
+        // Transport bar (reserves the bottom of the viewport area) while the simulator is open. Drawn
+        // before the rebuild so that closing it (which re-flags a rebuild) restores the normal scene
+        // this same frame — no one-frame flicker of the upside-down dressing.
+        self.simulator_bar(ctx);
+
+        // The simulator owns the scene (its own upside-down dressing) and animates only the clip/matrix,
+        // so suppress scene rebuilds while it's open; `exit_simulator` re-flags a rebuild on close.
+        if self.needs_rebuild && !self.sim_active {
             self.rebuild();
         }
 
@@ -3796,6 +4057,65 @@ fn front_marker(build: (f32, f32, f32), out: &mut Vec<Vertex>) {
             normal,
             color: FRONT_MARKER_COLOR,
         });
+    }
+}
+
+/// The print-simulator scene: the part triangles (neutral colour) in slicer space + a build-plate slab
+/// just below the plate (`z ∈ [−t, 0]`), and an empty grid channel (no layout grid/box/front-marker).
+/// The upside-down + rising flip is applied at draw time via the `Uniforms.model` matrix, which maps the
+/// slab to the top (the plate the part hangs from) and `z = 0` to the vat surface.
+fn sim_scene(models: &[PositionedModel], build: (f32, f32, f32)) -> Scene {
+    let mut model = Vec::new();
+    for m in models {
+        for t in m.world_triangles() {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+            let normal = [n.x, n.y, n.z];
+            for v in t {
+                model.push(Vertex { pos: [v.x, v.y, v.z], normal, color: COLOR_NORMAL });
+            }
+        }
+    }
+    let (bx, by, _) = build;
+    if bx > 0.0 && by > 0.0 {
+        push_box(Vec3::new(0.0, 0.0, -2.0), Vec3::new(bx, by, 0.0), COLOR_PLATE, &mut model);
+    }
+    Scene { model, grid: Vec::new() }
+}
+
+/// Append an axis-aligned box (12 triangles, per-face normals) to a triangle `Vertex` buffer.
+fn push_box(min: Vec3, max: Vec3, color: [f32; 3], out: &mut Vec<Vertex>) {
+    let p = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+    ];
+    let mut quad = |a: usize, b: usize, c: usize, d: usize, n: Vec3| {
+        let normal = [n.x, n.y, n.z];
+        for v in [p[a], p[b], p[c], p[a], p[c], p[d]] {
+            out.push(Vertex { pos: [v.x, v.y, v.z], normal, color });
+        }
+    };
+    quad(0, 3, 2, 1, Vec3::new(0.0, 0.0, -1.0)); // bottom
+    quad(4, 5, 6, 7, Vec3::new(0.0, 0.0, 1.0)); // top
+    quad(0, 1, 5, 4, Vec3::new(0.0, -1.0, 0.0)); // -Y
+    quad(2, 3, 7, 6, Vec3::new(0.0, 1.0, 0.0)); // +Y
+    quad(1, 2, 6, 5, Vec3::new(1.0, 0.0, 0.0)); // +X
+    quad(0, 4, 7, 3, Vec3::new(-1.0, 0.0, 0.0)); // -X
+}
+
+/// Format a duration in seconds as `Hh MMm` (≥1 h) or `Mm SSs`, for the simulator's print-time readout.
+fn fmt_duration(secs: f32) -> String {
+    let s = secs.max(0.0).round() as u64;
+    let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m {sec:02}s")
     }
 }
 

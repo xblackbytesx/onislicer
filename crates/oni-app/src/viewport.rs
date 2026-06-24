@@ -15,6 +15,10 @@ struct Uniforms {
     light_dir: vec4<f32>,
     // x = clip z-min, y = clip z-max (world space); fragments outside [min, max] are discarded.
     clip: vec4<f32>,
+    // Per-frame model transform: identity in normal use; the print simulator's upside-down + rising
+    // flip. Applied before view_proj. NOTE: `world_z` (clip key) stays pre-model, so the layer clip
+    // band remains in slicer space.
+    model: mat4x4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -28,7 +32,7 @@ struct VOut {
 @vertex
 fn vs_model(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> VOut {
     var o: VOut;
-    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    o.clip = u.view_proj * u.model * vec4<f32>(pos, 1.0);
     o.normal = normal;
     o.color = color;
     o.world_z = pos.z;
@@ -55,7 +59,7 @@ struct LineOut {
 @vertex
 fn vs_line(@location(0) pos: vec3<f32>, @location(1) color: vec3<f32>) -> LineOut {
     var o: LineOut;
-    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    o.clip = u.view_proj * u.model * vec4<f32>(pos, 1.0);
     o.color = color;
     return o;
 }
@@ -78,7 +82,7 @@ struct CapOut {
 @vertex
 fn vs_cap(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>) -> CapOut {
     var o: CapOut;
-    o.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    o.clip = u.view_proj * u.model * vec4<f32>(pos, 1.0);
     o.uv = uv;
     return o;
 }
@@ -117,6 +121,7 @@ pub struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 4],
     clip: [f32; 4],
+    model: [[f32; 4]; 4],
 }
 
 /// Vertical field of view (perspective) and, equivalently, the angle whose half-tangent sets the
@@ -188,13 +193,15 @@ impl Camera {
     }
 
     /// Build the per-frame uniforms. `clip_z` is the visible world-Z band `(min, max)` — geometry
-    /// outside it is discarded (use a wide band to disable clipping).
-    pub fn uniforms(&self, aspect: f32, clip_z: (f32, f32)) -> Uniforms {
+    /// outside it is discarded (use a wide band to disable clipping). `model` is an extra transform
+    /// applied before the camera (identity for normal rendering; the print simulator's flip/lift).
+    pub fn uniforms(&self, aspect: f32, clip_z: (f32, f32), model: Mat4) -> Uniforms {
         let dir = self.eye_dir();
         Uniforms {
             view_proj: self.view_proj(aspect).to_cols_array_2d(),
             light_dir: [dir.x, dir.y, dir.z, 0.0],
             clip: [clip_z.0, clip_z.1, 0.0, 0.0],
+            model: model.to_cols_array_2d(),
         }
     }
 
