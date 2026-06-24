@@ -49,6 +49,9 @@ const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
 /// Drain-hole markers — a vivid orange that pops against the model + supports.
 const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
+/// "Front of the printer" marker — a warm accent so it reads as an orientation cue, distinct from the
+/// cool grid/build-box. A fixed reference: whatever you face toward it is what prints at the printer's front.
+const FRONT_MARKER_COLOR: [f32; 3] = [0.85, 0.60, 0.25];
 /// How far a drain hole reaches past the wall into the cavity (mm), added to the hollow wall.
 const DRAIN_PENETRATION_MM: f32 = 5.0;
 /// Idle delay (seconds) before auto-regenerating supports after a tilt/scale, so a continuous drag
@@ -3759,7 +3762,41 @@ fn scene_from_models(
     };
     let mut grid = plate_grid(build.0, build.1);
     grid.extend(build_volume_box(build.0, build.1, build.2, box_color));
+    front_marker(build, &mut model);
     Scene { model, grid }
+}
+
+/// A fixed "front of the printer" indicator: a wide, very shallow filled triangle on the ground just
+/// outside the plate's near (+Y) edge, apex pointing toward the viewer. It marks which way the plate
+/// faces (the edge nearest the default camera), so whatever you orient toward it in the right-side-up
+/// working view is what prints at the front of the printer. World-anchored (stays on the same edge as
+/// you orbit) and scaled to the build volume. Pushed into the triangle channel (`Vertex`), since the
+/// grid channel is lines-only; `normal = +Z` so it shades flat, and at z = 0 it shows in both the Layout
+/// and slice-preview views and never overlaps the in-plate grid.
+fn front_marker(build: (f32, f32, f32), out: &mut Vec<Vertex>) {
+    let (bx, by, _) = build;
+    if bx <= 0.0 || by <= 0.0 {
+        return;
+    }
+    let cx = bx * 0.5;
+    let gap = (by * 0.02).clamp(2.0, 6.0); // standoff so it doesn't touch the plate edge
+    let halfw = bx * 0.30; // "very long": base ~60% of plate width
+    let depth = (by * 0.05).clamp(6.0, 14.0); // "very short": shallow outward depth
+    let base_y = by + gap;
+    let apex_y = base_y + depth;
+    let normal = [0.0, 0.0, 1.0];
+    // Apex first so the front-facing winding points up; the model pipeline draws no backfaces anyway.
+    for p in [
+        Vec3::new(cx, apex_y, 0.0),
+        Vec3::new(cx - halfw, base_y, 0.0),
+        Vec3::new(cx + halfw, base_y, 0.0),
+    ] {
+        out.push(Vertex {
+            pos: [p.x, p.y, p.z],
+            normal,
+            color: FRONT_MARKER_COLOR,
+        });
+    }
 }
 
 /// Rigidly transform a support structure's world-space geometry by `m` (used to make supports/rafts

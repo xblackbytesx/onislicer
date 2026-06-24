@@ -325,9 +325,15 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   `DragMode::ClipHandle` (so it doesn't fight orbit/select); resets to full range when the layer count
   changes. The **build volume** is drawn as a wireframe box up to the printer's Z height
   (`build_volume_box`, from `PrinterProfile::build_size().2`); it turns **red** with a side-panel
-  warning when any object exceeds the build height (`over_height`). Next GUI steps: gizmo polish
-  (always-on-top pass, mesh-accurate picking), snapping, capping the cut face. GUI graphics:
-  egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
+  warning when any object exceeds the build height (`over_height`). A fixed **"front of the printer"
+  marker** (`front_marker`, emitted by `scene_from_models` as a wide-shallow filled triangle in the
+  model channel, on the ground just outside the +Y plate edge, apex toward the viewer) shows which way
+  the plate faces. It's a **fixed reference**, deliberately *not* coupled to `PrinterProfile.mirror` or
+  the camera: the viewport is world-space/un-mirrored and the LCD mirror is compensated in slicing, so
+  whatever you orient toward the marker is what prints at the printer's front (Lychee/Chitubox
+  semantics). Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping,
+  capping the cut face. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see
+  `oni-app/src/viewport.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
   by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked
