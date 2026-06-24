@@ -5,10 +5,13 @@
 
 use crate::bitmap::LayerBitmap;
 use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
+use crate::timings::SliceTimings;
 use glam::{Vec2, Vec3};
 use oni_geo::{intersect_triangle_z, PositionedModel};
 use oni_types::AntiAlias;
 use std::cmp::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// One non-horizontal edge of a cross-section, in pixel space, oriented bottom-to-top.
 struct Edge {
@@ -39,6 +42,9 @@ pub struct CpuSlicer {
     tris: Vec<[Vec3; 3]>,
     z_min: f32,
     z_max: f32,
+    /// Phase timers (shared across a [`MultiSlicer`](crate::MultiSlicer)'s sub-slicers). A measurement
+    /// aid only; defaults to a private accumulator for standalone use.
+    pub(crate) timings: Arc<SliceTimings>,
 }
 
 impl CpuSlicer {
@@ -56,7 +62,17 @@ impl CpuSlicer {
             z_min = 0.0;
             z_max = 0.0;
         }
-        Self { tris, z_min, z_max }
+        Self {
+            tris,
+            z_min,
+            z_max,
+            timings: Arc::new(SliceTimings::default()),
+        }
+    }
+
+    /// Number of world-space triangles this slicer scans per layer (incl. supports + hollow shell).
+    pub fn triangle_count(&self) -> usize {
+        self.tris.len()
     }
 
     fn rasterize(&self, plane_z: f32, params: &SliceParams) -> LayerBitmap {
@@ -68,8 +84,13 @@ impl CpuSlicer {
         }
         let f = params.antialias.factor().max(1) as usize;
 
-        // Build cross-section edges in pixel space.
+        // --- Phase 1: triangle scan — build cross-section edges in pixel space. ---
+        let t_scan = Instant::now();
         let mut edges: Vec<Edge> = Vec::new();
+        // Pixel bbox of the cross-section, so we only zero/scan the content region (the plate is
+        // mostly empty). Tracked from every segment endpoint, so it conservatively covers the fill.
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         for tri in &self.tris {
             let zmin = tri[0].z.min(tri[1].z).min(tri[2].z);
             let zmax = tri[0].z.max(tri[1].z).max(tri[2].z);
@@ -79,16 +100,30 @@ impl CpuSlicer {
             if let Some(seg) = intersect_triangle_z(tri, plane_z) {
                 let a = params.world_to_pixel(seg.a);
                 let b = params.world_to_pixel(seg.b);
+                min_x = min_x.min(a.x).min(b.x);
+                max_x = max_x.max(a.x).max(b.x);
+                min_y = min_y.min(a.y).min(b.y);
+                max_y = max_y.max(a.y).max(b.y);
                 if let Some(e) = Edge::new(a, b) {
                     edges.push(e);
                 }
             }
         }
         if edges.is_empty() {
+            self.timings.add_tri_scan(t_scan.elapsed().as_nanos() as u64);
             return bmp;
         }
         edges.sort_by(|a, b| a.y_lo.partial_cmp(&b.y_lo).unwrap_or(Ordering::Equal));
+        self.timings.add_tri_scan(t_scan.elapsed().as_nanos() as u64);
 
+        // Clamp the content bbox to the grid: only rows [py0,py1) and columns [px0,px1) can be lit.
+        let px0 = (min_x.floor().max(0.0) as usize).min(w);
+        let px1 = ((max_x.ceil().max(0.0) as usize) + 1).min(w);
+        let py0 = (min_y.floor().max(0.0) as usize).min(h);
+        let py1 = ((max_y.ceil().max(0.0) as usize) + 1).min(h);
+
+        // --- Phase 2: rasterize — active-edge-table scanline fill into the layer bitmap. ---
+        let t_raster = Instant::now();
         let inv_f = 1.0 / f as f32;
         let mut active: Vec<usize> = Vec::new();
         let mut next = 0usize;
@@ -96,8 +131,8 @@ impl CpuSlicer {
         let mut xs: Vec<f32> = Vec::new();
         let grayscale = matches!(params.antialias, AntiAlias::Grayscale { .. });
 
-        for row in 0..h {
-            for c in cov.iter_mut() {
+        for row in py0..py1 {
+            for c in &mut cov[px0..px1] {
                 *c = 0.0;
             }
             for k in 0..f {
@@ -128,11 +163,11 @@ impl CpuSlicer {
 
             let base = row * w;
             if grayscale {
-                for x in 0..w {
+                for x in px0..px1 {
                     bmp.pixels[base + x] = (cov[x].clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
             } else {
-                for x in 0..w {
+                for x in px0..px1 {
                     if cov[x] >= 0.5 {
                         bmp.pixels[base + x] = 255;
                     }
@@ -146,6 +181,7 @@ impl CpuSlicer {
         if params.mirror.flip_y() {
             bmp.flip_y();
         }
+        self.timings.add_raster(t_raster.elapsed().as_nanos() as u64);
         bmp
     }
 }

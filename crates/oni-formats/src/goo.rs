@@ -258,7 +258,8 @@ fn layer_checksum(data: &[u8]) -> u8 {
 
 /// Encode a full layer image (row-major 8bpp) into the GOO RLE stream.
 fn encode_layer(pixels: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    // Pre-size to skip the first reallocations: most layers' RLE fits in a few KiB; noisy ones grow.
+    let mut out = Vec::with_capacity(8 * 1024);
     for run in runs(pixels) {
         encode_run(&mut out, run.value, run.len);
     }

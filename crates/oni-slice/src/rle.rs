@@ -27,14 +27,35 @@ impl<'a> Iterator for Runs<'a> {
         }
         let value = self.row[self.pos];
         let start = self.pos;
-        while self.pos < self.row.len() && self.row[self.pos] == value {
-            self.pos += 1;
-        }
+        self.pos = start + run_len(&self.row[start..], value);
         Some(Run {
             value,
             len: (self.pos - start) as u32,
         })
     }
+}
+
+/// Length of the leading run of `value` in `buf`, scanned 8 bytes at a time. Equivalent to
+/// `buf.iter().take_while(|&&b| b == value).count()` but it skips long equal stretches (the empty
+/// plate background dominates slice layers) without touching each byte individually.
+#[inline]
+fn run_len(buf: &[u8], value: u8) -> usize {
+    let splat = (value as u64) * 0x0101_0101_0101_0101;
+    let mut i = 0;
+    while i + 8 <= buf.len() {
+        // `from_le_bytes` so byte k of the chunk sits at bit 8·k regardless of host endianness,
+        // making `trailing_zeros()/8` the index of the first differing byte in memory order.
+        let chunk = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+        let diff = chunk ^ splat;
+        if diff != 0 {
+            return i + (diff.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < buf.len() && buf[i] == value {
+        i += 1;
+    }
+    i
 }
 
 /// Iterate maximal runs over `row`.
@@ -65,5 +86,43 @@ mod tests {
         let row = [1u8, 1, 2, 2, 2, 0, 0, 7];
         let total: u32 = runs(&row).map(|r| r.len).sum();
         assert_eq!(total as usize, row.len());
+    }
+
+    /// The word-at-a-time scan must yield exactly the byte-by-byte runs for any data, at every
+    /// alignment and run length (incl. the `<8`-byte tail and 8-byte boundaries).
+    #[test]
+    fn fast_scan_matches_naive() {
+        fn naive(row: &[u8]) -> Vec<Run> {
+            let mut out = Vec::new();
+            let mut pos = 0;
+            while pos < row.len() {
+                let value = row[pos];
+                let start = pos;
+                while pos < row.len() && row[pos] == value {
+                    pos += 1;
+                }
+                out.push(Run { value, len: (pos - start) as u32 });
+            }
+            out
+        }
+        // Deterministic LCG so the test needs no rng dependency.
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..200 {
+            let len = (next() % 600) as usize;
+            // Bias toward few distinct values so long runs (the realistic case) appear often.
+            let alphabet = 1 + (next() % 4) as u8;
+            let row: Vec<u8> = (0..len).map(|_| (next() as u8) % alphabet).collect();
+            assert_eq!(runs(&row).collect::<Vec<_>>(), naive(&row), "row = {row:?}");
+        }
+        // Explicit edge cases: all-equal across the 8-byte boundary, and a single differing tail byte.
+        assert_eq!(runs(&[7u8; 17]).collect::<Vec<_>>(), vec![Run { value: 7, len: 17 }]);
+        assert_eq!(
+            runs(&[0u8, 0, 0, 0, 0, 0, 0, 0, 9]).collect::<Vec<_>>(),
+            vec![Run { value: 0, len: 8 }, Run { value: 9, len: 1 }]
+        );
     }
 }

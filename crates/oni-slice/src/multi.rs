@@ -7,8 +7,10 @@
 use crate::bitmap::LayerBitmap;
 use crate::cpu::CpuSlicer;
 use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
+use crate::timings::SliceTimings;
 use glam::Vec3;
 use oni_geo::{DrainHole, PositionedModel};
+use std::sync::Arc;
 
 pub struct MultiSlicer {
     slicers: Vec<CpuSlicer>,
@@ -16,11 +18,21 @@ pub struct MultiSlicer {
     drain_holes: Vec<DrainHole>,
     z_min: f32,
     z_max: f32,
+    /// One timing accumulator shared by every sub-slicer, so the totals cover the whole run.
+    timings: Arc<SliceTimings>,
 }
 
 impl MultiSlicer {
     pub fn new(models: &[PositionedModel]) -> Self {
-        let slicers: Vec<CpuSlicer> = models.iter().map(CpuSlicer::new).collect();
+        let timings = Arc::new(SliceTimings::default());
+        let slicers: Vec<CpuSlicer> = models
+            .iter()
+            .map(|m| {
+                let mut s = CpuSlicer::new(m);
+                s.timings = timings.clone();
+                s
+            })
+            .collect();
         let drain_holes: Vec<DrainHole> =
             models.iter().flat_map(|m| m.drain_holes.iter().copied()).collect();
         let mut z_min = f32::INFINITY;
@@ -39,11 +51,22 @@ impl MultiSlicer {
             drain_holes,
             z_min,
             z_max,
+            timings,
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.slicers.is_empty()
+    }
+
+    /// Per-phase timers shared by all sub-slicers (a measurement aid; CPU-time summed over threads).
+    pub fn timings(&self) -> &Arc<SliceTimings> {
+        &self.timings
+    }
+
+    /// Total world-space triangles scanned per layer across all objects (incl. supports + hollow).
+    pub fn triangle_count(&self) -> usize {
+        self.slicers.iter().map(|s| s.triangle_count()).sum()
     }
 }
 

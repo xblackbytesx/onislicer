@@ -252,6 +252,9 @@ struct Settings {
     offer_resume: bool,
     /// While exporting, climb the 2D mask preview through the layers as they're sliced. On by default.
     realtime_preview: bool,
+    /// Print the per-phase slice timing breakdown (build/compute/encode) after each slice. Off by
+    /// default — a profiling aid.
+    show_slice_timing: bool,
 }
 
 impl Default for Settings {
@@ -260,6 +263,7 @@ impl Default for Settings {
             invert_orbit_y: true,
             offer_resume: true,
             realtime_preview: true,
+            show_slice_timing: false,
         }
     }
 }
@@ -268,6 +272,23 @@ impl Default for Settings {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RecentProject {
     path: String,
+}
+
+/// The user's owned printers/resins (by profile id) — the curated subset of the catalog shown in the
+/// dropdowns. Persisted under the `"library"` storage key.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Library {
+    printers: Vec<String>,
+    resins: Vec<String>,
+}
+
+/// Which screen the Manage window shows.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ManageTab {
+    #[default]
+    Printers,
+    Resins,
 }
 
 /// One mesh placed on the build plate with its own transform.
@@ -425,6 +446,11 @@ struct App {
     /// render math reads it directly.
     layer_height_um: u32,
     format: FormatId,
+    // The user's curated library: which catalog printers/resins they own. The dropdowns show only these
+    // (the registry stays the full catalog you add from). Persisted under the `"library"` storage key.
+    library: Library,
+    show_manage: bool,
+    manage_tab: ManageTab,
     // Profile editors (modal windows). The snapshot backs "Revert".
     show_printer_editor: bool,
     show_resin_editor: bool,
@@ -545,6 +571,13 @@ impl App {
                     .map(|r| PathBuf::from(&r.path))
             })
             .flatten();
+        // The owned-profiles library. Absent key = first run with this feature → start empty and open the
+        // Manage window so the user can add the printers/resins they own.
+        let stored_library = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Library>(s, "library"));
+        let first_run = stored_library.is_none();
+        let library = stored_library.unwrap_or_default();
         let mut app = Self {
             reg,
             printer_ids,
@@ -553,6 +586,9 @@ impl App {
             resin_idx: 0,
             layer_height_um: s.layer_height_um,
             format: FormatId::Goo,
+            library,
+            show_manage: first_run,
+            manage_tab: ManageTab::Printers,
             show_printer_editor: false,
             show_resin_editor: false,
             printer_snapshot: None,
@@ -601,6 +637,8 @@ impl App {
             history_baseline_sig: 0,
             history_seed_pending: false,
         };
+        // Narrow the full catalog lists (built above) down to the owned library.
+        app.refresh_profile_lists(None, None);
         app.rebuild();
         app.frame_camera();
         // Seed the history baseline with the initial (empty) scene so the first edit is undoable.
@@ -621,6 +659,50 @@ impl App {
             .get(self.resin_idx)
             .and_then(|id| self.reg.resin(id))
             .cloned()
+    }
+
+    // ---- Owned-profiles library (ids only; the registry is the full catalog) ------------------
+    fn lib_has_printer(&self, id: &str) -> bool {
+        self.library.printers.iter().any(|p| p == id)
+    }
+    fn lib_has_resin(&self, id: &str) -> bool {
+        self.library.resins.iter().any(|r| r == id)
+    }
+    fn lib_add_printer(&mut self, id: &str) {
+        if !self.lib_has_printer(id) {
+            self.library.printers.push(id.to_string());
+        }
+    }
+    fn lib_add_resin(&mut self, id: &str) {
+        if !self.lib_has_resin(id) {
+            self.library.resins.push(id.to_string());
+        }
+    }
+    fn lib_remove_printer(&mut self, id: &str) {
+        self.library.printers.retain(|p| p != id);
+    }
+    fn lib_remove_resin(&mut self, id: &str) {
+        self.library.resins.retain(|r| r != id);
+    }
+    /// Swap `old` for `new` in place (fork-on-edit: the owned built-in becomes the owned custom). If
+    /// `old` isn't owned, just add `new`; if `new` is already owned, drop `old`.
+    fn lib_replace_printer(&mut self, old: &str, new: &str) {
+        match self.library.printers.iter().position(|p| p == old) {
+            Some(pos) if !self.lib_has_printer(new) => self.library.printers[pos] = new.to_string(),
+            Some(pos) => {
+                self.library.printers.remove(pos);
+            }
+            None => self.lib_add_printer(new),
+        }
+    }
+    fn lib_replace_resin(&mut self, old: &str, new: &str) {
+        match self.library.resins.iter().position(|r| r == old) {
+            Some(pos) if !self.lib_has_resin(new) => self.library.resins[pos] = new.to_string(),
+            Some(pos) => {
+                self.library.resins.remove(pos);
+            }
+            None => self.lib_add_resin(new),
+        }
     }
 
     /// The active print settings = the selected resin's `base` (printer supplies hardware separately).
@@ -787,11 +869,20 @@ impl App {
     /// Re-derive the sorted printer/resin id lists from `reg` after add/edit/delete, keeping the
     /// current selection pinned to its id (or `prefer`, e.g. a freshly forked profile).
     fn refresh_profile_lists(&mut self, prefer_printer: Option<&str>, prefer_resin: Option<&str>) {
+        // Only the user's owned profiles (the library) populate the dropdowns; the registry stays the
+        // full catalog you add from in the Manage window. (Built into a local first so the immutable
+        // catalog/library borrows don't clash with assigning the id-list field.)
         let sel_printer = prefer_printer
             .map(str::to_string)
             .or_else(|| self.printer_ids.get(self.printer_idx).cloned());
-        self.printer_ids = self.reg.printers().map(|p| p.meta.id.0.clone()).collect();
-        self.printer_ids.sort();
+        let mut printer_ids: Vec<String> = self
+            .reg
+            .printers()
+            .map(|p| p.meta.id.0.clone())
+            .filter(|id| self.library.printers.contains(id))
+            .collect();
+        printer_ids.sort();
+        self.printer_ids = printer_ids;
         self.printer_idx = sel_printer
             .and_then(|id| self.printer_ids.iter().position(|p| *p == id))
             .unwrap_or(0)
@@ -800,8 +891,14 @@ impl App {
         let sel_resin = prefer_resin
             .map(str::to_string)
             .or_else(|| self.resin_ids.get(self.resin_idx).cloned());
-        self.resin_ids = self.reg.resins().map(|r| r.meta.id.0.clone()).collect();
-        self.resin_ids.sort();
+        let mut resin_ids: Vec<String> = self
+            .reg
+            .resins()
+            .map(|r| r.meta.id.0.clone())
+            .filter(|id| self.library.resins.contains(id))
+            .collect();
+        resin_ids.sort();
+        self.resin_ids = resin_ids;
         self.resin_idx = sel_resin
             .and_then(|id| self.resin_ids.iter().position(|r| *r == id))
             .unwrap_or(0)
@@ -2020,7 +2117,13 @@ impl App {
         };
         match result {
             Ok(SliceDone::Ok(summary, path)) => {
-                self.status = format!("Done: {} layers → {}", summary.layer_count, path.display());
+                if self.settings.show_slice_timing {
+                    self.status = format!("Done: {} → {}", summary.status_line(), path.display());
+                    // Full per-phase breakdown to the launch terminal (independent of RUST_LOG).
+                    eprintln!("{}\n  → {}", summary.report(), path.display());
+                } else {
+                    self.status = format!("Done: {} layers → {}", summary.layer_count, path.display());
+                }
                 self.slice_job = None;
                 self.end_climb();
             }
@@ -2066,6 +2169,7 @@ impl App {
         let mut do_add = false;
         let mut open_recent: Option<PathBuf> = None;
         let mut open_settings = false;
+        let mut open_manage: Option<ManageTab> = None;
         let (mut do_undo, mut do_redo) = (false, false);
         let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
         let recent = self.recent.clone();
@@ -2121,6 +2225,17 @@ impl App {
                     .clicked()
                 {
                     do_redo = true;
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button("Manage", |ui| {
+                if ui.button("Printers…").clicked() {
+                    open_manage = Some(ManageTab::Printers);
+                    ui.close_menu();
+                }
+                if ui.button("Resins…").clicked() {
+                    open_manage = Some(ManageTab::Resins);
                     ui.close_menu();
                 }
             });
@@ -2185,6 +2300,10 @@ impl App {
         }
         if open_settings {
             self.show_settings = true;
+        }
+        if let Some(tab) = open_manage {
+            self.manage_tab = tab;
+            self.show_manage = true;
         }
     }
 
@@ -2612,6 +2731,8 @@ impl App {
                 if over_height {
                     ui.colored_label(WARN, format!("{} {top_z:.0} > {z:.0} mm Z", icons::WARN));
                 }
+            } else {
+                ui.weak("No printers in your library — Manage ▸ Printers to add the ones you own.");
             }
         });
 
@@ -2646,7 +2767,7 @@ impl App {
                     s.lift.lift_height_mm, s.lift.lift_speed_mm_min, s.lift.retract_speed_mm_min
                 ));
             } else {
-                ui.weak("No resin profiles available.");
+                ui.weak("No resins in your library — Manage ▸ Resins to add the ones you use.");
             }
         });
 
@@ -2696,10 +2817,15 @@ impl App {
         if self.resin_idx != prev_resin {
             self.needs_rebuild = true;
         }
+        // The ✎ pencils deep-link into the Manage screen (right tab) and open that profile's editor.
         if open_printer_editor {
+            self.manage_tab = ManageTab::Printers;
+            self.show_manage = true;
             self.begin_edit_printer();
         }
         if open_resin_editor {
+            self.manage_tab = ManageTab::Resins;
+            self.show_manage = true;
             self.begin_edit_resin();
         }
         if do_slice {
@@ -2729,38 +2855,318 @@ impl App {
                     );
                     ui.weak("Takes effect on next launch.");
                 });
+                section(ui, "Debug", |ui| {
+                    ui.checkbox(
+                        &mut self.settings.show_slice_timing,
+                        "Show slice timing breakdown",
+                    );
+                    ui.weak("Prints build/compute/encode timings to the terminal after each slice.");
+                });
             });
         self.show_settings = open;
     }
 
-    /// Open the printer editor. Forks a read-only (bundled/community) profile into a `User` copy first
-    /// so edits never touch the originals, then snapshots it for "Revert".
-    fn begin_edit_printer(&mut self) {
-        if let Some(p) = self.current_printer() {
-            if p.meta.source != ProfileSource::User {
-                let forked = fork_printer(p);
-                let id = forked.meta.id.0.clone();
-                self.reg.upsert_printer(forked);
-                self.refresh_profile_lists(Some(id.as_str()), None);
+    /// The "Manage" window: curate which catalog printers/resins are in your library, add from the
+    /// catalog, import, edit, and delete custom profiles.
+    fn manage_window(&mut self, ctx: &egui::Context) {
+        if !self.show_manage {
+            return;
+        }
+        let mut open = self.show_manage;
+        egui::Window::new("Manage")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.manage_tab, ManageTab::Printers, "Printers");
+                    ui.selectable_value(&mut self.manage_tab, ManageTab::Resins, "Resins");
+                });
+                ui.separator();
+                match self.manage_tab {
+                    ManageTab::Printers => self.manage_printers_ui(ui),
+                    ManageTab::Resins => self.manage_resins_ui(ui),
+                }
+            });
+        self.show_manage = open;
+    }
+
+    fn manage_printers_ui(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Your printers", |ui| {
+            // Snapshot rows so the row bodies can mutate `self` without a borrow clash.
+            let rows: Vec<(String, String, bool)> = self
+                .library
+                .printers
+                .iter()
+                .filter_map(|id| {
+                    self.reg
+                        .printer(id)
+                        .map(|p| (id.clone(), p.meta.name.clone(), p.meta.source == ProfileSource::User))
+                })
+                .collect();
+            if rows.is_empty() {
+                ui.weak("No printers yet — add the ones you own below.");
+            }
+            let (mut to_edit, mut to_remove, mut to_delete) = (None, None, None);
+            for (id, name, is_user) in &rows {
+                ui.horizontal(|ui| {
+                    if ui.small_button(icons::EDIT).on_hover_text("Edit").clicked() {
+                        to_edit = Some(id.clone());
+                    }
+                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
+                        to_remove = Some(id.clone());
+                    }
+                    if ui
+                        .add_enabled(*is_user, egui::Button::new(icons::DELETE).small())
+                        .on_hover_text("Delete this custom profile")
+                        .clicked()
+                    {
+                        to_delete = Some(id.clone());
+                    }
+                    ui.label(name);
+                });
+            }
+            if let Some(id) = to_edit {
+                self.open_printer_in_editor(&id);
+            }
+            if let Some(id) = to_remove {
+                self.lib_remove_printer(&id);
+                self.refresh_profile_lists(None, None);
                 self.needs_rebuild = true;
             }
+            if let Some(id) = to_delete {
+                self.lib_remove_printer(&id);
+                self.reg.remove_printer(&id);
+                self.refresh_profile_lists(None, None);
+                self.needs_rebuild = true;
+            }
+        });
+        section(ui, "Add from catalog", |ui| {
+            let avail: Vec<(String, String)> = self
+                .reg
+                .printers()
+                .filter(|p| !self.library.printers.contains(&p.meta.id.0))
+                .map(|p| (p.meta.id.0.clone(), p.meta.name.clone()))
+                .collect();
+            let mut to_add = None;
+            if avail.is_empty() {
+                ui.weak("Every catalog printer is already in your library.");
+            } else {
+                egui::ComboBox::from_id_salt("add-printer-combo")
+                    .selected_text("Add a printer…")
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &avail {
+                            if ui.selectable_label(false, name).clicked() {
+                                to_add = Some(id.clone());
+                            }
+                        }
+                    });
+            }
+            if let Some(id) = to_add {
+                self.lib_add_printer(&id);
+                self.refresh_profile_lists(Some(&id), None);
+                self.needs_rebuild = true;
+            }
+        });
+    }
+
+    fn manage_resins_ui(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Your resins", |ui| {
+            let rows: Vec<(String, String, bool)> = self
+                .library
+                .resins
+                .iter()
+                .filter_map(|id| {
+                    self.reg
+                        .resin(id)
+                        .map(|r| (id.clone(), r.meta.name.clone(), r.meta.source == ProfileSource::User))
+                })
+                .collect();
+            if rows.is_empty() {
+                ui.weak("No resins yet — add the ones you use below.");
+            }
+            let (mut to_edit, mut to_remove, mut to_delete) = (None, None, None);
+            for (id, name, is_user) in &rows {
+                ui.horizontal(|ui| {
+                    if ui.small_button(icons::EDIT).on_hover_text("Edit").clicked() {
+                        to_edit = Some(id.clone());
+                    }
+                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
+                        to_remove = Some(id.clone());
+                    }
+                    if ui
+                        .add_enabled(*is_user, egui::Button::new(icons::DELETE).small())
+                        .on_hover_text("Delete this custom profile")
+                        .clicked()
+                    {
+                        to_delete = Some(id.clone());
+                    }
+                    ui.label(name);
+                });
+            }
+            if let Some(id) = to_edit {
+                self.open_resin_in_editor(&id);
+            }
+            if let Some(id) = to_remove {
+                self.lib_remove_resin(&id);
+                self.refresh_profile_lists(None, None);
+                self.needs_rebuild = true;
+            }
+            if let Some(id) = to_delete {
+                self.lib_remove_resin(&id);
+                self.reg.remove_resin(&id);
+                self.refresh_profile_lists(None, None);
+                self.needs_rebuild = true;
+            }
+        });
+        section(ui, "Add from catalog", |ui| {
+            let avail: Vec<(String, String)> = self
+                .reg
+                .resins()
+                .filter(|r| !self.library.resins.contains(&r.meta.id.0))
+                .map(|r| {
+                    let facets = [r.vendor.as_str(), r.material.as_str()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let label = if facets.is_empty() {
+                        r.meta.name.clone()
+                    } else {
+                        format!("{} ({facets})", r.meta.name)
+                    };
+                    (r.meta.id.0.clone(), label)
+                })
+                .collect();
+            let mut to_add = None;
+            if avail.is_empty() {
+                ui.weak("Every catalog resin is already in your library.");
+            } else {
+                egui::ComboBox::from_id_salt("add-resin-combo")
+                    .selected_text("Add a resin…")
+                    .show_ui(ui, |ui| {
+                        for (id, label) in &avail {
+                            if ui.selectable_label(false, label).clicked() {
+                                to_add = Some(id.clone());
+                            }
+                        }
+                    });
+            }
+            let mut do_import = false;
+            if ui.button(format!("{} Import…", icons::ADD)).clicked() {
+                do_import = true;
+            }
+            if let Some(id) = to_add {
+                self.lib_add_resin(&id);
+                self.refresh_profile_lists(None, Some(&id));
+                self.needs_rebuild = true;
+            }
+            if do_import {
+                self.import_profiles_into_library();
+            }
+        });
+    }
+
+    /// Select a library printer in the dropdown and open its editor (used by the ✎ deep-links).
+    fn open_printer_in_editor(&mut self, id: &str) {
+        if let Some(pos) = self.printer_ids.iter().position(|p| p == id) {
+            self.printer_idx = pos;
+            self.begin_edit_printer();
         }
+    }
+    fn open_resin_in_editor(&mut self, id: &str) {
+        if let Some(pos) = self.resin_ids.iter().position(|r| r == id) {
+            self.resin_idx = pos;
+            self.begin_edit_resin();
+        }
+    }
+
+    /// Import a profile TOML and add every printer/resin it brings into the library.
+    fn import_profiles_into_library(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Profile (TOML)", &["toml"]).pick_file() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            self.status = "Could not read the profile file.".to_string();
+            return;
+        };
+        // Capture which User ids exist before, so we add only what the import newly introduces.
+        let before_uf = self.reg.user_profiles();
+        let before: std::collections::HashSet<String> = before_uf
+            .printers
+            .iter()
+            .map(|p| p.meta.id.0.clone())
+            .chain(before_uf.resins.iter().map(|r| r.meta.id.0.clone()))
+            .collect();
+        if self.reg.import_str(&text, ProfileSource::User).is_err() {
+            self.status = "That file isn't a valid profile TOML.".to_string();
+            return;
+        }
+        let uf = self.reg.user_profiles();
+        for id in uf.printers.iter().map(|p| p.meta.id.0.clone()) {
+            if !before.contains(&id) {
+                self.lib_add_printer(&id);
+            }
+        }
+        for id in uf.resins.iter().map(|r| r.meta.id.0.clone()) {
+            if !before.contains(&id) {
+                self.lib_add_resin(&id);
+            }
+        }
+        self.refresh_profile_lists(None, None);
+        self.needs_rebuild = true;
+    }
+
+    /// Open the printer editor. Forks a read-only (bundled/community) profile into a `User` copy first
+    /// so edits never touch the originals, then snapshots it for "Revert".
+    // Editing a built-in/community profile only forks a `User` copy on the **first actual change**
+    // (see the editors' `changed` branch), so merely opening the editor to look around never spawns a
+    // "(custom)" profile. We just snapshot the current values for Revert and open the window.
+    fn begin_edit_printer(&mut self) {
         self.printer_snapshot = self.current_printer();
         self.show_printer_editor = true;
     }
 
     fn begin_edit_resin(&mut self) {
-        if let Some(r) = self.current_resin() {
-            if r.meta.source != ProfileSource::User {
-                let forked = fork_resin(r);
-                let id = forked.meta.id.0.clone();
-                self.reg.upsert_resin(forked);
-                self.refresh_profile_lists(None, Some(id.as_str()));
-                self.needs_rebuild = true;
-            }
-        }
         self.resin_snapshot = self.current_resin();
         self.show_resin_editor = true;
+    }
+
+    /// Revert: if this session created a `User` fork (the selected id no longer matches the snapshot's,
+    /// because the first edit forked a built-in), discard that fork and return to the original;
+    /// otherwise restore the snapshotted values in place.
+    fn revert_printer_edit(&mut self) {
+        let Some(snap) = self.printer_snapshot.clone() else {
+            return;
+        };
+        let snap_id = snap.meta.id.0.clone();
+        let cur_id = self.printer_ids.get(self.printer_idx).cloned();
+        if cur_id.as_deref() != Some(snap_id.as_str()) {
+            if let Some(cur) = cur_id {
+                self.reg.remove_printer(&cur);
+            }
+            self.refresh_profile_lists(Some(&snap_id), None);
+        } else {
+            self.reg.upsert_printer(snap);
+        }
+        self.needs_rebuild = true;
+    }
+
+    fn revert_resin_edit(&mut self) {
+        let Some(snap) = self.resin_snapshot.clone() else {
+            return;
+        };
+        let snap_id = snap.meta.id.0.clone();
+        let cur_id = self.resin_ids.get(self.resin_idx).cloned();
+        if cur_id.as_deref() != Some(snap_id.as_str()) {
+            if let Some(cur) = cur_id {
+                self.reg.remove_resin(&cur);
+            }
+            self.refresh_profile_lists(None, Some(&snap_id));
+        } else {
+            self.reg.upsert_resin(snap);
+        }
+        self.needs_rebuild = true;
     }
 
     fn printer_editor(&mut self, ctx: &egui::Context) {
@@ -2828,9 +3234,17 @@ impl App {
                     if ui.button("Duplicate").clicked() { do_duplicate = true; }
                     if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
                     if ui.button("Export…").clicked() { do_export = true; }
-                    if ui.button(format!("{} Delete", icons::DELETE)).on_hover_text("Remove this user profile").clicked() { do_delete = true; }
+                    // Only user copies can be deleted — built-ins aren't really removable.
+                    let is_user = p.meta.source == ProfileSource::User;
+                    if ui
+                        .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
+                        .on_hover_text("Remove this user profile")
+                        .clicked()
+                    {
+                        do_delete = true;
+                    }
                 });
-                ui.weak("Edits create a user copy; built-in profiles stay intact.");
+                ui.weak("Editing a built-in profile creates a user copy on the first change.");
             });
 
         let id = p.meta.id.0.clone();
@@ -2845,18 +3259,26 @@ impl App {
             let dup = fork_printer(p.clone());
             let did = dup.meta.id.0.clone();
             self.reg.upsert_printer(dup);
+            self.lib_add_printer(&did); // the explicit copy joins your library
             self.refresh_profile_lists(Some(did.as_str()), None);
             self.printer_snapshot = self.current_printer();
             self.needs_rebuild = true;
             return;
         }
         if do_revert {
-            if let Some(snap) = self.printer_snapshot.clone() {
-                self.reg.upsert_printer(snap);
-                self.needs_rebuild = true;
-            }
+            self.revert_printer_edit();
         } else if changed {
-            self.reg.upsert_printer(p);
+            // First change to a built-in → fork to a User copy now; otherwise update in place.
+            if p.meta.source != ProfileSource::User {
+                let forked = fork_printer(p);
+                let new_id = forked.meta.id.0.clone();
+                self.reg.upsert_printer(forked);
+                // The owned built-in becomes the owned custom (before refresh, so it stays in the list).
+                self.lib_replace_printer(&id, &new_id);
+                self.refresh_profile_lists(Some(&new_id), None);
+            } else {
+                self.reg.upsert_printer(p);
+            }
             self.needs_rebuild = true;
         }
         if do_export {
@@ -2891,6 +3313,9 @@ impl App {
                 }))
                 .collect();
         let mut tuned_idx = printer_choices.iter().position(|(pid, _)| pid == &r.tuned_for).unwrap_or(0);
+        // Remember the opening index so a dangling `tuned_for` (printer since deleted → defaults to
+        // "Generic") doesn't read as an edit and spuriously fork the profile on open.
+        let tuned_idx0 = tuned_idx;
         egui::Window::new("Edit resin")
             .open(&mut open)
             .resizable(true)
@@ -2986,9 +3411,17 @@ impl App {
                     if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
                     if ui.button("Export…").clicked() { do_export = true; }
                     if ui.button("Import…").clicked() { do_import = true; }
-                    if ui.button(format!("{} Delete", icons::DELETE)).on_hover_text("Remove this user profile").clicked() { do_delete = true; }
+                    // Only user copies can be deleted — built-ins aren't really removable.
+                    let is_user = r.meta.source == ProfileSource::User;
+                    if ui
+                        .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
+                        .on_hover_text("Remove this user profile")
+                        .clicked()
+                    {
+                        do_delete = true;
+                    }
                 });
-                ui.weak("Edits create a user copy; built-in profiles stay intact.");
+                ui.weak("Editing a built-in profile creates a user copy on the first change.");
             });
 
         // Fold the edited scratch fields back onto the profile.
@@ -2998,9 +3431,8 @@ impl App {
         } else {
             AntiAlias::Grayscale { samples: aa }
         };
-        let new_tuned = printer_choices.get(tuned_idx).and_then(|(pid, _)| pid.clone());
-        if new_tuned != r.tuned_for {
-            r.tuned_for = new_tuned;
+        if tuned_idx != tuned_idx0 {
+            r.tuned_for = printer_choices.get(tuned_idx).and_then(|(pid, _)| pid.clone());
             changed = true;
         }
 
@@ -3016,29 +3448,30 @@ impl App {
             let dup = fork_resin(r.clone());
             let did = dup.meta.id.0.clone();
             self.reg.upsert_resin(dup);
+            self.lib_add_resin(&did); // the explicit copy joins your library
             self.refresh_profile_lists(None, Some(did.as_str()));
             self.resin_snapshot = self.current_resin();
             self.needs_rebuild = true;
             return;
         }
         if do_import {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Profile (TOML)", &["toml"]).pick_file() {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    if self.reg.import_str(&text, ProfileSource::User).is_ok() {
-                        self.refresh_profile_lists(None, None);
-                        self.needs_rebuild = true;
-                    }
-                }
-            }
+            self.import_profiles_into_library();
             return;
         }
         if do_revert {
-            if let Some(snap) = self.resin_snapshot.clone() {
-                self.reg.upsert_resin(snap);
-                self.needs_rebuild = true;
-            }
+            self.revert_resin_edit();
         } else if changed {
-            self.reg.upsert_resin(r);
+            // First change to a built-in → fork to a User copy now; otherwise update in place.
+            if r.meta.source != ProfileSource::User {
+                let forked = fork_resin(r);
+                let new_id = forked.meta.id.0.clone();
+                self.reg.upsert_resin(forked);
+                // The owned built-in becomes the owned custom (before refresh, so it stays in the list).
+                self.lib_replace_resin(&id, &new_id);
+                self.refresh_profile_lists(None, Some(&new_id));
+            } else {
+                self.reg.upsert_resin(r);
+            }
             self.needs_rebuild = true;
         }
         if do_export {
@@ -3085,6 +3518,8 @@ impl eframe::App for App {
         eframe::set_value(storage, "recent", &self.recent);
         // Persist only the user-edited profile delta; bundled profiles reload from their own source.
         eframe::set_value(storage, "user_profiles", &self.reg.user_profiles());
+        // The curated owned-profiles library (just ids).
+        eframe::set_value(storage, "library", &self.library);
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -3115,6 +3550,7 @@ impl eframe::App for App {
         }
         self.handle_file_drops(ctx);
         self.settings_window(ctx);
+        self.manage_window(ctx);
         self.printer_editor(ctx);
         self.resin_editor(ctx);
         egui::TopBottomPanel::top("menubar").show(ctx, |ui| self.menu_bar(ui));

@@ -75,8 +75,12 @@ pub fn slice_to_writer(
     cancel: &CancelToken,
     progress: &(dyn Fn(u32, u32) + Sync),
 ) -> Result<SliceSummary, CoreError> {
+    let t_total = std::time::Instant::now();
     let params = build_params(&cfg.printer, &cfg.settings);
+    let t_build = std::time::Instant::now();
     let slicer = MultiSlicer::new(models);
+    let build_ns = t_build.elapsed().as_nanos() as u64;
+    let triangles = slicer.triangle_count() as u64;
     let writer = writer_for(cfg.format)?;
 
     let meta = PrintArtifactMeta {
@@ -90,7 +94,13 @@ pub fn slice_to_writer(
     };
 
     let mut sink = FormatSink { writer, out, meta };
-    let summary = SliceDriver::run(&slicer, &params, &mut sink, cancel, progress)?;
+    let mut summary = SliceDriver::run(&slicer, &params, &mut sink, cancel, progress)?;
+    let (tri_scan_ns, raster_ns) = slicer.timings().snapshot();
+    summary.triangles = triangles;
+    summary.build_ns = build_ns;
+    summary.tri_scan_ns = tri_scan_ns;
+    summary.raster_ns = raster_ns;
+    summary.total_ns = t_total.elapsed().as_nanos() as u64;
     Ok(summary)
 }
 

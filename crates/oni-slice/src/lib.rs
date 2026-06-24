@@ -14,6 +14,7 @@ pub mod driver;
 pub mod multi;
 pub mod rle;
 pub mod slicer;
+pub mod timings;
 
 pub use bitmap::LayerBitmap;
 pub use cpu::CpuSlicer;
@@ -21,3 +22,4 @@ pub use multi::MultiSlicer;
 pub use driver::{CancelToken, LayerSink, SliceDriver, SliceSummary};
 pub use rle::{runs, Run, Runs};
 pub use slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
+pub use timings::SliceTimings;

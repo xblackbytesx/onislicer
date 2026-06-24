@@ -34,6 +34,19 @@ just meshes.
 5. **Streaming + RLE memory rule (non-negotiable):** a 5200-layer print is 300+ GB
    uncompressed. Layers are produced one at a time and handed straight to the format encoder,
    which RLE-compresses and writes immediately. **No full-print buffer ever exists.**
+   *Perf (measured, profiled with `SliceTimings`; Settings ▸ Debug ▸ "Show slice timing breakdown"
+   gates the per-slice terminal report):* both hot phases were `O(layers × full-res)` over a
+   mostly-empty plate. Two **byte-identical** fixes took a real slice **28.3 s → 6.2 s** (compute 12.4→2.5,
+   encode 15.9→3.8): `CpuSlicer::rasterize` only zeroes/writes the cross-section's **pixel bbox**
+   (rows/cols outside stay background); `rle::runs` skips equal-byte stretches **8 bytes at a time** (the
+   empty background). Triangle-scan Z-acceleration was profiled and **rejected** (≈2% of compute).
+   **Banked next lever (encode is now the top phase, ~60%):** make the encoder emit the empty plate as
+   long background runs **without scanning** it. `.goo`/`.ctb` RLE is whole-image row-major with long-run
+   support and `.goo`'s checksum is over RLE bytes (not pixels), so it's sound; the work is to thread a
+   content **pixel bbox** from the slicer (`SlicedLayer`/`LayerBitmap`) into `FormatWriter::write_layer`
+   and emit `[bg run before bbox][per-content-row: bg→content→bg][bg run after]`, splitting background
+   into ≤(2²⁰−1)-px `.goo` tokens / ≤(2²⁸−1) `.ctb`. Est. encode → ~1–2 s, total → ~4 s. More invasive
+   (per-format, bbox plumbing) — only worth it if large plates still nag.
 6. **Profiles are decoupled, versioned, shareable data** (Printer / Resin / matched Print
    profile) — the basis of a future community library. The on-disk schema is a public contract.
 
@@ -47,7 +60,7 @@ Only `cli`, `app` (and future `server`) are native-only.
 |---|---|---|
 | `oni-types` | Cross-cutting value types: `Resolution`, `Mirror`, `FormatId`, `AntiAlias`, unit newtypes. (Small foundational crate — a pragmatic addition beyond the original plan list to keep the dep DAG acyclic.) | ✅ |
 | `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (`world_triangles()` includes any realized support geometry), plane↔mesh intersection, the support seam (`SupportGenerator` trait + `SupportStructure`/`SupportConfig`/`SupportPoint`/`Pillar`/`Bridge`), mesh **health + repair** (`repair.rs`: weld-based `analyze`/`repair`). | ✅ |
-| `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. | ✅ |
+| `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. Per-phase `SliceTimings` (build/compute(scan:raster)/encode) surfaced after each slice. | ✅ |
 | `oni-support` | Auto-support generator (`AutoSupportGenerator`). Voxelizes the model once into a **rasterized occupancy `SolidGrid`** (built by slicing — robust on non-manifold / bad-normal sculpts where triangle ray tests fail); **all** collision (island grounding, "first solid below", bridge clearance) runs against it. Pipeline: overhang-face + grid **island** detection → thinning → **two-pass routing** (pass 1 vertical pillars to plate / first solid below; pass 2 **bridges** stranded contacts to the nearest pillar with a grid-checked strut). Whatever can't attach → `SupportStructure.unsupported` (red markers + status count). Straight pillars + flared foot + feathered tips + sphere-blended joints → `supports.geometry`. App Supports panel: Density + Strength presets + teal preview + red markers. Remaining: feathering, bracing. Implements geo's `SupportGenerator`. | ✅ |
 | `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
 | `oni-formats` | `FormatWriter` trait, `PrintArtifactMeta`, `GooWriter`, `SvgWriter`, registry. | ✅ |
@@ -167,15 +180,32 @@ to a valid resin on printer change (`ensure_valid_resin`, only there — not mid
 Identity card has a "Tuned for" combo. Distinct roles: `tuned_for` = soft per-resin hint; `PrintProfile` =
 the (still-unused) hard printer+resin combo.
 
+**Owned-profiles library + Manage screen.** The registry holds the **full catalog** (bundled + user), but
+the dropdowns only show the user's **owned subset** — an app-level persisted id-set `Library {printers,
+resins}` (own `"library"` storage key; **not** a registry/schema concept, since the registry has no
+ownership notion and `remove_*` can't restore a shadowed bundled original). `refresh_profile_lists` is the
+single chokepoint: it filters `reg.printers()`/`resins()` to `library` membership, so every consumer stays
+consistent. The **Manage** menu (next to File/Edit; "Printers…"/"Resins…") opens `manage_window` (tabbed
+Printers/Resins, modeled on `settings_window`): each screen lists your owned profiles (Edit ✎ / Remove ✕ /
+Delete 🗑 `add_enabled(source==User)`) + "Add from catalog" (catalog minus library) + Import. **Library
+stays coherent**: fork-on-edit `lib_replace_*(old,new)` (owned built-in → owned custom), Duplicate/Import/
+add-from-catalog `lib_add_*`; Remove-from-library never deletes from the registry (re-addable), Delete does
+both. First run (no `"library"` key) starts **empty** and auto-opens Manage; the ✎ pencils deep-link into
+the Manage screen + open that profile's editor (`open_{printer,resin}_in_editor`). The resin dropdown is
+**owned ∩ tuned-for-this-printer** (the two filters compose).
+
 **GUI selection + editing.** The Print tab is a slim **selectors + summary** panel: a Printer dropdown
-and a Resin dropdown (by name, **filtered to the selected printer** — generics + that printer's tuned
-resins, see "Resin↔printer affinity" above), each with a ✎ that opens a management modal, plus a
-read-only summary, output format, and Slice. The old brand→type→color→µm cascade was retired in favour of
+and a Resin dropdown (by name, from your **library**, the resin one also **filtered to the selected
+printer** — generics + that printer's tuned resins, see "Resin↔printer affinity" above), each with a ✎
+that deep-links into the Manage screen + opens the editor, plus a read-only summary, output format, and Slice. The old brand→type→color→µm cascade was retired in favour of
 the flat resin selector. Editors (`printer_editor`/`resin_editor`, modeled on `settings_window`) are
-**clone-on-edit**: opening one on a bundled/community profile forks a `User` copy (`fork_printer`/
-`fork_resin`, id/name suffixed `-custom`) so built-ins stay pristine; edits apply live
-(`needs_rebuild`) and support Duplicate/Revert(snapshot)/Delete/Export…/Import…. Registry mutation API:
-`upsert_*`/`remove_*`/`user_profiles()`/`export_resin` (alongside `import_str`/`export_printer`).
+**fork-on-first-change**: `begin_edit_*` only snapshots + opens (no fork — just *looking* at a built-in
+never spawns a `(custom)`), and the **first actual `changed`** forks a `User` copy (`fork_printer`/
+`fork_resin`, id/name suffixed `-custom`) and re-selects it; further edits update it in place. **Revert**
+discards a fork created this session (selected id ≠ snapshot id → `remove_*` + reselect original) else
+restores the snapshot; **Delete** is disabled for non-`User` profiles. Edits apply live (`needs_rebuild`),
+plus Duplicate/Export…/Import…. Registry mutation API: `upsert_*`/`remove_*`/`user_profiles()`/
+`export_resin` (alongside `import_str`/`export_printer`).
 
 **User-profile persistence** rides eframe storage (like `settings`/`recent`): `App::save` writes the
 `reg.user_profiles()` delta under key `"user_profiles"`; `App::new` re-loads it after `with_bundled()`

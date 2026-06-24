@@ -230,7 +230,8 @@ fn write_image_header(b: &mut Vec<u8>, size: (u32, u32), data_offset: usize, dat
 /// Encode a row-major 8bpp layer into CTB's RLE7. Pixel value is stored in the low 7 bits
 /// (`value >> 1`); bit 7 is the run flag. Run lengths use 1–4 big-endian bytes.
 fn encode_rle7(pixels: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    // Pre-size to skip the first reallocations (per-layer hot path).
+    let mut out = Vec::with_capacity(8 * 1024);
     for run in runs(pixels) {
         let v7 = run.value >> 1; // 0..=127, msb clear
         if run.len == 1 {

@@ -33,10 +33,68 @@ impl CancelToken {
     }
 }
 
-/// Result of a completed slice run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Result of a completed slice run, including a per-phase timing breakdown (a measurement aid).
+///
+/// `compute_ns`/`encode_ns` are wall-clock (summed over chunks); `build_ns`/`total_ns` are filled by
+/// the orchestration layer; `tri_scan_ns`/`raster_ns` are CPU-time summed across worker threads (use
+/// as a ratio). All zero until set by their owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SliceSummary {
     pub layer_count: u32,
+    pub triangles: u64,
+    pub total_ns: u64,
+    pub build_ns: u64,
+    /// Slicing the layers (triangle scan + rasterize), wall-clock.
+    pub compute_ns: u64,
+    /// Encoding/writing the layers to the format, wall-clock.
+    pub encode_ns: u64,
+    pub tri_scan_ns: u64,
+    pub raster_ns: u64,
+}
+
+impl SliceSummary {
+    /// One-line summary for a status bar.
+    pub fn status_line(&self) -> String {
+        format!(
+            "{} layers ({} tris) in {:.1}s — compute {:.1}s · encode {:.1}s",
+            self.layer_count,
+            human_count(self.triangles),
+            secs(self.total_ns),
+            secs(self.compute_ns),
+            secs(self.encode_ns),
+        )
+    }
+
+    /// Multi-line breakdown for a terminal.
+    pub fn report(&self) -> String {
+        let (scan, raster) = (self.tri_scan_ns, self.raster_ns);
+        let denom = (scan + raster).max(1);
+        format!(
+            "Sliced {} layers ({} triangles) in {:.2}s\n  build     {:.2}s\n  compute   {:.2}s  (scan:raster \u{2248} {}:{})\n  encode    {:.2}s",
+            self.layer_count,
+            human_count(self.triangles),
+            secs(self.total_ns),
+            secs(self.build_ns),
+            secs(self.compute_ns),
+            (scan * 100 / denom),
+            (raster * 100 / denom),
+            secs(self.encode_ns),
+        )
+    }
+}
+
+fn secs(ns: u64) -> f64 {
+    ns as f64 / 1e9
+}
+
+fn human_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.0}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
 }
 
 /// Drives a [`Slicer`] over all layers.
@@ -69,21 +127,31 @@ impl SliceDriver {
         sink.begin(count)?;
         let mut done = 0u32;
         let mut start = 0u32;
+        let (mut compute_ns, mut encode_ns) = (0u64, 0u64);
         while start < count {
             if cancel.is_cancelled() {
                 return Err(SliceError::Cancelled);
             }
             let end = (start + Self::CHUNK).min(count);
+            let t_compute = std::time::Instant::now();
             let layers = slice_range(slicer, params, start, end)?;
+            compute_ns += t_compute.elapsed().as_nanos() as u64;
+            let t_encode = std::time::Instant::now();
             for layer in layers {
                 sink.push(layer)?;
                 done += 1;
             }
+            encode_ns += t_encode.elapsed().as_nanos() as u64;
             progress(done, count);
             start = end;
         }
         sink.finish()?;
-        Ok(SliceSummary { layer_count: count })
+        Ok(SliceSummary {
+            layer_count: count,
+            compute_ns,
+            encode_ns,
+            ..Default::default()
+        })
     }
 }
 
