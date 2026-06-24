@@ -451,9 +451,7 @@ struct App {
     library: Library,
     show_manage: bool,
     manage_tab: ManageTab,
-    // Profile editors (modal windows). The snapshot backs "Revert".
-    show_printer_editor: bool,
-    show_resin_editor: bool,
+    // Inline profile editing (in the Manage overlay's detail pane). The snapshot backs "Revert".
     printer_snapshot: Option<PrinterProfile>,
     resin_snapshot: Option<ResinProfile>,
     objects: Vec<SceneObject>,
@@ -589,8 +587,6 @@ impl App {
             library,
             show_manage: first_run,
             manage_tab: ManageTab::Printers,
-            show_printer_editor: false,
-            show_resin_editor: false,
             printer_snapshot: None,
             resin_snapshot: None,
             objects: Vec::new(),
@@ -2300,10 +2296,15 @@ impl App {
         }
         if open_settings {
             self.show_settings = true;
+            self.show_manage = false; // one overlay at a time
         }
         if let Some(tab) = open_manage {
             self.manage_tab = tab;
             self.show_manage = true;
+            self.show_settings = false;
+            // Snapshot the current selections so the detail pane's Revert has a baseline.
+            self.begin_edit_printer();
+            self.begin_edit_resin();
         }
     }
 
@@ -2817,15 +2818,18 @@ impl App {
         if self.resin_idx != prev_resin {
             self.needs_rebuild = true;
         }
-        // The ✎ pencils deep-link into the Manage screen (right tab) and open that profile's editor.
+        // The ✎ pencils deep-link into the Manage overlay (right tab); the detail pane edits the
+        // currently-selected profile inline — no separate editor window.
         if open_printer_editor {
             self.manage_tab = ManageTab::Printers;
             self.show_manage = true;
+            self.show_settings = false;
             self.begin_edit_printer();
         }
         if open_resin_editor {
             self.manage_tab = ManageTab::Resins;
             self.show_manage = true;
+            self.show_settings = false;
             self.begin_edit_resin();
         }
         if do_slice {
@@ -2839,64 +2843,70 @@ impl App {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_settings;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                section(ui, "Camera", |ui| {
-                    ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
-                });
-                section(ui, "Projects", |ui| {
-                    ui.checkbox(
-                        &mut self.settings.offer_resume,
-                        "Offer to resume recent project on startup",
-                    );
-                    ui.weak("Takes effect on next launch.");
-                });
-                section(ui, "Debug", |ui| {
-                    ui.checkbox(
-                        &mut self.settings.show_slice_timing,
-                        "Show slice timing breakdown",
-                    );
-                    ui.weak("Prints build/compute/encode timings to the terminal after each slice.");
-                });
+        if !self.show_settings {
+            return;
+        }
+        let close = modal_overlay(ctx, "settings", "Settings", egui::vec2(460.0, 600.0), |ui| {
+            section(ui, "Camera", |ui| {
+                ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
             });
-        self.show_settings = open;
+            section(ui, "Projects", |ui| {
+                ui.checkbox(
+                    &mut self.settings.offer_resume,
+                    "Offer to resume recent project on startup",
+                );
+                ui.weak("Takes effect on next launch.");
+            });
+            section(ui, "Debug", |ui| {
+                ui.checkbox(
+                    &mut self.settings.show_slice_timing,
+                    "Show slice timing breakdown",
+                );
+                ui.weak("Prints build/compute/encode timings to the terminal after each slice.");
+            });
+        });
+        if close {
+            self.show_settings = false;
+        }
     }
 
-    /// The "Manage" window: curate which catalog printers/resins are in your library, add from the
-    /// catalog, import, edit, and delete custom profiles.
+    /// The "Manage" modal: a master-detail overlay — left lists your owned printers/resins (+ add from
+    /// catalog), right edits the selected one inline (no second window).
     fn manage_window(&mut self, ctx: &egui::Context) {
         if !self.show_manage {
             return;
         }
-        let mut open = self.show_manage;
-        egui::Window::new("Manage")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.manage_tab, ManageTab::Printers, "Printers");
-                    ui.selectable_value(&mut self.manage_tab, ManageTab::Resins, "Resins");
+        let close = modal_overlay(ctx, "manage", "Manage", egui::vec2(920.0, 700.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.manage_tab, ManageTab::Printers, "Printers");
+                ui.selectable_value(&mut self.manage_tab, ManageTab::Resins, "Resins");
+            });
+            ui.separator();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(280.0);
+                    match self.manage_tab {
+                        ManageTab::Printers => self.manage_printer_list_ui(ui),
+                        ManageTab::Resins => self.manage_resin_list_ui(ui),
+                    }
                 });
                 ui.separator();
-                match self.manage_tab {
-                    ManageTab::Printers => self.manage_printers_ui(ui),
-                    ManageTab::Resins => self.manage_resins_ui(ui),
-                }
+                ui.vertical(|ui| match self.manage_tab {
+                    ManageTab::Printers => self.printer_editor_form(ui),
+                    ManageTab::Resins => self.resin_editor_form(ui),
+                });
             });
-        self.show_manage = open;
+        });
+        if close {
+            self.show_manage = false;
+        }
     }
 
-    fn manage_printers_ui(&mut self, ui: &mut egui::Ui) {
+    /// Left pane of the Printers tab: the owned list (rows index ↔ `printer_idx`) + add-from-catalog.
+    fn manage_printer_list_ui(&mut self, ui: &mut egui::Ui) {
         section(ui, "Your printers", |ui| {
-            // Snapshot rows so the row bodies can mutate `self` without a borrow clash.
             let rows: Vec<(String, String, bool)> = self
-                .library
-                .printers
+                .printer_ids
                 .iter()
                 .filter_map(|id| {
                     self.reg
@@ -2907,15 +2917,10 @@ impl App {
             if rows.is_empty() {
                 ui.weak("No printers yet — add the ones you own below.");
             }
-            let (mut to_edit, mut to_remove, mut to_delete) = (None, None, None);
-            for (id, name, is_user) in &rows {
+            let sel = self.printer_idx;
+            let (mut new_sel, mut to_remove, mut to_delete) = (None, None, None);
+            for (i, (id, name, is_user)) in rows.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.small_button(icons::EDIT).on_hover_text("Edit").clicked() {
-                        to_edit = Some(id.clone());
-                    }
-                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
-                        to_remove = Some(id.clone());
-                    }
                     if ui
                         .add_enabled(*is_user, egui::Button::new(icons::DELETE).small())
                         .on_hover_text("Delete this custom profile")
@@ -2923,21 +2928,30 @@ impl App {
                     {
                         to_delete = Some(id.clone());
                     }
-                    ui.label(name);
+                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
+                        to_remove = Some(id.clone());
+                    }
+                    if ui.selectable_label(sel == i, name).clicked() {
+                        new_sel = Some(i);
+                    }
                 });
             }
-            if let Some(id) = to_edit {
-                self.open_printer_in_editor(&id);
+            // Selecting / removing / deleting re-pins the selection and re-snapshots it for Revert.
+            if let Some(i) = new_sel {
+                self.printer_idx = i;
+                self.begin_edit_printer();
             }
             if let Some(id) = to_remove {
                 self.lib_remove_printer(&id);
                 self.refresh_profile_lists(None, None);
+                self.begin_edit_printer();
                 self.needs_rebuild = true;
             }
             if let Some(id) = to_delete {
                 self.lib_remove_printer(&id);
                 self.reg.remove_printer(&id);
                 self.refresh_profile_lists(None, None);
+                self.begin_edit_printer();
                 self.needs_rebuild = true;
             }
         });
@@ -2965,16 +2979,17 @@ impl App {
             if let Some(id) = to_add {
                 self.lib_add_printer(&id);
                 self.refresh_profile_lists(Some(&id), None);
+                self.begin_edit_printer();
                 self.needs_rebuild = true;
             }
         });
     }
 
-    fn manage_resins_ui(&mut self, ui: &mut egui::Ui) {
+    /// Left pane of the Resins tab: the owned list (rows index ↔ `resin_idx`) + add-from-catalog + import.
+    fn manage_resin_list_ui(&mut self, ui: &mut egui::Ui) {
         section(ui, "Your resins", |ui| {
             let rows: Vec<(String, String, bool)> = self
-                .library
-                .resins
+                .resin_ids
                 .iter()
                 .filter_map(|id| {
                     self.reg
@@ -2985,15 +3000,10 @@ impl App {
             if rows.is_empty() {
                 ui.weak("No resins yet — add the ones you use below.");
             }
-            let (mut to_edit, mut to_remove, mut to_delete) = (None, None, None);
-            for (id, name, is_user) in &rows {
+            let sel = self.resin_idx;
+            let (mut new_sel, mut to_remove, mut to_delete) = (None, None, None);
+            for (i, (id, name, is_user)) in rows.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.small_button(icons::EDIT).on_hover_text("Edit").clicked() {
-                        to_edit = Some(id.clone());
-                    }
-                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
-                        to_remove = Some(id.clone());
-                    }
                     if ui
                         .add_enabled(*is_user, egui::Button::new(icons::DELETE).small())
                         .on_hover_text("Delete this custom profile")
@@ -3001,21 +3011,29 @@ impl App {
                     {
                         to_delete = Some(id.clone());
                     }
-                    ui.label(name);
+                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
+                        to_remove = Some(id.clone());
+                    }
+                    if ui.selectable_label(sel == i, name).clicked() {
+                        new_sel = Some(i);
+                    }
                 });
             }
-            if let Some(id) = to_edit {
-                self.open_resin_in_editor(&id);
+            if let Some(i) = new_sel {
+                self.resin_idx = i;
+                self.begin_edit_resin();
             }
             if let Some(id) = to_remove {
                 self.lib_remove_resin(&id);
                 self.refresh_profile_lists(None, None);
+                self.begin_edit_resin();
                 self.needs_rebuild = true;
             }
             if let Some(id) = to_delete {
                 self.lib_remove_resin(&id);
                 self.reg.remove_resin(&id);
                 self.refresh_profile_lists(None, None);
+                self.begin_edit_resin();
                 self.needs_rebuild = true;
             }
         });
@@ -3059,6 +3077,7 @@ impl App {
             if let Some(id) = to_add {
                 self.lib_add_resin(&id);
                 self.refresh_profile_lists(None, Some(&id));
+                self.begin_edit_resin();
                 self.needs_rebuild = true;
             }
             if do_import {
@@ -3068,19 +3087,6 @@ impl App {
     }
 
     /// Select a library printer in the dropdown and open its editor (used by the ✎ deep-links).
-    fn open_printer_in_editor(&mut self, id: &str) {
-        if let Some(pos) = self.printer_ids.iter().position(|p| p == id) {
-            self.printer_idx = pos;
-            self.begin_edit_printer();
-        }
-    }
-    fn open_resin_in_editor(&mut self, id: &str) {
-        if let Some(pos) = self.resin_ids.iter().position(|r| r == id) {
-            self.resin_idx = pos;
-            self.begin_edit_resin();
-        }
-    }
-
     /// Import a profile TOML and add every printer/resin it brings into the library.
     fn import_profiles_into_library(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter("Profile (TOML)", &["toml"]).pick_file() else {
@@ -3122,14 +3128,14 @@ impl App {
     // Editing a built-in/community profile only forks a `User` copy on the **first actual change**
     // (see the editors' `changed` branch), so merely opening the editor to look around never spawns a
     // "(custom)" profile. We just snapshot the current values for Revert and open the window.
+    /// Snapshot the currently-selected profile (for Revert). The detail pane in the Manage overlay
+    /// edits the selected profile inline, so there's no separate editor window to open.
     fn begin_edit_printer(&mut self) {
         self.printer_snapshot = self.current_printer();
-        self.show_printer_editor = true;
     }
 
     fn begin_edit_resin(&mut self) {
         self.resin_snapshot = self.current_resin();
-        self.show_resin_editor = true;
     }
 
     /// Revert: if this session created a `User` fork (the selected id no longer matches the snapshot's,
@@ -3169,90 +3175,82 @@ impl App {
         self.needs_rebuild = true;
     }
 
-    fn printer_editor(&mut self, ctx: &egui::Context) {
-        if !self.show_printer_editor {
-            return;
-        }
+    /// The right (detail) pane of the Manage ▸ Printers screen: edit the selected owned printer inline.
+    fn printer_editor_form(&mut self, ui: &mut egui::Ui) {
         let Some(mut p) = self.current_printer() else {
-            self.show_printer_editor = false;
+            ui.weak("Select a printer on the left, or add one from the catalog.");
             return;
         };
-        let mut open = true;
         let mut changed = false;
         let (mut do_delete, mut do_revert, mut do_export, mut do_duplicate) = (false, false, false, false);
-        egui::Window::new("Edit printer")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(360.0)
-            .show(ctx, |ui| {
-                section(ui, "Identity", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Name");
-                        changed |= ui.text_edit_singleline(&mut p.meta.name).changed();
-                    });
-                });
-                section(ui, "Build volume (mm)", |ui| {
-                    ui.horizontal(|ui| {
-                        changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[0]).speed(0.1).prefix("X ")).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[1]).speed(0.1).prefix("Y ")).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[2]).speed(0.1).prefix("Z ")).changed();
-                    });
-                });
-                section(ui, "Panel", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Resolution (px)");
-                        changed |= ui.add(egui::DragValue::new(&mut p.resolution.x).speed(1.0)).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut p.resolution.y).speed(1.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Pixel size (µm)");
-                        changed |= ui.add(egui::DragValue::new(&mut p.pixel_size_um[0]).speed(0.05)).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut p.pixel_size_um[1]).speed(0.05)).changed();
-                    });
-                    let bx = p.resolution.x as f32 * p.pixel_size_um[0] / 1000.0;
-                    let by = p.resolution.y as f32 * p.pixel_size_um[1] / 1000.0;
-                    ui.weak(format!("panel ~ {bx:.1} × {by:.1} mm (resolution × pixel)"));
-                });
-                section(ui, "Mirror & output", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Mirror");
-                        changed |= mirror_combo(ui, &mut p.mirror);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Default format");
-                        egui::ComboBox::from_id_salt("printer-edit-format")
-                            .selected_text(p.default_format.display_name())
-                            .show_ui(ui, |ui| {
-                                for f in [FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg] {
-                                    changed |= ui.selectable_value(&mut p.default_format, f, f.display_name()).changed();
-                                }
-                            });
-                    });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Duplicate").clicked() { do_duplicate = true; }
-                    if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
-                    if ui.button("Export…").clicked() { do_export = true; }
-                    // Only user copies can be deleted — built-ins aren't really removable.
-                    let is_user = p.meta.source == ProfileSource::User;
-                    if ui
-                        .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
-                        .on_hover_text("Remove this user profile")
-                        .clicked()
-                    {
-                        do_delete = true;
-                    }
-                });
-                ui.weak("Editing a built-in profile creates a user copy on the first change.");
+        section(ui, "Identity", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                changed |= ui.text_edit_singleline(&mut p.meta.name).changed();
             });
+        });
+        section(ui, "Build volume (mm)", |ui| {
+            ui.horizontal(|ui| {
+                changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[0]).speed(0.1).prefix("X ")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[1]).speed(0.1).prefix("Y ")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[2]).speed(0.1).prefix("Z ")).changed();
+            });
+        });
+        section(ui, "Panel", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Resolution (px)");
+                changed |= ui.add(egui::DragValue::new(&mut p.resolution.x).speed(1.0)).changed();
+                changed |= ui.add(egui::DragValue::new(&mut p.resolution.y).speed(1.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Pixel size (µm)");
+                changed |= ui.add(egui::DragValue::new(&mut p.pixel_size_um[0]).speed(0.05)).changed();
+                changed |= ui.add(egui::DragValue::new(&mut p.pixel_size_um[1]).speed(0.05)).changed();
+            });
+            let bx = p.resolution.x as f32 * p.pixel_size_um[0] / 1000.0;
+            let by = p.resolution.y as f32 * p.pixel_size_um[1] / 1000.0;
+            ui.weak(format!("panel ~ {bx:.1} × {by:.1} mm (resolution × pixel)"));
+        });
+        section(ui, "Mirror & output", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Mirror");
+                changed |= mirror_combo(ui, &mut p.mirror);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Default format");
+                egui::ComboBox::from_id_salt("printer-edit-format")
+                    .selected_text(p.default_format.display_name())
+                    .show_ui(ui, |ui| {
+                        for f in [FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg] {
+                            changed |= ui.selectable_value(&mut p.default_format, f, f.display_name()).changed();
+                        }
+                    });
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Duplicate").clicked() { do_duplicate = true; }
+            if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
+            if ui.button("Export…").clicked() { do_export = true; }
+            // Only user copies can be deleted — built-ins aren't really removable.
+            let is_user = p.meta.source == ProfileSource::User;
+            if ui
+                .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
+                .on_hover_text("Remove this user profile")
+                .clicked()
+            {
+                do_delete = true;
+            }
+        });
+        ui.weak("Editing a built-in profile creates a user copy on the first change.");
 
         let id = p.meta.id.0.clone();
         if do_delete {
             self.reg.remove_printer(&id);
+            self.lib_remove_printer(&id);
             self.refresh_profile_lists(None, None);
+            self.begin_edit_printer();
             self.needs_rebuild = true;
-            self.show_printer_editor = false;
             return;
         }
         if do_duplicate {
@@ -3286,25 +3284,21 @@ impl App {
                 export_profile_toml(&toml, "printer.toml");
             }
         }
-        self.show_printer_editor = open;
     }
 
-    fn resin_editor(&mut self, ctx: &egui::Context) {
-        if !self.show_resin_editor {
-            return;
-        }
+    /// The right (detail) pane of the Manage ▸ Resins screen: edit the selected owned resin inline.
+    fn resin_editor_form(&mut self, ui: &mut egui::Ui) {
         let Some(mut r) = self.current_resin() else {
-            self.show_resin_editor = false;
+            ui.weak("Select a resin on the left, or add one from the catalog.");
             return;
         };
-        let mut open = true;
         let mut changed = false;
         let mut color = r.color.clone().unwrap_or_default();
         let mut aa = r.base.anti_alias.factor().max(1) as u8;
         let (mut do_delete, mut do_revert, mut do_export, mut do_import, mut do_duplicate) =
             (false, false, false, false, false);
-        // "Tuned for" choices — built before the window so the closure (which holds `&mut r`) never
-        // borrows `self`. Index 0 = generic; the rest are the available printers.
+        // "Tuned for" choices — built before rendering so the field closures (holding `&mut r`) never
+        // borrow `self`. Index 0 = generic; the rest are the available printers.
         let printer_choices: Vec<(Option<ProfileId>, String)> =
             std::iter::once((None, "Generic / any printer".to_string()))
                 .chain(self.printer_ids.iter().map(|id| {
@@ -3316,113 +3310,107 @@ impl App {
         // Remember the opening index so a dangling `tuned_for` (printer since deleted → defaults to
         // "Generic") doesn't read as an edit and spuriously fork the profile on open.
         let tuned_idx0 = tuned_idx;
-        egui::Window::new("Edit resin")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(360.0)
-            .show(ctx, |ui| {
-                section(ui, "Identity", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Name");
-                        changed |= ui.text_edit_singleline(&mut r.meta.name).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Vendor");
-                        changed |= ui.text_edit_singleline(&mut r.vendor).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Type");
-                        changed |= ui.text_edit_singleline(&mut r.material).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Color");
-                        changed |= ui.text_edit_singleline(&mut color).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Tuned for");
-                        egui::ComboBox::from_id_salt("resin-tuned-for")
-                            .selected_text(printer_choices.get(tuned_idx).map(|(_, n)| n.as_str()).unwrap_or(""))
-                            .show_ui(ui, |ui| {
-                                for (i, (_, name)) in printer_choices.iter().enumerate() {
-                                    ui.selectable_value(&mut tuned_idx, i, name.clone());
-                                }
-                            })
-                            .response
-                            .on_hover_text("Which printer this resin was tuned for (filters the resin list). Generic = any printer.");
-                    });
-                });
-                section(ui, "Layers", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Layer height (µm)");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.layer_height_um).speed(1.0).range(1..=200)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Bottom layers");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.bottom_layers).speed(1.0).range(0..=50)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Transition layers");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.transition_layers).speed(1.0).range(0..=50)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Anti-alias (×)");
-                        changed |= ui.add(egui::DragValue::new(&mut aa).speed(1.0).range(1..=8)).changed();
-                    });
-                });
-                section(ui, "Exposure (s)", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Normal");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.normal_s).speed(0.1).range(0.1..=60.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Bottom");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.bottom_s).speed(0.5).range(0.1..=200.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Light-off delay");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.light_off_delay_s).speed(0.1).range(0.0..=20.0)).changed();
-                    });
-                });
-                section(ui, "Lift / retract", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Lift height (mm)");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.lift.lift_height_mm).speed(0.1).range(0.0..=20.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Lift speed (mm/min)");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.lift.lift_speed_mm_min).speed(1.0).range(1.0..=600.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Retract speed (mm/min)");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.lift.retract_speed_mm_min).speed(1.0).range(1.0..=600.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Rest before lift (s)");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.lift.rest_before_lift_s).speed(0.1).range(0.0..=20.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Rest after lift (s)");
-                        changed |= ui.add(egui::DragValue::new(&mut r.base.lift.rest_after_lift_s).speed(0.1).range(0.0..=20.0)).changed();
-                    });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Duplicate").clicked() { do_duplicate = true; }
-                    if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
-                    if ui.button("Export…").clicked() { do_export = true; }
-                    if ui.button("Import…").clicked() { do_import = true; }
-                    // Only user copies can be deleted — built-ins aren't really removable.
-                    let is_user = r.meta.source == ProfileSource::User;
-                    if ui
-                        .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
-                        .on_hover_text("Remove this user profile")
-                        .clicked()
-                    {
-                        do_delete = true;
-                    }
-                });
-                ui.weak("Editing a built-in profile creates a user copy on the first change.");
+        section(ui, "Identity", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                changed |= ui.text_edit_singleline(&mut r.meta.name).changed();
             });
+            ui.horizontal(|ui| {
+                ui.label("Vendor");
+                changed |= ui.text_edit_singleline(&mut r.vendor).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Type");
+                changed |= ui.text_edit_singleline(&mut r.material).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                changed |= ui.text_edit_singleline(&mut color).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Tuned for");
+                egui::ComboBox::from_id_salt("resin-tuned-for")
+                    .selected_text(printer_choices.get(tuned_idx).map(|(_, n)| n.as_str()).unwrap_or(""))
+                    .show_ui(ui, |ui| {
+                        for (i, (_, name)) in printer_choices.iter().enumerate() {
+                            ui.selectable_value(&mut tuned_idx, i, name.clone());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Which printer this resin was tuned for (filters the resin list). Generic = any printer.");
+            });
+        });
+        section(ui, "Layers", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Layer height (µm)");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.layer_height_um).speed(1.0).range(1..=200)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bottom layers");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.bottom_layers).speed(1.0).range(0..=50)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Transition layers");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.transition_layers).speed(1.0).range(0..=50)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Anti-alias (×)");
+                changed |= ui.add(egui::DragValue::new(&mut aa).speed(1.0).range(1..=8)).changed();
+            });
+        });
+        section(ui, "Exposure (s)", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Normal");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.normal_s).speed(0.1).range(0.1..=60.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bottom");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.bottom_s).speed(0.5).range(0.1..=200.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Light-off delay");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.light_off_delay_s).speed(0.1).range(0.0..=20.0)).changed();
+            });
+        });
+        section(ui, "Lift / retract", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Lift height (mm)");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.lift_height_mm).speed(0.1).range(0.0..=20.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Lift speed (mm/min)");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.lift_speed_mm_min).speed(1.0).range(1.0..=600.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Retract speed (mm/min)");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.retract_speed_mm_min).speed(1.0).range(1.0..=600.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Rest before lift (s)");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.rest_before_lift_s).speed(0.1).range(0.0..=20.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Rest after lift (s)");
+                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.rest_after_lift_s).speed(0.1).range(0.0..=20.0)).changed();
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Duplicate").clicked() { do_duplicate = true; }
+            if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
+            if ui.button("Export…").clicked() { do_export = true; }
+            if ui.button("Import…").clicked() { do_import = true; }
+            // Only user copies can be deleted — built-ins aren't really removable.
+            let is_user = r.meta.source == ProfileSource::User;
+            if ui
+                .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
+                .on_hover_text("Remove this user profile")
+                .clicked()
+            {
+                do_delete = true;
+            }
+        });
+        ui.weak("Editing a built-in profile creates a user copy on the first change.");
 
         // Fold the edited scratch fields back onto the profile.
         r.color = (!color.trim().is_empty()).then(|| color.trim().to_string());
@@ -3439,9 +3427,10 @@ impl App {
         let id = r.meta.id.0.clone();
         if do_delete {
             self.reg.remove_resin(&id);
+            self.lib_remove_resin(&id);
             self.refresh_profile_lists(None, None);
+            self.begin_edit_resin();
             self.needs_rebuild = true;
-            self.show_resin_editor = false;
             return;
         }
         if do_duplicate {
@@ -3479,7 +3468,6 @@ impl App {
                 export_profile_toml(&toml, "resin.toml");
             }
         }
-        self.show_resin_editor = open;
     }
 
     /// A dismissable top banner offering to resume the most recent project.
@@ -3551,8 +3539,6 @@ impl eframe::App for App {
         self.handle_file_drops(ctx);
         self.settings_window(ctx);
         self.manage_window(ctx);
-        self.printer_editor(ctx);
-        self.resin_editor(ctx);
         egui::TopBottomPanel::top("menubar").show(ctx, |ui| self.menu_bar(ui));
         self.resume_banner(ctx);
         egui::SidePanel::left("tools")
@@ -3672,6 +3658,65 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
         add(ui);
     });
     ui.add_space(4.0);
+}
+
+/// A centered **modal**: a dimmed full-screen backdrop that swallows clicks (so the panels behind don't
+/// react) over a centered card (title + ✕, scrollable body). Returns `true` when the user asked to
+/// close — ✕, Esc, or a click on the dimmed backdrop — so the caller clears its `show_*` flag. egui 0.29
+/// has no built-in modal, so this is built from a backdrop `Area` (Foreground) + a card `Area` (Tooltip,
+/// drawn above it).
+fn modal_overlay(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    max_size: egui::Vec2,
+    add: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut close = false;
+    let screen = ctx.screen_rect();
+
+    // Backdrop: dim + absorb clicks (anything outside the card closes the modal).
+    egui::Area::new(egui::Id::new(format!("{id}-backdrop")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let r = ui.allocate_response(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
+            if r.clicked() {
+                close = true;
+            }
+        });
+
+    // Card: centered, content-sized up to `max_size` (and never touching the screen edges).
+    let cap = (screen.size() - egui::vec2(96.0, 96.0)).max(egui::vec2(320.0, 220.0));
+    let card = max_size.min(cap);
+    egui::Area::new(egui::Id::new(format!("{id}-card")))
+        .order(egui::Order::Tooltip)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::window(ui.style()).show(ui, |ui| {
+                ui.set_max_size(card);
+                ui.set_min_width(card.x.min(360.0));
+                ui.horizontal(|ui| {
+                    ui.heading(title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(icons::REMOVE).on_hover_text("Close (Esc)").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(card.y - 56.0)
+                    .auto_shrink([false, true])
+                    .show(ui, add);
+            });
+        });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    close
 }
 
 /// Build viewport geometry from already-positioned models (selected highlighted) + plate grid +

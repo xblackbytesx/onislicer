@@ -185,27 +185,37 @@ the dropdowns only show the user's **owned subset** — an app-level persisted i
 resins}` (own `"library"` storage key; **not** a registry/schema concept, since the registry has no
 ownership notion and `remove_*` can't restore a shadowed bundled original). `refresh_profile_lists` is the
 single chokepoint: it filters `reg.printers()`/`resins()` to `library` membership, so every consumer stays
-consistent. The **Manage** menu (next to File/Edit; "Printers…"/"Resins…") opens `manage_window` (tabbed
-Printers/Resins, modeled on `settings_window`): each screen lists your owned profiles (Edit ✎ / Remove ✕ /
-Delete 🗑 `add_enabled(source==User)`) + "Add from catalog" (catalog minus library) + Import. **Library
-stays coherent**: fork-on-edit `lib_replace_*(old,new)` (owned built-in → owned custom), Duplicate/Import/
-add-from-catalog `lib_add_*`; Remove-from-library never deletes from the registry (re-addable), Delete does
-both. First run (no `"library"` key) starts **empty** and auto-opens Manage; the ✎ pencils deep-link into
-the Manage screen + open that profile's editor (`open_{printer,resin}_in_editor`). The resin dropdown is
-**owned ∩ tuned-for-this-printer** (the two filters compose).
+consistent. The **Manage** menu (next to File/Edit; "Printers…"/"Resins…") opens a **master-detail modal
+overlay** (`manage_window`, tabbed Printers/Resins): **left** lists your owned profiles (rows index ↔
+`printer_idx`/`resin_idx`; selecting one *is* the edit target) with Remove ✕ / Delete 🗑
+`add_enabled(source==User)` + "Add from catalog" (catalog minus library) + Import; **right** edits the
+selected profile **inline** via `printer_editor_form`/`resin_editor_form` — no separate window, no
+popup-over-popup. **Library stays coherent**: fork-on-edit `lib_replace_*(old,new)` (owned built-in →
+owned custom), Duplicate/Import/add-from-catalog `lib_add_*`; Remove-from-library never deletes from the
+registry (re-addable), Delete does both. First run (no `"library"` key) starts **empty** and auto-opens
+Manage; the ✎ pencils deep-link into the Manage overlay (right tab) with the selected profile editing. The
+resin dropdown is **owned ∩ tuned-for-this-printer** (the two filters compose).
+
+**Modal overlays.** Settings + Manage render via a shared `modal_overlay(ctx, id, title, max_size, add)`
+helper (egui 0.29 has no built-in `Modal`): a dimmed full-screen backdrop `Area` (Order::Foreground) that
+**swallows clicks** (so the panels behind don't react; click-outside closes) + a centered card `Area`
+(Order::Tooltip) with a `Frame::window`, header + ✕, and a scroll body. Esc / ✕ / click-outside close it
+(returns a `bool`; the caller clears its `show_*` flag). One overlay at a time (opening one clears the
+other's flag).
 
 **GUI selection + editing.** The Print tab is a slim **selectors + summary** panel: a Printer dropdown
 and a Resin dropdown (by name, from your **library**, the resin one also **filtered to the selected
 printer** — generics + that printer's tuned resins, see "Resin↔printer affinity" above), each with a ✎
-that deep-links into the Manage screen + opens the editor, plus a read-only summary, output format, and Slice. The old brand→type→color→µm cascade was retired in favour of
-the flat resin selector. Editors (`printer_editor`/`resin_editor`, modeled on `settings_window`) are
-**fork-on-first-change**: `begin_edit_*` only snapshots + opens (no fork — just *looking* at a built-in
-never spawns a `(custom)`), and the **first actual `changed`** forks a `User` copy (`fork_printer`/
-`fork_resin`, id/name suffixed `-custom`) and re-selects it; further edits update it in place. **Revert**
-discards a fork created this session (selected id ≠ snapshot id → `remove_*` + reselect original) else
-restores the snapshot; **Delete** is disabled for non-`User` profiles. Edits apply live (`needs_rebuild`),
-plus Duplicate/Export…/Import…. Registry mutation API: `upsert_*`/`remove_*`/`user_profiles()`/
-`export_resin` (alongside `import_str`/`export_printer`).
+that deep-links into the Manage overlay (right tab) editing that profile, plus a read-only summary, output
+format, and Slice. The old brand→type→color→µm cascade was retired in favour of the flat resin selector.
+Profile editing (`printer_editor_form`/`resin_editor_form`, the Manage detail pane) is
+**fork-on-first-change**: `begin_edit_*` only snapshots (no fork — just *looking* at a built-in never spawns
+a `(custom)`), and the **first actual `changed`** forks a `User` copy (`fork_printer`/`fork_resin`, id/name
+suffixed `-custom`) and re-selects it; further edits update it in place. **Revert** discards a fork created
+this session (selected id ≠ snapshot id → `remove_*` + reselect original) else restores the snapshot;
+**Delete** is disabled for non-`User` profiles. Edits apply live (`needs_rebuild`), plus
+Duplicate/Export…/Import…. Registry mutation API: `upsert_*`/`remove_*`/`user_profiles()`/`export_resin`
+(alongside `import_str`/`export_printer`).
 
 **User-profile persistence** rides eframe storage (like `settings`/`recent`): `App::save` writes the
 `reg.user_profiles()` delta under key `"user_profiles"`; `App::new` re-loads it after `with_bundled()`
