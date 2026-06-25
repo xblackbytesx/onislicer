@@ -261,6 +261,9 @@ struct Settings {
     /// Print the per-phase slice timing breakdown (build/compute/encode) after each slice. Off by
     /// default — a profiling aid.
     show_slice_timing: bool,
+    /// In the print simulator, animate the plate's Z peel cycle (lift to release the layer from the FEP,
+    /// then retract) instead of a smooth monotonic climb. On by default.
+    sim_z_peel: bool,
 }
 
 impl Default for Settings {
@@ -270,6 +273,7 @@ impl Default for Settings {
             offer_resume: true,
             realtime_preview: true,
             show_slice_timing: false,
+            sim_z_peel: true,
         }
     }
 }
@@ -507,6 +511,9 @@ struct App {
     sim_play_dur_s: f32,
     /// Last frame's egui time, for the play-loop dt. `None` between sessions.
     sim_last_t: Option<f64>,
+    /// The plate's display-Z (mm) in the simulator — drives the model-matrix lift. Continuous (decoupled
+    /// from the integer layer index) so it can animate the peel cycle; equals `clip_hi·h` when peel is off.
+    sim_plate_z: f32,
     /// Saved `(view_mode, clip_lo, clip_hi)` to restore when the simulator closes.
     sim_saved: Option<(ViewMode, u32, u32)>,
 
@@ -635,6 +642,7 @@ impl App {
             sim_layer_cum: Vec::new(),
             sim_play_dur_s: 15.0,
             sim_last_t: None,
+            sim_plate_z: 0.0,
             sim_saved: None,
             viewport,
             cam: Camera::default(),
@@ -1155,6 +1163,7 @@ impl App {
         self.sim_last_t = None;
         self.clip_lo = 0;
         self.clip_hi = 0;
+        self.sim_plate_z = 0.0;
         self.cap_idx = None;
         self.preview_dirty = true;
         self.sim_layer_cum = self.estimate_layer_times();
@@ -1188,8 +1197,7 @@ impl App {
         if !self.sim_active {
             return Mat4::IDENTITY;
         }
-        let h = self.layer_height_um as f32 / 1000.0;
-        let lift = self.clip_hi as f32 * h;
+        let lift = self.sim_plate_z; // continuous plate height (peel-shaped, or clip_hi·h when peel off)
         Mat4::from_translation(Vec3::new(0.0, 0.0, lift)) * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
     }
 
@@ -1267,6 +1275,45 @@ impl App {
             self.preview_dirty = true;
             self.cap_idx = None;
         }
+        self.sim_plate_z = self.sim_plate_height();
+    }
+
+    /// The plate's display-Z this frame. Smooth `clip_hi·h` climb unless the Z-peel toggle is on, in
+    /// which case the current layer's cycle is shaped into hold → lift → retract: the offset above the
+    /// `clip_hi·h` base ramps `0 → lift_height` (peel off the FEP) then `lift_height → h` (retract to the
+    /// next layer's position). It lands at `+h` exactly as `clip_hi` ticks over, so the height is
+    /// continuous and a new layer appears at the vat with no jump.
+    fn sim_plate_height(&self) -> f32 {
+        let h = self.layer_height_um as f32 / 1000.0;
+        let base = self.clip_hi as f32 * h;
+        if !self.settings.sim_z_peel {
+            return base;
+        }
+        let k = self.clip_hi as usize; // the in-progress layer's cycle
+        let Some(&cycle_end) = self.sim_layer_cum.get(k) else {
+            return base; // print finished (or no layers) — rest at the final height
+        };
+        let start = if k == 0 { 0.0 } else { self.sim_layer_cum[k - 1] };
+        let cycle = cycle_end - start;
+        if cycle <= 0.0 {
+            return base;
+        }
+        let s = self.settings_from_ui();
+        let per_min = |v: f32| if v > 0.0 { 60.0 / v } else { 0.0 };
+        let lift_height = s.lift.lift_height_mm;
+        let lift_up = lift_height * per_min(s.lift.lift_speed_mm_min);
+        let lift_down = lift_height * per_min(s.lift.retract_speed_mm_min);
+        let expo_hold = (cycle - lift_up - lift_down - s.lift.rest_after_lift_s).max(0.0);
+        let tl = (self.sim_elapsed_s - start).clamp(0.0, cycle);
+        let peel = if tl < expo_hold {
+            0.0
+        } else if tl < expo_hold + lift_up {
+            lift_height * ((tl - expo_hold) / lift_up.max(1e-4))
+        } else {
+            let f = ((tl - expo_hold - lift_up) / lift_down.max(1e-4)).clamp(0.0, 1.0);
+            lift_height + (h - lift_height) * f
+        };
+        base + peel
     }
 
     /// Bottom transport bar for the simulator (play/pause/scrub/speed + readouts). Esc / ✕ closes it.
@@ -1320,6 +1367,8 @@ impl App {
                         .fixed_decimals(0),
                 )
                 .on_hover_text("Wall-clock seconds to play the whole print");
+                ui.checkbox(&mut self.settings.sim_z_peel, "Z peel")
+                    .on_hover_text("Animate the plate lifting to release each layer, then retracting");
                 ui.separator();
                 ui.label(format!("Layer {}/{}", self.clip_hi, max_layer));
                 ui.label(format!("Z {:.2} mm", self.clip_hi as f32 * h));

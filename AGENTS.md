@@ -335,10 +335,15 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   `layer_count>0`) plays the print back **physically upside-down** — plate slab on top, the part hanging
   and growing downward, the plate **lifting** as it builds — with a bottom transport (play/pause/scrub/
   speed) and an **estimated print-time** readout (`estimate_layer_times`, from the resin's exposure +
-  lift/retract/rest settings) the playback is paced against. It **reuses the layer clip + cap + on-demand
+  lift/retract/rest settings) the playback is paced against. The plate animates the real **peel cycle**
+  (hold → lift to release the layer from the FEP → retract a layer higher) via a continuous
+  `sim_plate_z` (`sim_plate_height`, shaped from the resin's lift-height + lift/retract speeds, scaled by
+  playback; decoupled from the integer `clip_hi`); default-on via `Settings.sim_z_peel`, toggled in the
+  transport bar — off = a smooth monotonic climb. It **reuses the layer clip + cap + on-demand
   `MultiSlicer`**; the only new renderer piece is a `Uniforms.model` matrix (identity normally; the sim's
-  `display_z = N·h − slicer_z` flip+lift, applied in all three vertex shaders — `world_z` stays pre-model
-  so the clip band remains in slicer space). It's **world-space** (no LCD mirror, like the cap) and
+  `display_z = sim_plate_z − slicer_z` flip+lift, applied in all three vertex shaders — `world_z` stays
+  pre-model so the clip band remains in slicer space; the peel is a display translation, so the reveal,
+  cap, and plate slab all ride it for free). It's **world-space** (no LCD mirror, like the cap) and
   `sim_active` swaps the scene dressing (`sim_scene`: part + plate slab, no grid/box/marker), drops the
   clip floor below the slab, and gates gizmos/tools off. *Island/print-failure flagging is deferred.*
   Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping the cut
