@@ -1238,14 +1238,31 @@ impl App {
         self.sim_layer_cum.partition_point(|&t| t <= self.sim_elapsed_s) as u32
     }
 
-    /// Build the simulator scene: the part (neutral colour) + a build-plate slab, no grid/box/marker.
+    /// Build the simulator scene: the whole print as it slices — the part (neutral) **plus its supports
+    /// + raft** (the support colour) — over a build-plate slab, no grid/box/marker. Supports/raft are
+    /// part of the sliced output (`positioned_for_slice` attaches them), so the playback must show them
+    /// building; the raft sits at slicer z≈0, so the flip puts it at the plate and the clip reveals it
+    /// first — correct print order.
     fn build_sim_scene(&self) -> Scene {
         let mut models = self.positioned_models();
         for (m, o) in models.iter_mut().zip(self.objects.iter()) {
             m.hollow_shell = o.hollow_shell.clone();
         }
         let build = self.current_printer().map(|p| p.build_size()).unwrap_or((0.0, 0.0, 0.0));
-        sim_scene(&models, build)
+        let mut scene = sim_scene(&models, build);
+        // Same world-space support/raft geometry the layout view draws (`add_supports_to_scene`), minus
+        // the unsupported-island markers (a warning, not printed geometry).
+        for obj in &self.objects {
+            if let Some(geom) = obj.supports.as_ref().and_then(|s| s.geometry.as_ref()) {
+                for t in &geom.triangles {
+                    let normal = [t.normal.x, t.normal.y, t.normal.z];
+                    for v in t.vertices {
+                        scene.model.push(Vertex { pos: [v.x, v.y, v.z], normal, color: COLOR_SUPPORT });
+                    }
+                }
+            }
+        }
+        scene
     }
 
     /// Advance the playback clock and drive the layer reveal. Runs every frame while the simulator is

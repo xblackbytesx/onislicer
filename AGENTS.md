@@ -344,8 +344,9 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   `display_z = sim_plate_z − slicer_z` flip+lift, applied in all three vertex shaders — `world_z` stays
   pre-model so the clip band remains in slicer space; the peel is a display translation, so the reveal,
   cap, and plate slab all ride it for free). It's **world-space** (no LCD mirror, like the cap) and
-  `sim_active` swaps the scene dressing (`sim_scene`: part + plate slab, no grid/box/marker), drops the
-  clip floor below the slab, and gates gizmos/tools off. *Island/print-failure flagging is deferred.*
+  `sim_active` swaps the scene dressing (`build_sim_scene`: part + its **supports/raft** + plate slab, no
+  grid/box/marker — supports/raft are sliced via `positioned_for_slice`, so the playback shows them
+  building too), drops the clip floor below the slab, and gates gizmos/tools off. *Island/print-failure flagging is deferred.*
   Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping the cut
   face. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
