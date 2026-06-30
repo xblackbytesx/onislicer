@@ -548,6 +548,9 @@ struct App {
 
     // Project session / recents.
     recent: Vec<RecentProject>,
+    /// Path of the project currently open on disk (set by Open/Recent/Resume and by Save As). `Ctrl+S`
+    /// / "Save" overwrites this in place; `None` (never-saved scratch session) falls back to Save As.
+    project_path: Option<PathBuf>,
     /// Set at startup to the project the resume banner offers; cleared once opened or dismissed.
     resume_offer: Option<PathBuf>,
 
@@ -663,6 +666,7 @@ impl App {
             placing_drain: false,
             drain_diameter_mm: 3.0,
             recent,
+            project_path: None,
             resume_offer,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -2171,22 +2175,59 @@ impl App {
         }
     }
 
+    /// `Ctrl+S` / File ▸ Save. Overwrites the open project in place; if this is a never-saved scratch
+    /// session (no `project_path`), falls back to Save As so the user picks a destination once.
     fn save_project(&mut self) {
-        if self.current_printer().is_none() {
-            self.status = "No printer selected.".to_string();
+        if !self.can_save() {
             return;
         }
-        if self.objects.is_empty() {
-            self.status = "Nothing to save.".to_string();
+        match self.project_path.clone() {
+            Some(path) => self.write_project_to(path),
+            None => self.save_project_as(),
+        }
+    }
+
+    /// `Ctrl+Shift+S` / File ▸ Save as…. Always prompts for a destination; the chosen file becomes the
+    /// new `project_path` (so subsequent `Ctrl+S` overwrites it). Used for the first save and for
+    /// branching a derivative copy.
+    fn save_project_as(&mut self) {
+        if !self.can_save() {
             return;
         }
+        // Pre-fill the dialog with the current file's name (so a re-save lands next to the original).
+        let default_name = self
+            .project_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project.onislicer".to_string());
         let Some(path) = rfd::FileDialog::new()
             .add_filter("OniSlicer project", &["onislicer"])
-            .set_file_name("project.onislicer")
+            .set_file_name(default_name)
             .save_file()
         else {
             return;
         };
+        self.write_project_to(path);
+    }
+
+    /// Shared precondition for both Save and Save As; sets `status` and returns `false` when there's
+    /// nothing valid to write.
+    fn can_save(&mut self) -> bool {
+        if self.current_printer().is_none() {
+            self.status = "No printer selected.".to_string();
+            return false;
+        }
+        if self.objects.is_empty() {
+            self.status = "Nothing to save.".to_string();
+            return false;
+        }
+        true
+    }
+
+    /// Build the project from the current scene and write it to `path`, then adopt `path` as the open
+    /// project (recents + `project_path`). Callers guarantee `can_save()`.
+    fn write_project_to(&mut self, path: PathBuf) {
         let resin_id = self.resin_ids.get(self.resin_idx).cloned();
         let project = oni_project::Project {
             printer_id: self.printer_ids.get(self.printer_idx).cloned().unwrap_or_default(),
@@ -2221,7 +2262,8 @@ impl App {
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
                 self.push_recent(&path);
-                self.status = format!("Saved {} ({} objects).", file_name(&path), self.objects.len())
+                self.status = format!("Saved {} ({} objects).", file_name(&path), self.objects.len());
+                self.project_path = Some(path);
             }
             Err(e) => self.status = format!("Save failed: {e}"),
         }
@@ -2290,6 +2332,8 @@ impl App {
         self.format = project.format;
         self.resume_offer = None;
         self.push_recent(&path);
+        // Adopt the opened file as the live project so File ▸ Save / Ctrl+S overwrites it in place.
+        self.project_path = Some(path.clone());
         self.status = format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
         if let Some(bad) = self.objects.iter().find(|o| !o.health.is_clean()) {
             self.status =
@@ -2466,6 +2510,7 @@ impl App {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let mut do_open = false;
         let mut do_save = false;
+        let mut do_save_as = false;
         let mut do_add = false;
         let mut open_recent: Option<PathBuf> = None;
         let mut open_settings = false;
@@ -2484,8 +2529,20 @@ impl App {
                     do_open = true;
                     ui.close_menu();
                 }
-                if ui.button("Save project…").clicked() {
+                // "Save" overwrites the open file in place (Save As if it's a never-saved session);
+                // "Save as…" always prompts, e.g. to branch a derivative copy.
+                if ui
+                    .add(egui::Button::new("Save project").shortcut_text("Ctrl+S"))
+                    .clicked()
+                {
                     do_save = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .add(egui::Button::new("Save project as…").shortcut_text("Ctrl+Shift+S"))
+                    .clicked()
+                {
+                    do_save_as = true;
                     ui.close_menu();
                 }
                 ui.add_enabled_ui(!recent.is_empty(), |ui| {
@@ -2604,6 +2661,9 @@ impl App {
         }
         if do_save {
             self.save_project();
+        }
+        if do_save_as {
+            self.save_project_as();
         }
         if do_add {
             self.add_object();
@@ -3837,9 +3897,11 @@ impl eframe::App for App {
         self.poll_hollow();
         self.poll_support_regen(ctx);
         self.poll_simulator(ctx);
-        // Undo/redo keyboard shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z). COMMAND = Ctrl/⌘ per platform.
-        // Skipped while a text field is focused so it keeps its own text-undo.
+        // Global keyboard shortcuts (Ctrl+Z/Y/Shift+Z undo-redo, Ctrl+S save, Ctrl+Shift+S save-as).
+        // COMMAND = Ctrl/⌘ per platform. Skipped while a text field is focused so it keeps its own
+        // text-undo; checked Shift+S before plain S so the modified chord wins.
         let (mut do_undo, mut do_redo) = (false, false);
+        let (mut do_save, mut do_save_as) = (false, false);
         if !ctx.wants_keyboard_input() {
             ctx.input_mut(|i| {
                 use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
@@ -3851,6 +3913,11 @@ impl eframe::App for App {
                 {
                     do_redo = true;
                 }
+                if i.consume_shortcut(&Sc::new(M::COMMAND | M::SHIFT, Key::S)) {
+                    do_save_as = true;
+                } else if i.consume_shortcut(&Sc::new(M::COMMAND, Key::S)) {
+                    do_save = true;
+                }
             });
         }
         if do_undo {
@@ -3858,6 +3925,12 @@ impl eframe::App for App {
         }
         if do_redo {
             self.redo();
+        }
+        if do_save {
+            self.save_project();
+        }
+        if do_save_as {
+            self.save_project_as();
         }
         self.handle_file_drops(ctx);
         self.settings_window(ctx);

@@ -303,7 +303,12 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
   transforms in standard 3MF parts, our printer/settings/placement **+ the selected resin id** in
   `Metadata/onislicer.json` (the saved resin is re-selected on load if present; its `base` is then
-  the active settings). A **Recent ▾** menu reopens past projects; with resume
+  the active settings). **Save** (`Ctrl+S`, File ▸ Save) overwrites the open file in place — the live
+  path is tracked in `App::project_path`, set on Open/Recent/Resume and on Save As, so no re-prompt;
+  **Save as…** (`Ctrl+Shift+S`) always prompts and re-points `project_path` (first save of a scratch
+  session, or branching a derivative). A never-saved session has `project_path: None`, so `Ctrl+S`
+  falls through to Save As. Both go through `write_project_to(path)` (shared writer, guarded by
+  `can_save()`). A **Recent ▾** menu reopens past projects; with resume
   enabled (Settings, default on), startup shows a dismissable top **banner** offering the most recent
   project that still exists on disk (`RecentProject`, persisted under the `recent` storage key).
   **Undo/redo** (menubar **Edit** menu — Undo `Ctrl+Z`, Redo `Ctrl+Y`/`Ctrl+Shift+Z`, each greyed when
