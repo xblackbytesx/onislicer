@@ -330,6 +330,10 @@ struct SceneObject {
     /// The world placement transform the supports were built at, so a plain move / Z-spin can rigidly
     /// transform them to follow the model instead of dropping them.
     support_xform_mat: Option<Mat4>,
+    /// The `SupportConfig` the current supports were generated with — persisted with the project (so
+    /// supports round-trip) and reused for auto-regen, so each object keeps its own settings instead of
+    /// adopting whatever the global UI shows. `None` = unsupported.
+    support_cfg_used: Option<SupportConfig>,
     /// Set when supports were dropped by a tilt/scale change and an auto-regeneration is pending.
     support_regen: bool,
     /// Last-seen `xform_key`, to debounce auto-regen while a tilt/scale is still changing.
@@ -363,6 +367,7 @@ impl SceneObject {
             supports: None,
             support_xform: None,
             support_xform_mat: None,
+            support_cfg_used: None,
             support_regen: false,
             prev_xform: (rot, scale_pct, pos),
             support_lift_mm: 0.0,
@@ -964,8 +969,15 @@ impl App {
         self.objects.iter().map(|o| o.positioned()).collect()
     }
 
-    /// Analyze the object and auto-generate supports for its current placement (synchronous).
+    /// Analyze the object and auto-generate supports for its current placement, using the current
+    /// global support settings (the **Generate** button). Synchronous.
     fn generate_supports(&mut self, idx: usize) {
+        self.run_support_gen(idx, self.support_cfg);
+    }
+
+    /// Generate supports for `idx` with an explicit config (synchronous). The config is snapshotted onto
+    /// the object (`support_cfg_used`) so it persists with the project and drives later auto-regen.
+    fn run_support_gen(&mut self, idx: usize, cfg: SupportConfig) {
         let Some(obj) = self.objects.get(idx) else {
             return;
         };
@@ -973,7 +985,6 @@ impl App {
             self.status = "Object has no geometry to support.".to_string();
             return;
         }
-        let cfg = self.support_cfg;
         // Elevate the model first, so supports are generated in the lifted frame (the pillars route
         // down to the plate and a raft has room underneath).
         self.objects[idx].support_lift_mm = cfg.lift_mm.max(0.0);
@@ -987,6 +998,7 @@ impl App {
                 self.objects[idx].supports = Some(s);
                 self.objects[idx].support_xform = Some(key);
                 self.objects[idx].support_xform_mat = Some(xform_mat);
+                self.objects[idx].support_cfg_used = Some(cfg);
                 self.objects[idx].support_regen = false;
                 self.needs_rebuild = true;
                 self.status = if unsupported > 0 {
@@ -1010,6 +1022,7 @@ impl App {
             obj.supports = None;
             obj.support_xform = None;
             obj.support_xform_mat = None;
+            obj.support_cfg_used = None;
             obj.support_regen = false;
             obj.support_lift_mm = 0.0;
             self.needs_rebuild = true;
@@ -1032,6 +1045,7 @@ impl App {
         o.supports = None;
         o.support_xform = None;
         o.support_xform_mat = None;
+        o.support_cfg_used = None;
         o.support_regen = false;
         o.support_lift_mm = 0.0;
         o.hollow_shell = None;
@@ -1145,7 +1159,10 @@ impl App {
         for id in ids {
             if let Some(idx) = self.objects.iter().position(|o| o.id == id) {
                 self.objects[idx].support_regen = false;
-                self.generate_supports(idx);
+                // Reuse the object's own settings (falling back to the global default), so a placement
+                // change regenerates with the config it was supported with — not a since-changed UI.
+                let cfg = self.objects[idx].support_cfg_used.unwrap_or(self.support_cfg);
+                self.run_support_gen(idx, cfg);
             }
         }
     }
@@ -2254,6 +2271,15 @@ impl App {
                             length_mm: h.length_mm,
                         })
                         .collect(),
+                    // Persist generated supports as the resolved set (the cached mesh is dropped via
+                    // `#[serde(skip)]` and rebuilt on load). Both fields are Some together.
+                    support: match (o.support_cfg_used, &o.supports) {
+                        (Some(config), Some(structure)) => Some(oni_project::SupportData {
+                            config,
+                            structure: structure.clone(),
+                        }),
+                        _ => None,
+                    },
                 })
                 .collect(),
             resin_id,
@@ -2292,6 +2318,8 @@ impl App {
             project.objects.iter().map(|o| o.hollow_wall_mm).collect();
         let drains: Vec<Vec<oni_project::DrainHoleData>> =
             project.objects.iter().map(|o| o.drain_holes.clone()).collect();
+        let support_data: Vec<Option<oni_project::SupportData>> =
+            project.objects.iter().map(|o| o.support.clone()).collect();
         self.objects = project
             .objects
             .into_iter()
@@ -2308,6 +2336,25 @@ impl App {
                     length_mm: d.length_mm,
                 })
                 .collect();
+        }
+        // Restore generated supports as the resolved set (tips/pillars/bridges + raft + the config they
+        // were built with), rebuilding the realized mesh immediately so supports + raft show the instant
+        // the scene draws. Synchronous and independent of the async hollow (supports use the outer
+        // model, not the shell). `position_mm` excludes the lift, so re-applying `lift_mm` reproduces the
+        // exact placement the world-space primitives were generated at.
+        for (i, data) in support_data.into_iter().enumerate() {
+            let Some(data) = data else { continue };
+            let Some(obj) = self.objects.get_mut(i) else { continue };
+            obj.support_cfg_used = Some(data.config);
+            obj.support_lift_mm = data.config.lift_mm.max(0.0);
+            let mut structure = data.structure;
+            structure.geometry = Some(oni_support::realize(&structure, &data.config));
+            obj.supports = Some(structure);
+            let key = obj.xform_key();
+            let mat = obj.positioned().transform;
+            obj.support_xform = Some(key);
+            obj.support_xform_mat = Some(mat);
+            obj.support_regen = false;
         }
         // Re-generate hollow shells deterministically from the saved wall (they're not stored, keeping
         // the project's model mesh interop-clean). Queued onto background threads so the load doesn't

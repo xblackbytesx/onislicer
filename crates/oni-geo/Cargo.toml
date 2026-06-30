@@ -10,4 +10,5 @@ description = "Mesh, transforms and plane-mesh intersection primitives for OniSl
 [dependencies]
 oni-types = { workspace = true }
 glam = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }

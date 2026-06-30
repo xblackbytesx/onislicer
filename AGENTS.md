@@ -86,13 +86,22 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
 - `SupportGenerator::generate(...)` — implemented by `oni-support::AutoSupportGenerator`.
   Supports are "more triangles to slice" inserted between layout and slicing (`world_triangles`
   appends `supports.geometry`). In the app each `SceneObject` holds an `Option<SupportStructure>`
-  plus the transform it was built for, so supports auto-invalidate when the object is moved.
+  plus the transform + `SupportConfig` (`support_cfg_used`) it was built for, so supports
+  auto-invalidate/regenerate (with the object's own settings) when it's moved. **Persisted** as the
+  **resolved set** (`ProjectObject.support: Option<SupportData>` = the routed `SupportStructure` —
+  points/tips/pillars/bridges/raft — **plus** the `SupportConfig`); the realized mesh is **not** stored
+  (`SupportStructure.geometry` is `#[serde(skip)]`) and is **rebuilt immediately on load** via
+  `oni_support::realize` (tessellate + raft, deterministic — exact, 3MF stays interop-clean).
+  Generation is `run_support_gen(idx, cfg)`: the **Generate** button passes the global config; auto-regen
+  and load pass the object's `support_cfg_used`. This is the editable substrate the future manual-support
+  feature plugs into (each pillar/point is a stored entity; manual edits would extend the same struct).
 - **Rafts + elevation.** Elevation is a *support-generation* setting: Generate lifts the object by
   `SupportConfig.lift_mm` (default 5 mm, 0 = flat) via `SceneObject.support_lift_mm`, folded into
   `positioned()`'s Z so the model floats consistently in view + slice (pillars route down to z=0).
   Reset to 0 on clear / stale-drop. The **raft** (`SupportConfig.raft: Option<Raft>`, default None) is
   built in `oni-support/src/raft.rs` from the plate-anchored pillar bases and **baked into
-  `supports.geometry`** (so it slices + 3D-draws for free; regenerated with every Generate). Footprint
+  `supports.geometry`** (so it slices + 3D-draws for free; rebuilt on every Generate and on load via
+  `realize`). Footprint
   covers all bases + margin via **Hull** (ring-points→convex-hull = Minkowski rounded offset) or
   **Rectangle** (bbox); styles **Solid / Grid / Lip / Voronoi** (jittered-seed Bowyer–Watson Delaunay →
   cell-wall web, clipped to footprint; hex-web is the documented fallback). Sparse patterns rely on the

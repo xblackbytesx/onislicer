@@ -21,6 +21,7 @@
 //! dropped onto the plate.
 
 use glam::{Mat4, Vec3};
+use oni_geo::support::{SupportConfig, SupportStructure};
 use oni_geo::{place_on_plate, Mesh, Triangle};
 use oni_profiles::PrintSettings;
 use oni_types::FormatId;
@@ -38,6 +39,16 @@ pub struct DrainHoleData {
     pub length_mm: f32,
 }
 
+/// Generated supports + raft persisted as the **resolved set** (Lychee/Chitubox-style), not a baked
+/// mesh: the routed primitives (`structure`'s tips/pillars/bridges + raft params) plus the
+/// `SupportConfig` they were built with. The realized `geometry` mesh is `#[serde(skip)]` on
+/// `SupportStructure`, so it isn't stored — it's rebuilt on load via `oni_support::realize`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupportData {
+    pub config: SupportConfig,
+    pub structure: SupportStructure,
+}
+
 /// One object in a project: a mesh plus its editable placement.
 #[derive(Clone, Debug)]
 pub struct ProjectObject {
@@ -51,6 +62,8 @@ pub struct ProjectObject {
     pub hollow_wall_mm: Option<f32>,
     /// Drain holes (local frame); stored verbatim and restored on load.
     pub drain_holes: Vec<DrainHoleData>,
+    /// Generated supports + raft (resolved set), or `None` if unsupported. Re-realized on load.
+    pub support: Option<SupportData>,
 }
 
 /// A full slicing project.
@@ -124,12 +137,14 @@ struct MetaObject {
     hollow_wall_mm: Option<f32>,
     #[serde(default)]
     drain_holes: Vec<DrainHoleData>,
+    #[serde(default)]
+    support: Option<SupportData>,
 }
 
 impl Meta {
     fn from_project(p: &Project) -> Self {
         Self {
-            schema: 1,
+            schema: 2,
             printer_id: p.printer_id.clone(),
             settings: p.settings,
             format: p.format,
@@ -145,6 +160,7 @@ impl Meta {
                     position_mm: o.position_mm,
                     hollow_wall_mm: o.hollow_wall_mm,
                     drain_holes: o.drain_holes.clone(),
+                    support: o.support.clone(),
                 })
                 .collect(),
         }
@@ -257,6 +273,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             position_mm: m.position_mm,
             hollow_wall_mm: m.hollow_wall_mm,
             drain_holes: m.drain_holes,
+            support: m.support,
         })
         .collect();
 
@@ -472,6 +489,30 @@ mod tests {
                     radius_mm: 1.5,
                     length_mm: 6.9,
                 }],
+                support: Some(SupportData {
+                    config: SupportConfig { lift_mm: 5.0, ..SupportConfig::default() },
+                    structure: SupportStructure {
+                        tips: vec![oni_geo::support::SupportTip {
+                            contact: Vec3::new(1.0, 1.0, 3.0),
+                            base: Vec3::new(1.0, 1.0, 2.0),
+                            radius_mm: 0.15,
+                        }],
+                        pillars: vec![oni_geo::support::Pillar {
+                            base: Vec3::new(1.0, 1.0, 0.0),
+                            top: Vec3::new(1.0, 1.0, 2.0),
+                            radius_mm: 0.6,
+                            on_plate: true,
+                        }],
+                        raft: Some(oni_geo::support::Raft::default()),
+                        // Set so the round-trip proves the cached mesh is dropped (`#[serde(skip)]`).
+                        geometry: Some(Mesh::new(vec![Triangle::new(
+                            Vec3::ZERO,
+                            Vec3::X,
+                            Vec3::Y,
+                        )])),
+                        ..Default::default()
+                    },
+                }),
             }],
             resin_id: Some("elegoo/standard-grey".into()),
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
@@ -500,6 +541,16 @@ mod tests {
         assert_eq!(o.drain_holes.len(), 1);
         assert!((o.drain_holes[0].radius_mm - 1.5).abs() < 1e-3);
         assert!((o.drain_holes[0].point[0] - 1.0).abs() < 1e-3);
+        // Supports persist as the resolved set; the realized mesh is dropped (rebuilt on load).
+        let sup = o.support.as_ref().expect("supports persisted");
+        assert_eq!(sup.structure.pillars.len(), 1);
+        assert!(sup.structure.pillars[0].on_plate);
+        assert!((sup.config.lift_mm - 5.0).abs() < 1e-3);
+        assert!(sup.structure.raft.is_some());
+        assert!(
+            sup.structure.geometry.is_none(),
+            "geometry must be #[serde(skip)] — not stored, rebuilt on load"
+        );
         assert_eq!(loaded.resin_id.as_deref(), Some("elegoo/standard-grey"));
         assert_eq!(
             loaded.print_profile_id.as_deref(),

@@ -10,9 +10,10 @@
 use crate::mesh::Mesh;
 use crate::model::PositionedModel;
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 
 /// Why a point needs support — drives preview colour and density/bracing logic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SupportPointKind {
     /// Sits on a downward-facing (overhang) surface of the mesh.
     Overhang,
@@ -23,14 +24,14 @@ pub enum SupportPointKind {
 }
 
 /// A contact point where the model needs support, in world (plate) coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SupportPoint {
     pub pos: Vec3,
     pub kind: SupportPointKind,
 }
 
 /// A single contact tip touching the model — feathered: a small contact that widens into the body.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SupportTip {
     pub contact: Vec3,
     /// Bottom of the tip cone (and the top of the pillar, if any). Routing clamps this so the tip
@@ -40,7 +41,7 @@ pub struct SupportTip {
 }
 
 /// A vertical (or near-vertical) support column from `top` (just under the tip) down to `base`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pillar {
     pub base: Vec3,
     pub top: Vec3,
@@ -50,7 +51,7 @@ pub struct Pillar {
 }
 
 /// A diagonal/horizontal brace between two pillars, for buckling resistance.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Bridge {
     pub a: Vec3,
     pub b: Vec3,
@@ -58,7 +59,7 @@ pub struct Bridge {
 }
 
 /// Pattern of a raft's base slab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaftStyle {
     /// A filled slab.
     Solid,
@@ -71,7 +72,7 @@ pub enum RaftStyle {
 }
 
 /// Footprint outline a raft is built on — both always cover every support base + margin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaftFootprint {
     /// Convex hull of the support bases, rounded-offset by the margin (hugs the supports).
     Hull,
@@ -80,7 +81,7 @@ pub enum RaftFootprint {
 }
 
 /// A base raft beneath the supports. The footprint is derived from the plate-anchored pillar bases.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Raft {
     pub style: RaftStyle,
     pub footprint: RaftFootprint,
@@ -111,7 +112,7 @@ impl Default for Raft {
 }
 
 /// The realized support structure attached to a [`PositionedModel`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SupportStructure {
     /// Detected contact points (analysis result; kept for preview + regeneration).
     pub points: Vec<SupportPoint>,
@@ -122,13 +123,16 @@ pub struct SupportStructure {
     /// user (e.g. highlighted) rather than supported by a piercing pillar.
     pub unsupported: Vec<SupportPoint>,
     pub raft: Option<Raft>,
-    /// Realized world-space mesh for the supports; sliced together with the model.
+    /// Realized world-space mesh for the supports; sliced together with the model. Skipped on
+    /// (de)serialization — it's a derived cache, rebuilt from the resolved primitives via
+    /// `oni_support::realize` so projects store the editable support set, not a baked mesh.
+    #[serde(skip)]
     pub geometry: Option<Mesh>,
 }
 
 /// Bracing (cross-bridge) tunables. Generated as a pass over the pillar set, independent of the
 /// pillars themselves so it can be toggled/regenerated on its own.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Bracing {
     pub enabled: bool,
     /// A pillar with more unbraced free height than this gets braced to nearby pillars (mm).
@@ -151,7 +155,7 @@ impl Default for Bracing {
 
 /// Tunables for the auto-support generator. Defaults favour **small feathered tips** (large stem,
 /// very small contact) for clean removal, per the project's stated preference.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SupportConfig {
     /// Downward faces inclined within this angle of the *horizontal* plane are overhangs needing
     /// support (so 0° = a flat ceiling, always supported; a near-vertical wall never is).

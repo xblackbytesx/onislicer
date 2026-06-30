@@ -21,7 +21,7 @@ pub use solid::SolidGrid;
 use oni_geo::support::{
     SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportPointKind, SupportStructure,
 };
-use oni_geo::PositionedModel;
+use oni_geo::{Mesh, PositionedModel};
 use std::collections::HashMap;
 
 /// The OniSlicer auto-support generator.
@@ -45,24 +45,35 @@ impl SupportGenerator for AutoSupportGenerator {
         let points = thin_points(points, config.point_spacing_mm);
 
         let routed = route::route(&grid, &points, config);
-        let mut geometry =
-            tessellate::tessellate(&routed.tips, &routed.pillars, &routed.bridges, config);
-        // A raft (if configured) bakes into the same world-space mesh, so it slices + draws with the
-        // supports. Its footprint covers every plate pillar base; the per-pillar feet sit inside it.
-        if let Some(raft_cfg) = &config.raft {
-            geometry.triangles.extend(raft::build(&routed.pillars, raft_cfg));
-        }
-
-        Ok(SupportStructure {
+        let mut structure = SupportStructure {
             points,
             tips: routed.tips,
             pillars: routed.pillars,
             bridges: routed.bridges,
             unsupported: routed.unsupported,
             raft: config.raft,
-            geometry: Some(geometry),
-        })
+            geometry: None,
+        };
+        // Realize the world-space mesh from the routed primitives (+ raft). Shared with project load,
+        // which rebuilds `geometry` the same way from the persisted resolved set — see `realize`.
+        structure.geometry = Some(realize(&structure, config));
+        Ok(structure)
     }
+}
+
+/// Rebuild the world-space support mesh from a resolved structure plus the `SupportConfig` it was
+/// generated with (the config supplies the tip/foot radii + contact depth `tessellate` needs). The raft
+/// (if any) bakes into the same mesh, so it slices and draws with the supports. Deterministic, so it
+/// reproduces the exact geometry — `generate` calls it for fresh supports, and the app calls it on load
+/// to restore `geometry` from the persisted resolved set (tips/pillars/bridges/raft), which never stores
+/// the mesh itself.
+pub fn realize(structure: &SupportStructure, config: &SupportConfig) -> Mesh {
+    let mut mesh =
+        tessellate::tessellate(&structure.tips, &structure.pillars, &structure.bridges, config);
+    if let Some(raft_cfg) = &structure.raft {
+        mesh.triangles.extend(raft::build(&structure.pillars, raft_cfg));
+    }
+    mesh
 }
 
 fn kind_priority(k: SupportPointKind) -> u8 {
