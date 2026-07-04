@@ -155,7 +155,11 @@ impl Default for Bracing {
 
 /// Tunables for the auto-support generator. Defaults favour **small feathered tips** (large stem,
 /// very small contact) for clean removal, per the project's stated preference.
+///
+/// `#[serde(default)]` (container-level): any field absent from an older saved project is filled from
+/// [`SupportConfig::default`], so adding tunables here stays backward-compatible.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SupportConfig {
     /// Downward faces inclined within this angle of the *horizontal* plane are overhangs needing
     /// support (so 0° = a flat ceiling, always supported; a near-vertical wall never is).
@@ -183,6 +187,12 @@ pub struct SupportConfig {
     pub bracing: Bracing,
     /// Base raft beneath the supports; `None` = no raft.
     pub raft: Option<Raft>,
+    /// Extra clearance (mm), beyond a drain hole's own radius, to keep support contacts off the hole
+    /// mouth so no tip prints inside a hole. Contacts that fall inside are nudged out to the rim.
+    pub hole_avoid_margin_mm: f32,
+    /// Radial search steps when routing a pillar around an obstruction to a nearby clear column
+    /// (higher = more thorough but costlier; the future precision slider scales this).
+    pub route_around_steps: u32,
 }
 
 impl Default for SupportConfig {
@@ -200,6 +210,8 @@ impl Default for SupportConfig {
             lift_mm: 5.0,
             bracing: Bracing::default(),
             raft: None,
+            hole_avoid_margin_mm: 0.6,
+            route_around_steps: 4,
         }
     }
 }

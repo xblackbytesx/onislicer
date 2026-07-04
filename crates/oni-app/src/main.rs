@@ -399,23 +399,25 @@ impl SceneObject {
         let mut pm = self.positioned();
         pm.supports = self.supports.clone();
         pm.hollow_shell = self.hollow_shell.clone();
-        if !self.drain_holes.is_empty() {
-            let t = pm.transform;
-            pm.drain_holes = self
-                .drain_holes
-                .iter()
-                .map(|h| {
-                    let surf = t.transform_point3(h.point);
-                    let dir = t.transform_vector3(h.dir).normalize_or_zero();
-                    DrainHole {
-                        a: surf - dir * 0.5, // start just outside the surface so the rim opens
-                        b: surf + dir * h.length_mm,
-                        radius_mm: h.radius_mm,
-                    }
-                })
-                .collect();
-        }
+        pm.drain_holes = self.world_drain_holes(pm.transform);
         pm
+    }
+
+    /// Drain holes as world-space capsules at placement transform `t` (empty when there are none).
+    /// Shared by the slicer (`positioned_for_slice`) and support generation (so tips avoid holes).
+    fn world_drain_holes(&self, t: Mat4) -> Vec<DrainHole> {
+        self.drain_holes
+            .iter()
+            .map(|h| {
+                let surf = t.transform_point3(h.point);
+                let dir = t.transform_vector3(h.dir).normalize_or_zero();
+                DrainHole {
+                    a: surf - dir * 0.5, // start just outside the surface so the rim opens
+                    b: surf + dir * h.length_mm,
+                    radius_mm: h.radius_mm,
+                }
+            })
+            .collect()
     }
 
     /// Key identifying the current placement; supports generated for a different key are stale.
@@ -988,7 +990,9 @@ impl App {
         // Elevate the model first, so supports are generated in the lifted frame (the pillars route
         // down to the plate and a raft has room underneath).
         self.objects[idx].support_lift_mm = cfg.lift_mm.max(0.0);
-        let pm = self.objects[idx].positioned();
+        let mut pm = self.objects[idx].positioned();
+        // Feed drain holes to the generator so support tips are kept off the hole mouths.
+        pm.drain_holes = self.objects[idx].world_drain_holes(pm.transform);
         let xform_mat = pm.transform;
         match AutoSupportGenerator.generate(&pm, &cfg) {
             Ok(s) => {
@@ -1003,7 +1007,7 @@ impl App {
                 self.needs_rebuild = true;
                 self.status = if unsupported > 0 {
                     format!(
-                        "Generated {n} supports · {} {unsupported} island(s) couldn't attach (shown red) — support manually or enable on-model.",
+                        "Generated {n} supports · {} {unsupported} point(s) couldn't be placed automatically (shown red) — rotate the model or add manual supports.",
                         icons::WARN
                     )
                 } else {

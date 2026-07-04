@@ -18,10 +18,11 @@ pub mod tessellate;
 pub use detect::{island_points, overhang_points};
 pub use solid::SolidGrid;
 
+use glam::Vec3;
 use oni_geo::support::{
     SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportPointKind, SupportStructure,
 };
-use oni_geo::{Mesh, PositionedModel};
+use oni_geo::{DrainHole, Mesh, PositionedModel};
 use std::collections::HashMap;
 
 /// The OniSlicer auto-support generator.
@@ -43,8 +44,12 @@ impl SupportGenerator for AutoSupportGenerator {
         let mut points = overhang_points(model, config);
         points.extend(island_points(&grid));
         let points = thin_points(points, config.point_spacing_mm);
+        // Keep support contacts off drain-hole mouths (nudge to the rim; only contacts that can't be
+        // relocated onto surrounding material are folded into `unsupported`).
+        let (points, hole_blocked) = avoid_holes(points, &model.drain_holes, config);
 
-        let routed = route::route(&grid, &points, config);
+        let mut routed = route::route(&grid, &points, config);
+        routed.unsupported.extend(hole_blocked);
         let mut structure = SupportStructure {
             points,
             tips: routed.tips,
@@ -106,6 +111,71 @@ pub fn thin_points(points: Vec<SupportPoint>, spacing_mm: f32) -> Vec<SupportPoi
         }
     }
     cells.into_values().collect()
+}
+
+/// Move support contacts off drain-hole mouths so no tip prints inside a hole. Returns the kept
+/// contacts (nudged to the rim where needed) and any that couldn't be relocated onto surrounding
+/// material (the caller folds those into `unsupported`). `holes` are world-space capsules `a→b`.
+fn avoid_holes(
+    points: Vec<SupportPoint>,
+    holes: &[DrainHole],
+    cfg: &SupportConfig,
+) -> (Vec<SupportPoint>, Vec<SupportPoint>) {
+    if holes.is_empty() {
+        return (points, Vec::new());
+    }
+    let mut kept = Vec::with_capacity(points.len());
+    let mut blocked = Vec::new();
+    for p in points {
+        match nudge_off_holes(p.pos, holes, cfg) {
+            Some(pos) => kept.push(SupportPoint { pos, ..p }),
+            None => blocked.push(p),
+        }
+    }
+    (kept, blocked)
+}
+
+/// Push a contact radially (in XY, along the locally-flat surface) out of any drain-hole mouth it
+/// lands in, to just past the hole radius + clearance, keeping its Z. `None` if it's still inside a
+/// hole after a few passes (overlapping holes leaving no clear rim).
+fn nudge_off_holes(pos: Vec3, holes: &[DrainHole], cfg: &SupportConfig) -> Option<Vec3> {
+    let clearance = cfg.contact_radius_mm + cfg.hole_avoid_margin_mm.max(0.0);
+    // If `cur` sits inside hole `h`'s mouth, the XY position pushed out to the rim; else `None`.
+    let rim = |cur: Vec3, h: &DrainHole| -> Option<(f32, f32)> {
+        let axis = closest_point_on_segment(cur, h.a, h.b);
+        let (dx, dy) = (cur.x - axis.x, cur.y - axis.y);
+        let dxy = (dx * dx + dy * dy).sqrt();
+        let need = h.radius_mm + clearance;
+        if dxy >= need {
+            return None;
+        }
+        let (ux, uy) = if dxy > 1e-4 { (dx / dxy, dy / dxy) } else { (1.0, 0.0) };
+        Some((axis.x + ux * need, axis.y + uy * need))
+    };
+    let mut cur = pos;
+    for _ in 0..4 {
+        let mut moved = false;
+        for h in holes {
+            if let Some((nx, ny)) = rim(cur, h) {
+                cur = Vec3::new(nx, ny, cur.z);
+                moved = true;
+            }
+        }
+        if !moved {
+            return Some(cur);
+        }
+    }
+    holes.iter().all(|h| rim(cur, h).is_none()).then_some(cur)
+}
+
+/// Closest point on segment `a..b` to `p` (the slicer's equivalent is private to `oni-slice`).
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 < 1e-9 {
+        return a;
+    }
+    a + ab * ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -262,6 +332,27 @@ mod tests {
         );
         // The raft slab sits at the plate.
         assert!(g1.aabb().unwrap().min.z < 0.05);
+    }
+
+    #[test]
+    fn supports_avoid_drain_holes() {
+        // A floating slab with a drain hole punched through its centre: no support tip may land inside
+        // the hole mouth, but the rest of the slab is still supported (contacts nudged to the rim).
+        let slab = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(12.0, 12.0, 0.4));
+        let mut model = PositionedModel::new(slab);
+        model.drain_holes = vec![oni_geo::DrainHole {
+            a: Vec3::new(6.0, 6.0, 5.2),
+            b: Vec3::new(6.0, 6.0, 4.0),
+            radius_mm: 2.0,
+        }];
+        let s = AutoSupportGenerator
+            .generate(&model, &SupportConfig::default())
+            .unwrap();
+        assert!(!s.tips.is_empty(), "the slab away from the hole should still be supported");
+        for t in &s.tips {
+            let d = (t.contact.x - 6.0).hypot(t.contact.y - 6.0);
+            assert!(d >= 2.0, "tip at {:?} sits inside the drain-hole mouth (d={d})", t.contact);
+        }
     }
 
     #[test]

@@ -140,6 +140,66 @@ impl SolidGrid {
         }
         None
     }
+
+    /// Like [`Self::highest_solid_below`] but **radius-aware**: the highest solid strictly below `z`
+    /// within radius `r` of `(x, y)` — i.e. the highest obstruction a column of radius `r` descending
+    /// here would touch with its *body*, not just its centreline. `None` if a disc of radius `r` is
+    /// clear all the way to the plate. This is what stops a pillar clipping geometry beside it.
+    pub fn highest_solid_below_radius(&self, x: f32, y: f32, z: f32, r: f32) -> Option<f32> {
+        self.cell_xy(x, y)?; // column must be on the grid
+        let kz = ((z / self.cell).floor() as i64).min(self.nz as i64);
+        let mut k = kz - 1;
+        while k >= 0 {
+            if self.disc_solid(x, y, k as usize, r) {
+                return Some(self.layer_z(k as usize));
+            }
+            k -= 1;
+        }
+        None
+    }
+
+    /// Is any solid cell within radius `r` of world point `p` (in the disc at `p`'s own layer)? Used
+    /// to body-check an angled tip / strut along its length.
+    pub fn solid_near(&self, p: Vec3, r: f32) -> bool {
+        let k = (p.z / self.cell).floor();
+        if k < 0.0 {
+            return false;
+        }
+        let k = k as usize;
+        k < self.nz && self.disc_solid(p.x, p.y, k, r)
+    }
+
+    /// Does the disc of radius `r` centred at world `(x, y)` overlap any solid cell on layer `k`?
+    /// Exact disc-vs-cell-square test (clamp the query point to each candidate cell's box), so a body
+    /// reaching *into* a cell counts even when that cell's centre is just past `r`.
+    fn disc_solid(&self, x: f32, y: f32, k: usize, r: f32) -> bool {
+        let Some((ci, cj)) = self.cell_xy(x, y) else {
+            return false;
+        };
+        let rad = (r / self.cell).ceil() as i64 + 1; // +1 covers the half-cell quantisation
+        let r2 = r * r;
+        let base = k * self.ny * self.nx;
+        let i0 = (ci as i64 - rad).max(0) as usize;
+        let i1 = ((ci as i64 + rad) as usize).min(self.nx - 1);
+        let j0 = (cj as i64 - rad).max(0) as usize;
+        let j1 = ((cj as i64 + rad) as usize).min(self.ny - 1);
+        for jj in j0..=j1 {
+            let cy0 = self.oy + jj as f32 * self.cell;
+            let dy = y.clamp(cy0, cy0 + self.cell) - y;
+            let row = base + jj * self.nx;
+            for ii in i0..=i1 {
+                if !self.occ[row + ii] {
+                    continue;
+                }
+                let cx0 = self.ox + ii as f32 * self.cell;
+                let dx = x.clamp(cx0, cx0 + self.cell) - x;
+                if dx * dx + dy * dy <= r2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
