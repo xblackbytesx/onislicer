@@ -214,7 +214,7 @@ fn f32(b: &mut Vec<u8>, v: f32) {
     b.extend_from_slice(&v.to_le_bytes());
 }
 fn zeros(b: &mut Vec<u8>, n: usize) {
-    b.extend(std::iter::repeat(0u8).take(n));
+    b.extend(std::iter::repeat_n(0u8, n));
 }
 
 fn write_image_header(b: &mut Vec<u8>, size: (u32, u32), data_offset: usize, data_len: usize) {
@@ -335,7 +335,7 @@ mod tests {
         roundtrip(&[254; 200]); // 2-byte run length
         roundtrip(&{
             let mut v = vec![0u8; 5000]; // 3-byte run length
-            v.extend(std::iter::repeat(254u8).take(70_000));
+            v.extend(std::iter::repeat_n(254u8, 70_000));
             v
         });
     }

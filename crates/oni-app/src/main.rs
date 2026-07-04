@@ -1263,11 +1263,11 @@ impl App {
         self.sim_layer_cum.partition_point(|&t| t <= self.sim_elapsed_s) as u32
     }
 
-    /// Build the simulator scene: the whole print as it slices — the part (neutral) **plus its supports
-    /// + raft** (the support colour) — over a build-plate slab, no grid/box/marker. Supports/raft are
-    /// part of the sliced output (`positioned_for_slice` attaches them), so the playback must show them
-    /// building; the raft sits at slicer z≈0, so the flip puts it at the plate and the clip reveals it
-    /// first — correct print order.
+    /// Build the simulator scene: the whole print as it slices — the part (neutral) **plus its
+    /// supports and raft** (the support colour) — over a build-plate slab, no grid/box/marker.
+    /// Supports/raft are part of the sliced output (`positioned_for_slice` attaches them), so the
+    /// playback must show them building; the raft sits at slicer z≈0, so the flip puts it at the
+    /// plate and the clip reveals it first — correct print order.
     fn build_sim_scene(&self) -> Scene {
         let mut models = self.positioned_models();
         for (m, o) in models.iter_mut().zip(self.objects.iter()) {
@@ -1527,7 +1527,7 @@ impl App {
                 continue;
             }
             let dist = (*ps - (o + d * along)).length();
-            if dist <= (r * 1.5).max(1.0) && remove.map_or(true, |(bt, _)| along < bt) {
+            if dist <= (r * 1.5).max(1.0) && remove.is_none_or(|(bt, _)| along < bt) {
                 remove = Some((along, i));
             }
         }
@@ -1978,7 +1978,7 @@ impl App {
             let idx = self.clip_hi.saturating_sub(1).min(self.layer_count - 1);
             if self.cap_idx != Some(idx) {
                 if let (Some(slicer), Some(params)) = (&self.slicer, &self.preview_params) {
-                    let mut p = params.clone();
+                    let mut p = *params;
                     p.mirror = Mirror::None; // 3D cap is world space, not LCD-mirrored
                     if let Ok(layer) = slicer.slice_layer(idx, &p) {
                         let (bw, bh) = p.build_size_mm();
@@ -3133,7 +3133,7 @@ impl App {
                 Some(pid) => self
                     .reg
                     .resin(id)
-                    .map_or(true, |r| self.reg.resin_targets_printer(r, pid.as_str())),
+                    .is_none_or(|r| self.reg.resin_targets_printer(r, pid.as_str())),
                 None => true,
             })
             .collect();
@@ -4425,7 +4425,7 @@ fn ray_mesh_hit(o: Vec3, d: Vec3, tris: &[[Vec3; 3]]) -> Option<(Vec3, Vec3, f32
     let mut best: Option<(f32, Vec3)> = None;
     for tri in tris {
         if let Some((t, n)) = ray_triangle(o, d, tri[0], tri[1], tri[2]) {
-            if best.map_or(true, |(bt, _)| t < bt) {
+            if best.is_none_or(|(bt, _)| t < bt) {
                 best = Some((t, n));
             }
         }
@@ -4527,7 +4527,7 @@ fn pick_object(aabbs: &[Aabb], o: Vec3, d: Vec3) -> Option<usize> {
     let mut best: Option<(f32, usize)> = None;
     for (i, bb) in aabbs.iter().enumerate() {
         if let Some(t) = ray_aabb(o, d, bb.min, bb.max) {
-            if best.map_or(true, |(bt, _)| t < bt) {
+            if best.is_none_or(|(bt, _)| t < bt) {
                 best = Some((t, i));
             }
         }
@@ -4576,11 +4576,10 @@ fn pick_gizmo_axis(origin: Vec3, len: f32, ro: Vec3, rd: Vec3) -> Option<(usize,
     let mut best: Option<(f32, usize, f32)> = None;
     for (i, &u) in axes.iter().enumerate() {
         if let Some((s, t, dist)) = closest_axis_param(origin, u, ro, rd) {
-            if t >= 0.0 && (0.0..=len * 1.25).contains(&s) && dist < thresh {
-                if best.map_or(true, |(bd, _, _)| dist < bd) {
+            if t >= 0.0 && (0.0..=len * 1.25).contains(&s) && dist < thresh
+                && best.is_none_or(|(bd, _, _)| dist < bd) {
                     best = Some((dist, i, s));
                 }
-            }
         }
     }
     best.map(|(_, i, s)| (i, s))
@@ -4629,7 +4628,7 @@ fn pick_gizmo_ring(origin: Vec3, radius: f32, ro: Vec3, rd: Vec3) -> Option<(usi
         if err < tol {
             let (u, w) = ring_basis(axis);
             let angle = rel.dot(w).atan2(rel.dot(u));
-            if best.map_or(true, |(be, _, _)| err < be) {
+            if best.is_none_or(|(be, _, _)| err < be) {
                 best = Some((err, axis, angle));
             }
         }

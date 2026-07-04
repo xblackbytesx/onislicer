@@ -264,7 +264,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
 
     let objects = meshes
         .into_iter()
-        .zip(meta.objects.into_iter())
+        .zip(meta.objects)
         .map(|(mesh, m)| ProjectObject {
             name: m.name,
             mesh,

@@ -59,9 +59,9 @@ impl FormatWriter for SvgWriter {
     fn write_layer(&mut self, layer: &SlicedLayer, out: &mut dyn Write) -> Result<(), FormatError> {
         let w = self.width as usize;
         let y_off = layer.index * (self.height + GAP);
-        write!(
+        writeln!(
             out,
-            "<g id=\"layer-{idx}\" data-z-um=\"{z}\">\n",
+            "<g id=\"layer-{idx}\" data-z-um=\"{z}\">",
             idx = layer.index,
             z = layer.z_um
         )?;

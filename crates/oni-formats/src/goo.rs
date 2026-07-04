@@ -395,7 +395,7 @@ mod tests {
         roundtrip(&[255; 100]);
         roundtrip(&(0..=255u8).collect::<Vec<_>>());
         let mut big = vec![0u8; 5000];
-        big.extend(std::iter::repeat(255u8).take(70_000));
+        big.extend(std::iter::repeat_n(255u8, 70_000));
         roundtrip(&big);
     }
 

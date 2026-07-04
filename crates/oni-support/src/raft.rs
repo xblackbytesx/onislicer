@@ -291,8 +291,7 @@ fn jittered_seeds(poly: &[Vec2], cell: f32) -> Vec<Vec2> {
 /// Cheap deterministic hash → jitter offset in `[-0.5, 0.5]²`.
 fn jitter(i: i32, j: i32) -> Vec2 {
     let h = |salt: u32| {
-        let mut x = (i as u32)
-            .wrapping_mul(73856093)
+        let mut x = (i as u32).wrapping_mul(73856093)
             ^ (j as u32).wrapping_mul(19349663)
             ^ salt.wrapping_mul(83492791);
         x ^= x >> 13;
@@ -401,7 +400,9 @@ fn delaunay(pts: &[Vec2]) -> Vec<[usize; 3]> {
         }
     }
     // Drop triangles touching the super-triangle.
-    tris.into_iter().filter(|t| t.iter().all(|&v| v < n)).collect()
+    tris.into_iter()
+        .filter(|t| t.iter().all(|&v| v < n))
+        .collect()
 }
 
 fn tri_has_edge(t: [usize; 3], a: usize, b: usize) -> bool {
@@ -435,8 +436,7 @@ fn in_circumcircle(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     let by = b.y - d.y;
     let cx = c.x - d.x;
     let cy = c.y - d.y;
-    let det = (ax * ax + ay * ay) * (bx * cy - cx * by)
-        - (bx * bx + by * by) * (ax * cy - cx * ay)
+    let det = (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay)
         + (cx * cx + cy * cy) * (ax * by - bx * ay);
     det > 1e-9
 }
@@ -484,10 +484,16 @@ mod tests {
                 footprint: fp,
                 ..cfg(RaftStyle::Solid)
             };
-            let bases: Vec<Vec2> = pillars.iter().map(|p| Vec2::new(p.base.x, p.base.y)).collect();
+            let bases: Vec<Vec2> = pillars
+                .iter()
+                .map(|p| Vec2::new(p.base.x, p.base.y))
+                .collect();
             let poly = footprint(&bases, &c);
             for b in &bases {
-                assert!(point_in_convex(&poly, *b), "footprint must cover base {b:?} ({fp:?})");
+                assert!(
+                    point_in_convex(&poly, *b),
+                    "footprint must cover base {b:?} ({fp:?})"
+                );
             }
         }
     }
@@ -498,12 +504,25 @@ mod tests {
             .iter()
             .map(|&(x, y)| plate_pillar(x, y))
             .collect();
-        for style in [RaftStyle::Solid, RaftStyle::Grid, RaftStyle::Lip, RaftStyle::Voronoi] {
+        for style in [
+            RaftStyle::Solid,
+            RaftStyle::Grid,
+            RaftStyle::Lip,
+            RaftStyle::Voronoi,
+        ] {
             let tris = build(&pillars, &cfg(style));
             assert!(!tris.is_empty(), "{style:?} raft produced no geometry");
             let (mn, mx) = aabb(&tris);
-            assert!(mn.z >= -1e-3 && mn.z < 0.1, "{style:?} raft must start at z=0, got {}", mn.z);
-            assert!(mx.z >= 1.4, "{style:?} raft must reach ~thickness, got {}", mx.z);
+            assert!(
+                mn.z >= -1e-3 && mn.z < 0.1,
+                "{style:?} raft must start at z=0, got {}",
+                mn.z
+            );
+            assert!(
+                mx.z >= 1.4,
+                "{style:?} raft must reach ~thickness, got {}",
+                mx.z
+            );
         }
     }
 

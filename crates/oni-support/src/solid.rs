@@ -145,8 +145,8 @@ impl SolidGrid {
     /// within radius `r` of `(x, y)` — i.e. the highest obstruction a column of radius `r` descending
     /// here would touch with its *body*, not just its centreline. `None` if a disc of radius `r` is
     /// clear all the way to the plate. This is what stops a pillar clipping geometry beside it.
+    /// The centre may lie off the grid — the disc body can still reach solid cells inside it.
     pub fn highest_solid_below_radius(&self, x: f32, y: f32, z: f32, r: f32) -> Option<f32> {
-        self.cell_xy(x, y)?; // column must be on the grid
         let kz = ((z / self.cell).floor() as i64).min(self.nz as i64);
         let mut k = kz - 1;
         while k >= 0 {
@@ -171,18 +171,24 @@ impl SolidGrid {
 
     /// Does the disc of radius `r` centred at world `(x, y)` overlap any solid cell on layer `k`?
     /// Exact disc-vs-cell-square test (clamp the query point to each candidate cell's box), so a body
-    /// reaching *into* a cell counts even when that cell's centre is just past `r`.
+    /// reaching *into* a cell counts even when that cell's centre is just past `r`. The candidate
+    /// range comes from the disc's world extent, **not** the centre cell — a centre just off the
+    /// grid edge (e.g. a routed column beside the model's bbox) must still see the cells its body
+    /// reaches into; the old centre-on-grid gate let such a column graze a boundary face unnoticed.
     fn disc_solid(&self, x: f32, y: f32, k: usize, r: f32) -> bool {
-        let Some((ci, cj)) = self.cell_xy(x, y) else {
+        let span = |c: f32, origin: f32, n: usize| -> Option<(usize, usize)> {
+            let a = (((c - r - origin) / self.cell).floor() as i64).max(0);
+            let b = (((c + r - origin) / self.cell).floor() as i64).min(n as i64 - 1);
+            (a <= b).then_some((a as usize, b as usize))
+        };
+        let Some((i0, i1)) = span(x, self.ox, self.nx) else {
             return false;
         };
-        let rad = (r / self.cell).ceil() as i64 + 1; // +1 covers the half-cell quantisation
+        let Some((j0, j1)) = span(y, self.oy, self.ny) else {
+            return false;
+        };
         let r2 = r * r;
         let base = k * self.ny * self.nx;
-        let i0 = (ci as i64 - rad).max(0) as usize;
-        let i1 = ((ci as i64 + rad) as usize).min(self.nx - 1);
-        let j0 = (cj as i64 - rad).max(0) as usize;
-        let j1 = ((cj as i64 + rad) as usize).min(self.ny - 1);
         for jj in j0..=j1 {
             let cy0 = self.oy + jj as f32 * self.cell;
             let dy = y.clamp(cy0, cy0 + self.cell) - y;
@@ -199,6 +205,31 @@ impl SolidGrid {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+impl SolidGrid {
+    /// Build a grid directly from an occupancy vector (index `(k*ny + j)*nx + i`), origin at
+    /// world (0, 0) — lets detection/routing tests state exact cell patterns instead of relying
+    /// on mesh rasterization.
+    pub(crate) fn from_raw(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        cell: f32,
+        occ: Vec<bool>,
+    ) -> SolidGrid {
+        assert_eq!(occ.len(), nx * ny * nz);
+        SolidGrid {
+            ox: 0.0,
+            oy: 0.0,
+            cell,
+            nx,
+            ny,
+            nz,
+            occ,
+        }
     }
 }
 
@@ -220,7 +251,12 @@ mod tests {
             v(sx, sy, sz),
             v(0.0, sy, sz),
         ];
-        let quad = |a, b, c, d| [Triangle::new(p[a], p[b], p[c]), Triangle::new(p[a], p[c], p[d])];
+        let quad = |a, b, c, d| {
+            [
+                Triangle::new(p[a], p[b], p[c]),
+                Triangle::new(p[a], p[c], p[d]),
+            ]
+        };
         let mut t = Vec::new();
         for q in [
             quad(0, 3, 2, 1),
@@ -239,11 +275,40 @@ mod tests {
     fn occupancy_inside_outside() {
         let model = PositionedModel::new(box_mesh(Vec3::ZERO, Vec3::new(10.0, 10.0, 6.0)));
         let g = SolidGrid::build(&model);
-        assert!(g.solid_at(Vec3::new(5.0, 5.0, 3.0)), "centre should be solid");
-        assert!(!g.solid_at(Vec3::new(5.0, 5.0, 9.0)), "above the box is empty");
-        assert!(!g.solid_at(Vec3::new(20.0, 5.0, 3.0)), "outside XY is empty");
+        assert!(
+            g.solid_at(Vec3::new(5.0, 5.0, 3.0)),
+            "centre should be solid"
+        );
+        assert!(
+            !g.solid_at(Vec3::new(5.0, 5.0, 9.0)),
+            "above the box is empty"
+        );
+        assert!(
+            !g.solid_at(Vec3::new(20.0, 5.0, 3.0)),
+            "outside XY is empty"
+        );
         // A point above the box: the highest solid below it is the box top (~6 mm).
         let top = g.highest_solid_below(5.0, 5.0, 9.0).expect("box is below");
         assert!((top - 6.0).abs() < 0.6, "box top ~6mm, got {top}");
+    }
+
+    #[test]
+    fn disc_query_reaches_in_from_an_off_grid_centre() {
+        // A column centred just outside the grid whose disc body reaches the box face must still
+        // report the obstruction (a routed column beside the model's bbox otherwise grazes it).
+        let model = PositionedModel::new(box_mesh(Vec3::ZERO, Vec3::new(10.0, 10.0, 6.0)));
+        let g = SolidGrid::build(&model);
+        assert!(
+            g.cell_xy(-0.3, 5.0).is_none(),
+            "test premise: centre is off the grid"
+        );
+        let top = g.highest_solid_below_radius(-0.3, 5.0, 9.0, 0.6);
+        assert!(top.is_some(), "disc overlapping the box face must be seen");
+        assert!(
+            (top.unwrap() - 6.0).abs() < 0.6,
+            "obstruction is the box top, got {top:?}"
+        );
+        // Far away stays clear.
+        assert!(g.highest_solid_below_radius(-5.0, 5.0, 9.0, 0.6).is_none());
     }
 }

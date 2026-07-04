@@ -66,6 +66,7 @@ pub fn interior_distance_mm(grid: &VoxelGrid) -> Vec<f32> {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)] // hot DT kernel: (cell, offset, dims) as scalars, deliberately
 fn neighbor(
     i: usize,
     j: usize,

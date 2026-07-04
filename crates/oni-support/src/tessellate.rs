@@ -21,17 +21,20 @@ pub fn tessellate(
     let mut tris = Vec::new();
 
     for pil in pillars {
-        // The body is a straight constant-radius column. Plate-anchored pillars also get a short
-        // flared foot (a flat cone from `base_radius` up to the body radius) for adhesion/stability;
-        // on-model pillars stay slim to minimise marks.
+        // The body is a straight constant-radius column. Plate-anchored pillars get a short
+        // flared foot (a flat cone from `base_radius` up to the body radius) for adhesion/
+        // stability. On-model pillars get a slimmer, shorter skirt: routing already sinks the
+        // base below the (grid-quantized) landing surface for guaranteed fusion, and the skirt
+        // spreads the joint sideways on the surface around the column — deliberately with no
+        // geometry *below* the base, so nothing can poke out the far side of a thin wall.
         let mut body_base = pil.base;
-        if pil.on_plate {
-            let r_foot = cfg.base_radius_mm.max(cfg.pillar_radius_mm);
-            let foot_top = Vec3::new(
-                pil.base.x,
-                pil.base.y,
-                (pil.base.z + FOOT_HEIGHT_MM).min(pil.top.z),
-            );
+        let (r_foot, foot_h) = if pil.on_plate {
+            (cfg.base_radius_mm.max(cfg.pillar_radius_mm), FOOT_HEIGHT_MM)
+        } else {
+            (pil.radius_mm * 1.5, FOOT_HEIGHT_MM * 0.6)
+        };
+        if r_foot > pil.radius_mm + 1e-3 {
+            let foot_top = Vec3::new(pil.base.x, pil.base.y, (pil.base.z + foot_h).min(pil.top.z));
             frustum(pil.base, r_foot, foot_top, pil.radius_mm, &mut tris);
             body_base = foot_top;
         }
@@ -47,7 +50,13 @@ pub fn tessellate(
         let dir = (tip.contact - tip.base).normalize_or_zero();
         let apex = tip.contact + dir * cfg.contact_depth_mm;
         if (apex - tip.base).length() > 1e-3 {
-            frustum(apex, tip.radius_mm.max(0.02), tip.base, cfg.pillar_radius_mm, &mut tris);
+            frustum(
+                apex,
+                tip.radius_mm.max(0.02),
+                tip.base,
+                cfg.pillar_radius_mm,
+                &mut tris,
+            );
         }
         // Smooth the pillar→tip junction when the tip is angled (a kink) with a small blend sphere.
         let off = (tip.contact.x - tip.base.x).hypot(tip.contact.y - tip.base.y);

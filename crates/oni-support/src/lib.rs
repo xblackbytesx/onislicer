@@ -20,10 +20,10 @@ pub use solid::SolidGrid;
 
 use glam::Vec3;
 use oni_geo::support::{
-    SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportPointKind, SupportStructure,
+    SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportStructure,
 };
 use oni_geo::{DrainHole, Mesh, PositionedModel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The OniSlicer auto-support generator.
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,44 +73,62 @@ impl SupportGenerator for AutoSupportGenerator {
 /// to restore `geometry` from the persisted resolved set (tips/pillars/bridges/raft), which never stores
 /// the mesh itself.
 pub fn realize(structure: &SupportStructure, config: &SupportConfig) -> Mesh {
-    let mut mesh =
-        tessellate::tessellate(&structure.tips, &structure.pillars, &structure.bridges, config);
+    let mut mesh = tessellate::tessellate(
+        &structure.tips,
+        &structure.pillars,
+        &structure.bridges,
+        config,
+    );
     if let Some(raft_cfg) = &structure.raft {
-        mesh.triangles.extend(raft::build(&structure.pillars, raft_cfg));
+        mesh.triangles
+            .extend(raft::build(&structure.pillars, raft_cfg));
     }
     mesh
 }
 
-fn kind_priority(k: SupportPointKind) -> u8 {
-    match k {
-        // Islands / minima are mandatory; overhang grid points are discretionary.
-        SupportPointKind::Island | SupportPointKind::Minimum => 2,
-        SupportPointKind::Overhang => 1,
-    }
-}
-
-/// Keep at most one point per `spacing`-sized XY cell, preferring mandatory points and lower tips.
-/// (One support per XY column is a deliberate v1 simplification.)
+/// Thin **overhang** points to one per `spacing`-sized 3D bucket (XY cell × Z band), preferring
+/// the lowest tip in each bucket; buckets already holding a mandatory point contribute no extra
+/// overhang point. Z-banding keeps stacked overhangs in the same column independently supported
+/// (the old XY-only cells silently dropped whole tiers).
+///
+/// **Mandatory points (islands / minima) are never merged or dropped**: detection emits exactly
+/// one anchor per island, so merging two of them guarantees one feature prints detached in the
+/// vat — the worst support failure there is.
 pub fn thin_points(points: Vec<SupportPoint>, spacing_mm: f32) -> Vec<SupportPoint> {
     let s = spacing_mm.max(0.3);
-    let mut cells: HashMap<(i32, i32), SupportPoint> = HashMap::new();
+    let bucket = |p: &SupportPoint| {
+        (
+            (p.pos.x / s).floor() as i32,
+            (p.pos.y / s).floor() as i32,
+            (p.pos.z / s).floor() as i32,
+        )
+    };
+    let mut out: Vec<SupportPoint> = Vec::new();
+    let mut covered: HashSet<(i32, i32, i32)> = HashSet::new();
+    for p in &points {
+        if p.kind.is_mandatory() {
+            covered.insert(bucket(p));
+            out.push(*p);
+        }
+    }
+    let mut cells: HashMap<(i32, i32, i32), SupportPoint> = HashMap::new();
     for p in points {
-        let key = ((p.pos.x / s).floor() as i32, (p.pos.y / s).floor() as i32);
+        if p.kind.is_mandatory() {
+            continue;
+        }
+        let key = bucket(&p);
+        if covered.contains(&key) {
+            continue; // a mandatory anchor already serves this bucket
+        }
         match cells.get(&key) {
-            Some(existing) => {
-                let better = kind_priority(p.kind) > kind_priority(existing.kind)
-                    || (kind_priority(p.kind) == kind_priority(existing.kind)
-                        && p.pos.z < existing.pos.z);
-                if better {
-                    cells.insert(key, p);
-                }
-            }
-            None => {
+            Some(existing) if existing.pos.z <= p.pos.z => {}
+            _ => {
                 cells.insert(key, p);
             }
         }
     }
-    cells.into_values().collect()
+    out.extend(cells.into_values());
+    out
 }
 
 /// Move support contacts off drain-hole mouths so no tip prints inside a hole. Returns the kept
@@ -149,7 +167,11 @@ fn nudge_off_holes(pos: Vec3, holes: &[DrainHole], cfg: &SupportConfig) -> Optio
         if dxy >= need {
             return None;
         }
-        let (ux, uy) = if dxy > 1e-4 { (dx / dxy, dy / dxy) } else { (1.0, 0.0) };
+        let (ux, uy) = if dxy > 1e-4 {
+            (dx / dxy, dy / dxy)
+        } else {
+            (1.0, 0.0)
+        };
         Some((axis.x + ux * need, axis.y + uy * need))
     };
     let mut cur = pos;
@@ -182,6 +204,7 @@ fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use glam::Vec3;
+    use oni_geo::support::SupportPointKind;
     use oni_geo::{Mesh, PositionedModel, Triangle};
 
     /// Axis-aligned box `[min, min+size]` with outward-facing normals (12 triangles).
@@ -199,7 +222,10 @@ mod tests {
             v(0.0, sy, sz),
         ];
         let quad = |a: usize, b: usize, c: usize, d: usize| {
-            [Triangle::new(p[a], p[b], p[c]), Triangle::new(p[a], p[c], p[d])]
+            [
+                Triangle::new(p[a], p[b], p[c]),
+                Triangle::new(p[a], p[c], p[d]),
+            ]
         };
         let mut t = Vec::new();
         t.extend(quad(0, 3, 2, 1)); // bottom (normal -Z)
@@ -232,7 +258,10 @@ mod tests {
         let cfg = SupportConfig::default();
 
         let oh = overhang_points(&model, &cfg);
-        assert!(!oh.is_empty(), "overhang detection missed the floating slab");
+        assert!(
+            !oh.is_empty(),
+            "overhang detection missed the floating slab"
+        );
 
         let isl = island_points(&SolidGrid::build(&model));
         assert!(!isl.is_empty(), "island detection missed the floating slab");
@@ -294,14 +323,24 @@ mod tests {
 
         assert!(!s.pillars.is_empty(), "expected pillars");
         assert!(
-            s.pillars.iter().any(|p| p.on_plate && p.base.z.abs() < 0.05),
+            s.pillars
+                .iter()
+                .any(|p| p.on_plate && p.base.z.abs() < 0.05),
             "expected a plate-anchored pillar at z=0"
         );
         let geom = s.geometry.expect("geometry realized");
         assert!(!geom.is_empty());
         let bb = geom.aabb().unwrap();
-        assert!(bb.min.z < 0.5, "supports should reach the plate, min.z={}", bb.min.z);
-        assert!(bb.max.z > 4.5, "supports should reach the slab, max.z={}", bb.max.z);
+        assert!(
+            bb.min.z < 0.5,
+            "supports should reach the plate, min.z={}",
+            bb.min.z
+        );
+        assert!(
+            bb.max.z > 4.5,
+            "supports should reach the slab, max.z={}",
+            bb.max.z
+        );
     }
 
     #[test]
@@ -348,10 +387,17 @@ mod tests {
         let s = AutoSupportGenerator
             .generate(&model, &SupportConfig::default())
             .unwrap();
-        assert!(!s.tips.is_empty(), "the slab away from the hole should still be supported");
+        assert!(
+            !s.tips.is_empty(),
+            "the slab away from the hole should still be supported"
+        );
         for t in &s.tips {
             let d = (t.contact.x - 6.0).hypot(t.contact.y - 6.0);
-            assert!(d >= 2.0, "tip at {:?} sits inside the drain-hole mouth (d={d})", t.contact);
+            assert!(
+                d >= 2.0,
+                "tip at {:?} sits inside the drain-hole mouth (d={d})",
+                t.contact
+            );
         }
     }
 
@@ -395,5 +441,96 @@ mod tests {
         let thinned = thin_points(pts, 3.0);
         assert_eq!(thinned.len(), 1);
         assert_eq!(thinned[0].kind, SupportPointKind::Island);
+    }
+
+    #[test]
+    fn thinning_never_merges_island_anchors() {
+        // Two distinct islands inside one spacing cell: each is its feature's only anchor —
+        // merging one away means that feature prints detached.
+        let pts = vec![
+            SupportPoint {
+                pos: Vec3::new(0.5, 0.5, 5.0),
+                kind: SupportPointKind::Island,
+            },
+            SupportPoint {
+                pos: Vec3::new(2.0, 0.5, 5.0),
+                kind: SupportPointKind::Island,
+            },
+        ];
+        assert_eq!(
+            thin_points(pts, 3.0).len(),
+            2,
+            "island anchors must never merge"
+        );
+    }
+
+    #[test]
+    fn thinning_keeps_stacked_overhangs() {
+        // Same XY column, different Z tiers: both must survive (the old XY-only thinning kept
+        // exactly one point per column across all Z).
+        let pts = vec![
+            SupportPoint {
+                pos: Vec3::new(1.0, 1.0, 10.0),
+                kind: SupportPointKind::Overhang,
+            },
+            SupportPoint {
+                pos: Vec3::new(1.2, 1.0, 50.0),
+                kind: SupportPointKind::Overhang,
+            },
+        ];
+        assert_eq!(
+            thin_points(pts, 3.0).len(),
+            2,
+            "stacked tiers are separate contacts"
+        );
+    }
+
+    #[test]
+    fn nearby_islands_each_get_anchored() {
+        // Two 1 mm cubes floating side by side, 0.6 mm apart — well inside one 3 mm thinning
+        // cell. Each is a separate island and must keep its own support.
+        let mut tris = box_mesh(Vec3::new(0.2, 0.2, 5.0), Vec3::splat(1.0)).triangles;
+        tris.extend(box_mesh(Vec3::new(1.8, 0.2, 5.0), Vec3::splat(1.0)).triangles);
+        let model = PositionedModel::new(Mesh::new(tris));
+        let s = AutoSupportGenerator
+            .generate(&model, &SupportConfig::default())
+            .unwrap();
+        assert!(
+            s.unsupported.is_empty(),
+            "nothing blocks a straight drop to the plate"
+        );
+        for cx in [0.7f32, 2.3] {
+            assert!(
+                s.tips
+                    .iter()
+                    .any(|t| (t.contact.x - cx).hypot(t.contact.y - 0.7) < 1.0),
+                "cube at x≈{cx} lost its anchor; tips: {:?}",
+                s.tips.iter().map(|t| t.contact).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_overhangs_both_supported() {
+        // Two slabs sharing an XY footprint at z=5 and z=15: each tier needs its own grid of
+        // supports (the upper tier's land on the lower slab).
+        let mut tris = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(8.0, 8.0, 0.4)).triangles;
+        tris.extend(box_mesh(Vec3::new(0.0, 0.0, 15.0), Vec3::new(8.0, 8.0, 0.4)).triangles);
+        let model = PositionedModel::new(Mesh::new(tris));
+        let s = AutoSupportGenerator
+            .generate(&model, &SupportConfig::default())
+            .unwrap();
+        let lower = s
+            .tips
+            .iter()
+            .filter(|t| (t.contact.z - 5.0).abs() < 1.0)
+            .count();
+        let upper = s
+            .tips
+            .iter()
+            .filter(|t| (t.contact.z - 15.0).abs() < 1.0)
+            .count();
+        assert!(lower >= 4, "lower slab needs its own supports, got {lower}");
+        assert!(upper >= 4, "upper slab needs its own supports, got {upper}");
     }
 }

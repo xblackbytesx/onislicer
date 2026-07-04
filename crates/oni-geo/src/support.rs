@@ -23,6 +23,15 @@ pub enum SupportPointKind {
     Minimum,
 }
 
+impl SupportPointKind {
+    /// Mandatory points are each the **sole anchor** of a feature that would otherwise print
+    /// detached (an island's first layer, a local minimum) — they may never be merged or thinned
+    /// away. Overhang grid points are discretionary coverage that can be.
+    pub fn is_mandatory(self) -> bool {
+        matches!(self, SupportPointKind::Island | SupportPointKind::Minimum)
+    }
+}
+
 /// A contact point where the model needs support, in world (plate) coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SupportPoint {

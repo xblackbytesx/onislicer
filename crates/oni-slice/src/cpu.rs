@@ -162,14 +162,15 @@ impl CpuSlicer {
             }
 
             let base = row * w;
+            let out = &mut bmp.pixels[base + px0..base + px1];
             if grayscale {
-                for x in px0..px1 {
-                    bmp.pixels[base + x] = (cov[x].clamp(0.0, 1.0) * 255.0).round() as u8;
+                for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
+                    *dst = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
             } else {
-                for x in px0..px1 {
-                    if cov[x] >= 0.5 {
-                        bmp.pixels[base + x] = 255;
+                for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
+                    if c >= 0.5 {
+                        *dst = 255;
                     }
                 }
             }
@@ -197,12 +198,13 @@ fn add_span_coverage(cov: &mut [f32], xa: f32, xb: f32, weight: f32, w: usize) {
     }
     let c0 = xa.floor() as usize;
     let c1 = ((xb.ceil() as i64 - 1).max(0) as usize).min(w - 1);
-    for c in c0..=c1 {
-        let left = xa.max(c as f32);
-        let right = xb.min(c as f32 + 1.0);
+    for (i, cv) in cov[c0..=c1].iter_mut().enumerate() {
+        let c = (c0 + i) as f32;
+        let left = xa.max(c);
+        let right = xb.min(c + 1.0);
         let frac = right - left;
         if frac > 0.0 {
-            cov[c] += frac * weight;
+            *cv += frac * weight;
         }
     }
 }

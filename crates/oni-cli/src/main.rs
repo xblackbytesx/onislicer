@@ -95,7 +95,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
     } else if let Some(r) = &a.resin {
         reg.resin(r)
             .map(|res| res.base)
-            .ok_or_else(|| anyhow!("unknown resin '{}'", r))?
+            .ok_or_else(|| anyhow!("unknown resin '{r}'"))?
     } else {
         default_settings()
     };
@@ -119,7 +119,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
 
     let format = match &a.format {
         Some(s) => FormatId::from_extension(s)
-            .ok_or_else(|| anyhow!("unknown format '{}' (try goo or svg)", s))?,
+            .ok_or_else(|| anyhow!("unknown format '{s}' (try goo or svg)"))?,
         None => a
             .output
             .extension()

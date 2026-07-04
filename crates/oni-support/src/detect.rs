@@ -85,6 +85,13 @@ fn sample_triangle(tri: &[Vec3; 3], spacing: f32) -> Vec<Vec3> {
 /// Islands from the occupancy grid: per-layer connected components with nothing supporting them
 /// from below. One anchor per island, snapped to a solid cell near the centroid (so ring/hollow
 /// cross-sections anchor on the wall, not in the cavity).
+///
+/// "Supported from below" is **8-connected** (the carried-up grounded mask is dilated 3×3): at
+/// this grid's coarse cells a steep-but-attached feature shifts a whole cell sideways per layer,
+/// and requiring exact vertical overlap re-flagged it as a fresh "island" on every layer. Sloped
+/// faces are the overhang detector's job; islands are only for genuinely detached first layers.
+/// Every anchor emitted here is kept unconditionally downstream (see `thin_points`), so false
+/// chains would turn straight into picket fences of pillars.
 pub fn island_points(grid: &SolidGrid) -> Vec<SupportPoint> {
     let (nx, ny, nz) = grid.dims();
     if nx == 0 || ny == 0 || nz == 0 {
@@ -168,7 +175,71 @@ pub fn island_points(grid: &SolidGrid) -> Vec<SupportPoint> {
                 new_grounded[i] = true;
             }
         }
-        grounded = new_grounded;
+        grounded = dilate3x3(&new_grounded, nx, ny);
     }
     pts
+}
+
+/// 3×3 dilation of a layer mask (separable: horizontal then vertical pass). Applying this to the
+/// grounded mask before carrying it up a layer makes the "supported from below" test 8-connected
+/// with one cell of slack — the coarse-grid equivalent of a diagonal-contact check.
+fn dilate3x3(mask: &[bool], nx: usize, ny: usize) -> Vec<bool> {
+    let mut h = vec![false; mask.len()];
+    for j in 0..ny {
+        let row = j * nx;
+        for i in 0..nx {
+            h[row + i] =
+                mask[row + i] || (i > 0 && mask[row + i - 1]) || (i + 1 < nx && mask[row + i + 1]);
+        }
+    }
+    let mut out = vec![false; mask.len()];
+    for j in 0..ny {
+        let row = j * nx;
+        for i in 0..nx {
+            out[row + i] =
+                h[row + i] || (j > 0 && h[row - nx + i]) || (j + 1 < ny && h[row + nx + i]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(nx: usize, ny: usize, nz: usize, cells: &[(usize, usize, usize)]) -> SolidGrid {
+        let mut occ = vec![false; nx * ny * nz];
+        for &(i, j, k) in cells {
+            occ[(k * ny + j) * nx + i] = true;
+        }
+        SolidGrid::from_raw(nx, ny, nz, 0.25, occ)
+    }
+
+    #[test]
+    fn steep_staircase_grounds_through_diagonal_contact() {
+        // A 1-cell-wide 45° staircase rising from the plate: each layer's cell touches the one
+        // below only diagonally. It's attached geometry (the overhang detector owns its sloped
+        // face) — exact-overlap grounding used to re-flag it as a fresh island on every layer.
+        let cells: Vec<_> = (0..8).map(|k| (2 + k, 2, k)).collect();
+        let g = grid(16, 8, 8, &cells);
+        assert!(
+            island_points(&g).is_empty(),
+            "staircase must ground through diagonal contact"
+        );
+    }
+
+    #[test]
+    fn detached_cell_is_still_an_island() {
+        // The same staircase plus a genuinely floating cell far away: exactly one island.
+        let mut cells: Vec<_> = (0..8).map(|k| (2 + k, 2, k)).collect();
+        cells.push((13, 6, 5));
+        let g = grid(16, 8, 8, &cells);
+        let pts = island_points(&g);
+        assert_eq!(pts.len(), 1, "only the floating cell is an island");
+        let p = pts[0].pos;
+        assert!(
+            (p.x - 13.5 * 0.25).abs() < 0.26 && (p.y - 6.5 * 0.25).abs() < 0.26,
+            "anchor should sit on the floating cell, got {p:?}"
+        );
+    }
 }
