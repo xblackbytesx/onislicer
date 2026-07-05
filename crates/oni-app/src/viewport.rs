@@ -162,7 +162,12 @@ impl Default for Camera {
 impl Camera {
     pub fn frame(&mut self, build: (f32, f32, f32), zext: (f32, f32)) {
         self.target = Vec3::new(build.0 * 0.5, build.1 * 0.5, (zext.0 + zext.1) * 0.5);
-        let span = build.0.max(build.1).max(build.2).max(zext.1 - zext.0).max(1.0);
+        let span = build
+            .0
+            .max(build.1)
+            .max(build.2)
+            .max(zext.1 - zext.0)
+            .max(1.0);
         self.distance = span * 1.8;
     }
 
@@ -233,7 +238,10 @@ pub struct Scene {
 /// `bz` mm. (The floor rectangle is already drawn by [`plate_grid`].) Used to visualize the Z
 /// constraint; `color` turns warning-red when a model exceeds the build height.
 pub fn build_volume_box(bx: f32, by: f32, bz: f32, color: [f32; 3]) -> Vec<LineVertex> {
-    let vtx = |x: f32, y: f32, z: f32| LineVertex { pos: [x, y, z], color };
+    let vtx = |x: f32, y: f32, z: f32| LineVertex {
+        pos: [x, y, z],
+        color,
+    };
     let corners = [(0.0, 0.0), (bx, 0.0), (bx, by), (0.0, by)];
     let mut v = Vec::with_capacity(16);
     // Vertical edges at each plate corner.
@@ -257,13 +265,25 @@ pub fn plate_grid(bx: f32, by: f32) -> Vec<LineVertex> {
     let n = 10u32;
     for i in 0..=n {
         let x = bx * i as f32 / n as f32;
-        v.push(LineVertex { pos: [x, 0.0, 0.0], color: GRID_COLOR });
-        v.push(LineVertex { pos: [x, by, 0.0], color: GRID_COLOR });
+        v.push(LineVertex {
+            pos: [x, 0.0, 0.0],
+            color: GRID_COLOR,
+        });
+        v.push(LineVertex {
+            pos: [x, by, 0.0],
+            color: GRID_COLOR,
+        });
     }
     for j in 0..=n {
         let y = by * j as f32 / n as f32;
-        v.push(LineVertex { pos: [0.0, y, 0.0], color: GRID_COLOR });
-        v.push(LineVertex { pos: [bx, y, 0.0], color: GRID_COLOR });
+        v.push(LineVertex {
+            pos: [0.0, y, 0.0],
+            color: GRID_COLOR,
+        });
+        v.push(LineVertex {
+            pos: [bx, y, 0.0],
+            color: GRID_COLOR,
+        });
     }
     v
 }
@@ -493,19 +513,21 @@ impl Viewport {
     pub fn set_scene(&mut self, scene: &Scene) {
         self.model_count = scene.model.len() as u32;
         self.model_vbuf = (!scene.model.is_empty()).then(|| {
-            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("viewport-model-vb"),
-                contents: bytemuck::cast_slice(&scene.model),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("viewport-model-vb"),
+                    contents: bytemuck::cast_slice(&scene.model),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
         });
         self.grid_count = scene.grid.len() as u32;
         self.grid_vbuf = (!scene.grid.is_empty()).then(|| {
-            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("viewport-grid-vb"),
-                contents: bytemuck::cast_slice(&scene.grid),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("viewport-grid-vb"),
+                    contents: bytemuck::cast_slice(&scene.grid),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
         });
     }
 
@@ -600,11 +622,14 @@ impl Viewport {
             x1, y1, z, 1.0, 1.0,
             x0, y1, z, 0.0, 1.0,
         ];
-        self.cap_vbuf = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("viewport-cap-vb"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        }));
+        self.cap_vbuf = Some(
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("viewport-cap-vb"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+        );
         self.cap_count = 6;
         self.cap_visible = true;
     }

@@ -450,6 +450,7 @@ mod tests {
             base: Vec3::new(x, y, 0.0),
             top: Vec3::new(x, y, 5.0),
             radius_mm: 0.6,
+            foot_radius_mm: 1.5,
             on_plate: true,
         }
     }

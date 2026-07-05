@@ -21,14 +21,56 @@ pub enum SupportPointKind {
     Island,
     /// A local low point / tip that must be anchored.
     Minimum,
+    /// Placed by the user (the manual-support tool). Never thinned, mandatory to route.
+    Manual,
 }
 
 impl SupportPointKind {
     /// Mandatory points are each the **sole anchor** of a feature that would otherwise print
-    /// detached (an island's first layer, a local minimum) — they may never be merged or thinned
-    /// away. Overhang grid points are discretionary coverage that can be.
+    /// detached (an island's first layer, a local minimum), or an explicit user placement —
+    /// they may never be merged or thinned away. Overhang grid points are discretionary
+    /// coverage that can be.
     pub fn is_mandatory(self) -> bool {
-        matches!(self, SupportPointKind::Island | SupportPointKind::Minimum)
+        matches!(
+            self,
+            SupportPointKind::Island | SupportPointKind::Minimum | SupportPointKind::Manual
+        )
+    }
+}
+
+/// Per-support strength class: the **single source of truth** for the Light/Medium/Heavy radii,
+/// shared by the app's global preset (which copies these values into [`SupportConfig`]) and by
+/// per-support overrides (routing resolves a point's radii from its own class, falling back to
+/// the config). Absolute values, so "Heavy" means the same thing everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupportStrength {
+    Light,
+    Medium,
+    Heavy,
+}
+
+impl SupportStrength {
+    pub const ALL: [SupportStrength; 3] = [
+        SupportStrength::Light,
+        SupportStrength::Medium,
+        SupportStrength::Heavy,
+    ];
+
+    /// `(pillar_radius_mm, contact_radius_mm, base_radius_mm)`.
+    pub fn radii(self) -> (f32, f32, f32) {
+        match self {
+            SupportStrength::Light => (0.4, 0.10, 1.0),
+            SupportStrength::Medium => (0.6, 0.15, 1.5),
+            SupportStrength::Heavy => (0.9, 0.25, 2.2),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SupportStrength::Light => "Light",
+            SupportStrength::Medium => "Medium",
+            SupportStrength::Heavy => "Heavy",
+        }
     }
 }
 
@@ -37,6 +79,59 @@ impl SupportPointKind {
 pub struct SupportPoint {
     pub pos: Vec3,
     pub kind: SupportPointKind,
+    /// Per-support strength override; `None` = use the [`SupportConfig`] radii (the global
+    /// preset). Set by manual placement or a per-support override edit.
+    #[serde(default)]
+    pub strength: Option<SupportStrength>,
+}
+
+impl SupportPoint {
+    pub fn new(pos: Vec3, kind: SupportPointKind) -> Self {
+        Self {
+            pos,
+            kind,
+            strength: None,
+        }
+    }
+}
+
+/// A user-placed support contact, in the object's **local** frame (so it follows
+/// move/rotate/scale and re-applies on every regeneration).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ManualSupport {
+    pub pos: Vec3,
+    /// `None` = inherit the global preset at build time.
+    #[serde(default)]
+    pub strength: Option<SupportStrength>,
+}
+
+/// Manual edits layered over auto-generation, stored in the object's **local** frame and
+/// persisted with the project. Regeneration = detect + thin (auto) → apply these edits → route,
+/// so removals/overrides survive transforms and re-runs. Removal and override markers each act
+/// on the **single nearest** generated point within a small match radius (they're keyed by
+/// contact position, the only stable identity a regenerated point has).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SupportEdits {
+    /// User-placed contacts, routed as mandatory points.
+    pub added: Vec<ManualSupport>,
+    /// Suppression markers: each removes the nearest generated point.
+    pub removed: Vec<Vec3>,
+    /// Per-support strength overrides: `(contact anchor, class)` applied to the nearest point.
+    pub overrides: Vec<(Vec3, SupportStrength)>,
+    /// When true, the auto-detected points are excluded entirely — the object is supported by
+    /// `added` alone. This is the state you get by manually supporting a model that was never
+    /// auto-generated; "Generate supports" always switches auto back on.
+    pub manual_only: bool,
+}
+
+impl SupportEdits {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.overrides.is_empty()
+            && !self.manual_only
+    }
 }
 
 /// A single contact tip touching the model — feathered: a small contact that widens into the body.
@@ -47,6 +142,10 @@ pub struct SupportTip {
     /// never extends below the support's landing surface — the anti-pierce guarantee.
     pub base: Vec3,
     pub radius_mm: f32,
+    /// Radius of the tip cone at its base — the pillar body it widens into. `0` (legacy projects
+    /// saved before per-support strength) = fall back to `SupportConfig::pillar_radius_mm`.
+    #[serde(default)]
+    pub pillar_radius_mm: f32,
 }
 
 /// A vertical (or near-vertical) support column from `top` (just under the tip) down to `base`.
@@ -55,6 +154,10 @@ pub struct Pillar {
     pub base: Vec3,
     pub top: Vec3,
     pub radius_mm: f32,
+    /// Flared-foot radius where a plate-anchored pillar meets the plate. `0` (legacy projects) =
+    /// fall back to `SupportConfig::base_radius_mm`.
+    #[serde(default)]
+    pub foot_radius_mm: f32,
     /// True when the base rests on the build plate (gets a foot/raft); false = lands on the model.
     pub on_plate: bool,
 }

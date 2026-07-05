@@ -12,10 +12,12 @@
 pub mod detect;
 pub mod raft;
 pub mod route;
+pub mod session;
 pub mod solid;
 pub mod tessellate;
 
 pub use detect::{island_points, overhang_points};
+pub use session::SupportSession;
 pub use solid::SolidGrid;
 
 use glam::Vec3;
@@ -35,34 +37,10 @@ impl SupportGenerator for AutoSupportGenerator {
         model: &PositionedModel,
         config: &SupportConfig,
     ) -> Result<SupportStructure, SupportError> {
-        if model.mesh.is_empty() {
-            return Err(SupportError::EmptyModel);
-        }
-        // Voxelize once: islands + all routing collision queries run against this (robust on
-        // imperfect meshes), so nothing slips through the model.
-        let grid = SolidGrid::build(model);
-        let mut points = overhang_points(model, config);
-        points.extend(island_points(&grid));
-        let points = thin_points(points, config.point_spacing_mm);
-        // Keep support contacts off drain-hole mouths (nudge to the rim; only contacts that can't be
-        // relocated onto surrounding material are folded into `unsupported`).
-        let (points, hole_blocked) = avoid_holes(points, &model.drain_holes, config);
-
-        let mut routed = route::route(&grid, &points, config);
-        routed.unsupported.extend(hole_blocked);
-        let mut structure = SupportStructure {
-            points,
-            tips: routed.tips,
-            pillars: routed.pillars,
-            bridges: routed.bridges,
-            unsupported: routed.unsupported,
-            raft: config.raft,
-            geometry: None,
-        };
-        // Realize the world-space mesh from the routed primitives (+ raft). Shared with project load,
-        // which rebuilds `geometry` the same way from the persisted resolved set — see `realize`.
-        structure.geometry = Some(realize(&structure, config));
-        Ok(structure)
+        // One-shot generation = a session with no manual edits. Interactive callers keep the
+        // session around instead (detection is the expensive half) — see `SupportSession`.
+        Ok(SupportSession::new(model, config)?
+            .build(&oni_geo::support::SupportEdits::default(), &model.drain_holes))
     }
 }
 
@@ -134,7 +112,7 @@ pub fn thin_points(points: Vec<SupportPoint>, spacing_mm: f32) -> Vec<SupportPoi
 /// Move support contacts off drain-hole mouths so no tip prints inside a hole. Returns the kept
 /// contacts (nudged to the rim where needed) and any that couldn't be relocated onto surrounding
 /// material (the caller folds those into `unsupported`). `holes` are world-space capsules `a→b`.
-fn avoid_holes(
+pub(crate) fn avoid_holes(
     points: Vec<SupportPoint>,
     holes: &[DrainHole],
     cfg: &SupportConfig,
@@ -304,9 +282,11 @@ mod tests {
     #[test]
     fn thinning_collapses_clusters() {
         let pts: Vec<SupportPoint> = (0..50)
-            .map(|i| SupportPoint {
-                pos: Vec3::new(0.01 * i as f32, 0.0, 5.0),
-                kind: SupportPointKind::Overhang,
+            .map(|i| {
+                SupportPoint::new(
+                    Vec3::new(0.01 * i as f32, 0.0, 5.0),
+                    SupportPointKind::Overhang,
+                )
             })
             .collect();
         let thinned = thin_points(pts, 3.0);
@@ -429,14 +409,8 @@ mod tests {
     #[test]
     fn thinning_prefers_islands_over_overhangs() {
         let pts = vec![
-            SupportPoint {
-                pos: Vec3::new(0.0, 0.0, 9.0),
-                kind: SupportPointKind::Overhang,
-            },
-            SupportPoint {
-                pos: Vec3::new(0.1, 0.0, 9.0),
-                kind: SupportPointKind::Island,
-            },
+            SupportPoint::new(Vec3::new(0.0, 0.0, 9.0), SupportPointKind::Overhang),
+            SupportPoint::new(Vec3::new(0.1, 0.0, 9.0), SupportPointKind::Island),
         ];
         let thinned = thin_points(pts, 3.0);
         assert_eq!(thinned.len(), 1);
@@ -448,14 +422,8 @@ mod tests {
         // Two distinct islands inside one spacing cell: each is its feature's only anchor —
         // merging one away means that feature prints detached.
         let pts = vec![
-            SupportPoint {
-                pos: Vec3::new(0.5, 0.5, 5.0),
-                kind: SupportPointKind::Island,
-            },
-            SupportPoint {
-                pos: Vec3::new(2.0, 0.5, 5.0),
-                kind: SupportPointKind::Island,
-            },
+            SupportPoint::new(Vec3::new(0.5, 0.5, 5.0), SupportPointKind::Island),
+            SupportPoint::new(Vec3::new(2.0, 0.5, 5.0), SupportPointKind::Island),
         ];
         assert_eq!(
             thin_points(pts, 3.0).len(),
@@ -469,14 +437,8 @@ mod tests {
         // Same XY column, different Z tiers: both must survive (the old XY-only thinning kept
         // exactly one point per column across all Z).
         let pts = vec![
-            SupportPoint {
-                pos: Vec3::new(1.0, 1.0, 10.0),
-                kind: SupportPointKind::Overhang,
-            },
-            SupportPoint {
-                pos: Vec3::new(1.2, 1.0, 50.0),
-                kind: SupportPointKind::Overhang,
-            },
+            SupportPoint::new(Vec3::new(1.0, 1.0, 10.0), SupportPointKind::Overhang),
+            SupportPoint::new(Vec3::new(1.2, 1.0, 50.0), SupportPointKind::Overhang),
         ];
         assert_eq!(
             thin_points(pts, 3.0).len(),

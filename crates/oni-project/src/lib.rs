@@ -21,7 +21,7 @@
 //! dropped onto the plate.
 
 use glam::{Mat4, Vec3};
-use oni_geo::support::{SupportConfig, SupportStructure};
+use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
 use oni_geo::{place_on_plate, Mesh, Triangle};
 use oni_profiles::PrintSettings;
 use oni_types::FormatId;
@@ -64,6 +64,9 @@ pub struct ProjectObject {
     pub drain_holes: Vec<DrainHoleData>,
     /// Generated supports + raft (resolved set), or `None` if unsupported. Re-realized on load.
     pub support: Option<SupportData>,
+    /// Manual support edits (local frame): user-placed points, removals, per-support strength
+    /// overrides. Stored verbatim so they re-apply on every regeneration after load.
+    pub support_edits: SupportEdits,
 }
 
 /// A full slicing project.
@@ -139,6 +142,8 @@ struct MetaObject {
     drain_holes: Vec<DrainHoleData>,
     #[serde(default)]
     support: Option<SupportData>,
+    #[serde(default)]
+    support_edits: SupportEdits,
 }
 
 impl Meta {
@@ -161,6 +166,7 @@ impl Meta {
                     hollow_wall_mm: o.hollow_wall_mm,
                     drain_holes: o.drain_holes.clone(),
                     support: o.support.clone(),
+                    support_edits: o.support_edits.clone(),
                 })
                 .collect(),
         }
@@ -173,9 +179,19 @@ impl Meta {
 pub fn save<W: Write + Seek>(project: &Project, writer: W) -> Result<(), ProjectError> {
     let mut zip = ZipWriter::new(writer);
     let opts = SimpleFileOptions::default();
-    write_part(&mut zip, "[Content_Types].xml", CONTENT_TYPES.as_bytes(), opts)?;
+    write_part(
+        &mut zip,
+        "[Content_Types].xml",
+        CONTENT_TYPES.as_bytes(),
+        opts,
+    )?;
     write_part(&mut zip, "_rels/.rels", RELS.as_bytes(), opts)?;
-    write_part(&mut zip, "3D/3dmodel.model", model_xml(project).as_bytes(), opts)?;
+    write_part(
+        &mut zip,
+        "3D/3dmodel.model",
+        model_xml(project).as_bytes(),
+        opts,
+    )?;
     let json = serde_json::to_string_pretty(&Meta::from_project(project))
         .map_err(|e| ProjectError::Json(e.to_string()))?;
     write_part(&mut zip, "Metadata/onislicer.json", json.as_bytes(), opts)?;
@@ -197,7 +213,8 @@ fn write_part<W: Write + Seek>(
 ) -> Result<(), ProjectError> {
     zip.start_file(name, opts)
         .map_err(|e| ProjectError::Zip(e.to_string()))?;
-    zip.write_all(bytes).map_err(|e| ProjectError::Io(e.to_string()))?;
+    zip.write_all(bytes)
+        .map_err(|e| ProjectError::Io(e.to_string()))?;
     Ok(())
 }
 
@@ -207,16 +224,27 @@ fn model_xml(project: &Project) -> String {
     s.push_str("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
     s.push_str(" <resources>\n");
     for (i, obj) in project.objects.iter().enumerate() {
-        s.push_str(&format!("  <object id=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n", i + 1));
+        s.push_str(&format!(
+            "  <object id=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n",
+            i + 1
+        ));
         for t in &obj.mesh.triangles {
             for v in t.vertices {
-                s.push_str(&format!("     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", v.x, v.y, v.z));
+                s.push_str(&format!(
+                    "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n",
+                    v.x, v.y, v.z
+                ));
             }
         }
         s.push_str("    </vertices>\n    <triangles>\n");
         for k in 0..obj.mesh.triangles.len() {
             let b = k * 3;
-            s.push_str(&format!("     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n", b, b + 1, b + 2));
+            s.push_str(&format!(
+                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
+                b,
+                b + 1,
+                b + 2
+            ));
         }
         s.push_str("    </triangles>\n   </mesh>\n  </object>\n");
     }
@@ -229,7 +257,11 @@ fn model_xml(project: &Project) -> String {
             Vec3::new(obj.position_mm[0], obj.position_mm[1], obj.position_mm[2]),
         )
         .transform;
-        s.push_str(&format!("  <item objectid=\"{}\" transform=\"{}\"/>\n", i + 1, transform_3mf(m)));
+        s.push_str(&format!(
+            "  <item objectid=\"{}\" transform=\"{}\"/>\n",
+            i + 1,
+            transform_3mf(m)
+        ));
     }
     s.push_str(" </build>\n</model>\n");
     s
@@ -249,7 +281,10 @@ fn transform_3mf(m: Mat4) -> String {
     let v = [
         c[0], c[1], c[2], c[4], c[5], c[6], c[8], c[9], c[10], c[12], c[13], c[14],
     ];
-    v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")
+    v.iter()
+        .map(|x| x.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ---- load ----
@@ -259,7 +294,8 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
     let mut archive = ZipArchive::new(reader).map_err(|e| ProjectError::Zip(e.to_string()))?;
     let model = read_part(&mut archive, "3D/3dmodel.model")?;
     let meta_json = read_part(&mut archive, "Metadata/onislicer.json")?;
-    let meta: Meta = serde_json::from_str(&meta_json).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let meta: Meta =
+        serde_json::from_str(&meta_json).map_err(|e| ProjectError::Json(e.to_string()))?;
     let meshes = parse_meshes(&model)?;
 
     let objects = meshes
@@ -274,6 +310,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             hollow_wall_mm: m.hollow_wall_mm,
             drain_holes: m.drain_holes,
             support: m.support,
+            support_edits: m.support_edits,
         })
         .collect();
 
@@ -302,12 +339,17 @@ pub fn import_3mf<R: Read + Seek>(reader: R) -> Result<Vec<ImportedMesh>, Projec
 }
 
 /// Convenience: import from a filesystem path.
-pub fn import_3mf_path(path: impl AsRef<std::path::Path>) -> Result<Vec<ImportedMesh>, ProjectError> {
+pub fn import_3mf_path(
+    path: impl AsRef<std::path::Path>,
+) -> Result<Vec<ImportedMesh>, ProjectError> {
     let file = std::fs::File::open(path).map_err(|e| ProjectError::Io(e.to_string()))?;
     import_3mf(file)
 }
 
-fn read_part<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result<String, ProjectError> {
+fn read_part<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Result<String, ProjectError> {
     let mut file = archive
         .by_name(name)
         .map_err(|e| ProjectError::Zip(format!("{name}: {e}")))?;
@@ -339,8 +381,15 @@ fn object_to_mesh(object: &roxmltree::Node<'_, '_>) -> Option<Mesh> {
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "vertices")
     {
-        for v in vs.children().filter(|n| n.is_element() && n.tag_name().name() == "vertex") {
-            verts.push(Vec3::new(attr_f32(&v, "x"), attr_f32(&v, "y"), attr_f32(&v, "z")));
+        for v in vs
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "vertex")
+        {
+            verts.push(Vec3::new(
+                attr_f32(&v, "x"),
+                attr_f32(&v, "y"),
+                attr_f32(&v, "z"),
+            ));
         }
     }
     let mut tris = Vec::new();
@@ -348,8 +397,15 @@ fn object_to_mesh(object: &roxmltree::Node<'_, '_>) -> Option<Mesh> {
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "triangles")
     {
-        for t in ts.children().filter(|n| n.is_element() && n.tag_name().name() == "triangle") {
-            let (a, b, c) = (attr_usize(&t, "v1"), attr_usize(&t, "v2"), attr_usize(&t, "v3"));
+        for t in ts
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "triangle")
+        {
+            let (a, b, c) = (
+                attr_usize(&t, "v1"),
+                attr_usize(&t, "v2"),
+                attr_usize(&t, "v3"),
+            );
             if let (Some(va), Some(vb), Some(vc)) = (verts.get(a), verts.get(b), verts.get(c)) {
                 tris.push(Triangle::new(*va, *vb, *vc));
             }
@@ -393,7 +449,10 @@ fn parse_3mf_objects(xml: &str) -> Result<Vec<ImportedMesh>, ProjectError> {
         .filter(|n| n.is_element() && n.tag_name().name() == "item")
     {
         had_items = true;
-        if let Some(oid) = item.attribute("objectid").and_then(|s| s.parse::<u32>().ok()) {
+        if let Some(oid) = item
+            .attribute("objectid")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
             if let Some(mesh) = by_id.get(&oid) {
                 let xform = item
                     .attribute("transform")
@@ -421,11 +480,14 @@ fn parse_3mf_objects(xml: &str) -> Result<Vec<ImportedMesh>, ProjectError> {
 
 /// Parse a 3MF `transform` attribute (12 row-vector floats) into a glam matrix.
 fn parse_transform(s: &str) -> Mat4 {
-    let v: Vec<f32> = s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    let v: Vec<f32> = s
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
     if v.len() == 12 {
         Mat4::from_cols_array(&[
-            v[0], v[1], v[2], 0.0, v[3], v[4], v[5], 0.0, v[6], v[7], v[8], 0.0, v[9], v[10], v[11],
-            1.0,
+            v[0], v[1], v[2], 0.0, v[3], v[4], v[5], 0.0, v[6], v[7], v[8], 0.0, v[9], v[10],
+            v[11], 1.0,
         ])
     } else {
         Mat4::IDENTITY
@@ -433,11 +495,15 @@ fn parse_transform(s: &str) -> Mat4 {
 }
 
 fn attr_f32(node: &roxmltree::Node<'_, '_>, name: &str) -> f32 {
-    node.attribute(name).and_then(|s| s.parse().ok()).unwrap_or(0.0)
+    node.attribute(name)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0)
 }
 
 fn attr_usize(node: &roxmltree::Node<'_, '_>, name: &str) -> usize {
-    node.attribute(name).and_then(|s| s.parse().ok()).unwrap_or(0)
+    node.attribute(name)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -476,8 +542,16 @@ mod tests {
             objects: vec![ProjectObject {
                 name: "part".into(),
                 mesh: Mesh::new(vec![
-                    Triangle::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 1.0)),
-                    Triangle::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 1.0), Vec3::new(0.0, 0.0, 3.0)),
+                    Triangle::new(
+                        Vec3::new(0.0, 0.0, 0.0),
+                        Vec3::new(2.0, 0.0, 0.0),
+                        Vec3::new(0.0, 2.0, 1.0),
+                    ),
+                    Triangle::new(
+                        Vec3::new(0.0, 0.0, 0.0),
+                        Vec3::new(0.0, 2.0, 1.0),
+                        Vec3::new(0.0, 0.0, 3.0),
+                    ),
                 ]),
                 rotation_deg: [10.0, 0.0, 45.0],
                 scale_pct: 120.0,
@@ -490,17 +564,22 @@ mod tests {
                     length_mm: 6.9,
                 }],
                 support: Some(SupportData {
-                    config: SupportConfig { lift_mm: 5.0, ..SupportConfig::default() },
+                    config: SupportConfig {
+                        lift_mm: 5.0,
+                        ..SupportConfig::default()
+                    },
                     structure: SupportStructure {
                         tips: vec![oni_geo::support::SupportTip {
                             contact: Vec3::new(1.0, 1.0, 3.0),
                             base: Vec3::new(1.0, 1.0, 2.0),
                             radius_mm: 0.15,
+                            pillar_radius_mm: 0.9,
                         }],
                         pillars: vec![oni_geo::support::Pillar {
                             base: Vec3::new(1.0, 1.0, 0.0),
                             top: Vec3::new(1.0, 1.0, 2.0),
                             radius_mm: 0.6,
+                            foot_radius_mm: 2.2,
                             on_plate: true,
                         }],
                         raft: Some(oni_geo::support::Raft::default()),
@@ -513,6 +592,18 @@ mod tests {
                         ..Default::default()
                     },
                 }),
+                support_edits: SupportEdits {
+                    added: vec![oni_geo::support::ManualSupport {
+                        pos: Vec3::new(0.3, 0.4, 2.5),
+                        strength: Some(oni_geo::support::SupportStrength::Heavy),
+                    }],
+                    removed: vec![Vec3::new(0.8, 0.8, 3.0)],
+                    overrides: vec![(
+                        Vec3::new(1.0, 1.0, 3.0),
+                        oni_geo::support::SupportStrength::Light,
+                    )],
+                    manual_only: true,
+                },
             }],
             resin_id: Some("elegoo/standard-grey".into()),
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
@@ -551,6 +642,21 @@ mod tests {
             sup.structure.geometry.is_none(),
             "geometry must be #[serde(skip)] — not stored, rebuilt on load"
         );
+        // Per-support radii + manual edits round-trip verbatim.
+        assert!((sup.structure.tips[0].pillar_radius_mm - 0.9).abs() < 1e-6);
+        assert!((sup.structure.pillars[0].foot_radius_mm - 2.2).abs() < 1e-6);
+        assert_eq!(o.support_edits.added.len(), 1);
+        assert_eq!(
+            o.support_edits.added[0].strength,
+            Some(oni_geo::support::SupportStrength::Heavy)
+        );
+        assert_eq!(o.support_edits.removed.len(), 1);
+        assert_eq!(o.support_edits.overrides.len(), 1);
+        assert_eq!(
+            o.support_edits.overrides[0].1,
+            oni_geo::support::SupportStrength::Light
+        );
+        assert!(o.support_edits.manual_only);
         assert_eq!(loaded.resin_id.as_deref(), Some("elegoo/standard-grey"));
         assert_eq!(
             loaded.print_profile_id.as_deref(),

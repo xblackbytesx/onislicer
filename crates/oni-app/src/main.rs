@@ -9,20 +9,21 @@ mod viewport;
 
 use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
+use oni_geo::support::{ManualSupport, SupportEdits, SupportPointKind, SupportStrength};
 use oni_geo::{
     stl::load_stl_path, Aabb, DrainHole, Mat4, Mesh, MeshHealth, PositionedModel, RaftFootprint,
-    RaftStyle, SupportConfig, SupportGenerator, SupportStructure, Vec2, Vec3,
+    RaftStyle, SupportConfig, SupportStructure, Vec2, Vec3,
 };
+use oni_hollow::hollow as hollow_mesh;
 use oni_profiles::{
-    PrinterProfile, PrintSettings, ProfileFile, ProfileId, ProfileRegistry, ProfileSource,
+    PrintSettings, PrinterProfile, ProfileFile, ProfileId, ProfileRegistry, ProfileSource,
     ResinProfile,
 };
 use oni_slice::{MultiSlicer, SliceParams, SliceSummary, Slicer};
-use oni_support::AutoSupportGenerator;
-use oni_hollow::hollow as hollow_mesh;
+use oni_support::SupportSession;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
-use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use viewport::{
@@ -44,6 +45,12 @@ const COLOR_UNHEALTHY_SEL: [f32; 3] = [1.0, 0.40, 0.30];
 const COLOR_SUPPORT: [f32; 3] = [0.25, 0.72, 0.66];
 /// Islands the auto-supporter couldn't anchor — drawn as red markers so the user can fix them.
 const COLOR_UNSUPPORTED: [f32; 3] = [0.95, 0.25, 0.22];
+/// Support-tip pick markers in the edit tool (bright so they read on top of the teal pillars),
+/// and the amber highlight for the selected one.
+const COLOR_TIP_MARKER: [f32; 3] = [0.55, 0.95, 0.88];
+const COLOR_TIP_SELECTED: [f32; 3] = [0.98, 0.75, 0.22];
+/// Ray-to-marker distance (mm) within which a click in the edit tool selects a support.
+const SUPPORT_PICK_MM: f32 = 1.0;
 /// Build-volume box edges: muted by default, warning-red when a model overshoots the build height.
 const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
@@ -68,8 +75,8 @@ const WARN: egui::Color32 = egui::Color32::from_rgb(230, 110, 60);
 /// call sites read intent, not codepoints.
 mod icons {
     pub use egui_phosphor::regular::{
-        ARROW_CLOCKWISE as RESUME, CUBE as BRAND, GEAR_SIX as SETTINGS, PAUSE, PENCIL_SIMPLE as EDIT,
-        PLAY, PLUS as ADD, TRASH as DELETE, WARNING as WARN, X as REMOVE,
+        ARROW_CLOCKWISE as RESUME, CUBE as BRAND, GEAR_SIX as SETTINGS, PAUSE,
+        PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD, TRASH as DELETE, WARNING as WARN, X as REMOVE,
     };
 }
 
@@ -122,11 +129,27 @@ struct HollowActive {
 enum DragMode {
     None,
     Orbit,
-    GizmoTranslate { axis: usize, s_grab: f32, pos_grab: [f32; 3], origin: Vec3 },
-    GizmoScale { axis: usize, s_grab: f32, scale_grab: f32, origin: Vec3 },
-    GizmoRotate { axis: usize, origin: Vec3, last_angle: f32 },
+    GizmoTranslate {
+        axis: usize,
+        s_grab: f32,
+        pos_grab: [f32; 3],
+        origin: Vec3,
+    },
+    GizmoScale {
+        axis: usize,
+        s_grab: f32,
+        scale_grab: f32,
+        origin: Vec3,
+    },
+    GizmoRotate {
+        axis: usize,
+        origin: Vec3,
+        last_angle: f32,
+    },
     /// Dragging a clip-range handle (`top` = the upper handle that strips from the top down).
-    ClipHandle { top: bool },
+    ClipHandle {
+        top: bool,
+    },
 }
 
 /// Which transform gizmo is active (mutually exclusive). `None` locks transforms off — the arms are
@@ -173,42 +196,25 @@ impl SupportDensity {
     }
 }
 
-/// How beefy each support is — maps to pillar/tip/foot sizing. Combine with density: e.g. dense +
-/// Light = many gentle supports (little scarring), sparse + Heavy = a few strong ones.
-#[derive(Clone, Copy, PartialEq)]
-enum SupportStrength {
-    Light,
-    Medium,
-    Heavy,
+/// Copy a strength preset's radii into the config — the **global default**; individual supports
+/// can carry their own [`SupportStrength`] class via the edit tool (per-point overrides), which
+/// routing resolves per support. The class + radii table lives in `oni-geo` so both paths use
+/// the same numbers. Combine with density: e.g. dense + Light = many gentle supports (little
+/// scarring), sparse + Heavy = a few strong ones.
+fn apply_strength(s: SupportStrength, cfg: &mut SupportConfig) {
+    let (p, c, b) = s.radii();
+    cfg.pillar_radius_mm = p;
+    cfg.contact_radius_mm = c;
+    cfg.base_radius_mm = b;
 }
 
-impl SupportStrength {
-    const ALL: [SupportStrength; 3] = [
-        SupportStrength::Light,
-        SupportStrength::Medium,
-        SupportStrength::Heavy,
-    ];
-    /// `(pillar_radius, contact_radius, base_radius)` in mm.
-    fn radii(self) -> (f32, f32, f32) {
-        match self {
-            SupportStrength::Light => (0.4, 0.10, 1.0),
-            SupportStrength::Medium => (0.6, 0.15, 1.5),
-            SupportStrength::Heavy => (0.9, 0.25, 2.2),
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            SupportStrength::Light => "Light",
-            SupportStrength::Medium => "Medium",
-            SupportStrength::Heavy => "Heavy",
-        }
-    }
-    fn apply(self, cfg: &mut SupportConfig) {
-        let (p, c, b) = self.radii();
-        cfg.pillar_radius_mm = p;
-        cfg.contact_radius_mm = c;
-        cfg.base_radius_mm = b;
-    }
+/// A support selected in the edit tool, on the selected object: a routed tip, or one of the red
+/// unsupported markers. Indices are into the object's *current* structure; re-resolved by contact
+/// proximity after each regeneration.
+#[derive(Clone, Copy, PartialEq)]
+enum SupportSel {
+    Tip(usize),
+    Unsupported(usize),
 }
 
 /// Which workflow stage the left tools panel is showing. The stages run left→right: **Layout**
@@ -306,8 +312,8 @@ enum ManageTab {
 /// slicer-facing world `DrainHole` is derived in `positioned_for_slice`.
 #[derive(Clone, Copy)]
 struct DrainHoleLocal {
-    point: Vec3,   // surface hit (local)
-    dir: Vec3,     // unit inward direction (local)
+    point: Vec3, // surface hit (local)
+    dir: Vec3,   // unit inward direction (local)
     radius_mm: f32,
     length_mm: f32,
 }
@@ -342,6 +348,15 @@ struct SceneObject {
     /// raft) have room underneath. Set on Generate from `support_cfg.lift_mm`; reset to 0 when supports
     /// are cleared or dropped.
     support_lift_mm: f32,
+    /// Manual support edits in the object's **local** frame (additions / removals / per-support
+    /// strength overrides + the manual-only flag). Applied over the auto set on every
+    /// (re)generation, so they survive transforms; persisted with the project.
+    support_edits: SupportEdits,
+    /// Cached detection session (voxel grid + detected points) for the placement in
+    /// `support_session_key` and the session's own config — makes edit-tool clicks re-route in
+    /// milliseconds instead of re-voxelizing. `Arc` so undo snapshots clone cheaply.
+    support_session: Option<Arc<SupportSession>>,
+    support_session_key: Option<([f32; 3], f32, [f32; 3])>,
     /// Hollow inner shell in **local** mesh coordinates (transforms with the object). `None` = solid.
     hollow_shell: Option<Mesh>,
     /// `(scale_pct, wall_mm)` the shell was built at — survives move/rotate/lift, invalidated on scale
@@ -371,6 +386,9 @@ impl SceneObject {
             support_regen: false,
             prev_xform: (rot, scale_pct, pos),
             support_lift_mm: 0.0,
+            support_edits: SupportEdits::default(),
+            support_session: None,
+            support_session_key: None,
             hollow_shell: None,
             hollow_key: None,
             drain_holes: Vec::new(),
@@ -423,6 +441,35 @@ impl SceneObject {
     /// Key identifying the current placement; supports generated for a different key are stale.
     fn xform_key(&self) -> ([f32; 3], f32, [f32; 3]) {
         (self.rot, self.scale_pct, self.pos)
+    }
+
+    /// Manual support edits transformed into the world (positioned) frame at transform `t` —
+    /// what `SupportSession::build` consumes. Stored local so they follow the object.
+    fn world_support_edits(&self, t: Mat4) -> SupportEdits {
+        SupportEdits {
+            added: self
+                .support_edits
+                .added
+                .iter()
+                .map(|m| ManualSupport {
+                    pos: t.transform_point3(m.pos),
+                    strength: m.strength,
+                })
+                .collect(),
+            removed: self
+                .support_edits
+                .removed
+                .iter()
+                .map(|p| t.transform_point3(*p))
+                .collect(),
+            overrides: self
+                .support_edits
+                .overrides
+                .iter()
+                .map(|(p, s)| (t.transform_point3(*p), *s))
+                .collect(),
+            manual_only: self.support_edits.manual_only,
+        }
     }
 }
 
@@ -552,6 +599,13 @@ struct App {
     placing_drain: bool,
     /// Diameter (mm) of newly placed drain holes.
     drain_diameter_mm: f32,
+    /// Edit-supports tool: when true, clicks in the 3D view select support markers / add manual
+    /// supports on the selected object. Mutually exclusive with `placing_drain`.
+    editing_supports: bool,
+    /// The support currently selected in the edit tool (on the selected object).
+    selected_support: Option<SupportSel>,
+    /// Strength class newly placed manual supports get; `None` = the panel's global preset.
+    place_strength: Option<SupportStrength>,
 
     // Project session / recents.
     recent: Vec<RecentProject>,
@@ -672,6 +726,9 @@ impl App {
             hollow_queue: VecDeque::new(),
             placing_drain: false,
             drain_diameter_mm: 3.0,
+            editing_supports: false,
+            selected_support: None,
+            place_strength: None,
             recent,
             project_path: None,
             resume_offer,
@@ -751,7 +808,9 @@ impl App {
 
     /// The active print settings = the selected resin's `base` (printer supplies hardware separately).
     fn settings_from_ui(&self) -> PrintSettings {
-        self.current_resin().map(|r| r.base).unwrap_or_else(default_settings)
+        self.current_resin()
+            .map(|r| r.base)
+            .unwrap_or_else(default_settings)
     }
 
     /// After a printer change, if the selected resin isn't tuned for (or generic to) the new printer,
@@ -768,11 +827,11 @@ impl App {
         if ok {
             return;
         }
-        if let Some(pos) = self
-            .resin_ids
-            .iter()
-            .position(|id| self.reg.resin(id).is_some_and(|r| self.reg.resin_targets_printer(r, &pid)))
-        {
+        if let Some(pos) = self.resin_ids.iter().position(|id| {
+            self.reg
+                .resin(id)
+                .is_some_and(|r| self.reg.resin_targets_printer(r, &pid))
+        }) {
             self.resin_idx = pos;
             self.needs_rebuild = true;
         }
@@ -818,9 +877,42 @@ impl App {
             o.health.degenerate_tris.hash(&mut h);
             o.drain_holes.len().hash(&mut h);
             for d in &o.drain_holes {
-                for v in [d.point.x, d.point.y, d.point.z, d.dir.x, d.dir.y, d.dir.z, d.radius_mm, d.length_mm] {
+                for v in [
+                    d.point.x,
+                    d.point.y,
+                    d.point.z,
+                    d.dir.x,
+                    d.dir.y,
+                    d.dir.z,
+                    d.radius_mm,
+                    d.length_mm,
+                ] {
                     v.to_bits().hash(&mut h);
                 }
+            }
+            // Manual support edits: additions/removals/overrides are scene edits (a strength
+            // override changes radii, not counts, so positions + classes must feed the hash).
+            let e = &o.support_edits;
+            e.manual_only.hash(&mut h);
+            e.added.len().hash(&mut h);
+            for m in &e.added {
+                for v in [m.pos.x, m.pos.y, m.pos.z] {
+                    v.to_bits().hash(&mut h);
+                }
+                m.strength.map(|s| s as u8).unwrap_or(u8::MAX).hash(&mut h);
+            }
+            e.removed.len().hash(&mut h);
+            for p in &e.removed {
+                for v in [p.x, p.y, p.z] {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+            e.overrides.len().hash(&mut h);
+            for (p, s) in &e.overrides {
+                for v in [p.x, p.y, p.z] {
+                    v.to_bits().hash(&mut h);
+                }
+                (*s as u8).hash(&mut h);
             }
         }
         h.finish()
@@ -952,7 +1044,11 @@ impl App {
     fn frame_camera(&mut self) {
         if let Some(p) = self.current_printer() {
             let b = p.build_size();
-            let zext = self.slicer.as_ref().map(|s| s.z_extent_mm()).unwrap_or((0.0, b.2 * 0.4));
+            let zext = self
+                .slicer
+                .as_ref()
+                .map(|s| s.z_extent_mm())
+                .unwrap_or((0.0, b.2 * 0.4));
             self.cam.frame(b, zext);
         }
     }
@@ -994,31 +1090,254 @@ impl App {
         // Feed drain holes to the generator so support tips are kept off the hole mouths.
         pm.drain_holes = self.objects[idx].world_drain_holes(pm.transform);
         let xform_mat = pm.transform;
-        match AutoSupportGenerator.generate(&pm, &cfg) {
-            Ok(s) => {
-                let n = s.tips.len();
-                let unsupported = s.unsupported.len();
-                let key = self.objects[idx].xform_key();
-                self.objects[idx].supports = Some(s);
-                self.objects[idx].support_xform = Some(key);
-                self.objects[idx].support_xform_mat = Some(xform_mat);
-                self.objects[idx].support_cfg_used = Some(cfg);
-                self.objects[idx].support_regen = false;
-                self.needs_rebuild = true;
-                self.status = if unsupported > 0 {
-                    format!(
-                        "Generated {n} supports · {} {unsupported} point(s) couldn't be placed automatically (shown red) — rotate the model or add manual supports.",
-                        icons::WARN
-                    )
-                } else {
-                    format!("Generated {n} supports.")
+        let key = self.objects[idx].xform_key();
+        // Reuse the cached detection session when it matches this placement + config (the common
+        // case for edit-tool clicks — re-routing is milliseconds); re-voxelize otherwise.
+        let cached = self.objects[idx]
+            .support_session
+            .as_ref()
+            .filter(|s| self.objects[idx].support_session_key == Some(key) && *s.cfg() == cfg)
+            .cloned();
+        let session = match cached {
+            Some(s) => s,
+            None => match SupportSession::new(&pm, &cfg) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    self.objects[idx].support_lift_mm = 0.0; // failed — don't leave the model floating
+                    self.status = format!("Support generation failed: {e}");
+                    return;
+                }
+            },
+        };
+        // Manual edits are stored local; the session works in the positioned (world) frame.
+        let edits = self.objects[idx].world_support_edits(xform_mat);
+        let s = session.build(&edits, &pm.drain_holes);
+        let n = s.tips.len();
+        let unsupported = s.unsupported.len();
+        self.objects[idx].supports = Some(s);
+        self.objects[idx].support_xform = Some(key);
+        self.objects[idx].support_xform_mat = Some(xform_mat);
+        self.objects[idx].support_cfg_used = Some(cfg);
+        self.objects[idx].support_regen = false;
+        self.objects[idx].support_session = Some(session);
+        self.objects[idx].support_session_key = Some(key);
+        self.needs_rebuild = true;
+        self.status = if unsupported > 0 {
+            format!(
+                "Generated {n} supports · {} {unsupported} point(s) couldn't be placed automatically (shown red) — rotate the model or add manual supports.",
+                icons::WARN
+            )
+        } else {
+            format!("Generated {n} supports.")
+        };
+    }
+
+    /// Regenerate object `idx` after a manual-support edit, reusing the config its supports were
+    /// built with (or the panel's current config for a fresh manual-only start), and re-resolve
+    /// the marker selection by contact proximity — indices shift when the structure rebuilds.
+    fn regen_after_edit(&mut self, idx: usize) {
+        let keep = self
+            .selected_support
+            .and_then(|s| self.selected_support_contact(idx, s));
+        let cfg = self.objects[idx]
+            .support_cfg_used
+            .unwrap_or(self.support_cfg);
+        self.run_support_gen(idx, cfg);
+        self.selected_support = keep.and_then(|c| {
+            let sup = self.objects[idx].supports.as_ref()?;
+            sup.tips
+                .iter()
+                .position(|t| (t.contact - c).length() < 0.3)
+                .map(SupportSel::Tip)
+        });
+    }
+
+    /// World contact position of a selection in object `idx`'s current structure.
+    fn selected_support_contact(&self, idx: usize, sel: SupportSel) -> Option<Vec3> {
+        let sup = self.objects.get(idx)?.supports.as_ref()?;
+        match sel {
+            SupportSel::Tip(i) => sup.tips.get(i).map(|t| t.contact),
+            SupportSel::Unsupported(i) => sup.unsupported.get(i).map(|p| p.pos),
+        }
+    }
+
+    /// The resolved point behind a tip selection (kind + strength), matched by contact position.
+    fn point_for_tip(&self, idx: usize, tip: usize) -> Option<oni_geo::SupportPoint> {
+        let sup = self.objects.get(idx)?.supports.as_ref()?;
+        let contact = sup.tips.get(tip)?.contact;
+        sup.points
+            .iter()
+            .find(|p| (p.pos - contact).length() < 1e-3)
+            .copied()
+    }
+
+    /// Handle a click in the edit-supports tool: select a support marker under the cursor, or add
+    /// a manual support on the model surface.
+    fn support_edit_click(&mut self, o: Vec3, d: Vec3) {
+        let Some(sel) = self.selected else {
+            self.status = "Select an object first.".to_string();
+            return;
+        };
+        let Some(obj) = self.objects.get(sel) else {
+            return;
+        };
+        let pm = obj.positioned();
+        let t = pm.transform;
+        let tris: Vec<[Vec3; 3]> = pm
+            .mesh
+            .triangles
+            .iter()
+            .map(|tri| {
+                [
+                    t.transform_point3(tri.vertices[0]),
+                    t.transform_point3(tri.vertices[1]),
+                    t.transform_point3(tri.vertices[2]),
+                ]
+            })
+            .collect();
+        let surface_t = ray_mesh_hit(o, d, &tris).map(|(_, _, ht)| ht);
+
+        // 1) Pick a support marker (tips + red unsupported), nearest along the ray — but never one
+        //    hidden behind the surface the user is actually looking at.
+        if let Some(sup) = obj.supports.as_ref() {
+            let occlusion = surface_t.unwrap_or(f32::INFINITY) + SUPPORT_PICK_MM;
+            let mut best: Option<(f32, SupportSel)> = None;
+            {
+                let mut consider = |pos: Vec3, which: SupportSel| {
+                    let along = (pos - o).dot(d);
+                    if along <= 0.0 || along > occlusion {
+                        return;
+                    }
+                    let dist = (pos - (o + d * along)).length();
+                    if dist <= SUPPORT_PICK_MM && best.is_none_or(|(bt, _)| along < bt) {
+                        best = Some((along, which));
+                    }
                 };
+                for (i, tip) in sup.tips.iter().enumerate() {
+                    consider(tip.contact, SupportSel::Tip(i));
+                }
+                for (i, p) in sup.unsupported.iter().enumerate() {
+                    consider(p.pos, SupportSel::Unsupported(i));
+                }
             }
-            Err(e) => {
-                self.objects[idx].support_lift_mm = 0.0; // failed — don't leave the model floating
-                self.status = format!("Support generation failed: {e}");
+            if let Some((_, which)) = best {
+                self.selected_support = Some(which);
+                self.needs_rebuild = true; // refresh the marker highlight
+                return;
             }
         }
+
+        // 2) No marker hit → add a manual support where the ray meets the surface.
+        if surface_t.is_none() {
+            self.status =
+                "Click the model surface to add a support, or a marker to select one.".to_string();
+            return;
+        }
+        let Some((hit, _, _)) = ray_mesh_hit(o, d, &tris) else {
+            return;
+        };
+        let inv = t.inverse();
+        let fresh_start = obj.supports.is_none();
+        let object = &mut self.objects[sel];
+        if fresh_start {
+            // Manually supporting an object that was never auto-generated: don't surprise-spawn
+            // the whole auto set alongside the first hand-placed point.
+            object.support_edits.manual_only = true;
+        }
+        object.support_edits.added.push(ManualSupport {
+            pos: inv.transform_point3(hit),
+            strength: self.place_strength,
+        });
+        self.regen_after_edit(sel);
+        // Select the support that just landed (route may shift the pillar; match the contact).
+        self.selected_support = self.objects[sel].supports.as_ref().and_then(|s| {
+            s.tips
+                .iter()
+                .position(|tp| (tp.contact - hit).length() < 1.0)
+                .map(SupportSel::Tip)
+        });
+        self.status = "Added manual support.".to_string();
+    }
+
+    /// Remove the selected support: a manual point is deleted from the edits; a generated one
+    /// gets a suppression marker (both stored local, so they survive moves + regeneration).
+    fn remove_selected_support(&mut self) {
+        let Some(sel) = self.selected else { return };
+        let Some(which) = self.selected_support else {
+            return;
+        };
+        let Some(contact) = self.selected_support_contact(sel, which) else {
+            self.selected_support = None;
+            return;
+        };
+        let is_manual = match which {
+            SupportSel::Tip(i) => self
+                .point_for_tip(sel, i)
+                .is_some_and(|p| p.kind == SupportPointKind::Manual),
+            SupportSel::Unsupported(i) => self.objects[sel]
+                .supports
+                .as_ref()
+                .and_then(|s| s.unsupported.get(i))
+                .is_some_and(|p| p.kind == SupportPointKind::Manual),
+        };
+        let inv = self.objects[sel].positioned().transform.inverse();
+        let local = inv.transform_point3(contact);
+        let edits = &mut self.objects[sel].support_edits;
+        if is_manual {
+            // Delete the nearest hand-placed point (contact may be drain-nudged off it slightly).
+            if let Some(i) = edits
+                .added
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    let da = (a.1.pos - local).length();
+                    let db = (b.1.pos - local).length();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+            {
+                edits.added.remove(i);
+            }
+        } else {
+            edits.removed.push(local);
+        }
+        self.selected_support = None;
+        self.regen_after_edit(sel);
+        self.status = "Removed support.".to_string();
+    }
+
+    /// Set the strength class of the selected support: a manual point carries it directly; a
+    /// generated one gets a positional override entry (`None` = back to the global preset).
+    fn set_selected_strength(&mut self, class: Option<SupportStrength>) {
+        let Some(sel) = self.selected else { return };
+        let Some(SupportSel::Tip(i)) = self.selected_support else {
+            return;
+        };
+        let Some(contact) = self.selected_support_contact(sel, SupportSel::Tip(i)) else {
+            return;
+        };
+        let is_manual = self
+            .point_for_tip(sel, i)
+            .is_some_and(|p| p.kind == SupportPointKind::Manual);
+        let inv = self.objects[sel].positioned().transform.inverse();
+        let local = inv.transform_point3(contact);
+        let edits = &mut self.objects[sel].support_edits;
+        if is_manual {
+            if let Some(m) = edits.added.iter_mut().min_by(|a, b| {
+                let da = (a.pos - local).length();
+                let db = (b.pos - local).length();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                m.strength = class;
+            }
+        } else {
+            // One override per support: replace any existing entry anchored on this contact.
+            edits.overrides.retain(|(p, _)| (*p - local).length() > 0.6);
+            if let Some(c) = class {
+                edits.overrides.push((local, c));
+            }
+        }
+        self.regen_after_edit(sel);
     }
 
     fn clear_supports(&mut self, idx: usize) {
@@ -1029,8 +1348,13 @@ impl App {
             obj.support_cfg_used = None;
             obj.support_regen = false;
             obj.support_lift_mm = 0.0;
+            // Full reset: manual edits and the cached session go too — "Clear" means a clean slate.
+            obj.support_edits = SupportEdits::default();
+            obj.support_session = None;
+            obj.support_session_key = None;
+            self.selected_support = None;
             self.needs_rebuild = true;
-            self.status = "Cleared supports.".to_string();
+            self.status = "Cleared supports (including manual edits).".to_string();
         }
     }
 
@@ -1052,6 +1376,9 @@ impl App {
         o.support_cfg_used = None;
         o.support_regen = false;
         o.support_lift_mm = 0.0;
+        // The session's grid + detected points came from the pre-repair mesh.
+        o.support_session = None;
+        o.support_session_key = None;
         o.hollow_shell = None;
         o.hollow_key = None;
         self.status = report.summary();
@@ -1165,7 +1492,9 @@ impl App {
                 self.objects[idx].support_regen = false;
                 // Reuse the object's own settings (falling back to the global default), so a placement
                 // change regenerates with the config it was supported with — not a since-changed UI.
-                let cfg = self.objects[idx].support_cfg_used.unwrap_or(self.support_cfg);
+                let cfg = self.objects[idx]
+                    .support_cfg_used
+                    .unwrap_or(self.support_cfg);
                 self.run_support_gen(idx, cfg);
             }
         }
@@ -1193,7 +1522,10 @@ impl App {
         self.preview_dirty = true;
         self.sim_layer_cum = self.estimate_layer_times();
         self.scene_upload = Some(self.build_sim_scene());
-        let build = self.current_printer().map(|p| p.build_size()).unwrap_or((0.0, 0.0, 0.0));
+        let build = self
+            .current_printer()
+            .map(|p| p.build_size())
+            .unwrap_or((0.0, 0.0, 0.0));
         let h = self.layer_height_um as f32 / 1000.0;
         self.cam.frame(build, (0.0, self.layer_count as f32 * h));
     }
@@ -1223,7 +1555,8 @@ impl App {
             return Mat4::IDENTITY;
         }
         let lift = self.sim_plate_z; // continuous plate height (peel-shaped, or clip_hi·h when peel off)
-        Mat4::from_translation(Vec3::new(0.0, 0.0, lift)) * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
+        Mat4::from_translation(Vec3::new(0.0, 0.0, lift))
+            * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
     }
 
     /// Cumulative print time (seconds) at the end of each layer, from the active resin's exposure +
@@ -1260,7 +1593,8 @@ impl App {
 
     /// Number of layers printed by `sim_elapsed_s` (drives the clip reveal).
     fn sim_layer_for_elapsed(&self) -> u32 {
-        self.sim_layer_cum.partition_point(|&t| t <= self.sim_elapsed_s) as u32
+        self.sim_layer_cum
+            .partition_point(|&t| t <= self.sim_elapsed_s) as u32
     }
 
     /// Build the simulator scene: the whole print as it slices — the part (neutral) **plus its
@@ -1273,7 +1607,10 @@ impl App {
         for (m, o) in models.iter_mut().zip(self.objects.iter()) {
             m.hollow_shell = o.hollow_shell.clone();
         }
-        let build = self.current_printer().map(|p| p.build_size()).unwrap_or((0.0, 0.0, 0.0));
+        let build = self
+            .current_printer()
+            .map(|p| p.build_size())
+            .unwrap_or((0.0, 0.0, 0.0));
         let mut scene = sim_scene(&models, build);
         // Same world-space support/raft geometry the layout view draws (`add_supports_to_scene`), minus
         // the unsupported-island markers (a warning, not printed geometry).
@@ -1282,7 +1619,11 @@ impl App {
                 for t in &geom.triangles {
                     let normal = [t.normal.x, t.normal.y, t.normal.z];
                     for v in t.vertices {
-                        scene.model.push(Vertex { pos: [v.x, v.y, v.z], normal, color: COLOR_SUPPORT });
+                        scene.model.push(Vertex {
+                            pos: [v.x, v.y, v.z],
+                            normal,
+                            color: COLOR_SUPPORT,
+                        });
                     }
                 }
             }
@@ -1299,7 +1640,10 @@ impl App {
         let total = self.sim_layer_cum.last().copied().unwrap_or(0.0);
         if self.sim_playing && total > 0.0 {
             let now = ctx.input(|i| i.time);
-            let dt = self.sim_last_t.map(|p| (now - p).max(0.0) as f32).unwrap_or(0.0);
+            let dt = self
+                .sim_last_t
+                .map(|p| (now - p).max(0.0) as f32)
+                .unwrap_or(0.0);
             self.sim_last_t = Some(now);
             let rate = total / self.sim_play_dur_s.max(0.1); // simulated seconds per wall-clock second
             self.sim_elapsed_s = (self.sim_elapsed_s + dt * rate).min(total);
@@ -1335,7 +1679,11 @@ impl App {
         let Some(&cycle_end) = self.sim_layer_cum.get(k) else {
             return base; // print finished (or no layers) — rest at the final height
         };
-        let start = if k == 0 { 0.0 } else { self.sim_layer_cum[k - 1] };
+        let start = if k == 0 {
+            0.0
+        } else {
+            self.sim_layer_cum[k - 1]
+        };
         let cycle = cycle_end - start;
         if cycle <= 0.0 {
             return base;
@@ -1376,12 +1724,24 @@ impl App {
             ui.horizontal(|ui| {
                 ui.strong("Simulator");
                 ui.separator();
-                if ui.button(icons::RESUME).on_hover_text("Restart from layer 0").clicked() {
+                if ui
+                    .button(icons::RESUME)
+                    .on_hover_text("Restart from layer 0")
+                    .clicked()
+                {
                     self.sim_elapsed_s = 0.0;
                     self.sim_last_t = None;
                 }
-                let play_label = if self.sim_playing { icons::PAUSE } else { icons::PLAY };
-                if ui.button(play_label).on_hover_text("Play / pause").clicked() {
+                let play_label = if self.sim_playing {
+                    icons::PAUSE
+                } else {
+                    icons::PLAY
+                };
+                if ui
+                    .button(play_label)
+                    .on_hover_text("Play / pause")
+                    .clicked()
+                {
                     if self.sim_elapsed_s >= total {
                         self.sim_elapsed_s = 0.0; // replay from the start
                     }
@@ -1389,7 +1749,10 @@ impl App {
                     self.sim_last_t = None;
                 }
                 let mut layer = self.clip_hi;
-                if ui.add(egui::Slider::new(&mut layer, 0..=max_layer).text("layer")).changed() {
+                if ui
+                    .add(egui::Slider::new(&mut layer, 0..=max_layer).text("layer"))
+                    .changed()
+                {
                     self.sim_playing = false;
                     self.sim_last_t = None;
                     self.clip_lo = 0;
@@ -1399,7 +1762,10 @@ impl App {
                     self.sim_elapsed_s = if layer == 0 {
                         0.0
                     } else {
-                        self.sim_layer_cum.get(layer as usize - 1).copied().unwrap_or(total)
+                        self.sim_layer_cum
+                            .get(layer as usize - 1)
+                            .copied()
+                            .unwrap_or(total)
                     };
                 }
                 ui.separator();
@@ -1410,14 +1776,24 @@ impl App {
                 )
                 .on_hover_text("Wall-clock seconds to play the whole print");
                 ui.checkbox(&mut self.settings.sim_z_peel, "Z peel")
-                    .on_hover_text("Animate the plate lifting to release each layer, then retracting");
+                    .on_hover_text(
+                        "Animate the plate lifting to release each layer, then retracting",
+                    );
                 ui.separator();
                 ui.label(format!("Layer {}/{}", self.clip_hi, max_layer));
                 ui.label(format!("Z {:.2} mm", self.clip_hi as f32 * h));
-                ui.label(format!("{} / {}", fmt_duration(self.sim_elapsed_s), fmt_duration(total)))
-                    .on_hover_text("Elapsed / total estimated print time");
+                ui.label(format!(
+                    "{} / {}",
+                    fmt_duration(self.sim_elapsed_s),
+                    fmt_duration(total)
+                ))
+                .on_hover_text("Elapsed / total estimated print time");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(format!("{} Close", icons::REMOVE)).on_hover_text("Close (Esc)").clicked() {
+                    if ui
+                        .button(format!("{} Close", icons::REMOVE))
+                        .on_hover_text("Close (Esc)")
+                        .clicked()
+                    {
                         exit = true;
                     }
                 });
@@ -1456,8 +1832,7 @@ impl App {
                 self.objects[idx].hollow_shell = None;
                 self.objects[idx].hollow_key = None;
                 if done.req.report {
-                    self.status =
-                        format!("Too thin to hollow at a {:.1} mm wall.", done.req.wall);
+                    self.status = format!("Too thin to hollow at a {:.1} mm wall.", done.req.wall);
                 }
             }
         }
@@ -1644,7 +2019,10 @@ impl App {
         // reveals interior walls; the cap already shows the cross-section.
         self.object_aabbs = models
             .iter()
-            .map(|m| m.world_aabb().unwrap_or_else(|| Aabb::from_point(Vec3::ZERO)))
+            .map(|m| {
+                m.world_aabb()
+                    .unwrap_or_else(|| Aabb::from_point(Vec3::ZERO))
+            })
             .collect();
         for (m, o) in models.iter_mut().zip(self.objects.iter()) {
             m.hollow_shell = o.hollow_shell.clone();
@@ -1652,10 +2030,20 @@ impl App {
         let build = printer.build_size();
         self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
         // Tint non-watertight (holed) meshes red on the plate; lesser issues only get a list warning.
-        let unhealthy: Vec<bool> = self.objects.iter().map(|o| !o.health.watertight()).collect();
-        let mut scene = scene_from_models(&models, self.selected, &unhealthy, build, self.over_height);
+        let unhealthy: Vec<bool> = self
+            .objects
+            .iter()
+            .map(|o| !o.health.watertight())
+            .collect();
+        let mut scene =
+            scene_from_models(&models, self.selected, &unhealthy, build, self.over_height);
         add_supports_to_scene(&mut scene, &self.objects);
         add_drain_markers_to_scene(&mut scene, &self.objects);
+        if self.editing_supports {
+            if let Some(s) = self.selected {
+                add_support_edit_markers(&mut scene, self.objects.get(s), self.selected_support);
+            }
+        }
         // Transform gizmos live only in the Layout stage (so Prepare/Export can't move the model).
         if self.tab == Tab::Layout {
             if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
@@ -1672,8 +2060,11 @@ impl App {
             self.clip_hi = 0;
             self.texture = None;
         } else {
-            let slice_models: Vec<PositionedModel> =
-                self.objects.iter().map(|o| o.positioned_for_slice()).collect();
+            let slice_models: Vec<PositionedModel> = self
+                .objects
+                .iter()
+                .map(|o| o.positioned_for_slice())
+                .collect();
             let slicer = MultiSlicer::new(&slice_models);
             let settings = self.settings_from_ui();
             self.layer_height_um = settings.layer_height_um.max(1);
@@ -1714,15 +2105,21 @@ impl App {
         let p = ui.painter_at(rect);
 
         // Track.
-        let track = egui::Rect::from_min_max(egui::pos2(cx - 3.0, top), egui::pos2(cx + 3.0, bottom));
+        let track =
+            egui::Rect::from_min_max(egui::pos2(cx - 3.0, top), egui::pos2(cx + 3.0, bottom));
         p.rect_filled(track, 3.0, egui::Color32::from_black_alpha(150));
-        p.rect_stroke(track, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)));
+        p.rect_stroke(
+            track,
+            3.0,
+            egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+        );
 
         let y_hi = clip_val_to_y(self.clip_hi, max, top, bottom);
         let y_lo = clip_val_to_y(self.clip_lo, max, top, bottom);
         if !single {
             // Active (visible) band between the two handles.
-            let band = egui::Rect::from_min_max(egui::pos2(cx - 3.0, y_hi), egui::pos2(cx + 3.0, y_lo));
+            let band =
+                egui::Rect::from_min_max(egui::pos2(cx - 3.0, y_hi), egui::pos2(cx + 3.0, y_lo));
             p.rect_filled(band, 3.0, egui::Color32::from_rgb(86, 152, 235));
         }
 
@@ -1811,17 +2208,33 @@ impl App {
         }
 
         // Click selects the object under the cursor, or deselects on blank space.
-        // Drain placement is deferred (it needs `&mut self`, but `vp` borrows `self.viewport` here).
+        // Tool clicks are deferred (they need `&mut self`, but `vp` borrows `self.viewport` here).
         let mut drain_click: Option<(Vec3, Vec3)> = None;
+        let mut support_click: Option<(Vec3, Vec3)> = None;
         if response.clicked() && !self.sim_active {
             if let Some(pp) = response.interact_pointer_pos() {
-                if let Some(top) =
-                    clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, false)
-                {
-                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                if let Some(top) = clip_handle_hit(
+                    rect,
+                    pp,
+                    self.clip_lo,
+                    self.clip_hi,
+                    self.layer_count,
+                    false,
+                ) {
+                    set_clip_from_y(
+                        &mut self.clip_lo,
+                        &mut self.clip_hi,
+                        self.layer_count,
+                        top,
+                        pp.y,
+                        rect,
+                    );
                 } else if self.placing_drain {
                     // Drain-hole tool: add on the surface / remove an existing hole. (Drag still orbits.)
                     drain_click = Some(pointer_ray(&self.cam, rect, pp, aspect));
+                } else if self.editing_supports {
+                    // Edit-supports tool: select a marker / add a manual support. (Drag still orbits.)
+                    support_click = Some(pointer_ray(&self.cam, rect, pp, aspect));
                 } else {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                     // A click on the (Layout-only) gizmo shouldn't change the selection.
@@ -1833,7 +2246,9 @@ impl App {
                                 let (origin, len) = gizmo_geom(aabb);
                                 match self.gizmo_mode {
                                     GizmoMode::None => false,
-                                    GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).is_some(),
+                                    GizmoMode::Rotate => {
+                                        pick_gizmo_ring(origin, len, o, d).is_some()
+                                    }
                                     _ => pick_gizmo_axis(origin, len, o, d).is_some(),
                                 }
                             });
@@ -1853,11 +2268,23 @@ impl App {
             self.drag_mode = DragMode::Orbit;
             // During simulation the viewport only orbits/pans (the transport bar drives the layers).
             if let Some(pp) = response.interact_pointer_pos().filter(|_| !self.sim_active) {
-                if let Some(top) =
-                    clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, false)
-                {
+                if let Some(top) = clip_handle_hit(
+                    rect,
+                    pp,
+                    self.clip_lo,
+                    self.clip_hi,
+                    self.layer_count,
+                    false,
+                ) {
                     self.drag_mode = DragMode::ClipHandle { top };
-                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                    set_clip_from_y(
+                        &mut self.clip_lo,
+                        &mut self.clip_hi,
+                        self.layer_count,
+                        top,
+                        pp.y,
+                        rect,
+                    );
                 } else if self.tab == Tab::Layout {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                     if let Some(s) = self.selected {
@@ -1865,29 +2292,35 @@ impl App {
                             let (origin, len) = gizmo_geom(aabb);
                             let gizmo = match self.gizmo_mode {
                                 GizmoMode::None => None,
-                                GizmoMode::Translate => pick_gizmo_axis(origin, len, o, d).map(
-                                    |(axis, sp)| DragMode::GizmoTranslate {
-                                        axis,
-                                        s_grab: sp,
-                                        pos_grab: self.objects[s].pos,
-                                        origin,
-                                    },
-                                ),
-                                GizmoMode::Scale => pick_gizmo_axis(origin, len, o, d).map(
-                                    |(axis, sp)| DragMode::GizmoScale {
-                                        axis,
-                                        s_grab: sp,
-                                        scale_grab: self.objects[s].scale_pct,
-                                        origin,
-                                    },
-                                ),
-                                GizmoMode::Rotate => pick_gizmo_ring(origin, len, o, d).map(
-                                    |(axis, angle)| DragMode::GizmoRotate {
-                                        axis,
-                                        origin,
-                                        last_angle: angle,
-                                    },
-                                ),
+                                GizmoMode::Translate => {
+                                    pick_gizmo_axis(origin, len, o, d).map(|(axis, sp)| {
+                                        DragMode::GizmoTranslate {
+                                            axis,
+                                            s_grab: sp,
+                                            pos_grab: self.objects[s].pos,
+                                            origin,
+                                        }
+                                    })
+                                }
+                                GizmoMode::Scale => {
+                                    pick_gizmo_axis(origin, len, o, d).map(|(axis, sp)| {
+                                        DragMode::GizmoScale {
+                                            axis,
+                                            s_grab: sp,
+                                            scale_grab: self.objects[s].scale_pct,
+                                            origin,
+                                        }
+                                    })
+                                }
+                                GizmoMode::Rotate => {
+                                    pick_gizmo_ring(origin, len, o, d).map(|(axis, angle)| {
+                                        DragMode::GizmoRotate {
+                                            axis,
+                                            origin,
+                                            last_angle: angle,
+                                        }
+                                    })
+                                }
                             };
                             if let Some(m) = gizmo {
                                 self.drag_mode = m;
@@ -1903,10 +2336,19 @@ impl App {
                 DragMode::Orbit => {
                     let dd = response.drag_delta();
                     self.cam.yaw -= dd.x * 0.01;
-                    let s = if self.settings.invert_orbit_y { 1.0 } else { -1.0 };
+                    let s = if self.settings.invert_orbit_y {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                     self.cam.pitch = (self.cam.pitch + s * dd.y * 0.01).clamp(-1.4, 1.4);
                 }
-                DragMode::GizmoTranslate { axis, s_grab, pos_grab, origin } => {
+                DragMode::GizmoTranslate {
+                    axis,
+                    s_grab,
+                    pos_grab,
+                    origin,
+                } => {
                     if let Some(pp) = response.interact_pointer_pos() {
                         let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                         let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
@@ -1918,13 +2360,20 @@ impl App {
                         }
                     }
                 }
-                DragMode::GizmoScale { axis, s_grab, scale_grab, origin } => {
+                DragMode::GizmoScale {
+                    axis,
+                    s_grab,
+                    scale_grab,
+                    origin,
+                } => {
                     if let Some(pp) = response.interact_pointer_pos() {
                         let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                         let u = [Vec3::X, Vec3::Y, Vec3::Z][axis];
                         if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
                             if s_grab.abs() > 1e-3 {
-                                if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
+                                if let Some(obj) =
+                                    self.selected.and_then(|i| self.objects.get_mut(i))
+                                {
                                     obj.scale_pct = (scale_grab * (s / s_grab)).clamp(1.0, 2000.0);
                                     self.needs_rebuild = true;
                                 }
@@ -1932,7 +2381,11 @@ impl App {
                         }
                     }
                 }
-                DragMode::GizmoRotate { axis, origin, last_angle } => {
+                DragMode::GizmoRotate {
+                    axis,
+                    origin,
+                    last_angle,
+                } => {
                     if let Some(pp) = response.interact_pointer_pos() {
                         let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                         if let Some(angle) = ray_ring_angle(origin, axis, o, d) {
@@ -1941,13 +2394,24 @@ impl App {
                                 obj.rot[axis] += delta;
                                 self.needs_rebuild = true;
                             }
-                            self.drag_mode = DragMode::GizmoRotate { axis, origin, last_angle: angle };
+                            self.drag_mode = DragMode::GizmoRotate {
+                                axis,
+                                origin,
+                                last_angle: angle,
+                            };
                         }
                     }
                 }
                 DragMode::ClipHandle { top } => {
                     if let Some(pp) = response.interact_pointer_pos() {
-                        set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                        set_clip_from_y(
+                            &mut self.clip_lo,
+                            &mut self.clip_hi,
+                            self.layer_count,
+                            top,
+                            pp.y,
+                            rect,
+                        );
                     }
                 }
                 DragMode::None => {}
@@ -1966,14 +2430,19 @@ impl App {
             let lh = self.layer_height_um as f32 / 1000.0;
             // In the simulator the clip floor drops below the plate slab (world_z ∈ [−2, 0]) so the
             // plate always shows; the printed layers live at z ≥ 0, so the reveal is unaffected.
-            let lo = if self.sim_active { -10.0 } else { self.clip_lo as f32 * lh };
+            let lo = if self.sim_active {
+                -10.0
+            } else {
+                self.clip_lo as f32 * lh
+            };
             (lo, self.clip_hi as f32 * lh)
         };
         let uniforms = self.cam.uniforms(aspect, clip_z, sim_model);
 
         // Cap the top cut with the rasterized cross-section so the cut reads as solid (matches 2D).
         // Re-slice only when the cut layer changes; otherwise the stored cap is just redrawn.
-        let cut = self.layer_count > 0 && self.clip_hi < self.layer_count && !self.objects.is_empty();
+        let cut =
+            self.layer_count > 0 && self.clip_hi < self.layer_count && !self.objects.is_empty();
         if cut {
             let idx = self.clip_hi.saturating_sub(1).min(self.layer_count - 1);
             if self.cap_idx != Some(idx) {
@@ -2012,9 +2481,12 @@ impl App {
             }
         }
 
-        // `vp`'s borrow has ended — now safe to take the full `&mut self` for drain placement.
+        // `vp`'s borrow has ended — now safe to take the full `&mut self` for tool clicks.
         if let Some((o, d)) = drain_click {
             self.place_or_remove_drain(o, d);
+        }
+        if let Some((o, d)) = support_click {
+            self.support_edit_click(o, d);
         }
 
         // The simulator's transport scrubber replaces the manual clip slider while it's open.
@@ -2045,9 +2517,17 @@ impl App {
         // Single-handle slider: grab/drag the active layer (latched via DragMode::ClipHandle).
         if response.clicked() {
             if let Some(pp) = response.interact_pointer_pos() {
-                if clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, true).is_some()
+                if clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, true)
+                    .is_some()
                 {
-                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, true, pp.y, rect);
+                    set_clip_from_y(
+                        &mut self.clip_lo,
+                        &mut self.clip_hi,
+                        self.layer_count,
+                        true,
+                        pp.y,
+                        rect,
+                    );
                     self.preview_dirty = true;
                 }
             }
@@ -2055,10 +2535,18 @@ impl App {
         if response.drag_started_by(egui::PointerButton::Primary) {
             self.drag_mode = DragMode::None;
             if let Some(pp) = response.interact_pointer_pos() {
-                if clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, true).is_some()
+                if clip_handle_hit(rect, pp, self.clip_lo, self.clip_hi, self.layer_count, true)
+                    .is_some()
                 {
                     self.drag_mode = DragMode::ClipHandle { top: true };
-                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, true, pp.y, rect);
+                    set_clip_from_y(
+                        &mut self.clip_lo,
+                        &mut self.clip_hi,
+                        self.layer_count,
+                        true,
+                        pp.y,
+                        rect,
+                    );
                     self.preview_dirty = true;
                 }
             }
@@ -2066,7 +2554,14 @@ impl App {
         if response.dragged_by(egui::PointerButton::Primary) {
             if let DragMode::ClipHandle { top } = self.drag_mode {
                 if let Some(pp) = response.interact_pointer_pos() {
-                    set_clip_from_y(&mut self.clip_lo, &mut self.clip_hi, self.layer_count, top, pp.y, rect);
+                    set_clip_from_y(
+                        &mut self.clip_lo,
+                        &mut self.clip_hi,
+                        self.layer_count,
+                        top,
+                        pp.y,
+                        rect,
+                    );
                     self.preview_dirty = true;
                 }
             }
@@ -2079,7 +2574,10 @@ impl App {
         if let Some(tex) = &self.texture {
             let img = tex.size_vec2();
             // Fit the mask into the area left of the slider, preserving aspect.
-            let avail = egui::vec2((rect.width() - 44.0).max(1.0), (rect.height() - 16.0).max(1.0));
+            let avail = egui::vec2(
+                (rect.width() - 44.0).max(1.0),
+                (rect.height() - 16.0).max(1.0),
+            );
             let scale = (avail.x / img.x).min(avail.y / img.y);
             let draw = img * scale;
             let center = egui::pos2(rect.left() + (rect.width() - 44.0) * 0.5, rect.center().y);
@@ -2154,9 +2652,19 @@ impl App {
                 self.selected = Some(self.objects.len() - 1);
                 self.status = format!("Added {} ({added} object(s)).", file_name(path));
                 // Flag any imported mesh that isn't print-ready so the user notices before slicing.
-                if let Some(bad) = self.objects.iter().rev().take(added).find(|o| !o.health.is_clean()) {
-                    self.status =
-                        format!("{} {} — mesh issues: {}; use Repair.", icons::WARN, bad.name, bad.health.summary());
+                if let Some(bad) = self
+                    .objects
+                    .iter()
+                    .rev()
+                    .take(added)
+                    .find(|o| !o.health.is_clean())
+                {
+                    self.status = format!(
+                        "{} {} — mesh issues: {}; use Repair.",
+                        icons::WARN,
+                        bad.name,
+                        bad.health.summary()
+                    );
                 }
                 // Preserve the source layout for 3MF imports; auto-arrange single STL adds.
                 if is_3mf {
@@ -2251,7 +2759,11 @@ impl App {
     fn write_project_to(&mut self, path: PathBuf) {
         let resin_id = self.resin_ids.get(self.resin_idx).cloned();
         let project = oni_project::Project {
-            printer_id: self.printer_ids.get(self.printer_idx).cloned().unwrap_or_default(),
+            printer_id: self
+                .printer_ids
+                .get(self.printer_idx)
+                .cloned()
+                .unwrap_or_default(),
             settings: self.settings_from_ui(),
             format: self.format,
             objects: self
@@ -2284,6 +2796,7 @@ impl App {
                         }),
                         _ => None,
                     },
+                    support_edits: o.support_edits.clone(),
                 })
                 .collect(),
             resin_id,
@@ -2292,7 +2805,11 @@ impl App {
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
                 self.push_recent(&path);
-                self.status = format!("Saved {} ({} objects).", file_name(&path), self.objects.len());
+                self.status = format!(
+                    "Saved {} ({} objects).",
+                    file_name(&path),
+                    self.objects.len()
+                );
                 self.project_path = Some(path);
             }
             Err(e) => self.status = format!("Save failed: {e}"),
@@ -2320,15 +2837,28 @@ impl App {
         };
         let hollow_walls: Vec<Option<f32>> =
             project.objects.iter().map(|o| o.hollow_wall_mm).collect();
-        let drains: Vec<Vec<oni_project::DrainHoleData>> =
-            project.objects.iter().map(|o| o.drain_holes.clone()).collect();
+        let drains: Vec<Vec<oni_project::DrainHoleData>> = project
+            .objects
+            .iter()
+            .map(|o| o.drain_holes.clone())
+            .collect();
         let support_data: Vec<Option<oni_project::SupportData>> =
             project.objects.iter().map(|o| o.support.clone()).collect();
+        let support_edits: Vec<SupportEdits> = project
+            .objects
+            .iter()
+            .map(|o| o.support_edits.clone())
+            .collect();
         self.objects = project
             .objects
             .into_iter()
             .map(|o| SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm))
             .collect();
+        // Manual support edits are stored verbatim (local frame) — restore before supports so a
+        // later regen re-applies them.
+        for (obj, e) in self.objects.iter_mut().zip(support_edits) {
+            obj.support_edits = e;
+        }
         // Drain holes are stored verbatim (explicit placements) — restore them onto each object.
         for (obj, ds) in self.objects.iter_mut().zip(drains) {
             obj.drain_holes = ds
@@ -2348,7 +2878,9 @@ impl App {
         // exact placement the world-space primitives were generated at.
         for (i, data) in support_data.into_iter().enumerate() {
             let Some(data) = data else { continue };
-            let Some(obj) = self.objects.get_mut(i) else { continue };
+            let Some(obj) = self.objects.get_mut(i) else {
+                continue;
+            };
             obj.support_cfg_used = Some(data.config);
             obj.support_lift_mm = data.config.lift_mm.max(0.0);
             let mut structure = data.structure;
@@ -2368,8 +2900,16 @@ impl App {
                 self.enqueue_hollow(i, *w, false);
             }
         }
-        self.selected = if self.objects.is_empty() { None } else { Some(0) };
-        if let Some(i) = self.printer_ids.iter().position(|p| p == &project.printer_id) {
+        self.selected = if self.objects.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        if let Some(i) = self
+            .printer_ids
+            .iter()
+            .position(|p| p == &project.printer_id)
+        {
             self.printer_idx = i;
         }
         // Re-select the saved resin if it's present in this install; its `base` becomes the active
@@ -2385,10 +2925,18 @@ impl App {
         self.push_recent(&path);
         // Adopt the opened file as the live project so File ▸ Save / Ctrl+S overwrites it in place.
         self.project_path = Some(path.clone());
-        self.status = format!("Opened {} ({} objects).", file_name(&path), self.objects.len());
+        self.status = format!(
+            "Opened {} ({} objects).",
+            file_name(&path),
+            self.objects.len()
+        );
         if let Some(bad) = self.objects.iter().find(|o| !o.health.is_clean()) {
-            self.status =
-                format!("{} {} — mesh issues: {}; use Repair.", icons::WARN, bad.name, bad.health.summary());
+            self.status = format!(
+                "{} {} — mesh issues: {}; use Repair.",
+                icons::WARN,
+                bad.name,
+                bad.health.summary()
+            );
         }
         self.rebuild();
         self.frame_camera();
@@ -2440,15 +2988,21 @@ impl App {
             self.status = "No printer selected.".to_string();
             return;
         };
-        let models: Vec<PositionedModel> =
-            self.objects.iter().map(|o| o.positioned_for_slice()).collect();
+        let models: Vec<PositionedModel> = self
+            .objects
+            .iter()
+            .map(|o| o.positioned_for_slice())
+            .collect();
         if models.is_empty() {
             self.status = "No objects to slice.".to_string();
             return;
         }
         let format = self.format;
         let default_name = format!("plate.{}", format.extension());
-        let Some(out) = rfd::FileDialog::new().set_file_name(&default_name).save_file() else {
+        let Some(out) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .save_file()
+        else {
             return;
         };
 
@@ -2481,7 +3035,12 @@ impl App {
             let _ = tx.send(msg);
             ctx.request_repaint();
         });
-        self.slice_job = Some(SliceJob { rx, done, total, cancel });
+        self.slice_job = Some(SliceJob {
+            rx,
+            done,
+            total,
+            cancel,
+        });
         self.status = "Slicing…".to_string();
 
         // Realtime preview: switch to 2D and start the layer climb from the plate. `poll_slice` then
@@ -2517,7 +3076,8 @@ impl App {
                     // Full per-phase breakdown to the launch terminal (independent of RUST_LOG).
                     eprintln!("{}\n  → {}", summary.report(), path.display());
                 } else {
-                    self.status = format!("Done: {} layers → {}", summary.layer_count, path.display());
+                    self.status =
+                        format!("Done: {} layers → {}", summary.layer_count, path.display());
                 }
                 self.slice_job = None;
                 self.end_climb();
@@ -2533,10 +3093,12 @@ impl App {
                 self.end_climb();
             }
             Err(mpsc::TryRecvError::Empty) => {
-                let dt = self
-                    .slice_job
-                    .as_ref()
-                    .map(|j| (j.done.load(Ordering::Relaxed), j.total.load(Ordering::Relaxed)));
+                let dt = self.slice_job.as_ref().map(|j| {
+                    (
+                        j.done.load(Ordering::Relaxed),
+                        j.total.load(Ordering::Relaxed),
+                    )
+                });
                 if let Some((d, t)) = dt {
                     self.status = if t > 0 {
                         format!("Slicing… {d}/{t} layers")
@@ -2573,7 +3135,11 @@ impl App {
         let can_simulate = self.layer_count > 0;
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{} OniSlicer", icons::BRAND)).strong().color(ACCENT));
+            ui.label(
+                egui::RichText::new(format!("{} OniSlicer", icons::BRAND))
+                    .strong()
+                    .color(ACCENT),
+            );
             ui.separator();
             ui.menu_button("File", |ui| {
                 if ui.button("Open project…").clicked() {
@@ -2616,7 +3182,10 @@ impl App {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button(format!("{} Settings…", icons::SETTINGS)).clicked() {
+                if ui
+                    .button(format!("{} Settings…", icons::SETTINGS))
+                    .clicked()
+                {
                     open_settings = true;
                     ui.close_menu();
                 }
@@ -2749,6 +3318,8 @@ impl App {
                     self.tab = t;
                     // Gizmo visibility depends on the stage, and leaving a stage cancels its active tool.
                     self.placing_drain = false;
+                    self.editing_supports = false;
+                    self.selected_support = None;
                     self.needs_rebuild = true;
                 }
             }
@@ -2827,9 +3398,15 @@ impl App {
             section(ui, "Transform", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Gizmo");
-                    changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move").changed();
-                    changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate").changed();
-                    changed |= ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale").changed();
+                    changed |= ui
+                        .selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale")
+                        .changed();
                     changed |= ui
                         .selectable_value(&mut self.gizmo_mode, GizmoMode::None, "None")
                         .on_hover_text("Hide the gizmo and lock transforms (drag just orbits).")
@@ -2838,20 +3415,34 @@ impl App {
                 if let Some(o) = self.objects.get_mut(s) {
                     ui.horizontal(|ui| {
                         ui.label("Rotate °");
-                        changed |= ui.add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X ")).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y ")).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z ")).changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z "))
+                            .changed();
                     });
                     ui.horizontal(|ui| {
                         ui.label("Scale %");
-                        changed |= ui.add(egui::DragValue::new(&mut o.scale_pct).speed(0.5)).changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut o.scale_pct).speed(0.5))
+                            .changed();
                     });
                     o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
                     ui.horizontal(|ui| {
                         ui.label("Position mm");
-                        changed |= ui.add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X ")).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y ")).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z ")).changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z "))
+                            .changed();
                     });
                 }
             });
@@ -2873,12 +3464,23 @@ impl App {
         let mut do_hollow = false;
         let mut do_solid = false;
         {
-            let pending = self.objects.get(s).is_some_and(|o| self.hollow_pending(o.id));
+            let pending = self
+                .objects
+                .get(s)
+                .is_some_and(|o| self.hollow_pending(o.id));
             section(ui, "Hollow", |ui| {
-                let has = self.objects.get(s).map(|o| o.hollow_shell.is_some()).unwrap_or(false);
+                let has = self
+                    .objects
+                    .get(s)
+                    .map(|o| o.hollow_shell.is_some())
+                    .unwrap_or(false);
                 ui.horizontal(|ui| {
                     ui.label("Wall thickness mm");
-                    ui.add(egui::DragValue::new(&mut self.hollow_wall_mm).speed(0.1).range(0.2..=10.0));
+                    ui.add(
+                        egui::DragValue::new(&mut self.hollow_wall_mm)
+                            .speed(0.1)
+                            .range(0.2..=10.0),
+                    );
                 });
                 ui.add_enabled_ui(!pending, |ui| {
                     ui.horizontal(|ui| {
@@ -2893,7 +3495,9 @@ impl App {
                 if pending {
                     ui.weak("Hollowing… (running in the background)");
                 } else if has {
-                    ui.weak("Hollow · outer surface unchanged; the cap / 2D preview show the cavity.");
+                    ui.weak(
+                        "Hollow · outer surface unchanged; the cap / 2D preview show the cavity.",
+                    );
                 } else {
                     ui.weak("Solid · Hollow offsets an inner shell inward by the wall thickness.");
                 }
@@ -2901,16 +3505,28 @@ impl App {
 
             let mut do_clear_drain = false;
             section(ui, "Drain holes", |ui| {
-                let count = self.objects.get(s).map(|o| o.drain_holes.len()).unwrap_or(0);
+                let count = self
+                    .objects
+                    .get(s)
+                    .map(|o| o.drain_holes.len())
+                    .unwrap_or(0);
                 ui.horizontal(|ui| {
-                    let label = if self.placing_drain { "Placing… (click to finish)" } else { "Place drain holes" };
+                    let label = if self.placing_drain {
+                        "Placing… (click to finish)"
+                    } else {
+                        "Place drain holes"
+                    };
                     if ui.selectable_label(self.placing_drain, label).clicked() {
                         self.placing_drain = !self.placing_drain;
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Diameter mm");
-                    ui.add(egui::DragValue::new(&mut self.drain_diameter_mm).speed(0.1).range(1.0..=8.0));
+                    ui.add(
+                        egui::DragValue::new(&mut self.drain_diameter_mm)
+                            .speed(0.1)
+                            .range(1.0..=8.0),
+                    );
                     if count > 0 && ui.button("Clear").clicked() {
                         do_clear_drain = true;
                     }
@@ -2918,7 +3534,9 @@ impl App {
                 if self.placing_drain {
                     ui.weak("Click the surface to add a hole; click a hole to remove it. (Drag still orbits.)");
                 } else {
-                    ui.weak(format!("{count} hole(s) · drains the cavity through the wall."));
+                    ui.weak(format!(
+                        "{count} hole(s) · drains the cavity through the wall."
+                    ));
                 }
             });
 
@@ -2969,7 +3587,7 @@ impl App {
                     }
                 });
             if self.support_strength != prev_strength {
-                self.support_strength.apply(&mut self.support_cfg);
+                apply_strength(self.support_strength, &mut self.support_cfg);
             }
             ui.horizontal(|ui| {
                 ui.label("Overhang °");
@@ -2983,21 +3601,34 @@ impl App {
                 ui.label("Tip r");
                 ui.add(egui::DragValue::new(&mut self.support_cfg.contact_radius_mm).speed(0.01));
             });
-            ui.checkbox(&mut self.support_cfg.allow_on_model, "Allow supports on model");
+            ui.checkbox(
+                &mut self.support_cfg.allow_on_model,
+                "Allow supports on model",
+            );
             ui.horizontal(|ui| {
                 ui.label("Elevation mm");
-                ui.add(egui::DragValue::new(&mut self.support_cfg.lift_mm).speed(0.5).range(0.0..=50.0))
-                    .on_hover_text("Lift the model off the plate when generating supports (0 = flat).");
+                ui.add(
+                    egui::DragValue::new(&mut self.support_cfg.lift_mm)
+                        .speed(0.5)
+                        .range(0.0..=50.0),
+                )
+                .on_hover_text("Lift the model off the plate when generating supports (0 = flat).");
             });
-            self.support_cfg.overhang_angle_deg = self.support_cfg.overhang_angle_deg.clamp(5.0, 85.0);
+            self.support_cfg.overhang_angle_deg =
+                self.support_cfg.overhang_angle_deg.clamp(5.0, 85.0);
             self.support_cfg.point_spacing_mm = self.support_cfg.point_spacing_mm.clamp(0.5, 20.0);
             self.support_cfg.pillar_radius_mm = self.support_cfg.pillar_radius_mm.clamp(0.1, 3.0);
-            self.support_cfg.contact_radius_mm = self.support_cfg.contact_radius_mm.clamp(0.05, 1.0);
+            self.support_cfg.contact_radius_mm =
+                self.support_cfg.contact_radius_mm.clamp(0.05, 1.0);
         });
 
         self.raft_section(ui);
 
-        let has = self.objects.get(s).map(|o| o.supports.is_some()).unwrap_or(false);
+        let has = self
+            .objects
+            .get(s)
+            .map(|o| o.supports.is_some())
+            .unwrap_or(false);
         let count = self
             .objects
             .get(s)
@@ -3020,11 +3651,132 @@ impl App {
         }
         ui.weak("Raft + elevation apply on the next Generate.");
 
+        self.manual_supports_section(ui, s);
+
         if do_generate {
+            // Generate always (re)enables the auto layer; manual edits stay applied on top.
+            if let Some(o) = self.objects.get_mut(s) {
+                o.support_edits.manual_only = false;
+            }
             self.generate_supports(s);
         }
         if do_clear {
             self.clear_supports(s);
+        }
+    }
+
+    /// The "Manual edit" sub-section of the Supports panel: the edit tool toggle, the placement
+    /// strength, and the selected support's card (strength override + remove).
+    fn manual_supports_section(&mut self, ui: &mut egui::Ui, s: usize) {
+        let mut do_remove = false;
+        let mut set_strength: Option<Option<SupportStrength>> = None;
+        section(ui, "Manual edit", |ui| {
+            ui.horizontal(|ui| {
+                let label = if self.editing_supports {
+                    "Editing… (Esc to finish)"
+                } else {
+                    "✏ Edit supports"
+                };
+                if ui.selectable_label(self.editing_supports, label).clicked() {
+                    self.editing_supports = !self.editing_supports;
+                    self.placing_drain = false; // the tools are mutually exclusive
+                    if !self.editing_supports {
+                        self.selected_support = None;
+                    }
+                    self.needs_rebuild = true; // tip markers show only while editing
+                }
+            });
+            if !self.editing_supports {
+                let Some(o) = self.objects.get(s) else { return };
+                let e = &o.support_edits;
+                if e.is_empty() {
+                    ui.weak("Click to add/select/remove supports and set per-support strength.");
+                } else {
+                    ui.weak(format!(
+                        "{} manual · {} removed · {} override(s){}",
+                        e.added.len(),
+                        e.removed.len(),
+                        e.overrides.len(),
+                        if e.manual_only { " · manual-only" } else { "" }
+                    ));
+                }
+                return;
+            }
+
+            // Placement class for new supports; "Default" = the global preset above.
+            egui::ComboBox::from_label("Place as")
+                .selected_text(self.place_strength.map_or("Default", |c| c.label()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.place_strength, None, "Default");
+                    for c in SupportStrength::ALL {
+                        ui.selectable_value(&mut self.place_strength, Some(c), c.label());
+                    }
+                });
+            ui.weak("Click the surface to add · click a marker to select. (Drag still orbits.)");
+
+            if let Some(which) = self.selected_support {
+                ui.separator();
+                let (kind_label, cur) = match which {
+                    SupportSel::Tip(i) => {
+                        let p = self.point_for_tip(s, i);
+                        let manual = p.is_some_and(|p| p.kind == SupportPointKind::Manual);
+                        (
+                            if manual {
+                                "Manual support"
+                            } else {
+                                "Auto support"
+                            },
+                            p.and_then(|p| p.strength),
+                        )
+                    }
+                    SupportSel::Unsupported(_) => ("Unplaceable point (red)", None),
+                };
+                ui.strong(format!("Selected: {kind_label}"));
+                if matches!(which, SupportSel::Tip(_)) {
+                    let mut sel_class = cur;
+                    egui::ComboBox::from_label("Strength")
+                        .selected_text(sel_class.map_or("Default", |c| c.label()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut sel_class, None, "Default");
+                            for c in SupportStrength::ALL {
+                                ui.selectable_value(&mut sel_class, Some(c), c.label());
+                            }
+                        });
+                    if sel_class != cur {
+                        set_strength = Some(sel_class);
+                    }
+                }
+                if ui.button("🗑 Remove (Del)").clicked() {
+                    do_remove = true;
+                }
+            } else {
+                ui.weak("No support selected.");
+            }
+
+            // Tool keys: Esc exits, Del removes the selection. (Skipped while a text field has
+            // focus so typing in a DragValue can't trigger them.)
+            let (esc, del) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::Delete),
+                )
+            });
+            if !ui.ctx().wants_keyboard_input() {
+                if esc {
+                    self.editing_supports = false;
+                    self.selected_support = None;
+                    self.needs_rebuild = true;
+                }
+                if del && self.selected_support.is_some() {
+                    do_remove = true;
+                }
+            }
+        });
+        if let Some(class) = set_strength {
+            self.set_selected_strength(class);
+        }
+        if do_remove {
+            self.remove_selected_support();
         }
     }
 
@@ -3065,7 +3817,11 @@ impl App {
                         RaftFootprint::Rectangle => "Rectangle (square)",
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut r.footprint, RaftFootprint::Hull, "Hull (organic)");
+                        ui.selectable_value(
+                            &mut r.footprint,
+                            RaftFootprint::Hull,
+                            "Hull (organic)",
+                        );
                         ui.selectable_value(
                             &mut r.footprint,
                             RaftFootprint::Rectangle,
@@ -3074,25 +3830,49 @@ impl App {
                     });
                 ui.horizontal(|ui| {
                     ui.label("Thickness mm");
-                    ui.add(egui::DragValue::new(&mut r.thickness_mm).speed(0.1).range(0.2..=10.0));
+                    ui.add(
+                        egui::DragValue::new(&mut r.thickness_mm)
+                            .speed(0.1)
+                            .range(0.2..=10.0),
+                    );
                     ui.label("Margin mm");
-                    ui.add(egui::DragValue::new(&mut r.margin_mm).speed(0.1).range(0.0..=20.0));
+                    ui.add(
+                        egui::DragValue::new(&mut r.margin_mm)
+                            .speed(0.1)
+                            .range(0.0..=20.0),
+                    );
                 });
                 match r.style {
                     RaftStyle::Grid | RaftStyle::Voronoi => {
                         ui.horizontal(|ui| {
                             ui.label("Cell mm");
-                            ui.add(egui::DragValue::new(&mut r.cell_mm).speed(0.1).range(1.0..=15.0));
+                            ui.add(
+                                egui::DragValue::new(&mut r.cell_mm)
+                                    .speed(0.1)
+                                    .range(1.0..=15.0),
+                            );
                             ui.label("Wall mm");
-                            ui.add(egui::DragValue::new(&mut r.wall_mm).speed(0.05).range(0.2..=3.0));
+                            ui.add(
+                                egui::DragValue::new(&mut r.wall_mm)
+                                    .speed(0.05)
+                                    .range(0.2..=3.0),
+                            );
                         });
                     }
                     RaftStyle::Lip => {
                         ui.horizontal(|ui| {
                             ui.label("Rim height mm");
-                            ui.add(egui::DragValue::new(&mut r.lip_height_mm).speed(0.1).range(0.2..=10.0));
+                            ui.add(
+                                egui::DragValue::new(&mut r.lip_height_mm)
+                                    .speed(0.1)
+                                    .range(0.2..=10.0),
+                            );
                             ui.label("Rim wall mm");
-                            ui.add(egui::DragValue::new(&mut r.wall_mm).speed(0.05).range(0.2..=3.0));
+                            ui.add(
+                                egui::DragValue::new(&mut r.wall_mm)
+                                    .speed(0.05)
+                                    .range(0.2..=3.0),
+                            );
                         });
                     }
                     RaftStyle::Solid => {}
@@ -3115,12 +3895,22 @@ impl App {
         let printer_names: Vec<String> = self
             .printer_ids
             .iter()
-            .map(|id| self.reg.printer(id).map(|p| p.meta.name.clone()).unwrap_or_else(|| id.clone()))
+            .map(|id| {
+                self.reg
+                    .printer(id)
+                    .map(|p| p.meta.name.clone())
+                    .unwrap_or_else(|| id.clone())
+            })
             .collect();
         let resin_names: Vec<String> = self
             .resin_ids
             .iter()
-            .map(|id| self.reg.resin(id).map(|r| r.meta.name.clone()).unwrap_or_else(|| id.clone()))
+            .map(|id| {
+                self.reg
+                    .resin(id)
+                    .map(|r| r.meta.name.clone())
+                    .unwrap_or_else(|| id.clone())
+            })
             .collect();
         let cur_printer = self.current_printer();
         let cur_resin = self.current_resin();
@@ -3138,24 +3928,41 @@ impl App {
             })
             .collect();
         let resin_tuned_label: Option<String> = cur_resin.as_ref().map(|r| {
-            match r.tuned_for.as_ref().and_then(|pid| self.reg.printer(&pid.0)) {
+            match r
+                .tuned_for
+                .as_ref()
+                .and_then(|pid| self.reg.printer(&pid.0))
+            {
                 Some(p) => format!("Tuned for {}", p.meta.name),
                 None => "Generic · any printer".to_string(),
             }
         });
         let over_height = self.over_height;
-        let top_z = self.object_aabbs.iter().map(|bb| bb.max.z).fold(0.0_f32, f32::max);
+        let top_z = self
+            .object_aabbs
+            .iter()
+            .map(|bb| bb.max.z)
+            .fold(0.0_f32, f32::max);
 
         section(ui, "Printer", |ui| {
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("printer-combo")
-                    .selected_text(printer_names.get(self.printer_idx).cloned().unwrap_or_default())
+                    .selected_text(
+                        printer_names
+                            .get(self.printer_idx)
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
                     .show_ui(ui, |ui| {
                         for (i, name) in printer_names.iter().enumerate() {
                             ui.selectable_value(&mut self.printer_idx, i, name.clone());
                         }
                     });
-                if ui.button(icons::EDIT).on_hover_text("Edit printer").clicked() {
+                if ui
+                    .button(icons::EDIT)
+                    .on_hover_text("Edit printer")
+                    .clicked()
+                {
                     open_printer_editor = true;
                 }
             });
@@ -3173,7 +3980,12 @@ impl App {
         section(ui, "Resin", |ui| {
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("resin-combo")
-                    .selected_text(resin_names.get(self.resin_idx).cloned().unwrap_or_else(|| "—".into()))
+                    .selected_text(
+                        resin_names
+                            .get(self.resin_idx)
+                            .cloned()
+                            .unwrap_or_else(|| "—".into()),
+                    )
                     .show_ui(ui, |ui| {
                         for (i, name) in resin_names.iter().enumerate() {
                             // Only this printer's resins (+ generics); always keep the current
@@ -3211,7 +4023,12 @@ impl App {
                 egui::ComboBox::from_id_salt("output-format")
                     .selected_text(self.format.display_name())
                     .show_ui(ui, |ui| {
-                        for f in [FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg] {
+                        for f in [
+                            FormatId::Goo,
+                            FormatId::Ctb,
+                            FormatId::NanoDlp,
+                            FormatId::Svg,
+                        ] {
                             ui.selectable_value(&mut self.format, f, f.display_name());
                         }
                     });
@@ -3220,10 +4037,15 @@ impl App {
 
         ui.add_space(6.0);
         ui.checkbox(&mut self.settings.realtime_preview, "Realtime preview")
-            .on_hover_text("Watch layers build in the 2D view while exporting — no effect on slice speed.");
+            .on_hover_text(
+                "Watch layers build in the 2D view while exporting — no effect on slice speed.",
+            );
         if let Some(job) = &self.slice_job {
             // A slice is running on a background thread — show progress + a cancel, not the button.
-            let (d, t) = (job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed));
+            let (d, t) = (
+                job.done.load(Ordering::Relaxed),
+                job.total.load(Ordering::Relaxed),
+            );
             let frac = if t > 0 { d as f32 / t as f32 } else { 0.0 };
             ui.add(egui::ProgressBar::new(frac).text(if t > 0 {
                 format!("Slicing… {d}/{t}")
@@ -3235,7 +4057,8 @@ impl App {
             }
         } else {
             ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
-                let btn = egui::Button::new(egui::RichText::new("Slice…").strong()).fill(ACCENT.gamma_multiply(0.85));
+                let btn = egui::Button::new(egui::RichText::new("Slice…").strong())
+                    .fill(ACCENT.gamma_multiply(0.85));
                 if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
                     do_slice = true;
                 }
@@ -3279,25 +4102,33 @@ impl App {
         if !self.show_settings {
             return;
         }
-        let close = modal_overlay(ctx, "settings", "Settings", egui::vec2(460.0, 600.0), |ui| {
-            section(ui, "Camera", |ui| {
-                ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
-            });
-            section(ui, "Projects", |ui| {
-                ui.checkbox(
-                    &mut self.settings.offer_resume,
-                    "Offer to resume recent project on startup",
-                );
-                ui.weak("Takes effect on next launch.");
-            });
-            section(ui, "Debug", |ui| {
-                ui.checkbox(
-                    &mut self.settings.show_slice_timing,
-                    "Show slice timing breakdown",
-                );
-                ui.weak("Prints build/compute/encode timings to the terminal after each slice.");
-            });
-        });
+        let close = modal_overlay(
+            ctx,
+            "settings",
+            "Settings",
+            egui::vec2(460.0, 600.0),
+            |ui| {
+                section(ui, "Camera", |ui| {
+                    ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
+                });
+                section(ui, "Projects", |ui| {
+                    ui.checkbox(
+                        &mut self.settings.offer_resume,
+                        "Offer to resume recent project on startup",
+                    );
+                    ui.weak("Takes effect on next launch.");
+                });
+                section(ui, "Debug", |ui| {
+                    ui.checkbox(
+                        &mut self.settings.show_slice_timing,
+                        "Show slice timing breakdown",
+                    );
+                    ui.weak(
+                        "Prints build/compute/encode timings to the terminal after each slice.",
+                    );
+                });
+            },
+        );
         if close {
             self.show_settings = false;
         }
@@ -3342,9 +4173,13 @@ impl App {
                 .printer_ids
                 .iter()
                 .filter_map(|id| {
-                    self.reg
-                        .printer(id)
-                        .map(|p| (id.clone(), p.meta.name.clone(), p.meta.source == ProfileSource::User))
+                    self.reg.printer(id).map(|p| {
+                        (
+                            id.clone(),
+                            p.meta.name.clone(),
+                            p.meta.source == ProfileSource::User,
+                        )
+                    })
                 })
                 .collect();
             if rows.is_empty() {
@@ -3361,7 +4196,11 @@ impl App {
                     {
                         to_delete = Some(id.clone());
                     }
-                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
+                    if ui
+                        .small_button(icons::REMOVE)
+                        .on_hover_text("Remove from your library")
+                        .clicked()
+                    {
                         to_remove = Some(id.clone());
                     }
                     if ui.selectable_label(sel == i, name).clicked() {
@@ -3425,9 +4264,13 @@ impl App {
                 .resin_ids
                 .iter()
                 .filter_map(|id| {
-                    self.reg
-                        .resin(id)
-                        .map(|r| (id.clone(), r.meta.name.clone(), r.meta.source == ProfileSource::User))
+                    self.reg.resin(id).map(|r| {
+                        (
+                            id.clone(),
+                            r.meta.name.clone(),
+                            r.meta.source == ProfileSource::User,
+                        )
+                    })
                 })
                 .collect();
             if rows.is_empty() {
@@ -3444,7 +4287,11 @@ impl App {
                     {
                         to_delete = Some(id.clone());
                     }
-                    if ui.small_button(icons::REMOVE).on_hover_text("Remove from your library").clicked() {
+                    if ui
+                        .small_button(icons::REMOVE)
+                        .on_hover_text("Remove from your library")
+                        .clicked()
+                    {
                         to_remove = Some(id.clone());
                     }
                     if ui.selectable_label(sel == i, name).clicked() {
@@ -3522,7 +4369,10 @@ impl App {
     /// Select a library printer in the dropdown and open its editor (used by the ✎ deep-links).
     /// Import a profile TOML and add every printer/resin it brings into the library.
     fn import_profiles_into_library(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Profile (TOML)", &["toml"]).pick_file() else {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Profile (TOML)", &["toml"])
+            .pick_file()
+        else {
             return;
         };
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -3615,7 +4465,8 @@ impl App {
             return;
         };
         let mut changed = false;
-        let (mut do_delete, mut do_revert, mut do_export, mut do_duplicate) = (false, false, false, false);
+        let (mut do_delete, mut do_revert, mut do_export, mut do_duplicate) =
+            (false, false, false, false);
         section(ui, "Identity", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Name");
@@ -3624,21 +4475,47 @@ impl App {
         });
         section(ui, "Build volume (mm)", |ui| {
             ui.horizontal(|ui| {
-                changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[0]).speed(0.1).prefix("X ")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[1]).speed(0.1).prefix("Y ")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut p.build_volume_mm[2]).speed(0.1).prefix("Z ")).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut p.build_volume_mm[0])
+                            .speed(0.1)
+                            .prefix("X "),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut p.build_volume_mm[1])
+                            .speed(0.1)
+                            .prefix("Y "),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut p.build_volume_mm[2])
+                            .speed(0.1)
+                            .prefix("Z "),
+                    )
+                    .changed();
             });
         });
         section(ui, "Panel", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Resolution (px)");
-                changed |= ui.add(egui::DragValue::new(&mut p.resolution.x).speed(1.0)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut p.resolution.y).speed(1.0)).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut p.resolution.x).speed(1.0))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut p.resolution.y).speed(1.0))
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Pixel size (µm)");
-                changed |= ui.add(egui::DragValue::new(&mut p.pixel_size_um[0]).speed(0.05)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut p.pixel_size_um[1]).speed(0.05)).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut p.pixel_size_um[0]).speed(0.05))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut p.pixel_size_um[1]).speed(0.05))
+                    .changed();
             });
             let bx = p.resolution.x as f32 * p.pixel_size_um[0] / 1000.0;
             let by = p.resolution.y as f32 * p.pixel_size_um[1] / 1000.0;
@@ -3654,21 +4531,41 @@ impl App {
                 egui::ComboBox::from_id_salt("printer-edit-format")
                     .selected_text(p.default_format.display_name())
                     .show_ui(ui, |ui| {
-                        for f in [FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg] {
-                            changed |= ui.selectable_value(&mut p.default_format, f, f.display_name()).changed();
+                        for f in [
+                            FormatId::Goo,
+                            FormatId::Ctb,
+                            FormatId::NanoDlp,
+                            FormatId::Svg,
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut p.default_format, f, f.display_name())
+                                .changed();
                         }
                     });
             });
         });
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("Duplicate").clicked() { do_duplicate = true; }
-            if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
-            if ui.button("Export…").clicked() { do_export = true; }
+            if ui.button("Duplicate").clicked() {
+                do_duplicate = true;
+            }
+            if ui
+                .button("Revert")
+                .on_hover_text("Discard edits since opening")
+                .clicked()
+            {
+                do_revert = true;
+            }
+            if ui.button("Export…").clicked() {
+                do_export = true;
+            }
             // Only user copies can be deleted — built-ins aren't really removable.
             let is_user = p.meta.source == ProfileSource::User;
             if ui
-                .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
+                .add_enabled(
+                    is_user,
+                    egui::Button::new(format!("{} Delete", icons::DELETE)),
+                )
                 .on_hover_text("Remove this user profile")
                 .clicked()
             {
@@ -3735,11 +4632,18 @@ impl App {
         let printer_choices: Vec<(Option<ProfileId>, String)> =
             std::iter::once((None, "Generic / any printer".to_string()))
                 .chain(self.printer_ids.iter().map(|id| {
-                    let name = self.reg.printer(id).map(|p| p.meta.name.clone()).unwrap_or_else(|| id.clone());
+                    let name = self
+                        .reg
+                        .printer(id)
+                        .map(|p| p.meta.name.clone())
+                        .unwrap_or_else(|| id.clone());
                     (Some(ProfileId(id.clone())), name)
                 }))
                 .collect();
-        let mut tuned_idx = printer_choices.iter().position(|(pid, _)| pid == &r.tuned_for).unwrap_or(0);
+        let mut tuned_idx = printer_choices
+            .iter()
+            .position(|(pid, _)| pid == &r.tuned_for)
+            .unwrap_or(0);
         // Remember the opening index so a dangling `tuned_for` (printer since deleted → defaults to
         // "Generic") doesn't read as an edit and spuriously fork the profile on open.
         let tuned_idx0 = tuned_idx;
@@ -3776,67 +4680,150 @@ impl App {
         section(ui, "Layers", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Layer height (µm)");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.layer_height_um).speed(1.0).range(1..=200)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.layer_height_um)
+                            .speed(1.0)
+                            .range(1..=200),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Bottom layers");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.bottom_layers).speed(1.0).range(0..=50)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.bottom_layers)
+                            .speed(1.0)
+                            .range(0..=50),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Transition layers");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.transition_layers).speed(1.0).range(0..=50)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.exposure.transition_layers)
+                            .speed(1.0)
+                            .range(0..=50),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Anti-alias (×)");
-                changed |= ui.add(egui::DragValue::new(&mut aa).speed(1.0).range(1..=8)).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut aa).speed(1.0).range(1..=8))
+                    .changed();
             });
         });
         section(ui, "Exposure (s)", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Normal");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.normal_s).speed(0.1).range(0.1..=60.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.exposure.normal_s)
+                            .speed(0.1)
+                            .range(0.1..=60.0),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Bottom");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.bottom_s).speed(0.5).range(0.1..=200.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.exposure.bottom_s)
+                            .speed(0.5)
+                            .range(0.1..=200.0),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Light-off delay");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.exposure.light_off_delay_s).speed(0.1).range(0.0..=20.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.exposure.light_off_delay_s)
+                            .speed(0.1)
+                            .range(0.0..=20.0),
+                    )
+                    .changed();
             });
         });
         section(ui, "Lift / retract", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Lift height (mm)");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.lift_height_mm).speed(0.1).range(0.0..=20.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.lift.lift_height_mm)
+                            .speed(0.1)
+                            .range(0.0..=20.0),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Lift speed (mm/min)");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.lift_speed_mm_min).speed(1.0).range(1.0..=600.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.lift.lift_speed_mm_min)
+                            .speed(1.0)
+                            .range(1.0..=600.0),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Retract speed (mm/min)");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.retract_speed_mm_min).speed(1.0).range(1.0..=600.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.lift.retract_speed_mm_min)
+                            .speed(1.0)
+                            .range(1.0..=600.0),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Rest before lift (s)");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.rest_before_lift_s).speed(0.1).range(0.0..=20.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.lift.rest_before_lift_s)
+                            .speed(0.1)
+                            .range(0.0..=20.0),
+                    )
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Rest after lift (s)");
-                changed |= ui.add(egui::DragValue::new(&mut r.base.lift.rest_after_lift_s).speed(0.1).range(0.0..=20.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.base.lift.rest_after_lift_s)
+                            .speed(0.1)
+                            .range(0.0..=20.0),
+                    )
+                    .changed();
             });
         });
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("Duplicate").clicked() { do_duplicate = true; }
-            if ui.button("Revert").on_hover_text("Discard edits since opening").clicked() { do_revert = true; }
-            if ui.button("Export…").clicked() { do_export = true; }
-            if ui.button("Import…").clicked() { do_import = true; }
+            if ui.button("Duplicate").clicked() {
+                do_duplicate = true;
+            }
+            if ui
+                .button("Revert")
+                .on_hover_text("Discard edits since opening")
+                .clicked()
+            {
+                do_revert = true;
+            }
+            if ui.button("Export…").clicked() {
+                do_export = true;
+            }
+            if ui.button("Import…").clicked() {
+                do_import = true;
+            }
             // Only user copies can be deleted — built-ins aren't really removable.
             let is_user = r.meta.source == ProfileSource::User;
             if ui
-                .add_enabled(is_user, egui::Button::new(format!("{} Delete", icons::DELETE)))
+                .add_enabled(
+                    is_user,
+                    egui::Button::new(format!("{} Delete", icons::DELETE)),
+                )
                 .on_hover_text("Remove this user profile")
                 .clicked()
             {
@@ -3853,7 +4840,9 @@ impl App {
             AntiAlias::Grayscale { samples: aa }
         };
         if tuned_idx != tuned_idx0 {
-            r.tuned_for = printer_choices.get(tuned_idx).and_then(|(pid, _)| pid.clone());
+            r.tuned_for = printer_choices
+                .get(tuned_idx)
+                .and_then(|(pid, _)| pid.clone());
             changed = true;
         }
 
@@ -3930,7 +4919,6 @@ impl App {
             self.resume_offer = None;
         }
     }
-
 }
 
 impl eframe::App for App {
@@ -4135,7 +5123,8 @@ fn modal_overlay(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let r = ui.allocate_response(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
+            ui.painter()
+                .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
             if r.clicked() {
                 close = true;
             }
@@ -4154,7 +5143,11 @@ fn modal_overlay(
                 ui.horizontal(|ui| {
                     ui.heading(title);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(icons::REMOVE).on_hover_text("Close (Esc)").clicked() {
+                        if ui
+                            .button(icons::REMOVE)
+                            .on_hover_text("Close (Esc)")
+                            .clicked()
+                        {
                             close = true;
                         }
                     });
@@ -4261,15 +5254,27 @@ fn sim_scene(models: &[PositionedModel], build: (f32, f32, f32)) -> Scene {
             let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
             let normal = [n.x, n.y, n.z];
             for v in t {
-                model.push(Vertex { pos: [v.x, v.y, v.z], normal, color: COLOR_NORMAL });
+                model.push(Vertex {
+                    pos: [v.x, v.y, v.z],
+                    normal,
+                    color: COLOR_NORMAL,
+                });
             }
         }
     }
     let (bx, by, _) = build;
     if bx > 0.0 && by > 0.0 {
-        push_box(Vec3::new(0.0, 0.0, -2.0), Vec3::new(bx, by, 0.0), COLOR_PLATE, &mut model);
+        push_box(
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(bx, by, 0.0),
+            COLOR_PLATE,
+            &mut model,
+        );
     }
-    Scene { model, grid: Vec::new() }
+    Scene {
+        model,
+        grid: Vec::new(),
+    }
 }
 
 /// Append an axis-aligned box (12 triangles, per-face normals) to a triangle `Vertex` buffer.
@@ -4287,7 +5292,11 @@ fn push_box(min: Vec3, max: Vec3, color: [f32; 3], out: &mut Vec<Vertex>) {
     let mut quad = |a: usize, b: usize, c: usize, d: usize, n: Vec3| {
         let normal = [n.x, n.y, n.z];
         for v in [p[a], p[b], p[c], p[a], p[c], p[d]] {
-            out.push(Vertex { pos: [v.x, v.y, v.z], normal, color });
+            out.push(Vertex {
+                pos: [v.x, v.y, v.z],
+                normal,
+                color,
+            });
         }
     };
     quad(0, 3, 2, 1, Vec3::new(0.0, 0.0, -1.0)); // bottom
@@ -4359,9 +5368,58 @@ fn add_supports_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
             let c = p.pos;
             let r = 1.2;
             for d in [Vec3::X, Vec3::Y, Vec3::Z] {
-                scene.grid.push(LineVertex { pos: [(c - d * r).x, (c - d * r).y, (c - d * r).z], color: COLOR_UNSUPPORTED });
-                scene.grid.push(LineVertex { pos: [(c + d * r).x, (c + d * r).y, (c + d * r).z], color: COLOR_UNSUPPORTED });
+                scene.grid.push(LineVertex {
+                    pos: [(c - d * r).x, (c - d * r).y, (c - d * r).z],
+                    color: COLOR_UNSUPPORTED,
+                });
+                scene.grid.push(LineVertex {
+                    pos: [(c + d * r).x, (c + d * r).y, (c + d * r).z],
+                    color: COLOR_UNSUPPORTED,
+                });
             }
+        }
+    }
+}
+
+/// Pick markers for the edit-supports tool: a small 3-axis cross at every tip contact of the
+/// selected object (bright teal), amber + larger for the selected one. The red unsupported
+/// crosses are drawn unconditionally by `add_supports_to_scene`; a selected one additionally
+/// gets the amber highlight here.
+fn add_support_edit_markers(
+    scene: &mut Scene,
+    obj: Option<&SceneObject>,
+    selected: Option<SupportSel>,
+) {
+    let Some(sup) = obj.and_then(|o| o.supports.as_ref()) else {
+        return;
+    };
+    let mut cross = |c: Vec3, r: f32, color: [f32; 3]| {
+        for d in [Vec3::X, Vec3::Y, Vec3::Z] {
+            scene.grid.push(LineVertex {
+                pos: [(c - d * r).x, (c - d * r).y, (c - d * r).z],
+                color,
+            });
+            scene.grid.push(LineVertex {
+                pos: [(c + d * r).x, (c + d * r).y, (c + d * r).z],
+                color,
+            });
+        }
+    };
+    for (i, t) in sup.tips.iter().enumerate() {
+        let sel = selected == Some(SupportSel::Tip(i));
+        cross(
+            t.contact,
+            if sel { 0.9 } else { 0.5 },
+            if sel {
+                COLOR_TIP_SELECTED
+            } else {
+                COLOR_TIP_MARKER
+            },
+        );
+    }
+    if let Some(SupportSel::Unsupported(i)) = selected {
+        if let Some(p) = sup.unsupported.get(i) {
+            cross(p.pos, 1.4, COLOR_TIP_SELECTED);
         }
     }
 }
@@ -4395,7 +5453,11 @@ fn add_drain_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
             // Filled disc (triangle fan; the model pipeline draws no backfaces, so one winding suffices).
             for k in 0..SEG {
                 for p in [center, ring(k), ring((k + 1) % SEG)] {
-                    scene.model.push(Vertex { pos: [p.x, p.y, p.z], normal, color: COLOR_DRAIN });
+                    scene.model.push(Vertex {
+                        pos: [p.x, p.y, p.z],
+                        normal,
+                        color: COLOR_DRAIN,
+                    });
                 }
             }
         }
@@ -4483,7 +5545,14 @@ fn clip_y_to_val(y: f32, max: u32, top: f32, bottom: f32) -> u32 {
 
 /// Move a clip handle to the pointer Y (`top` = upper handle), keeping `lo <= hi`. Free function
 /// (mutates the two fields directly) so it can run while the viewport holds `&mut self.viewport`.
-fn set_clip_from_y(clip_lo: &mut u32, clip_hi: &mut u32, max: u32, top: bool, y: f32, rect: egui::Rect) {
+fn set_clip_from_y(
+    clip_lo: &mut u32,
+    clip_hi: &mut u32,
+    max: u32,
+    top: bool,
+    y: f32,
+    rect: egui::Rect,
+) {
     if max == 0 {
         return;
     }
@@ -4576,10 +5645,13 @@ fn pick_gizmo_axis(origin: Vec3, len: f32, ro: Vec3, rd: Vec3) -> Option<(usize,
     let mut best: Option<(f32, usize, f32)> = None;
     for (i, &u) in axes.iter().enumerate() {
         if let Some((s, t, dist)) = closest_axis_param(origin, u, ro, rd) {
-            if t >= 0.0 && (0.0..=len * 1.25).contains(&s) && dist < thresh
-                && best.is_none_or(|(bd, _, _)| dist < bd) {
-                    best = Some((dist, i, s));
-                }
+            if t >= 0.0
+                && (0.0..=len * 1.25).contains(&s)
+                && dist < thresh
+                && best.is_none_or(|(bd, _, _)| dist < bd)
+            {
+                best = Some((dist, i, s));
+            }
         }
     }
     best.map(|(_, i, s)| (i, s))
@@ -4645,8 +5717,14 @@ fn wrap_angle(a: f32) -> f32 {
 const GIZMO_COLORS: [[f32; 3]; 3] = [[0.90, 0.25, 0.25], [0.25, 0.80, 0.30], [0.35, 0.45, 0.95]];
 
 fn line(v: &mut Vec<LineVertex>, a: Vec3, b: Vec3, color: [f32; 3]) {
-    v.push(LineVertex { pos: [a.x, a.y, a.z], color });
-    v.push(LineVertex { pos: [b.x, b.y, b.z], color });
+    v.push(LineVertex {
+        pos: [a.x, a.y, a.z],
+        color,
+    });
+    v.push(LineVertex {
+        pos: [b.x, b.y, b.z],
+        color,
+    });
 }
 
 /// Gizmo geometry for the selected object, depending on the active mode.
@@ -4660,7 +5738,15 @@ fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
             for axis in 0..3 {
                 let tip = origin + axes[axis] * len;
                 line(&mut v, origin, tip, GIZMO_COLORS[axis]);
-                arrowhead(&mut v, tip, axes[axis], axis, len * 0.18, len * 0.07, GIZMO_COLORS[axis]);
+                arrowhead(
+                    &mut v,
+                    tip,
+                    axes[axis],
+                    axis,
+                    len * 0.18,
+                    len * 0.07,
+                    GIZMO_COLORS[axis],
+                );
             }
         }
         GizmoMode::Scale => {
@@ -4684,7 +5770,15 @@ fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
                 // Grab handle: a diamond bead threaded on the ring at its start angle, poles aligned
                 // to the rotation axis (so it reads as a knob strung on the wire), equator in-plane.
                 let bead = origin + u * len;
-                wire_octahedron(&mut v, bead, axes[axis], u, w, len * 0.09, GIZMO_COLORS[axis]);
+                wire_octahedron(
+                    &mut v,
+                    bead,
+                    axes[axis],
+                    u,
+                    w,
+                    len * 0.09,
+                    GIZMO_COLORS[axis],
+                );
             }
         }
     }
@@ -4727,9 +5821,18 @@ fn wire_cube(v: &mut Vec<LineVertex>, center: Vec3, half: f32, color: [f32; 3]) 
         }
     }
     const EDGES: [(usize, usize); 12] = [
-        (0, 4), (1, 5), (2, 6), (3, 7),
-        (0, 2), (1, 3), (4, 6), (5, 7),
-        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
     ];
     for &(a, b) in &EDGES {
         line(v, corners[a], corners[b], color);
@@ -4738,13 +5841,26 @@ fn wire_cube(v: &mut Vec<LineVertex>, center: Vec3, half: f32, color: [f32; 3]) 
 
 /// A small wireframe octahedron (diamond bead) — the rotate-gizmo handle, threaded onto a ring.
 /// `n` is the rotation axis (poles point along it); `r`/`t` span the ring plane (the equator).
-fn wire_octahedron(v: &mut Vec<LineVertex>, center: Vec3, n: Vec3, r: Vec3, t: Vec3, half: f32, color: [f32; 3]) {
+fn wire_octahedron(
+    v: &mut Vec<LineVertex>,
+    center: Vec3,
+    n: Vec3,
+    r: Vec3,
+    t: Vec3,
+    half: f32,
+    color: [f32; 3],
+) {
     let top = center + n * half;
     let bot = center - n * half;
-    let eq = [center + r * half, center + t * half, center - r * half, center - t * half];
+    let eq = [
+        center + r * half,
+        center + t * half,
+        center - r * half,
+        center - t * half,
+    ];
     for i in 0..4 {
-        line(v, top, eq[i], color);          // upper faces
-        line(v, bot, eq[i], color);          // lower faces
+        line(v, top, eq[i], color); // upper faces
+        line(v, bot, eq[i], color); // lower faces
         line(v, eq[i], eq[(i + 1) % 4], color); // equator
     }
 }

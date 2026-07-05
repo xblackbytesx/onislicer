@@ -28,8 +28,14 @@ pub fn tessellate(
         // spreads the joint sideways on the surface around the column — deliberately with no
         // geometry *below* the base, so nothing can poke out the far side of a thin wall.
         let mut body_base = pil.base;
+        // Per-pillar foot radius; `0` = legacy structure (pre per-support strength) → config.
+        let foot_r = if pil.foot_radius_mm > 0.0 {
+            pil.foot_radius_mm
+        } else {
+            cfg.base_radius_mm
+        };
         let (r_foot, foot_h) = if pil.on_plate {
-            (cfg.base_radius_mm.max(cfg.pillar_radius_mm), FOOT_HEIGHT_MM)
+            (foot_r.max(pil.radius_mm), FOOT_HEIGHT_MM)
         } else {
             (pil.radius_mm * 1.5, FOOT_HEIGHT_MM * 0.6)
         };
@@ -47,21 +53,21 @@ pub fn tessellate(
         // Feathered cone from the routed base (top of the vertical pillar) up to the contact. The
         // base may be offset from the contact, so the tip can angle across; it penetrates the model
         // by `contact_depth` along its own approach direction.
+        // Per-tip body radius; `0` = legacy structure (pre per-support strength) → config.
+        let body_r = if tip.pillar_radius_mm > 0.0 {
+            tip.pillar_radius_mm
+        } else {
+            cfg.pillar_radius_mm
+        };
         let dir = (tip.contact - tip.base).normalize_or_zero();
         let apex = tip.contact + dir * cfg.contact_depth_mm;
         if (apex - tip.base).length() > 1e-3 {
-            frustum(
-                apex,
-                tip.radius_mm.max(0.02),
-                tip.base,
-                cfg.pillar_radius_mm,
-                &mut tris,
-            );
+            frustum(apex, tip.radius_mm.max(0.02), tip.base, body_r, &mut tris);
         }
         // Smooth the pillar→tip junction when the tip is angled (a kink) with a small blend sphere.
         let off = (tip.contact.x - tip.base.x).hypot(tip.contact.y - tip.base.y);
         if off > 0.05 {
-            sphere(tip.base, cfg.pillar_radius_mm, &mut tris);
+            sphere(tip.base, body_r, &mut tris);
         }
     }
 

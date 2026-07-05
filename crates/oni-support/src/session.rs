@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Reusable support-generation session: voxelize + detect once, rebuild cheaply per edit.
+//!
+//! [`SupportSession::new`] does the expensive, edit-independent work for one placed model +
+//! config: `SolidGrid` voxelization, overhang + island detection, thinning. [`SupportSession::build`]
+//! layers a set of [`SupportEdits`] over those detected points — removals, per-support strength
+//! overrides, manual additions — then hole-avoids, routes and tessellates the result. The app
+//! caches the session per object (keyed to placement + config), so each click in the manual-edit
+//! tool re-routes in milliseconds instead of re-slicing the whole grid. `AutoSupportGenerator`
+//! is `new` + a `build` with empty edits.
+//!
+//! Everything here works in the session's **world (positioned) frame** — the app stores edits in
+//! the object's local frame and transforms them before calling `build`.
+
+use crate::detect::{island_points, overhang_points};
+use crate::route;
+use crate::solid::SolidGrid;
+use crate::{avoid_holes, realize, thin_points};
+use glam::Vec3;
+use oni_geo::support::{
+    SupportConfig, SupportEdits, SupportError, SupportPoint, SupportPointKind, SupportStructure,
+};
+use oni_geo::{DrainHole, PositionedModel};
+
+/// Cached detection state for one placed model + config; see the module docs.
+pub struct SupportSession {
+    grid: SolidGrid,
+    cfg: SupportConfig,
+    /// Detected + thinned auto contact points, **before** drain-hole avoidance (which depends on
+    /// the model's editable drain holes and therefore runs per `build`).
+    auto_points: Vec<SupportPoint>,
+}
+
+impl SupportSession {
+    pub fn new(model: &PositionedModel, cfg: &SupportConfig) -> Result<Self, SupportError> {
+        if model.mesh.is_empty() {
+            return Err(SupportError::EmptyModel);
+        }
+        // Voxelize once: islands + all routing collision queries run against this (robust on
+        // imperfect meshes), so nothing slips through the model.
+        let grid = SolidGrid::build(model);
+        let mut points = overhang_points(model, cfg);
+        points.extend(island_points(&grid));
+        let auto_points = thin_points(points, cfg.point_spacing_mm);
+        Ok(Self {
+            grid,
+            cfg: *cfg,
+            auto_points,
+        })
+    }
+
+    /// The config this session detected with; a differing config means the session is stale.
+    pub fn cfg(&self) -> &SupportConfig {
+        &self.cfg
+    }
+
+    /// Radius within which a removal/override marker matches "its" point: wide enough to absorb
+    /// the voxel re-quantization drift between regenerations (island anchors snap to cell
+    /// centres), narrow enough that nearest-match can't wander onto a different feature's anchor.
+    fn match_radius(&self) -> f32 {
+        (1.5 * self.grid.cell()).max(0.6)
+    }
+
+    /// Build the routed structure with `edits` applied (world frame — pass
+    /// `&SupportEdits::default()` for pure auto). `drain_holes` are the model's world capsules:
+    /// contacts are nudged off hole mouths, and any that can't be relocated go `unsupported`.
+    ///
+    /// Order matters: merge (auto + manual) → hole-avoid → removals → overrides → route. Markers
+    /// are matched **after** hole avoidance so they anchor to the positions the user actually
+    /// clicked in the viewport (the nudged ones), and removals skip `Manual` points — the app
+    /// deletes manual placements from `edits.added` directly, so a leftover removal marker near a
+    /// later manual placement must not eat it.
+    pub fn build(&self, edits: &SupportEdits, drain_holes: &[DrainHole]) -> SupportStructure {
+        // `manual_only` drops the auto layer: the user is supporting this object by hand from
+        // scratch, so an added point must not surprise-spawn the whole auto set alongside it.
+        let mut pts = if edits.manual_only {
+            Vec::new()
+        } else {
+            self.auto_points.clone()
+        };
+        for a in &edits.added {
+            pts.push(SupportPoint {
+                pos: a.pos,
+                kind: SupportPointKind::Manual,
+                strength: a.strength,
+            });
+        }
+        let (mut pts, hole_blocked) = avoid_holes(pts, drain_holes, &self.cfg);
+
+        let r_match = self.match_radius();
+        for m in &edits.removed {
+            if let Some(i) = nearest_within(&pts, *m, r_match, true) {
+                pts.remove(i);
+            }
+        }
+        for (anchor, class) in &edits.overrides {
+            if let Some(i) = nearest_within(&pts, *anchor, r_match, false) {
+                pts[i].strength = Some(*class);
+            }
+        }
+
+        let mut routed = route::route(&self.grid, &pts, &self.cfg);
+        routed.unsupported.extend(hole_blocked);
+        let mut structure = SupportStructure {
+            points: pts,
+            tips: routed.tips,
+            pillars: routed.pillars,
+            bridges: routed.bridges,
+            unsupported: routed.unsupported,
+            raft: self.cfg.raft,
+            geometry: None,
+        };
+        structure.geometry = Some(realize(&structure, &self.cfg));
+        structure
+    }
+}
+
+/// Index of the point nearest `target` within `radius`; `skip_manual` exempts user placements.
+fn nearest_within(
+    pts: &[SupportPoint],
+    target: Vec3,
+    radius: f32,
+    skip_manual: bool,
+) -> Option<usize> {
+    let r2 = radius * radius;
+    let mut best: Option<(f32, usize)> = None;
+    for (i, p) in pts.iter().enumerate() {
+        if skip_manual && p.kind == SupportPointKind::Manual {
+            continue;
+        }
+        let d2 = (p.pos - target).length_squared();
+        if d2 <= r2 && best.is_none_or(|(bd, _)| d2 < bd) {
+            best = Some((d2, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+    use oni_geo::support::{ManualSupport, SupportGenerator, SupportStrength};
+    use oni_geo::{Mesh, PositionedModel, Triangle};
+
+    fn box_mesh(min: Vec3, size: Vec3) -> Mesh {
+        let v = |dx: f32, dy: f32, dz: f32| Vec3::new(min.x + dx, min.y + dy, min.z + dz);
+        let (sx, sy, sz) = (size.x, size.y, size.z);
+        let p = [
+            v(0.0, 0.0, 0.0),
+            v(sx, 0.0, 0.0),
+            v(sx, sy, 0.0),
+            v(0.0, sy, 0.0),
+            v(0.0, 0.0, sz),
+            v(sx, 0.0, sz),
+            v(sx, sy, sz),
+            v(0.0, sy, sz),
+        ];
+        let quad = |a, b, c, d| {
+            [
+                Triangle::new(p[a], p[b], p[c]),
+                Triangle::new(p[a], p[c], p[d]),
+            ]
+        };
+        let mut t = Vec::new();
+        for q in [
+            quad(0, 3, 2, 1),
+            quad(4, 5, 6, 7),
+            quad(0, 1, 5, 4),
+            quad(2, 3, 7, 6),
+            quad(1, 2, 6, 5),
+            quad(0, 4, 7, 3),
+        ] {
+            t.extend(q);
+        }
+        Mesh::new(t)
+    }
+
+    /// A floating slab (needs supports) as the shared fixture.
+    fn slab_session() -> (SupportSession, SupportStructure) {
+        let model = PositionedModel::new(box_mesh(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(10.0, 10.0, 0.4),
+        ));
+        let s = SupportSession::new(&model, &SupportConfig::default()).unwrap();
+        let auto = s.build(&SupportEdits::default(), &[]);
+        (s, auto)
+    }
+
+    #[test]
+    fn empty_edits_match_the_auto_generator() {
+        let model = PositionedModel::new(box_mesh(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(10.0, 10.0, 0.4),
+        ));
+        let via_session = SupportSession::new(&model, &SupportConfig::default())
+            .unwrap()
+            .build(&SupportEdits::default(), &[]);
+        let via_generator = crate::AutoSupportGenerator
+            .generate(&model, &SupportConfig::default())
+            .unwrap();
+        assert_eq!(via_session.tips.len(), via_generator.tips.len());
+        assert_eq!(via_session.pillars.len(), via_generator.pillars.len());
+    }
+
+    #[test]
+    fn manual_addition_is_routed_as_mandatory() {
+        let (s, auto) = slab_session();
+        let edits = SupportEdits {
+            added: vec![ManualSupport {
+                pos: Vec3::new(1.7, 1.7, 5.0),
+                strength: Some(SupportStrength::Heavy),
+            }],
+            ..Default::default()
+        };
+        let built = s.build(&edits, &[]);
+        assert_eq!(built.tips.len(), auto.tips.len() + 1, "one more support");
+        // The manual tip exists at the placement, with Heavy radii on tip + pillar.
+        let (hp, hc, _) = SupportStrength::Heavy.radii();
+        let tip = built
+            .tips
+            .iter()
+            .find(|t| (t.contact.x - 1.7).hypot(t.contact.y - 1.7) < 0.3)
+            .expect("manual tip placed");
+        assert!((tip.radius_mm - hc).abs() < 1e-6);
+        assert!((tip.pillar_radius_mm - hp).abs() < 1e-6);
+        assert!(
+            built
+                .pillars
+                .iter()
+                .any(|p| (p.radius_mm - hp).abs() < 1e-6),
+            "a Heavy pillar exists"
+        );
+        assert!(
+            built
+                .points
+                .iter()
+                .any(|p| p.kind == SupportPointKind::Manual),
+            "manual point persisted in the resolved set"
+        );
+    }
+
+    #[test]
+    fn removal_suppresses_only_the_nearest_point() {
+        let (s, auto) = slab_session();
+        let victim = auto.tips[0].contact;
+        let edits = SupportEdits {
+            removed: vec![victim],
+            ..Default::default()
+        };
+        let built = s.build(&edits, &[]);
+        assert_eq!(built.tips.len(), auto.tips.len() - 1, "exactly one removed");
+        assert!(
+            !built
+                .tips
+                .iter()
+                .any(|t| (t.contact - victim).length() < 0.05),
+            "the clicked support is gone"
+        );
+    }
+
+    #[test]
+    fn override_changes_one_pillar_only() {
+        let (s, auto) = slab_session();
+        let target = auto.tips[0].contact;
+        let edits = SupportEdits {
+            overrides: vec![(target, SupportStrength::Heavy)],
+            ..Default::default()
+        };
+        let built = s.build(&edits, &[]);
+        assert_eq!(built.tips.len(), auto.tips.len(), "same support count");
+        let (hp, hc, _) = SupportStrength::Heavy.radii();
+        let heavy_tips: Vec<_> = built
+            .tips
+            .iter()
+            .filter(|t| (t.radius_mm - hc).abs() < 1e-6 && (t.pillar_radius_mm - hp).abs() < 1e-6)
+            .collect();
+        assert_eq!(heavy_tips.len(), 1, "exactly one support went Heavy");
+        assert!(
+            (heavy_tips[0].contact - target).length() < 0.05,
+            "and it's the one that was clicked"
+        );
+    }
+
+    #[test]
+    fn removal_marker_never_eats_a_manual_point() {
+        let (s, auto) = slab_session();
+        let spot = auto.tips[0].contact;
+        // Remove the auto point, then place a manual support at the same spot: the leftover
+        // removal marker must not kill the manual placement.
+        let edits = SupportEdits {
+            added: vec![ManualSupport {
+                pos: spot,
+                strength: None,
+            }],
+            removed: vec![spot],
+            ..Default::default()
+        };
+        let built = s.build(&edits, &[]);
+        assert_eq!(
+            built.tips.len(),
+            auto.tips.len(),
+            "auto gone, manual in its place"
+        );
+        assert!(
+            built
+                .points
+                .iter()
+                .any(|p| p.kind == SupportPointKind::Manual && (p.pos - spot).length() < 0.05),
+            "the manual point survives its co-located removal marker"
+        );
+    }
+
+    #[test]
+    fn legacy_zero_radius_structures_realize_with_config_radii() {
+        // Structures saved before per-support strength have tip.pillar_radius_mm == 0 and
+        // pillar.foot_radius_mm == 0 (serde defaults) — realize must fall back to the config.
+        let (s, auto) = slab_session();
+        let cfg = *s.cfg();
+        let mut legacy = auto.clone();
+        for t in &mut legacy.tips {
+            t.pillar_radius_mm = 0.0;
+        }
+        for p in &mut legacy.pillars {
+            p.foot_radius_mm = 0.0;
+        }
+        let modern = realize(&auto, &cfg);
+        let old = realize(&legacy, &cfg);
+        assert_eq!(
+            modern.triangles.len(),
+            old.triangles.len(),
+            "legacy fallback must reproduce the same geometry"
+        );
+        let (ba, bb) = (modern.aabb().unwrap(), old.aabb().unwrap());
+        assert!((ba.min - bb.min).length() < 1e-4 && (ba.max - bb.max).length() < 1e-4);
+    }
+}

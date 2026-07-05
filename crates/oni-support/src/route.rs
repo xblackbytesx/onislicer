@@ -45,17 +45,22 @@ pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> 
     let mut tips = Vec::with_capacity(points.len());
     let mut pillars = Vec::new();
     let mut unsupported = Vec::new();
-    // The body radius the descending pillar must keep clear (covers the column; the flared foot is a
-    // touch wider but only at the very base).
-    let r = cfg.pillar_radius_mm.max(0.05);
-    // A body obstruction within this of the centreline's landing height is the landing surface
-    // itself (locally sloped ground under the disc), not a wall to avoid: the pillar merges into it.
-    let tol = r.max(2.0 * grid.cell());
 
     for p in points {
         let contact = p.pos;
+        // Per-support radii: the point's own strength class if overridden/manually set, else the
+        // config (the global preset). Everything downstream — body clearance, tip taper, foot —
+        // follows the point's own radii, so one Heavy pillar among Lights is really heavier.
+        let (pillar_r, contact_r, base_r) = radii_for(p, cfg);
+        // The body radius the descending pillar must keep clear (covers the column; the flared
+        // foot is a touch wider but only at the very base).
+        let r = pillar_r.max(0.05);
+        // A body obstruction within this of the centreline's landing height is the landing
+        // surface itself (locally sloped ground under the disc), not a wall to avoid: the pillar
+        // merges into it.
+        let tol = r.max(2.0 * grid.cell());
         let landing = straight_landing(grid, contact, cfg, r, tol)
-            .or_else(|| find_clear_column(grid, contact, cfg, r, tol))
+            .or_else(|| find_clear_column(grid, contact, cfg, r, contact_r, tol))
             .or_else(|| {
                 // Last resort for mandatory anchors: an island with no anchor *will* print
                 // detached, strictly worse than a support grazing a neighbouring wall. Rest
@@ -85,13 +90,15 @@ pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> 
         tips.push(SupportTip {
             contact,
             base: tip_base,
-            radius_mm: cfg.contact_radius_mm,
+            radius_mm: contact_r,
+            pillar_radius_mm: pillar_r,
         });
         if l.joint_z > l.z + 0.05 {
             pillars.push(Pillar {
                 base: Vec3::new(l.x, l.y, l.z),
                 top: tip_base,
-                radius_mm: cfg.pillar_radius_mm,
+                radius_mm: pillar_r,
+                foot_radius_mm: base_r,
                 on_plate: l.on_plate,
             });
         }
@@ -102,6 +109,19 @@ pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> 
         pillars,
         bridges: Vec::new(),
         unsupported,
+    }
+}
+
+/// `(pillar_radius, contact_radius, base_radius)` for a point: its own strength class, else the
+/// config's global values.
+fn radii_for(p: &SupportPoint, cfg: &SupportConfig) -> (f32, f32, f32) {
+    match p.strength {
+        Some(s) => s.radii(),
+        None => (
+            cfg.pillar_radius_mm,
+            cfg.contact_radius_mm,
+            cfg.base_radius_mm,
+        ),
     }
 }
 
@@ -167,6 +187,7 @@ fn find_clear_column(
     contact: Vec3,
     cfg: &SupportConfig,
     r: f32,
+    contact_r: f32,
     tol: f32,
 ) -> Option<Landing> {
     let max_off = (cfg.tip_length_mm * 1.5).clamp(2.0, 8.0);
@@ -188,13 +209,7 @@ fn find_clear_column(
                 continue;
             }
             let base = Vec3::new(qx, qy, joint_z);
-            if segment_clear_tapered(
-                grid,
-                base,
-                cfg.pillar_radius_mm,
-                contact,
-                cfg.contact_radius_mm.max(0.05),
-            ) {
+            if segment_clear_tapered(grid, base, r, contact, contact_r.max(0.05)) {
                 return Some(Landing {
                     x: qx,
                     y: qy,
@@ -272,10 +287,7 @@ mod tests {
     }
 
     fn pt(x: f32, y: f32, z: f32) -> SupportPoint {
-        SupportPoint {
-            pos: Vec3::new(x, y, z),
-            kind: SupportPointKind::Island,
-        }
+        SupportPoint::new(Vec3::new(x, y, z), SupportPointKind::Island)
     }
 
     #[test]
@@ -411,10 +423,7 @@ mod tests {
             routed.pillars.iter().map(|p| p.base).collect::<Vec<_>>()
         );
 
-        let overhang = SupportPoint {
-            pos: Vec3::new(10.0, 10.0, 14.0),
-            kind: SupportPointKind::Overhang,
-        };
+        let overhang = SupportPoint::new(Vec3::new(10.0, 10.0, 14.0), SupportPointKind::Overhang);
         let routed = route(&grid, &[overhang], &cfg);
         assert!(
             routed.tips.is_empty(),

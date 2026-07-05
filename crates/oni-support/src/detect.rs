@@ -28,10 +28,7 @@ pub fn overhang_points(model: &PositionedModel, cfg: &SupportConfig) -> Vec<Supp
         }
         for p in sample_triangle(&tri, spacing) {
             if p.z > PLATE_EPS_MM {
-                pts.push(SupportPoint {
-                    pos: p,
-                    kind: SupportPointKind::Overhang,
-                });
+                pts.push(SupportPoint::new(p, SupportPointKind::Overhang));
             }
         }
     }
@@ -166,10 +163,10 @@ pub fn island_points(grid: &SolidGrid) -> Vec<SupportPoint> {
                 }
                 let px = (best % nx) as f32 + 0.5;
                 let py = (best / nx) as f32 + 0.5;
-                pts.push(SupportPoint {
-                    pos: Vec3::new(ox + px * cell, oy + py * cell, plane_z),
-                    kind: SupportPointKind::Island,
-                });
+                pts.push(SupportPoint::new(
+                    Vec3::new(ox + px * cell, oy + py * cell, plane_z),
+                    SupportPointKind::Island,
+                ));
             }
             for &i in &comp {
                 new_grounded[i] = true;
