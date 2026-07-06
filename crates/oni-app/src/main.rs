@@ -70,6 +70,14 @@ const SUPPORT_REGEN_DEBOUNCE: f64 = 0.25;
 /// UI accent (amber) — active tab, selections, focus. Mirrors the viewport's selected-object colour.
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(238, 158, 64);
 const WARN: egui::Color32 = egui::Color32::from_rgb(230, 110, 60);
+/// Stage-bar band fill — darker than the default panel fill so the workflow tabs read as their
+/// own chrome layer between the text menubar and the workspace.
+const STAGE_BAR_FILL: egui::Color32 = egui::Color32::from_gray(21);
+/// Inset background of segmented controls (darker than the side panel they sit on).
+const SEGMENT_BG: egui::Color32 = egui::Color32::from_gray(18);
+/// Corner margin of the floating view-controls overlay (snug top-right of the viewport). The
+/// clip slider shares that edge, so its track starts *below* the overlay (see `clip_track`).
+const VIEW_OVERLAY_MARGIN: f32 = 12.0;
 
 /// Named Phosphor icon glyphs used in the UI (the font is registered in `setup_style`). Aliased so
 /// call sites read intent, not codepoints.
@@ -234,6 +242,55 @@ impl Tab {
             Tab::Layout => "Layout",
             Tab::Prepare => "Prepare",
             Tab::Export => "Export",
+        }
+    }
+}
+
+/// The Prepare stage's active tool (Lychee-style: one tool at a time, its settings are the only
+/// panel shown, and it owns viewport clicks). `Hollow` is the neutral default — it has no click
+/// behavior, so clicking in the viewport still selects objects. Transient (not persisted), like
+/// `Tab`. Replaces the old independent `placing_drain`/`editing_supports` booleans, making mutual
+/// exclusion structural.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PrepareTool {
+    #[default]
+    Hollow,
+    Drain,
+    Supports,
+}
+
+impl PrepareTool {
+    const ALL: [PrepareTool; 3] = [
+        PrepareTool::Hollow,
+        PrepareTool::Drain,
+        PrepareTool::Supports,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            PrepareTool::Hollow => "Hollow",
+            PrepareTool::Drain => "Drain holes",
+            PrepareTool::Supports => "Supports",
+        }
+    }
+}
+
+/// Sub-mode of the Supports tool: auto-generation settings, the raft, or the manual edit mode
+/// (the only sub-mode that captures viewport clicks).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SupportsMode {
+    #[default]
+    Auto,
+    Raft,
+    Edit,
+}
+
+impl SupportsMode {
+    const ALL: [SupportsMode; 3] = [SupportsMode::Auto, SupportsMode::Raft, SupportsMode::Edit];
+    fn label(self) -> &'static str {
+        match self {
+            SupportsMode::Auto => "Auto",
+            SupportsMode::Raft => "Raft",
+            SupportsMode::Edit => "Edit",
         }
     }
 }
@@ -595,13 +652,13 @@ struct App {
     /// responsive, and load-time multi-object re-hollows don't freeze).
     hollow_active: Option<HollowActive>,
     hollow_queue: VecDeque<HollowReq>,
-    /// Drain-hole placement: when true, clicks in the 3D view add/remove holes on the selected object.
-    placing_drain: bool,
+    /// Active Prepare-stage tool (Hollow = neutral; Drain/Supports-Edit capture viewport clicks).
+    /// Mutate via `set_prepare_tool` so marker/selection invariants hold.
+    prepare_tool: PrepareTool,
+    /// Sub-mode of the Supports tool. Mutate via `set_supports_mode`.
+    supports_mode: SupportsMode,
     /// Diameter (mm) of newly placed drain holes.
     drain_diameter_mm: f32,
-    /// Edit-supports tool: when true, clicks in the 3D view select support markers / add manual
-    /// supports on the selected object. Mutually exclusive with `placing_drain`.
-    editing_supports: bool,
     /// The support currently selected in the edit tool (on the selected object).
     selected_support: Option<SupportSel>,
     /// Strength class newly placed manual supports get; `None` = the panel's global preset.
@@ -724,9 +781,9 @@ impl App {
             hollow_wall_mm: 1.9,
             hollow_active: None,
             hollow_queue: VecDeque::new(),
-            placing_drain: false,
+            prepare_tool: PrepareTool::default(),
+            supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
-            editing_supports: false,
             selected_support: None,
             place_strength: None,
             recent,
@@ -988,6 +1045,9 @@ impl App {
     fn restore_snapshot(&mut self, snap: SceneSnapshot) {
         self.objects = snap.objects.clone();
         self.selected = snap.selected;
+        // The restored scene's support structure may differ — a marker selection into the old
+        // structure's indices must not survive.
+        self.selected_support = None;
         self.history_baseline_sig = self.scene_signature();
         self.history_baseline = snap;
         self.needs_rebuild = true;
@@ -2039,7 +2099,7 @@ impl App {
             scene_from_models(&models, self.selected, &unhealthy, build, self.over_height);
         add_supports_to_scene(&mut scene, &self.objects);
         add_drain_markers_to_scene(&mut scene, &self.objects);
-        if self.editing_supports {
+        if self.support_edit_active() {
             if let Some(s) = self.selected {
                 add_support_edit_markers(&mut scene, self.objects.get(s), self.selected_support);
             }
@@ -2168,6 +2228,8 @@ impl App {
     ) {
         // Computed before `vp` borrows `self.viewport` (a whole-`&self` call can't run while it's held).
         let sim_model = self.sim_model_matrix();
+        let drain_tool = self.drain_tool_active();
+        let support_edit = self.support_edit_active();
         let Some(vp) = self.viewport.as_mut() else {
             ui.centered_and_justified(|ui| {
                 ui.weak("3D viewport unavailable (wgpu backend not active).");
@@ -2229,10 +2291,10 @@ impl App {
                         pp.y,
                         rect,
                     );
-                } else if self.placing_drain {
+                } else if drain_tool {
                     // Drain-hole tool: add on the surface / remove an existing hole. (Drag still orbits.)
                     drain_click = Some(pointer_ray(&self.cam, rect, pp, aspect));
-                } else if self.editing_supports {
+                } else if support_edit {
                     // Edit-supports tool: select a marker / add a manual support. (Drag still orbits.)
                     support_click = Some(pointer_ray(&self.cam, rect, pp, aspect));
                 } else {
@@ -2905,6 +2967,8 @@ impl App {
         } else {
             Some(0)
         };
+        // A fresh scene shouldn't inherit a click-capturing tool from the previous one.
+        self.reset_prepare_tools();
         if let Some(i) = self
             .printer_ids
             .iter()
@@ -3119,7 +3183,9 @@ impl App {
         }
     }
 
-    /// Persistent top bar: File menu, printer selector + build info/warning, Settings.
+    /// Persistent top bar: a traditional plain-text menu row (File/Edit/Manage/Tools). Styled
+    /// deliberately quiet — small regular text, subtle gray hover, no accent chrome — so it reads
+    /// as the lowest layer of the navigation hierarchy (the stage bar below is the loud one).
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let mut do_open = false;
         let mut do_save = false;
@@ -3134,13 +3200,33 @@ impl App {
         let recent = self.recent.clone();
         let can_simulate = self.layer_count > 0;
 
+        // Scoped to the bar only: menu *popups* rebuild their style from `ctx.style()`, so their
+        // items keep the normal size/padding. The bar's menu entries must read as plain text
+        // ("links"), not buttons: no background rectangle in ANY state — feedback is text-colour
+        // only (brighten on hover, accent while the menu is open).
+        {
+            let style = ui.style_mut();
+            if let Some(f) = style.text_styles.get_mut(&egui::TextStyle::Button) {
+                f.size = 12.5;
+            }
+            style.spacing.button_padding = egui::vec2(6.0, 3.0);
+            let v = &mut style.visuals.widgets;
+            for w in [&mut v.inactive, &mut v.hovered, &mut v.active, &mut v.open] {
+                w.weak_bg_fill = egui::Color32::TRANSPARENT;
+                w.bg_fill = egui::Color32::TRANSPARENT;
+                w.bg_stroke = egui::Stroke::NONE;
+                w.expansion = 0.0;
+            }
+            v.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(185));
+            v.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(245));
+            v.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(245));
+            v.open.fg_stroke = egui::Stroke::new(1.0, ACCENT);
+        }
+
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{} OniSlicer", icons::BRAND))
-                    .strong()
-                    .color(ACCENT),
-            );
-            ui.separator();
+            ui.label(egui::RichText::new(icons::BRAND).size(13.0).color(ACCENT));
+            ui.label(egui::RichText::new("OniSlicer").size(12.5));
+            ui.add_space(6.0);
             ui.menu_button("File", |ui| {
                 if ui.button("Open project…").clicked() {
                     do_open = true;
@@ -3230,44 +3316,8 @@ impl App {
                 }
             });
 
-            // View controls live where the ⚙ button used to: right-aligned, so they read
-            // "… [Projection] [3D/2D]" (right_to_left adds the rightmost item first).
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let prev_view = self.view_mode;
-                egui::ComboBox::from_id_salt("view-mode-combo")
-                    .selected_text(self.view_mode.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.view_mode, ViewMode::Solid3D, "3D");
-                        ui.selectable_value(&mut self.view_mode, ViewMode::Mask2D, "2D mask");
-                    })
-                    .response
-                    .on_hover_text("Workspace view");
-                if self.view_mode != prev_view && self.view_mode == ViewMode::Mask2D {
-                    self.preview_dirty = true;
-                }
-                // Projection only applies to the 3D view; greyed (not hidden) in 2D so nothing reflows.
-                ui.add_enabled_ui(self.view_mode == ViewMode::Solid3D, |ui| {
-                    egui::ComboBox::from_id_salt("projection-combo")
-                        .selected_text(match self.cam.projection {
-                            Projection::Perspective => "Perspective",
-                            Projection::Orthographic => "Orthographic",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.cam.projection,
-                                Projection::Perspective,
-                                "Perspective",
-                            );
-                            ui.selectable_value(
-                                &mut self.cam.projection,
-                                Projection::Orthographic,
-                                "Orthographic",
-                            );
-                        })
-                        .response
-                        .on_hover_text("Projection");
-                });
-            });
+            // View controls (3D/2D + projection) live in `viewport_overlay`, not here — a
+            // traditional menubar is text-only.
         });
 
         if do_undo {
@@ -3310,20 +3360,130 @@ impl App {
         }
     }
 
-    /// Workflow-stage tabs at the top of the tools panel.
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for t in Tab::ALL {
-                if ui.selectable_label(self.tab == t, t.label()).clicked() && self.tab != t {
-                    self.tab = t;
-                    // Gizmo visibility depends on the stage, and leaving a stage cancels its active tool.
-                    self.placing_drain = false;
-                    self.editing_supports = false;
-                    self.selected_support = None;
-                    self.needs_rebuild = true;
-                }
-            }
-        });
+    /// The drain tool captures viewport clicks right now.
+    fn drain_tool_active(&self) -> bool {
+        self.tab == Tab::Prepare && self.prepare_tool == PrepareTool::Drain
+    }
+
+    /// The manual support-edit mode captures viewport clicks right now.
+    fn support_edit_active(&self) -> bool {
+        self.tab == Tab::Prepare
+            && self.prepare_tool == PrepareTool::Supports
+            && self.supports_mode == SupportsMode::Edit
+    }
+
+    /// Single mutation chokepoint for the Prepare tool: clears the marker selection and rebuilds
+    /// the scene only when the edit mode actually flips (its tip markers appear/disappear).
+    fn set_prepare_tool(&mut self, t: PrepareTool) {
+        let was_edit = self.support_edit_active();
+        self.prepare_tool = t;
+        if was_edit != self.support_edit_active() {
+            self.selected_support = None;
+            self.needs_rebuild = true;
+        }
+    }
+
+    /// Like [`Self::set_prepare_tool`] for the Supports sub-mode pills.
+    fn set_supports_mode(&mut self, m: SupportsMode) {
+        let was_edit = self.support_edit_active();
+        self.supports_mode = m;
+        if was_edit != self.support_edit_active() {
+            self.selected_support = None;
+            self.needs_rebuild = true;
+        }
+    }
+
+    /// Back to the neutral Prepare state: Hollow tool, and Edit demoted to Auto so re-entering
+    /// Prepare (or the Supports tool) never silently resumes click capture.
+    fn reset_prepare_tools(&mut self) {
+        self.prepare_tool = PrepareTool::Hollow;
+        if self.supports_mode == SupportsMode::Edit {
+            self.supports_mode = SupportsMode::Auto;
+        }
+        self.selected_support = None;
+    }
+
+    /// The workflow-stage bar: a full-width band under the menubar with the Layout / Prepare /
+    /// Export tabs centered and rendered as real filled tabs (active = amber fill + white text,
+    /// same treatment as the Slice button; hover = subtle fill) — the loudest layer of the
+    /// navigation hierarchy, deliberately unlike the quiet text menubar above it and the small
+    /// segmented tool strips inside the panels below. Hand-painted like `segmented`, because
+    /// `Button::fill` can't vary per state.
+    fn stage_bar(&mut self, ctx: &egui::Context) {
+        const TAB_FONT: f32 = 14.5;
+        const TAB_H: f32 = 30.0;
+        const TAB_PAD_X: f32 = 20.0;
+        const TAB_GAP: f32 = 8.0;
+        egui::TopBottomPanel::top("stage-bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(STAGE_BAR_FILL)
+                    .inner_margin(egui::Margin::symmetric(10.0, 7.0)),
+            )
+            .show(ctx, |ui| {
+                // Measure the row to center it (galley width is colour-independent, so the
+                // active tab's tint never shifts the layout).
+                let font = egui::FontId::proportional(TAB_FONT);
+                let widths: Vec<f32> = Tab::ALL
+                    .iter()
+                    .map(|t| {
+                        ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                t.label().to_owned(),
+                                font.clone(),
+                                egui::Color32::WHITE,
+                            )
+                        })
+                        .size()
+                        .x + 2.0 * TAB_PAD_X
+                    })
+                    .collect();
+                let total: f32 = widths.iter().sum::<f32>() + TAB_GAP * (Tab::ALL.len() - 1) as f32;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = TAB_GAP;
+                    ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
+                    for (t, w) in Tab::ALL.into_iter().zip(widths) {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(w, TAB_H), egui::Sense::click());
+                        if resp.clicked() && self.tab != t {
+                            self.tab = t;
+                            // Gizmo visibility depends on the stage, and leaving a stage cancels
+                            // its active tool.
+                            self.reset_prepare_tools();
+                            self.needs_rebuild = true;
+                        }
+                        // Paint from post-click state so a switch shows in the same frame.
+                        let active = self.tab == t;
+                        if active {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::Rounding::same(6.0),
+                                ACCENT.gamma_multiply(0.85),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::Rounding::same(6.0),
+                                egui::Color32::from_gray(40),
+                            );
+                        }
+                        let color = if active {
+                            egui::Color32::WHITE
+                        } else if resp.hovered() {
+                            egui::Color32::from_gray(235)
+                        } else {
+                            egui::Color32::from_gray(190)
+                        };
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            t.label(),
+                            font.clone(),
+                            color,
+                        );
+                    }
+                });
+            });
     }
 
     /// Layout stage: objects on the plate + the selected object's transform (the only stage with
@@ -3456,174 +3616,177 @@ impl App {
 
     /// Prepare stage: model-prep tools for the selected object — hollow, drain holes, supports, rafts.
     /// No transform gizmos here, so working on holes/supports never nudges the model.
+    /// Prepare stage: an object picker + a Lychee-style tool strip (Hollow | Drain holes |
+    /// Supports) showing exactly **one** tool's panel at a time. The active tool owns viewport
+    /// clicks (Drain places/removes holes, Supports▸Edit edits supports); Hollow is the neutral
+    /// tool, so clicks keep selecting objects. Esc from any tool returns to Hollow.
     fn prepare_tab(&mut self, ui: &mut egui::Ui) {
+        if self.objects.is_empty() {
+            ui.weak("Add a model in the Layout stage to prepare it.");
+            return;
+        }
+        self.object_picker_row(ui);
+        self.prepare_tool_strip(ui);
+        ui.separator();
         let Some(s) = self.selected else {
-            ui.weak("Select an object in the Layout stage to prepare it.");
+            ui.weak("Pick an object above.");
             return;
         };
-        let mut do_hollow = false;
-        let mut do_solid = false;
-        {
-            let pending = self
-                .objects
-                .get(s)
-                .is_some_and(|o| self.hollow_pending(o.id));
-            section(ui, "Hollow", |ui| {
-                let has = self
-                    .objects
-                    .get(s)
-                    .map(|o| o.hollow_shell.is_some())
-                    .unwrap_or(false);
-                ui.horizontal(|ui| {
-                    ui.label("Wall thickness mm");
-                    ui.add(
-                        egui::DragValue::new(&mut self.hollow_wall_mm)
-                            .speed(0.1)
-                            .range(0.2..=10.0),
-                    );
-                });
-                ui.add_enabled_ui(!pending, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Hollow").clicked() {
-                            do_hollow = true;
-                        }
-                        if has && ui.button("Solid").clicked() {
-                            do_solid = true;
-                        }
-                    });
-                });
-                if pending {
-                    ui.weak("Hollowing… (running in the background)");
-                } else if has {
-                    ui.weak(
-                        "Hollow · outer surface unchanged; the cap / 2D preview show the cavity.",
-                    );
-                } else {
-                    ui.weak("Solid · Hollow offsets an inner shell inward by the wall thickness.");
-                }
-            });
-
-            let mut do_clear_drain = false;
-            section(ui, "Drain holes", |ui| {
-                let count = self
-                    .objects
-                    .get(s)
-                    .map(|o| o.drain_holes.len())
-                    .unwrap_or(0);
-                ui.horizontal(|ui| {
-                    let label = if self.placing_drain {
-                        "Placing… (click to finish)"
-                    } else {
-                        "Place drain holes"
-                    };
-                    if ui.selectable_label(self.placing_drain, label).clicked() {
-                        self.placing_drain = !self.placing_drain;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Diameter mm");
-                    ui.add(
-                        egui::DragValue::new(&mut self.drain_diameter_mm)
-                            .speed(0.1)
-                            .range(1.0..=8.0),
-                    );
-                    if count > 0 && ui.button("Clear").clicked() {
-                        do_clear_drain = true;
-                    }
-                });
-                if self.placing_drain {
-                    ui.weak("Click the surface to add a hole; click a hole to remove it. (Drag still orbits.)");
-                } else {
-                    ui.weak(format!(
-                        "{count} hole(s) · drains the cavity through the wall."
-                    ));
-                }
-            });
-
-            if do_hollow {
-                self.hollow_object(s);
-            }
-            if do_solid {
-                self.solidify_object(s);
-            }
-            if do_clear_drain {
-                if let Some(o) = self.objects.get_mut(s) {
-                    o.drain_holes.clear();
-                }
-                self.needs_rebuild = true;
-                self.status = "Cleared drain holes.".to_string();
-            }
+        match self.prepare_tool {
+            PrepareTool::Hollow => self.hollow_panel(ui, s),
+            PrepareTool::Drain => self.drain_panel(ui, s),
+            PrepareTool::Supports => self.supports_panel(ui, s),
         }
-        self.supports_tab(ui);
+        // Esc backs any click-capturing tool out to the neutral one — unless a modal is open
+        // (the overlay closes on Esc itself; without this guard one keypress would do both).
+        if self.prepare_tool != PrepareTool::Hollow
+            && !self.show_settings
+            && !self.show_manage
+            && !ui.ctx().wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.set_prepare_tool(PrepareTool::Hollow);
+        }
     }
 
-    /// Auto-support settings + generate/clear for the selected object — a sub-section of the Prepare
-    /// stage (rendered after Hollow + Drain holes).
-    fn supports_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(s) = self.selected else {
-            ui.weak("Select an object in the Layout stage to add supports.");
+    /// Compact object selector at the top of Prepare — the way to switch objects while a tool
+    /// (Drain / Supports▸Edit) is capturing viewport clicks. Switching drops the support-marker
+    /// selection (it indexes the old object's structure) but keeps the active tool.
+    fn object_picker_row(&mut self, ui: &mut egui::Ui) {
+        let names: Vec<String> = self.objects.iter().map(|o| o.name.clone()).collect();
+        let current = self.selected.and_then(|s| names.get(s).cloned());
+        let mut pick: Option<usize> = None;
+        ui.horizontal(|ui| {
+            ui.label("Object");
+            egui::ComboBox::from_id_salt("prepare-object")
+                .selected_text(current.unwrap_or_else(|| "Select an object…".into()))
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_label(self.selected == Some(i), n).clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                });
+        });
+        if let Some(i) = pick {
+            if self.selected != Some(i) {
+                self.selected = Some(i);
+                self.selected_support = None;
+                self.needs_rebuild = true;
+            }
+        }
+    }
+
+    /// The segmented Prepare tool strip: selecting a tool shows its panel and activates its
+    /// viewport behavior — there are no separate "start placing" buttons anymore.
+    fn prepare_tool_strip(&mut self, ui: &mut egui::Ui) {
+        let opts = PrepareTool::ALL.map(|t| (t, t.label()));
+        if let Some(t) = segmented(ui, "prepare-tools", self.prepare_tool, &opts, 26.0) {
+            self.set_prepare_tool(t);
+        }
+    }
+
+    /// Hollow tool panel (the neutral tool — no viewport click behavior).
+    fn hollow_panel(&mut self, ui: &mut egui::Ui, s: usize) {
+        let mut do_hollow = false;
+        let mut do_solid = false;
+        let pending = self
+            .objects
+            .get(s)
+            .is_some_and(|o| self.hollow_pending(o.id));
+        section(ui, "Hollow", |ui| {
+            let has = self
+                .objects
+                .get(s)
+                .map(|o| o.hollow_shell.is_some())
+                .unwrap_or(false);
+            ui.horizontal(|ui| {
+                ui.label("Wall thickness mm");
+                ui.add(
+                    egui::DragValue::new(&mut self.hollow_wall_mm)
+                        .speed(0.1)
+                        .range(0.2..=10.0),
+                );
+            });
+            ui.add_enabled_ui(!pending, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Hollow").clicked() {
+                        do_hollow = true;
+                    }
+                    if has && ui.button("Solid").clicked() {
+                        do_solid = true;
+                    }
+                });
+            });
+            if pending {
+                ui.weak("Hollowing… (running in the background)");
+            } else if has {
+                ui.weak("Hollow · outer surface unchanged; the cap / 2D preview show the cavity.");
+            } else {
+                ui.weak("Solid · Hollow offsets an inner shell inward by the wall thickness.");
+            }
+        });
+        if do_hollow {
+            self.hollow_object(s);
+        }
+        if do_solid {
+            self.solidify_object(s);
+        }
+    }
+
+    /// Drain-hole tool panel — while this tool is selected, viewport clicks add/remove holes
+    /// (the how-to lives in the status bar, not here).
+    fn drain_panel(&mut self, ui: &mut egui::Ui, s: usize) {
+        let mut do_clear_drain = false;
+        section(ui, "Drain holes", |ui| {
+            let count = self
+                .objects
+                .get(s)
+                .map(|o| o.drain_holes.len())
+                .unwrap_or(0);
+            ui.horizontal(|ui| {
+                ui.label("Diameter mm");
+                ui.add(
+                    egui::DragValue::new(&mut self.drain_diameter_mm)
+                        .speed(0.1)
+                        .range(1.0..=8.0),
+                );
+                if count > 0 && ui.button("Clear").clicked() {
+                    do_clear_drain = true;
+                }
+            });
+            ui.weak(format!(
+                "{count} hole(s) · drains the cavity through the wall."
+            ));
+        });
+        if do_clear_drain {
+            if let Some(o) = self.objects.get_mut(s) {
+                o.drain_holes.clear();
+            }
+            self.needs_rebuild = true;
+            self.status = "Cleared drain holes.".to_string();
+        }
+    }
+
+    /// Supports tool panel: Auto | Raft | Edit sub-mode pills, one sub-view at a time. Edit is
+    /// the only sub-mode that captures viewport clicks; Generate/Clear are shown for Auto + Raft
+    /// (Edit regenerates implicitly per click).
+    fn supports_panel(&mut self, ui: &mut egui::Ui, s: usize) {
+        let opts = SupportsMode::ALL.map(|m| (m, m.label()));
+        if let Some(m) = segmented(ui, "supports-mode", self.supports_mode, &opts, 22.0) {
+            self.set_supports_mode(m);
+        }
+        match self.supports_mode {
+            SupportsMode::Auto => self.supports_auto_view(ui),
+            SupportsMode::Raft => self.raft_view(ui),
+            SupportsMode::Edit => self.supports_edit_view(ui, s),
+        }
+        if self.supports_mode == SupportsMode::Edit {
             return;
-        };
+        }
+
         let mut do_generate = false;
         let mut do_clear = false;
-        section(ui, "Auto-support", |ui| {
-            let prev_density = self.support_density;
-            egui::ComboBox::from_label("Density")
-                .selected_text(self.support_density.label())
-                .show_ui(ui, |ui| {
-                    for d in SupportDensity::ALL {
-                        ui.selectable_value(&mut self.support_density, d, d.label());
-                    }
-                });
-            if self.support_density != prev_density {
-                self.support_cfg.point_spacing_mm = self.support_density.spacing_mm();
-            }
-            let prev_strength = self.support_strength;
-            egui::ComboBox::from_label("Strength")
-                .selected_text(self.support_strength.label())
-                .show_ui(ui, |ui| {
-                    for st in SupportStrength::ALL {
-                        ui.selectable_value(&mut self.support_strength, st, st.label());
-                    }
-                });
-            if self.support_strength != prev_strength {
-                apply_strength(self.support_strength, &mut self.support_cfg);
-            }
-            ui.horizontal(|ui| {
-                ui.label("Overhang °");
-                ui.add(egui::DragValue::new(&mut self.support_cfg.overhang_angle_deg).speed(1.0));
-                ui.label("Spacing mm");
-                ui.add(egui::DragValue::new(&mut self.support_cfg.point_spacing_mm).speed(0.1));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Pillar r");
-                ui.add(egui::DragValue::new(&mut self.support_cfg.pillar_radius_mm).speed(0.05));
-                ui.label("Tip r");
-                ui.add(egui::DragValue::new(&mut self.support_cfg.contact_radius_mm).speed(0.01));
-            });
-            ui.checkbox(
-                &mut self.support_cfg.allow_on_model,
-                "Allow supports on model",
-            );
-            ui.horizontal(|ui| {
-                ui.label("Elevation mm");
-                ui.add(
-                    egui::DragValue::new(&mut self.support_cfg.lift_mm)
-                        .speed(0.5)
-                        .range(0.0..=50.0),
-                )
-                .on_hover_text("Lift the model off the plate when generating supports (0 = flat).");
-            });
-            self.support_cfg.overhang_angle_deg =
-                self.support_cfg.overhang_angle_deg.clamp(5.0, 85.0);
-            self.support_cfg.point_spacing_mm = self.support_cfg.point_spacing_mm.clamp(0.5, 20.0);
-            self.support_cfg.pillar_radius_mm = self.support_cfg.pillar_radius_mm.clamp(0.1, 3.0);
-            self.support_cfg.contact_radius_mm =
-                self.support_cfg.contact_radius_mm.clamp(0.05, 1.0);
-        });
-
-        self.raft_section(ui);
-
         let has = self
             .objects
             .get(s)
@@ -3651,8 +3814,6 @@ impl App {
         }
         ui.weak("Raft + elevation apply on the next Generate.");
 
-        self.manual_supports_section(ui, s);
-
         if do_generate {
             // Generate always (re)enables the auto layer; manual edits stay applied on top.
             if let Some(o) = self.objects.get_mut(s) {
@@ -3665,33 +3826,97 @@ impl App {
         }
     }
 
-    /// The "Manual edit" sub-section of the Supports panel: the edit tool toggle, the placement
-    /// strength, and the selected support's card (strength override + remove).
-    fn manual_supports_section(&mut self, ui: &mut egui::Ui, s: usize) {
+    /// The Auto sub-view: Density/Strength presets up front, the numeric tuning folded away
+    /// behind a collapsed "Advanced" header (Lychee-style — presets are the primary interface).
+    fn supports_auto_view(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Auto-support", |ui| {
+            let prev_density = self.support_density;
+            egui::ComboBox::from_label("Density")
+                .selected_text(self.support_density.label())
+                .show_ui(ui, |ui| {
+                    for d in SupportDensity::ALL {
+                        ui.selectable_value(&mut self.support_density, d, d.label());
+                    }
+                });
+            if self.support_density != prev_density {
+                self.support_cfg.point_spacing_mm = self.support_density.spacing_mm();
+            }
+            let prev_strength = self.support_strength;
+            egui::ComboBox::from_label("Strength")
+                .selected_text(self.support_strength.label())
+                .show_ui(ui, |ui| {
+                    for st in SupportStrength::ALL {
+                        ui.selectable_value(&mut self.support_strength, st, st.label());
+                    }
+                });
+            if self.support_strength != prev_strength {
+                apply_strength(self.support_strength, &mut self.support_cfg);
+            }
+            egui::CollapsingHeader::new("Advanced")
+                .id_salt("supports-advanced")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Overhang °");
+                        ui.add(
+                            egui::DragValue::new(&mut self.support_cfg.overhang_angle_deg)
+                                .speed(1.0),
+                        );
+                        ui.label("Spacing mm");
+                        ui.add(
+                            egui::DragValue::new(&mut self.support_cfg.point_spacing_mm).speed(0.1),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Pillar r");
+                        ui.add(
+                            egui::DragValue::new(&mut self.support_cfg.pillar_radius_mm)
+                                .speed(0.05),
+                        );
+                        ui.label("Tip r");
+                        ui.add(
+                            egui::DragValue::new(&mut self.support_cfg.contact_radius_mm)
+                                .speed(0.01),
+                        );
+                    });
+                    ui.checkbox(
+                        &mut self.support_cfg.allow_on_model,
+                        "Allow supports on model",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Elevation mm");
+                        ui.add(
+                            egui::DragValue::new(&mut self.support_cfg.lift_mm)
+                                .speed(0.5)
+                                .range(0.0..=50.0),
+                        )
+                        .on_hover_text(
+                            "Lift the model off the plate when generating supports (0 = flat).",
+                        );
+                    });
+                });
+            // Clamps run unconditionally — the presets above write these fields even while the
+            // Advanced foldout is closed.
+            self.support_cfg.overhang_angle_deg =
+                self.support_cfg.overhang_angle_deg.clamp(5.0, 85.0);
+            self.support_cfg.point_spacing_mm = self.support_cfg.point_spacing_mm.clamp(0.5, 20.0);
+            self.support_cfg.pillar_radius_mm = self.support_cfg.pillar_radius_mm.clamp(0.1, 3.0);
+            self.support_cfg.contact_radius_mm =
+                self.support_cfg.contact_radius_mm.clamp(0.05, 1.0);
+        });
+    }
+
+    /// The Edit sub-view (manual supports): while active, viewport clicks add supports on the
+    /// surface and select markers — the how-to lives in the status bar. This panel holds the
+    /// placement class, the standing-edits summary, and the selected support's card.
+    fn supports_edit_view(&mut self, ui: &mut egui::Ui, s: usize) {
         let mut do_remove = false;
         let mut set_strength: Option<Option<SupportStrength>> = None;
         section(ui, "Manual edit", |ui| {
-            ui.horizontal(|ui| {
-                let label = if self.editing_supports {
-                    "Editing… (Esc to finish)"
-                } else {
-                    "✏ Edit supports"
-                };
-                if ui.selectable_label(self.editing_supports, label).clicked() {
-                    self.editing_supports = !self.editing_supports;
-                    self.placing_drain = false; // the tools are mutually exclusive
-                    if !self.editing_supports {
-                        self.selected_support = None;
-                    }
-                    self.needs_rebuild = true; // tip markers show only while editing
-                }
-            });
-            if !self.editing_supports {
-                let Some(o) = self.objects.get(s) else { return };
+            // Standing edits summary (state, not hints).
+            if let Some(o) = self.objects.get(s) {
                 let e = &o.support_edits;
-                if e.is_empty() {
-                    ui.weak("Click to add/select/remove supports and set per-support strength.");
-                } else {
+                if !e.is_empty() {
                     ui.weak(format!(
                         "{} manual · {} removed · {} override(s){}",
                         e.added.len(),
@@ -3700,10 +3925,9 @@ impl App {
                         if e.manual_only { " · manual-only" } else { "" }
                     ));
                 }
-                return;
             }
 
-            // Placement class for new supports; "Default" = the global preset above.
+            // Placement class for new supports; "Default" = the global preset (Auto sub-mode).
             egui::ComboBox::from_label("Place as")
                 .selected_text(self.place_strength.map_or("Default", |c| c.label()))
                 .show_ui(ui, |ui| {
@@ -3712,7 +3936,6 @@ impl App {
                         ui.selectable_value(&mut self.place_strength, Some(c), c.label());
                     }
                 });
-            ui.weak("Click the surface to add · click a marker to select. (Drag still orbits.)");
 
             if let Some(which) = self.selected_support {
                 ui.separator();
@@ -3753,23 +3976,13 @@ impl App {
                 ui.weak("No support selected.");
             }
 
-            // Tool keys: Esc exits, Del removes the selection. (Skipped while a text field has
-            // focus so typing in a DragValue can't trigger them.)
-            let (esc, del) = ui.input(|i| {
-                (
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Delete),
-                )
-            });
-            if !ui.ctx().wants_keyboard_input() {
-                if esc {
-                    self.editing_supports = false;
-                    self.selected_support = None;
-                    self.needs_rebuild = true;
-                }
-                if del && self.selected_support.is_some() {
-                    do_remove = true;
-                }
+            // Del removes the selection (Esc is handled tab-wide in `prepare_tab`). Skipped while
+            // a text field has focus so typing in a DragValue can't trigger it.
+            if !ui.ctx().wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::Delete))
+                && self.selected_support.is_some()
+            {
+                do_remove = true;
             }
         });
         if let Some(class) = set_strength {
@@ -3780,8 +3993,8 @@ impl App {
         }
     }
 
-    /// The raft sub-panel of the Prepare stage's supports section (applied on the next Generate).
-    fn raft_section(&mut self, ui: &mut egui::Ui) {
+    /// The Raft sub-view of the Supports tool (applied on the next Generate).
+    fn raft_view(&mut self, ui: &mut egui::Ui) {
         section(ui, "Raft", |ui| {
             let mut style_sel: Option<RaftStyle> = self.support_cfg.raft.map(|r| r.style);
             let label = match style_sel {
@@ -4093,9 +4306,104 @@ impl App {
         }
     }
 
-    /// Status line pinned to the bottom of the tools panel.
-    fn status_footer(&mut self, ui: &mut egui::Ui) {
-        ui.label(self.status.clone());
+    /// Full-width app status bar: last action on the left (truncating), contextual key hints for
+    /// the active tool on the right. The hints replace the per-section weak help texts.
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        let hints = self.tool_hints();
+        egui::TopBottomPanel::bottom("status-bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(h) = hints {
+                        ui.weak(h);
+                        ui.separator();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(&self.status).truncate());
+                    });
+                });
+            });
+        });
+    }
+
+    /// Floating view controls (projection + 3D/2D) pinned snug in the viewport's top-right
+    /// corner — moved out of the menubar so that stays a traditional text menu. `fixed_pos`
+    /// against the *computed* central rect tracks the banner/simulator stacking; the clip
+    /// slider's track starts below the pill (see `clip_track`), so the shared edge never
+    /// collides. The `Area` claims pointer input only over its own rect, so orbit/click work
+    /// everywhere else.
+    fn viewport_overlay(&mut self, ctx: &egui::Context, viewport: egui::Rect) {
+        egui::Area::new(egui::Id::new("view-overlay"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(viewport.right_top() + egui::vec2(-VIEW_OVERLAY_MARGIN, VIEW_OVERLAY_MARGIN))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(egui::Color32::from_black_alpha(160))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // Projection only applies to the 3D view; greyed (not hidden) in 2D
+                            // so nothing reflows.
+                            ui.add_enabled_ui(self.view_mode == ViewMode::Solid3D, |ui| {
+                                egui::ComboBox::from_id_salt("projection-combo")
+                                    .selected_text(match self.cam.projection {
+                                        Projection::Perspective => "Perspective",
+                                        Projection::Orthographic => "Orthographic",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.cam.projection,
+                                            Projection::Perspective,
+                                            "Perspective",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.cam.projection,
+                                            Projection::Orthographic,
+                                            "Orthographic",
+                                        );
+                                    })
+                                    .response
+                                    .on_hover_text("Projection");
+                            });
+                            let prev_view = self.view_mode;
+                            egui::ComboBox::from_id_salt("view-mode-combo")
+                                .selected_text(self.view_mode.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.view_mode,
+                                        ViewMode::Solid3D,
+                                        "3D",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.view_mode,
+                                        ViewMode::Mask2D,
+                                        "2D mask",
+                                    );
+                                })
+                                .response
+                                .on_hover_text("Workspace view");
+                            if self.view_mode != prev_view && self.view_mode == ViewMode::Mask2D {
+                                self.preview_dirty = true;
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Key hints for the tool that currently owns viewport clicks; `None` when no tool is
+    /// capturing (or clicks can't reach it: simulator playback, 2D mask view).
+    fn tool_hints(&self) -> Option<&'static str> {
+        if self.sim_active || self.view_mode == ViewMode::Mask2D {
+            return None;
+        }
+        if self.drain_tool_active() {
+            Some("Click surface: add hole · Click hole: remove · Esc: done")
+        } else if self.support_edit_active() {
+            Some("Click surface: add · Click marker: select · Del: remove · Esc: done")
+        } else {
+            None
+        }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -4141,9 +4449,20 @@ impl App {
             return;
         }
         let close = modal_overlay(ctx, "manage", "Manage", egui::vec2(920.0, 700.0), |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.manage_tab, ManageTab::Printers, "Printers");
-                ui.selectable_value(&mut self.manage_tab, ManageTab::Resins, "Resins");
+            ui.scope(|ui| {
+                ui.set_max_width(240.0);
+                if let Some(t) = segmented(
+                    ui,
+                    "manage-tab",
+                    self.manage_tab,
+                    &[
+                        (ManageTab::Printers, "Printers"),
+                        (ManageTab::Resins, "Resins"),
+                    ],
+                    24.0,
+                ) {
+                    self.manage_tab = t;
+                }
             });
             ui.separator();
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
@@ -4975,16 +5294,16 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.manage_window(ctx);
         egui::TopBottomPanel::top("menubar").show(ctx, |ui| self.menu_bar(ui));
+        // The stage band sits directly under the menubar; the (transient) resume banner stacks
+        // below the navigation chrome.
+        self.stage_bar(ctx);
         self.resume_banner(ctx);
+        // Added before the side panel so the bottom bar claims the full window width.
+        self.status_bar(ctx);
         egui::SidePanel::left("tools")
             .min_width(300.0)
             .default_width(320.0)
             .show(ctx, |ui| {
-                self.tab_bar(ui);
-                ui.separator();
-                // Status pinned to the bottom; the active tab fills the rest (scrollable).
-                egui::TopBottomPanel::bottom("status-footer")
-                    .show_inside(ui, |ui| self.status_footer(ui));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
@@ -5005,6 +5324,9 @@ impl eframe::App for App {
             self.rebuild();
         }
 
+        // Everything remaining after all panels = the central viewport rect (tracks the banner /
+        // simulator stacking), used to pin the floating view controls.
+        let viewport_rect = ctx.available_rect();
         egui::CentralPanel::default().show(ctx, |ui| {
             let size = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
@@ -5013,6 +5335,7 @@ impl eframe::App for App {
                 ViewMode::Mask2D => self.workspace_2d(ui, ctx, rect, &response),
             }
         });
+        self.viewport_overlay(ctx, viewport_rect);
 
         // Capture an undo entry once a scene edit has settled (last thing each frame).
         self.maybe_commit_history(ctx);
@@ -5089,6 +5412,72 @@ fn setup_style(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(8.0, 4.0);
     ctx.set_style(style);
+}
+
+/// A joined segmented control: one rounded inset container holding equal-width segments; the
+/// active segment gets an accent-tinted fill + white text, inactive ones are transparent with a
+/// gray hover. Hand-painted (`Button::fill` can't vary per state) in the same style as the clip
+/// slider. Returns the clicked value — even a click on the active segment (callers route through
+/// no-op-safe `set_*` chokepoints). The middle weight of the nav hierarchy: quieter than the
+/// stage tabs, chunkier than menu text.
+fn segmented<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    current: T,
+    options: &[(T, &str)],
+    height: f32,
+) -> Option<T> {
+    let mut picked = None;
+    ui.push_id(id_salt, |ui| {
+        egui::Frame::none()
+            .fill(SEGMENT_BG)
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::same(3.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let n = options.len().max(1) as f32;
+                let seg_w = ((ui.available_width() - 3.0 * (n - 1.0)) / n).max(24.0);
+                ui.horizontal(|ui| {
+                    for (val, label) in options {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(seg_w, height), egui::Sense::click());
+                        let active = current == *val;
+                        if active {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::Rounding::same(4.0),
+                                ACCENT.gamma_multiply(0.30),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::Rounding::same(4.0),
+                                egui::Color32::from_gray(38),
+                            );
+                        }
+                        let color = if active {
+                            egui::Color32::WHITE
+                        } else if resp.hovered() {
+                            egui::Color32::from_gray(230)
+                        } else {
+                            egui::Color32::from_gray(185)
+                        };
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            *label,
+                            egui::FontId::proportional(if height >= 25.0 { 13.5 } else { 12.5 }),
+                            color,
+                        );
+                        if resp.clicked() {
+                            picked = Some(*val);
+                        }
+                    }
+                });
+            });
+    });
+    picked
 }
 
 /// A titled "card": an accent header label above a bordered, full-width group frame.
@@ -5521,11 +5910,18 @@ fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, Vec
 // --- Layer-range clip slider (right-edge overlay) geometry ---
 
 /// Vertical clip-slider track within the viewport `rect`: `(track_top_y, track_bottom_y, center_x)`.
-/// Value 0 maps to the bottom, `max` to the top.
+/// Value 0 maps to the bottom, `max` to the top. The track starts well below the top edge so the
+/// view-controls overlay (pinned in the top-right corner, ~34 px tall + margins) never collides
+/// with the top handle or its label.
 fn clip_track(rect: egui::Rect) -> (f32, f32, f32) {
-    let margin = 18.0;
+    let top_margin = 58.0;
+    let bottom_margin = 18.0;
     let cx = (rect.right() - 26.0).max(rect.left());
-    (rect.top() + margin, rect.bottom() - margin, cx)
+    (
+        rect.top() + top_margin,
+        (rect.bottom() - bottom_margin).max(rect.top() + top_margin + 1.0),
+        cx,
+    )
 }
 
 /// Layer value -> track Y (0 at the bottom, `max` at the top).
