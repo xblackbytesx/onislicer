@@ -54,8 +54,16 @@ impl FormatWriter for NanoDlpWriter {
         Ok(())
     }
 
-    fn write_layer(&mut self, layer: &SlicedLayer, _out: &mut dyn Write) -> Result<(), FormatError> {
-        let png = encode_gray_png(layer.bitmap.width, layer.bitmap.height, &layer.bitmap.pixels)?;
+    fn write_layer(
+        &mut self,
+        layer: &SlicedLayer,
+        _out: &mut dyn Write,
+    ) -> Result<(), FormatError> {
+        let png = encode_gray_png(
+            layer.bitmap.width,
+            layer.bitmap.height,
+            &layer.bitmap.pixels,
+        )?;
         self.layers.push(png);
         Ok(())
     }
@@ -71,9 +79,24 @@ impl FormatWriter for NanoDlpWriter {
             let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
             put(&mut zip, "meta.json", meta_json().as_bytes(), json)?;
-            put(&mut zip, "plate.json", plate_json(&meta, layers.len()).as_bytes(), json)?;
-            put(&mut zip, "info.json", info_json(layers.len()).as_bytes(), json)?;
-            put(&mut zip, "profile.json", profile_json(&meta).as_bytes(), json)?;
+            put(
+                &mut zip,
+                "plate.json",
+                plate_json(&meta, layers.len()).as_bytes(),
+                json,
+            )?;
+            put(
+                &mut zip,
+                "info.json",
+                info_json(layers.len()).as_bytes(),
+                json,
+            )?;
+            put(
+                &mut zip,
+                "profile.json",
+                profile_json(&meta).as_bytes(),
+                json,
+            )?;
             put(&mut zip, "override.json", b"{}", json)?;
 
             let preview = encode_gray_png(200, 100, &vec![24u8; 200 * 100])?;

@@ -143,7 +143,12 @@ mod tests {
 
     #[test]
     fn format_extension_roundtrip() {
-        for f in [FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg] {
+        for f in [
+            FormatId::Goo,
+            FormatId::Ctb,
+            FormatId::NanoDlp,
+            FormatId::Svg,
+        ] {
             assert_eq!(FormatId::from_extension(f.extension()), Some(f));
         }
         assert_eq!(FormatId::from_extension(".GOO"), Some(FormatId::Goo));

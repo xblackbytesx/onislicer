@@ -7,7 +7,7 @@
 use glam::Vec2;
 use oni_formats::{writer_for, FormatError, FormatWriter, PrintArtifactMeta};
 use oni_geo::PositionedModel;
-use oni_profiles::{PrinterProfile, PrintSettings};
+use oni_profiles::{PrintSettings, PrinterProfile};
 use oni_slice::{LayerSink, MultiSlicer, SliceDriver, SliceError, SliceParams, SlicedLayer};
 use oni_types::FormatId;
 use std::io::Write;

@@ -63,7 +63,11 @@ impl FormatWriter for CtbWriter {
         Ok(())
     }
 
-    fn write_layer(&mut self, layer: &SlicedLayer, _out: &mut dyn Write) -> Result<(), FormatError> {
+    fn write_layer(
+        &mut self,
+        layer: &SlicedLayer,
+        _out: &mut dyn Write,
+    ) -> Result<(), FormatError> {
         let meta = self
             .meta
             .as_ref()
@@ -106,7 +110,8 @@ impl FormatWriter for CtbWriter {
         let off_layer_data = off_layer_table + layers.len() * LAYER_HEADER_SIZE;
 
         let overall_h = layers.last().map(|l| l.z_mm).unwrap_or(0.0);
-        let mut buf: Vec<u8> = Vec::with_capacity(off_layer_data + layers.iter().map(|l| l.rle.len()).sum::<usize>());
+        let mut buf: Vec<u8> =
+            Vec::with_capacity(off_layer_data + layers.iter().map(|l| l.rle.len()).sum::<usize>());
 
         // --- MagicHeader + SplitHeader ---
         u32(&mut buf, CTB_MAGIC);

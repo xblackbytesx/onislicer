@@ -176,7 +176,9 @@ fn slice_range(
     start: u32,
     end: u32,
 ) -> Result<Vec<SlicedLayer>, SliceError> {
-    (start..end).map(|i| slicer.slice_layer(i, params)).collect()
+    (start..end)
+        .map(|i| slicer.slice_layer(i, params))
+        .collect()
 }
 
 #[cfg(test)]
@@ -239,8 +241,7 @@ mod tests {
             finished: false,
         };
         let cancel = CancelToken::new();
-        let summary =
-            SliceDriver::run(&slicer, &params, &mut sink, &cancel, &|_, _| {}).unwrap();
+        let summary = SliceDriver::run(&slicer, &params, &mut sink, &cancel, &|_, _| {}).unwrap();
         assert_eq!(summary.layer_count, 20);
         assert_eq!(sink.begun, 20);
         assert_eq!(sink.pushed, 20);

@@ -59,7 +59,7 @@ Only `cli`, `app` (and future `server`) are native-only.
 | Crate | Responsibility | wasm-clean |
 |---|---|---|
 | `oni-types` | Cross-cutting value types: `Resolution`, `Mirror`, `FormatId`, `AntiAlias`, unit newtypes. (Small foundational crate — a pragmatic addition beyond the original plan list to keep the dep DAG acyclic.) | ✅ |
-| `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (`world_triangles()` includes any realized support geometry), plane↔mesh intersection, the support seam (`SupportGenerator` trait + `SupportStructure`/`SupportConfig`/`SupportPoint`/`Pillar`/`Bridge`), mesh **health + repair** (`repair.rs`: weld-based `analyze`/`repair`). | ✅ |
+| `oni-geo` | `Mesh`/`Triangle`/`Aabb`, STL load (binary+ASCII), `PositionedModel` (`world_triangles()` includes any realized support geometry), plane↔mesh intersection, the support seam (`SupportGenerator` trait + `SupportStructure`/`SupportConfig`/`SupportPoint`/`Pillar`/`Bridge`), mesh **health + repair** (`repair.rs`: weld-based `analyze`/`analyze_with_defects`/`repair` — non-manifold fin/membrane peel, debris-shell drop, ear-clip hole fill, defect-edge locations). | ✅ |
 | `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. Per-phase `SliceTimings` (build/compute(scan:raster)/encode) surfaced after each slice. | ✅ |
 | `oni-support` | Auto-support generator (`AutoSupportGenerator`). Voxelizes the model once into a **rasterized occupancy `SolidGrid`** (built by slicing — robust on non-manifold / bad-normal sculpts where triangle ray tests fail); **all** collision runs against it, **radius-aware** (`highest_solid_below_radius` / `solid_near`: exact disc-vs-cell test, candidate cells from the **disc's world extent** so a column centred just off-grid still sees what its body reaches, and the pillar *body* — not just its centreline — is kept clear). Pipeline: overhang-face + grid **island** detection (grounding is **8-connected**: the carried-up mask is 3×3-dilated, so steep-but-attached features don't re-flag as fresh islands every layer at coarse cells) → thinning (**mandatory island/minimum anchors are never merged** — `SupportPointKind::is_mandatory`, each is its feature's sole anchor; overhang points thin to one per **(XY cell × Z band)** bucket so stacked tiers keep coverage, lowest tip wins, mandatory-covered buckets add none) → **drain-hole avoidance** (`avoid_holes`: nudge contacts off hole mouths) → **single-pass radius-aware routing** (`Landing`-based: vertical pillar to plate if body-clear; **on-model rest only when the body's highest obstruction *is* the landing surface** (`bz ≤ cz + tol`, `tol = max(r, 2·cell)`) — a higher side obstruction is a graze and disqualifies the drop; on-model bases are **embedded** below the quantized surface (`embed`: ½ cell clamped 0.15–0.4 mm) so they always fuse; else **route around** to a nearby clear column — plate *or* clean on-model landing — with the angled tip capped at **45° from vertical** (`joint_z = contact.z − max(tip_len, offset)`, too-close landings rejected) and collision-checked at its **real tapered radius** (`segment_clear_tapered`: pillar-radius end → contact-radius end); else **mandatory anchors graze-fallback** straight down on-model (a graze mark beats a detached island; respects `allow_on_model`), discretionary points **give up → `SupportStructure.unsupported`**, red markers + status). Straight pillars + flared plate foot / **short on-model skirt** (1.5×r, no geometry below the base so nothing pokes through thin walls) + feathered tips + sphere-blended joints → `supports.geometry`. **Manual supports + per-support strength** (decided architecture: *manual edits are edits to the point set, never the pillar set* — routing/tessellation stay automatic so every hardening applies to manual points for free): geo owns `SupportStrength` (Light/Medium/Heavy **absolute radii table**, single source for the app's global preset *and* per-point overrides), `SupportPoint.strength: Option<SupportStrength>` (route resolves pillar/contact/foot radii per point; `SupportTip.pillar_radius_mm` + `Pillar.foot_radius_mm` carry them, serde-default 0 → cfg fallback for legacy projects), `SupportPointKind::Manual` (mandatory), and `SupportEdits {added, removed, overrides, manual_only}` stored in the object's **local frame** (survive move/rotate/scale, persisted in projects via `ProjectObject.support_edits`). `oni_support::SupportSession` caches the expensive half (grid + detect + thin) per (placement, cfg) — `build(edits, drain_holes)` merges auto+manual, hole-avoids, matches removal/override markers to the **nearest point within `max(1.5·cell, 0.6mm)`** (markers are keyed by contact position — the only stable identity across regens; matched *post*-hole-nudge = what the user clicked; removals skip `Manual` kind so the app's direct `added`-deletion is the only way to kill a manual point), then routes; `AutoSupportGenerator.generate` = session + empty edits. `manual_only` drops the auto layer (set when hand-supporting a never-generated object; Generate always re-enables auto). App UI: the Prepare stage's **Supports tool** (Auto | Raft | Edit sub-mode pills — see "Workflow stages"); the Edit pill activates the manual tool (structurally exclusive with the drain tool via `PrepareTool`; Esc exits, Del removes): click surface = add (`place_strength` "Place as" combo, Default = global), click tip/red marker = select (ray-vs-contact ≤ `SUPPORT_PICK_MM`, occlusion-guarded by `ray_mesh_hit` so hidden markers can't steal clicks), selected card = strength combo (manual points carry it; auto points get a positional override entry) + Remove; markers = teal crosses, amber when selected, drawn only while editing; selection re-resolved by contact proximity after each regen; edits hashed into `scene_signature` so undo covers them. **Roadmap**: Phase 2 adaptive tip penetration, Phase 3 feathering, Phase 4 force/suction-aware density + a precision slider (`SupportConfig.route_around_steps` is the first dial). Remaining: bracing (config exists, pass not implemented — next up: pillar-pair proximity scan → collision-checked cross-bridges, auto after route + manual re-trigger post-edit), **print-resolution island pass** (grid islands quantize to ≥0.25 mm cells — sub-voxel spikes are still missed), local-minima detection (`Minimum` kind is emitted by nothing yet), background generation (UI thread today; `SupportSession` makes edit clicks fast but first Generate still voxelizes synchronously), multi-object collision awareness, dragging existing tips. Implements geo's `SupportGenerator`. | ✅ |
 | `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
@@ -146,19 +146,39 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   absolute test flagged every small triangle on a large model, *dropped them from adjacency, and turned
   their neighbours' edges into false holes* (one bad threshold inflated BOTH counts); (2) `is_clean()` keys
   only on watertight + manifold + consistent winding — **degenerate slivers and duplicate faces are reported
-  but never flag** (an even-odd raster slicer tolerates them). `repair(&Mesh) -> (Mesh, RepairReport)`:
-  weld → drop degenerate/duplicate → **unify winding** (BFS flood-fill across manifold edges, then per-shell
-  outward flip by signed volume) → **fill holes** (fan-triangulate boundary loops, wound opposite the
-  boundary; a 2nd consistency pass orients patches). Caveat: fan-fill of large, non-planar holes is crude
-  but watertight. Pure std `HashMap`/`HashSet` + glam → **wasm-clean**; unit tests in the module
-  (`make test`). **App wiring** (`oni-app`): `SceneObject.health: MeshHealth` is computed in
-  `SceneObject::new` (the single import chokepoint — covers STL/3MF/project load); imports that aren't clean
-  append a `⚠` hint to the status. Convention mirrors Lychee: **red plate tint (`COLOR_UNHEALTHY`, brighter
-  `COLOR_UNHEALTHY_SEL` when also selected — red wins over selection amber) only when not watertight
-  (holes)**; lesser issues just get a **`⚠` icon + tooltip** in the object list, each with a per-row
-  **Repair** button → `repair_object(idx)` (replaces the mesh, refreshes health, drops now-stale
-  supports/hollow, `request_repaint` so the row updates same-frame). Detection on import + repair on click
-  are both **synchronous** (brief hitch on huge meshes) — backgrounding via the hollow-style job queue is the
+  but never flag** (an even-odd raster slicer tolerates them). `analyze_with_defects` additionally returns
+  **`DefectEdges`** — the hole-rim + non-manifold edges as local-space line segments, pre-lifted
+  `max_dim·1e-3` along the average incident-face normal so overlay lines don't z-fight the surface
+  (`analyze` is a thin wrapper; one weld pass serves both). `repair(&Mesh) -> (Mesh, RepairReport)`:
+  weld → drop degenerate/duplicate → **peel non-manifold fins/membranes** → **drop debris shells** →
+  **unify winding** (BFS flood-fill across manifold edges, then per-shell outward flip by signed volume) →
+  **fill holes** (ear-clip in the rim's best-fit Newell plane — correct for concave rims a naive corner fan
+  folds over; a self-intersecting/degenerate projection falls back to a **centroid fan**; patches wound
+  opposite the boundary; a 2nd consistency pass orients them). The **peel** groups faces into patches by
+  flood-fill across manifold edges; at each >2-face edge only patches *terminating* there (exactly one
+  face) are candidates — a surface passing through with two faces (the hull under a fin) is never touched —
+  and the smallest-area candidates are dropped until the edge is down to two faces. Handles fins and the
+  doubled interior wall a CSG union leaves (weld → duplicate-drop → the survivor terminates at
+  incidence-3 ring edges); **two closed shells kissing at an edge have no terminating patch → honestly left
+  unfixed** (deleting either would eat real geometry). **Debris shells**: a disconnected shell with bbox
+  diagonal < 1 % of the largest shell's (`NOISE_SHELL_REL`) is dropped — conservative, so legitimate
+  multi-part meshes (comparable shells) are never eaten. Self-intersecting-but-manifold geometry is an
+  explicit **non-goal** (Netfabb-class remeshing; the commercial slicers are weak there too). Pure std
+  `HashMap`/`HashSet` + glam → **wasm-clean**; unit tests in the module (`make test`). **App wiring**
+  (`oni-app`): `SceneObject.health: MeshHealth` + `SceneObject.defects: DefectEdges` are computed in
+  `SceneObject::new` (the single import chokepoint — covers STL/3MF/project load) and refreshed by repair;
+  imports that aren't clean append a `⚠` hint to the status. **Dark-red plate tint (`COLOR_UNHEALTHY`,
+  brighter `COLOR_UNHEALTHY_SEL` when also selected — red wins over selection amber) whenever
+  `!is_clean()`** (holes, non-manifold edges, or flipped normals — the same predicate as the object-list
+  `⚠`, so the two signals never disagree; slivers/duplicates still only inform), plus a **defect-location
+  overlay** on flagged models (`add_defect_markers_to_scene`: hole rims amber-yellow `COLOR_DEFECT_HOLE`,
+  non-manifold edges magenta `COLOR_DEFECT_NM` — beyond what Chitubox/Lychee show; auto-clears when repair
+  turns the health clean). Repairs run via the per-row **Repair** button and a plate-level **"Repair all"**
+  (Objects header, enabled only when something is flagged) — both share `repair_object_inner(idx)`
+  (replaces the mesh, refreshes health+defects, drops now-stale supports/hollow); Repair-all lands every
+  fix in one frame → one undo step (`scene_signature` hashes `inconsistent_winding` too, since a
+  winding-only repair changes no other proxy). Detection on import + repair on click are both
+  **synchronous** (brief hitch on huge meshes) — backgrounding via the hollow-style job queue is the
   noted follow-up, along with a "Auto-repair on load" preference.
 
 ## Profile schema = a versioned public contract

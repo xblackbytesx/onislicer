@@ -13,7 +13,7 @@ pub mod goo;
 pub mod nanodlp;
 pub mod svg;
 
-use oni_profiles::{PrinterProfile, PrintSettings};
+use oni_profiles::{PrintSettings, PrinterProfile};
 use oni_slice::SlicedLayer;
 use oni_types::{FormatId, Resolution};
 use std::io::Write;
@@ -79,5 +79,10 @@ pub fn writer_for(id: FormatId) -> Result<Box<dyn FormatWriter>, FormatError> {
 
 /// Formats that have a v1 encoder.
 pub fn supported_formats() -> &'static [FormatId] {
-    &[FormatId::Goo, FormatId::Ctb, FormatId::NanoDlp, FormatId::Svg]
+    &[
+        FormatId::Goo,
+        FormatId::Ctb,
+        FormatId::NanoDlp,
+        FormatId::Svg,
+    ]
 }

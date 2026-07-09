@@ -56,7 +56,8 @@ impl PositionedModel {
 
     /// Compose a rotation (radians, XYZ Euler) about the model's current placement.
     pub fn rotate_euler(&mut self, x: f32, y: f32, z: f32) {
-        self.transform = Mat4::from_quat(Quat::from_euler(glam::EulerRot::XYZ, x, y, z)) * self.transform;
+        self.transform =
+            Mat4::from_quat(Quat::from_euler(glam::EulerRot::XYZ, x, y, z)) * self.transform;
     }
 
     /// Uniform scale.

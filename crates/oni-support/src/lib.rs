@@ -39,8 +39,10 @@ impl SupportGenerator for AutoSupportGenerator {
     ) -> Result<SupportStructure, SupportError> {
         // One-shot generation = a session with no manual edits. Interactive callers keep the
         // session around instead (detection is the expensive half) — see `SupportSession`.
-        Ok(SupportSession::new(model, config)?
-            .build(&oni_geo::support::SupportEdits::default(), &model.drain_holes))
+        Ok(SupportSession::new(model, config)?.build(
+            &oni_geo::support::SupportEdits::default(),
+            &model.drain_holes,
+        ))
     }
 }
 

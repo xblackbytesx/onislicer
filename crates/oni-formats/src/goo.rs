@@ -24,7 +24,9 @@ use std::io::Write;
 const VERSION: &[u8; 4] = b"V3.0";
 const MAGIC_TAG: &[u8] = &[0x07, 0x00, 0x00, 0x00, 0x44, 0x4C, 0x50, 0x00];
 const DELIMITER: &[u8] = &[0x0D, 0x0A];
-const ENDING_STRING: &[u8] = &[0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x44, 0x4C, 0x50, 0x00];
+const ENDING_STRING: &[u8] = &[
+    0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x44, 0x4C, 0x50, 0x00,
+];
 const LAYER_START_MARKER: u8 = 0x55;
 const SMALL_PREVIEW: u32 = 116;
 const BIG_PREVIEW: u32 = 290;
@@ -134,7 +136,7 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     sstr(out, &p.meta.name, 32)?;
     sstr(out, &p.meta.name, 32)?;
     sstr(out, "", 32)?; // profile_name
-    // 3. AA / grey / blur levels
+                        // 3. AA / grey / blur levels
     u16be(out, aa.max(1))?;
     u16be(out, 0)?;
     u16be(out, 0)?;
@@ -156,7 +158,7 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     f32be(out, s.exposure.normal_s)?;
     boolb(out, false)?; // exposure_delay_mode
     f32be(out, s.exposure.light_off_delay_s)?; // turn_off_time
-    // bottom before/after lift, after retract
+                                               // bottom before/after lift, after retract
     f32be(out, s.lift.rest_before_lift_s)?;
     f32be(out, s.lift.rest_after_lift_s)?;
     f32be(out, s.lift.rest_after_lift_s)?;
@@ -191,7 +193,7 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     f32be(out, 0.0)?; // total_weight
     f32be(out, 0.0)?; // total_price
     sstr(out, "$", 8)?; // price_unit
-    // header size, grey-scale flag, transition layers
+                        // header size, grey-scale flag, transition layers
     u32be(out, HEADER_SIZE as u32)?;
     boolb(out, grayscale)?;
     u16be(out, s.exposure.transition_layers as u16)?;

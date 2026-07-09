@@ -101,14 +101,19 @@ mod tests {
                 while pos < row.len() && row[pos] == value {
                     pos += 1;
                 }
-                out.push(Run { value, len: (pos - start) as u32 });
+                out.push(Run {
+                    value,
+                    len: (pos - start) as u32,
+                });
             }
             out
         }
         // Deterministic LCG so the test needs no rng dependency.
         let mut state: u64 = 0x1234_5678_9abc_def0;
         let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 33) as u32
         };
         for _ in 0..200 {
@@ -119,7 +124,10 @@ mod tests {
             assert_eq!(runs(&row).collect::<Vec<_>>(), naive(&row), "row = {row:?}");
         }
         // Explicit edge cases: all-equal across the 8-byte boundary, and a single differing tail byte.
-        assert_eq!(runs(&[7u8; 17]).collect::<Vec<_>>(), vec![Run { value: 7, len: 17 }]);
+        assert_eq!(
+            runs(&[7u8; 17]).collect::<Vec<_>>(),
+            vec![Run { value: 7, len: 17 }]
+        );
         assert_eq!(
             runs(&[0u8, 0, 0, 0, 0, 0, 0, 0, 9]).collect::<Vec<_>>(),
             vec![Run { value: 0, len: 8 }, Run { value: 9, len: 1 }]

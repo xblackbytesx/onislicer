@@ -110,11 +110,13 @@ impl CpuSlicer {
             }
         }
         if edges.is_empty() {
-            self.timings.add_tri_scan(t_scan.elapsed().as_nanos() as u64);
+            self.timings
+                .add_tri_scan(t_scan.elapsed().as_nanos() as u64);
             return bmp;
         }
         edges.sort_by(|a, b| a.y_lo.partial_cmp(&b.y_lo).unwrap_or(Ordering::Equal));
-        self.timings.add_tri_scan(t_scan.elapsed().as_nanos() as u64);
+        self.timings
+            .add_tri_scan(t_scan.elapsed().as_nanos() as u64);
 
         // Clamp the content bbox to the grid: only rows [py0,py1) and columns [px0,px1) can be lit.
         let px0 = (min_x.floor().max(0.0) as usize).min(w);
@@ -182,7 +184,8 @@ impl CpuSlicer {
         if params.mirror.flip_y() {
             bmp.flip_y();
         }
-        self.timings.add_raster(t_raster.elapsed().as_nanos() as u64);
+        self.timings
+            .add_raster(t_raster.elapsed().as_nanos() as u64);
         bmp
     }
 }
@@ -220,7 +223,9 @@ impl Slicer for CpuSlicer {
         }
         let plane_z = (z_index as f32 + 0.5) * params.layer_height_mm();
         let bitmap = self.rasterize(plane_z, params);
-        let z_um = z_index.saturating_add(1).saturating_mul(params.layer_height_um);
+        let z_um = z_index
+            .saturating_add(1)
+            .saturating_mul(params.layer_height_um);
         Ok(SlicedLayer {
             index: z_index,
             z_um,
@@ -257,7 +262,10 @@ mod tests {
             v(0.0, sy, sz),
         ];
         let quad = |a: usize, b: usize, c: usize, d: usize| {
-            [Triangle::new(p[a], p[b], p[c]), Triangle::new(p[a], p[c], p[d])]
+            [
+                Triangle::new(p[a], p[b], p[c]),
+                Triangle::new(p[a], p[c], p[d]),
+            ]
         };
         let mut t = Vec::new();
         t.extend(quad(0, 3, 2, 1)); // bottom

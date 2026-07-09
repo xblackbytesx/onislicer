@@ -5,14 +5,17 @@
 //! can't read topology directly. Both [`analyze`] and [`repair`] first **weld** coincident vertices
 //! onto an epsilon grid to recover shared vertices, then build an **edge → face adjacency** map. From
 //! that we detect holes (boundary edges), non-manifold edges, degenerate/duplicate faces, connected
-//! shells, and winding inconsistency. [`repair`] welds, drops degenerate/duplicate faces, unifies
-//! winding so normals are consistent and outward, and fan-triangulates simple holes.
+//! shells, and winding inconsistency ([`analyze_with_defects`] additionally returns the defect edges
+//! as renderable segments). [`repair`] welds, drops degenerate/duplicate faces, peels non-manifold
+//! fins/membranes, drops debris shells, unifies winding so normals are consistent and outward, and
+//! ear-clip-triangulates holes closed.
 //!
-//! Caveat: fan-triangulating a large, non-planar or non-convex hole makes the mesh watertight but the
-//! patch may be geometrically crude — good enough for slicing; a complex hole may want manual cleanup.
+//! Caveat: hole patches are flat-ish (ear-clipped in the rim's best-fit plane, centroid-fanned when
+//! that fails) — watertight, but a large curved hole gets a geometrically crude lid; complex cases
+//! may want manual cleanup. Self-intersecting-but-manifold geometry is out of scope entirely.
 
-use crate::mesh::{Mesh, Triangle};
-use glam::Vec3;
+use crate::mesh::{Aabb, Mesh, Triangle};
+use glam::{Vec2, Vec3};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Summary of printability problems found in a mesh. A `Default` (all-zero) value is [`is_clean`].
@@ -60,7 +63,11 @@ impl MeshHealth {
         if self.holes > 0 {
             parts.push(format!("{} hole{}", self.holes, plural(self.holes)));
         } else if self.boundary_edges > 0 {
-            parts.push(format!("{} boundary edge{}", self.boundary_edges, plural(self.boundary_edges)));
+            parts.push(format!(
+                "{} boundary edge{}",
+                self.boundary_edges,
+                plural(self.boundary_edges)
+            ));
         }
         if self.non_manifold_edges > 0 {
             parts.push(format!(
@@ -78,6 +85,24 @@ impl MeshHealth {
     }
 }
 
+/// Defect locations from [`analyze_with_defects`], as line segments in the mesh's own (local)
+/// coordinates — the app draws them over the model so the user can see *where* it is broken, not
+/// just that it is. Segments are lifted a hair along the average incident-face normal so overlay
+/// lines don't z-fight the surface they lie on.
+#[derive(Debug, Clone, Default)]
+pub struct DefectEdges {
+    /// Open boundary (hole rim) edges.
+    pub boundary: Vec<[Vec3; 2]>,
+    /// Edges shared by more than two faces.
+    pub non_manifold: Vec<[Vec3; 2]>,
+}
+
+impl DefectEdges {
+    pub fn is_empty(&self) -> bool {
+        self.boundary.is_empty() && self.non_manifold.is_empty()
+    }
+}
+
 /// What [`repair`] changed, plus the before/after [`MeshHealth`].
 #[derive(Debug, Clone, Default)]
 pub struct RepairReport {
@@ -86,6 +111,10 @@ pub struct RepairReport {
     pub welded_vertices: usize,
     pub removed_degenerate: usize,
     pub removed_duplicate: usize,
+    /// Faces peeled because they formed non-manifold fins / internal membranes.
+    pub removed_nonmanifold: usize,
+    /// Disconnected debris shells dropped (tiny relative to the dominant shell).
+    pub removed_shells: usize,
     pub flipped_faces: usize,
     pub filled_holes: usize,
 }
@@ -96,7 +125,11 @@ impl RepairReport {
     pub fn summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.filled_holes > 0 {
-            parts.push(format!("filled {} hole{}", self.filled_holes, plural(self.filled_holes)));
+            parts.push(format!(
+                "filled {} hole{}",
+                self.filled_holes,
+                plural(self.filled_holes)
+            ));
         }
         if self.removed_degenerate > 0 {
             parts.push(format!(
@@ -112,14 +145,35 @@ impl RepairReport {
                 plural(self.removed_duplicate)
             ));
         }
+        if self.removed_nonmanifold > 0 {
+            parts.push(format!(
+                "removed {} non-manifold face{}",
+                self.removed_nonmanifold,
+                plural(self.removed_nonmanifold)
+            ));
+        }
+        if self.removed_shells > 0 {
+            parts.push(format!(
+                "removed {} debris shell{}",
+                self.removed_shells,
+                plural(self.removed_shells)
+            ));
+        }
         if self.flipped_faces > 0 {
-            parts.push(format!("fixed {} flipped face{}", self.flipped_faces, plural(self.flipped_faces)));
+            parts.push(format!(
+                "fixed {} flipped face{}",
+                self.flipped_faces,
+                plural(self.flipped_faces)
+            ));
         }
         if parts.is_empty() {
             return if self.after.is_clean() {
                 "Mesh already clean — nothing to repair.".to_string()
             } else {
-                format!("No automatic fix available — {} remaining.", self.after.summary())
+                format!(
+                    "No automatic fix available — {} remaining.",
+                    self.after.summary()
+                )
             };
         }
         let status: String = if self.after.is_clean() {
@@ -143,12 +197,19 @@ fn plural(n: usize) -> &'static str {
 
 /// Inspect a mesh for printability problems without modifying it.
 pub fn analyze(mesh: &Mesh) -> MeshHealth {
+    analyze_with_defects(mesh).0
+}
+
+/// [`analyze`], plus the location of every defect (hole-rim and non-manifold edges) as line
+/// segments for the viewport overlay. One weld/adjacency pass serves both outputs.
+pub fn analyze_with_defects(mesh: &Mesh) -> (MeshHealth, DefectEdges) {
     let mut h = MeshHealth {
         triangles: mesh.triangles.len(),
         ..Default::default()
     };
+    let mut d = DefectEdges::default();
     if mesh.triangles.is_empty() {
-        return h;
+        return (h, d);
     }
     let (positions, faces, _) = weld(mesh, weld_tol(mesh));
     let c = classify_faces(&faces, &positions);
@@ -156,24 +217,61 @@ pub fn analyze(mesh: &Mesh) -> MeshHealth {
     h.duplicate_tris = c.duplicate;
     let good = c.kept;
     if good.is_empty() {
-        return h;
+        return (h, d);
     }
     let edges = edge_faces(&good);
-    for fs in edges.values() {
+    // Overlay lift: enough that the segment wins the depth test over the faces it lies on, small
+    // enough to still read as "on" the edge (max_dim · 1e-3, i.e. 0.1 mm on a 100 mm model).
+    let lift = weld_tol(mesh) * 100.0;
+    for ((p, q), fs) in &edges {
         match fs.len() {
-            1 => h.boundary_edges += 1,
-            n if n > 2 => h.non_manifold_edges += 1,
+            1 => {
+                h.boundary_edges += 1;
+                d.boundary
+                    .push(defect_segment(*p, *q, fs, &good, &positions, lift));
+            }
+            n if n > 2 => {
+                h.non_manifold_edges += 1;
+                d.non_manifold
+                    .push(defect_segment(*p, *q, fs, &good, &positions, lift));
+            }
             _ => {}
         }
     }
     h.holes = boundary_loops(&good, &edges).len();
     h.shells = count_shells(good.len(), &edges);
     h.inconsistent_winding = winding_inconsistent(&good, &edges);
-    h
+    (h, d)
 }
 
-/// Produce a repaired copy of `mesh` (weld → drop degenerate/duplicate → unify winding outward →
-/// fill simple holes), plus a report of what changed.
+/// The edge `p→q` as an overlay segment, lifted off the surface along the (normalized) average of
+/// its incident faces' normals. On flat spots the average is a true surface normal; where incident
+/// normals cancel (e.g. a fin meeting a wall) the offset shrinks toward zero, which is harmless.
+fn defect_segment(
+    p: u32,
+    q: u32,
+    fs: &[usize],
+    faces: &[[u32; 3]],
+    positions: &[Vec3],
+    lift: f32,
+) -> [Vec3; 2] {
+    let mut nrm = Vec3::ZERO;
+    for &fi in fs {
+        let f = faces[fi];
+        let (a, b, c) = (
+            positions[f[0] as usize],
+            positions[f[1] as usize],
+            positions[f[2] as usize],
+        );
+        nrm += (b - a).cross(c - a).normalize_or_zero();
+    }
+    let off = nrm.normalize_or_zero() * lift;
+    [positions[p as usize] + off, positions[q as usize] + off]
+}
+
+/// Produce a repaired copy of `mesh` (weld → drop degenerate/duplicate → peel non-manifold
+/// fins/membranes → drop debris shells → unify winding outward → fill holes), plus a report of
+/// what changed.
 pub fn repair(mesh: &Mesh) -> (Mesh, RepairReport) {
     let before = analyze(mesh);
     if mesh.triangles.is_empty() {
@@ -186,16 +284,23 @@ pub fn repair(mesh: &Mesh) -> (Mesh, RepairReport) {
             },
         );
     }
-    let (positions, faces, welded_vertices) = weld(mesh, weld_tol(mesh));
+    let (mut positions, faces, welded_vertices) = weld(mesh, weld_tol(mesh));
     let c = classify_faces(&faces, &positions);
     // Slivers stay (they're connective tissue, never holes); only collapsed + duplicate faces go.
     let (mut good, removed_degenerate, removed_duplicate) = (c.kept, c.collapsed, c.duplicate);
 
+    let mut removed_nonmanifold = 0;
+    let mut removed_shells = 0;
     let mut flipped_faces = 0;
     let mut filled_holes = 0;
     if !good.is_empty() {
+        removed_nonmanifold = peel_nonmanifold(&mut good, &positions);
+        // Debris goes before hole filling so a junk shell's holes never get lids.
+        removed_shells = remove_noise_shells(&mut good, &positions);
+    }
+    if !good.is_empty() {
         flipped_faces += unify_consistency(&mut good); // orient existing faces consistently
-        filled_holes = fill_holes(&mut good); // fan-triangulate boundary loops
+        filled_holes = fill_holes(&mut good, &mut positions); // triangulate boundary loops closed
         flipped_faces += unify_consistency(&mut good); // re-orient so patches match their neighbours
         flipped_faces += orient_outward(&mut good, &positions); // flip any inside-out shell
     }
@@ -220,6 +325,8 @@ pub fn repair(mesh: &Mesh) -> (Mesh, RepairReport) {
             welded_vertices,
             removed_degenerate,
             removed_duplicate,
+            removed_nonmanifold,
+            removed_shells,
             flipped_faces,
             filled_holes,
         },
@@ -237,6 +344,11 @@ const WELD_REL: f32 = 1e-5;
 /// well-shaped triangle is **not** flagged (the old absolute-area test wrongly flagged every tiny
 /// triangle on a detailed mesh, which then got dropped from adjacency and manufactured false holes).
 const SLIVER_REL: f32 = 1e-6;
+/// A disconnected shell counts as removable **debris** when its bounding-box diagonal is below this
+/// fraction of the largest shell's diagonal. Deliberately conservative: legitimate multi-part meshes
+/// have shells of comparable size, while sculpt/boolean debris is orders of magnitude smaller (≤1 mm
+/// on a 100 mm model). Never fires on a single-shell mesh.
+const NOISE_SHELL_REL: f32 = 0.01;
 
 /// Weld tolerance for this mesh (absolute mm), from [`WELD_REL`].
 fn weld_tol(mesh: &Mesh) -> f32 {
@@ -355,7 +467,12 @@ fn classify_faces(faces: &[[u32; 3]], positions: &[Vec3]) -> Classified {
         }
         kept.push(*f);
     }
-    Classified { kept, collapsed, slivers, duplicate }
+    Classified {
+        kept,
+        collapsed,
+        slivers,
+        duplicate,
+    }
 }
 
 /// A real triangle (3 distinct corners) is a sliver when it's near-collinear: area tiny relative to
@@ -511,9 +628,10 @@ fn unify_consistency(faces: &mut [[u32; 3]]) -> usize {
                     if nb == fi || visited[nb] {
                         continue;
                     }
-                    if let (Some(x), Some(y)) =
-                        (dir_of(&faces[fi], key.0, key.1), dir_of(&faces[nb], key.0, key.1))
-                    {
+                    if let (Some(x), Some(y)) = (
+                        dir_of(&faces[fi], key.0, key.1),
+                        dir_of(&faces[nb], key.0, key.1),
+                    ) {
                         if x == y {
                             faces[nb].swap(1, 2); // reverse the neighbour's winding
                             flips += 1;
@@ -562,9 +680,123 @@ fn orient_outward(faces: &mut [[u32; 3]], positions: &[Vec3]) -> usize {
     flips
 }
 
-/// Fan-triangulate each boundary loop, winding the patch opposite to the boundary so it closes the
-/// surface. Returns the number of holes filled.
-fn fill_holes(faces: &mut Vec<[u32; 3]>) -> usize {
+/// Remove non-manifold junk surfaces — fins (open flaps hanging off an edge) and internal
+/// membranes (the doubled interior wall a CSG union leaves behind) — so [`repair`] can actually
+/// *fix* non-manifold meshes instead of only reporting them.
+///
+/// Faces are grouped into patches by flood-fill across manifold (exactly-two-face) edges. At each
+/// non-manifold edge, only patches that **terminate** there (contribute exactly one face) are
+/// removal candidates — a surface passing through with two faces (the hull under a fin) is never
+/// touched. Enough of the smallest-area candidates are dropped to bring the edge down to two
+/// incident faces, so the dominant surfaces always survive. Two closed shells kissing at an edge
+/// have no terminating patches → honestly left unfixed (deleting either would eat real geometry).
+/// Iterates to a fixed point (a removal can expose the next layer of junk). Returns the number of
+/// faces removed.
+fn peel_nonmanifold(faces: &mut Vec<[u32; 3]>, positions: &[Vec3]) -> usize {
+    let mut removed_total = 0;
+    for _ in 0..8 {
+        let edges = edge_faces(faces);
+        if !edges.values().any(|fs| fs.len() > 2) {
+            break;
+        }
+        let mut uf = UnionFind::new(faces.len());
+        for fs in edges.values() {
+            if fs.len() == 2 {
+                uf.union(fs[0], fs[1]);
+            }
+        }
+        let roots: Vec<usize> = (0..faces.len()).map(|i| uf.find(i)).collect();
+        let mut area: HashMap<usize, f64> = HashMap::new();
+        for (fi, f) in faces.iter().enumerate() {
+            let a = positions[f[0] as usize].as_dvec3();
+            let b = positions[f[1] as usize].as_dvec3();
+            let c = positions[f[2] as usize].as_dvec3();
+            *area.entry(roots[fi]).or_default() += (b - a).cross(c - a).length();
+        }
+        let mut kill: HashSet<usize> = HashSet::new();
+        for fs in edges.values().filter(|fs| fs.len() > 2) {
+            let mut per: HashMap<usize, usize> = HashMap::new();
+            for &fi in fs {
+                *per.entry(roots[fi]).or_default() += 1;
+            }
+            // Patches passing through (≥2 faces here) are load-bearing surface; terminating
+            // patches (exactly 1 face) are flap/membrane candidates.
+            let passing: usize = per.values().filter(|&&n| n != 1).sum();
+            let mut term: Vec<usize> = per
+                .iter()
+                .filter_map(|(&r, &n)| (n == 1).then_some(r))
+                .collect();
+            if term.is_empty() {
+                continue; // e.g. two closed shells kissing — nothing safely removable
+            }
+            term.sort_by(|a, b| area[b].total_cmp(&area[a]));
+            for &r in term.iter().skip(2usize.saturating_sub(passing)) {
+                kill.insert(r);
+            }
+        }
+        if kill.is_empty() {
+            break;
+        }
+        let before = faces.len();
+        let mut idx = 0;
+        faces.retain(|_| {
+            let keep = !kill.contains(&roots[idx]);
+            idx += 1;
+            keep
+        });
+        removed_total += before - faces.len();
+    }
+    removed_total
+}
+
+/// Drop disconnected debris shells (see [`NOISE_SHELL_REL`]). Returns the number of shells removed.
+fn remove_noise_shells(faces: &mut Vec<[u32; 3]>, positions: &[Vec3]) -> usize {
+    let edges = edge_faces(faces);
+    let mut uf = UnionFind::new(faces.len());
+    for fs in edges.values() {
+        for w in fs.windows(2) {
+            uf.union(w[0], w[1]);
+        }
+    }
+    let roots: Vec<usize> = (0..faces.len()).map(|i| uf.find(i)).collect();
+    let mut boxes: HashMap<usize, Aabb> = HashMap::new();
+    for (fi, f) in faces.iter().enumerate() {
+        let bb = boxes
+            .entry(roots[fi])
+            .or_insert_with(|| Aabb::from_point(positions[f[0] as usize]));
+        for &vi in f {
+            bb.expand(positions[vi as usize]);
+        }
+    }
+    if boxes.len() < 2 {
+        return 0;
+    }
+    let max_diag = boxes
+        .values()
+        .map(|b| b.size().length())
+        .fold(0.0, f32::max);
+    let noise: HashSet<usize> = boxes
+        .iter()
+        .filter_map(|(&r, b)| (b.size().length() < NOISE_SHELL_REL * max_diag).then_some(r))
+        .collect();
+    if noise.is_empty() {
+        return 0;
+    }
+    let mut idx = 0;
+    faces.retain(|_| {
+        let keep = !noise.contains(&roots[idx]);
+        idx += 1;
+        keep
+    });
+    noise.len()
+}
+
+/// Triangulate each boundary loop closed, winding the patch opposite to the boundary so it closes
+/// the surface. Loops are ear-clipped in their best-fit (Newell) plane — correct for concave rims,
+/// which a naive corner fan folds over; rims too degenerate to clip (self-intersecting projection)
+/// fall back to a centroid fan, which stays sane on saddle-shaped rims. Returns the number of
+/// holes filled.
+fn fill_holes(faces: &mut Vec<[u32; 3]>, positions: &mut Vec<Vec3>) -> usize {
     let edges = edge_faces(faces);
     let loops = boundary_loops(faces, &edges);
     let mut filled = 0;
@@ -572,12 +804,104 @@ fn fill_holes(faces: &mut Vec<[u32; 3]>) -> usize {
         if lp.len() < 3 {
             continue;
         }
-        for i in 1..lp.len() - 1 {
-            faces.push([lp[0], lp[i + 1], lp[i]]);
+        match ear_clip(lp, positions) {
+            Some(tris) => faces.extend(tris),
+            None => {
+                let c = lp.iter().map(|&i| positions[i as usize]).sum::<Vec3>() / lp.len() as f32;
+                let ci = positions.len() as u32;
+                positions.push(c);
+                for k in 0..lp.len() {
+                    let (a, b) = (lp[k], lp[(k + 1) % lp.len()]);
+                    faces.push([b, a, ci]);
+                }
+            }
         }
         filled += 1;
     }
     filled
+}
+
+/// Ear-clip triangulate boundary loop `lp` (directed rim vertex ids). Emitted triangles traverse
+/// the rim edges in reverse (patch wound opposite the boundary, like the centroid fallback).
+/// Returns `None` when no ear can be clipped — a self-intersecting or degenerate projection — and
+/// the caller falls back to the centroid fan.
+fn ear_clip(lp: &[u32], positions: &[Vec3]) -> Option<Vec<[u32; 3]>> {
+    let n = lp.len();
+    if n == 3 {
+        return Some(vec![[lp[2], lp[1], lp[0]]]);
+    }
+    let pts: Vec<Vec3> = lp.iter().map(|&i| positions[i as usize]).collect();
+    // Newell normal of the (possibly non-planar) rim polygon.
+    let mut nrm = Vec3::ZERO;
+    for k in 0..n {
+        let (p, q) = (pts[k], pts[(k + 1) % n]);
+        nrm += Vec3::new(
+            (p.y - q.y) * (p.z + q.z),
+            (p.z - q.z) * (p.x + q.x),
+            (p.x - q.x) * (p.y + q.y),
+        );
+    }
+    if nrm.length_squared() < 1e-20 {
+        return None;
+    }
+    let nrm = nrm.normalize();
+    // Project onto the best-fit plane.
+    let u = if nrm.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let u = (u - nrm * u.dot(nrm)).normalize();
+    let v = nrm.cross(u);
+    let p2: Vec<Vec2> = pts.iter().map(|&p| Vec2::new(p.dot(u), p.dot(v))).collect();
+    let cross2 = |o: Vec2, a: Vec2, b: Vec2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    // Polygon orientation in the projection decides which turns are convex.
+    let mut twice_signed_area = 0.0f32;
+    for k in 0..n {
+        let (p, q) = (p2[k], p2[(k + 1) % n]);
+        twice_signed_area += p.x * q.y - p.y * q.x;
+    }
+    let ccw = twice_signed_area > 0.0;
+    // Reject near-degenerate ears relative to the rim's scale, not absolutely.
+    let bb = p2
+        .iter()
+        .fold((p2[0], p2[0]), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let eps = (bb.1 - bb.0).length_squared() * 1e-9;
+    let mut idxs: Vec<usize> = (0..n).collect();
+    let mut out = Vec::with_capacity(n - 2);
+    while idxs.len() > 3 {
+        let m = idxs.len();
+        let mut clipped = false;
+        for k in 0..m {
+            let (ip, ic, inx) = (idxs[(k + m - 1) % m], idxs[k], idxs[(k + 1) % m]);
+            let (a, b, c) = (p2[ip], p2[ic], p2[inx]);
+            let cr = cross2(a, b, c);
+            if (ccw && cr <= eps) || (!ccw && cr >= -eps) {
+                continue; // reflex or degenerate corner — not an ear
+            }
+            if idxs
+                .iter()
+                .any(|&j| j != ip && j != ic && j != inx && point_in_tri(p2[j], a, b, c))
+            {
+                continue; // another rim vertex inside the candidate ear
+            }
+            out.push([lp[inx], lp[ic], lp[ip]]);
+            idxs.remove(k);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            return None;
+        }
+    }
+    out.push([lp[idxs[2]], lp[idxs[1]], lp[idxs[0]]]);
+    Some(out)
+}
+
+/// Point-in-triangle (2D, inclusive of edges — an on-edge vertex blocks the ear, which is the safe
+/// side).
+fn point_in_tri(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let s = |o: Vec2, x: Vec2, y: Vec2| (x.x - o.x) * (y.y - o.y) - (x.y - o.y) * (y.x - o.x);
+    let (d1, d2, d3) = (s(a, b, p), s(b, c, p), s(c, a, p));
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
 }
 
 struct UnionFind {
@@ -640,14 +964,24 @@ mod tests {
             Vec3::new(0.0, 1.0, 1.0),
         ];
         let idx: [[usize; 3]; 12] = [
-            [0, 3, 2], [0, 2, 1], // bottom (-Z)
-            [4, 5, 6], [4, 6, 7], // top (+Z)
-            [0, 1, 5], [0, 5, 4], // front (-Y)
-            [2, 3, 7], [2, 7, 6], // back (+Y)
-            [0, 4, 7], [0, 7, 3], // left (-X)
-            [1, 2, 6], [1, 6, 5], // right (+X)
+            [0, 3, 2],
+            [0, 2, 1], // bottom (-Z)
+            [4, 5, 6],
+            [4, 6, 7], // top (+Z)
+            [0, 1, 5],
+            [0, 5, 4], // front (-Y)
+            [2, 3, 7],
+            [2, 7, 6], // back (+Y)
+            [0, 4, 7],
+            [0, 7, 3], // left (-X)
+            [1, 2, 6],
+            [1, 6, 5], // right (+X)
         ];
-        Mesh::new(idx.iter().map(|t| Triangle::new(c[t[0]], c[t[1]], c[t[2]])).collect())
+        Mesh::new(
+            idx.iter()
+                .map(|t| Triangle::new(c[t[0]], c[t[1]], c[t[2]]))
+                .collect(),
+        )
     }
 
     #[test]
@@ -673,7 +1007,11 @@ mod tests {
 
         let (fixed, report) = repair(&holed);
         assert_eq!(report.filled_holes, 1);
-        assert!(report.after.is_clean(), "repaired mesh should be clean: {:?}", report.after);
+        assert!(
+            report.after.is_clean(),
+            "repaired mesh should be clean: {:?}",
+            report.after
+        );
         assert!(analyze(&fixed).watertight());
     }
 
@@ -687,7 +1025,10 @@ mod tests {
             Vec3::new(2.0, 0.5, 0.5),
         ));
         let h = analyze(&Mesh::new(tris));
-        assert!(h.non_manifold_edges > 0, "fin should be non-manifold: {h:?}");
+        assert!(
+            h.non_manifold_edges > 0,
+            "fin should be non-manifold: {h:?}"
+        );
         assert!(!h.is_clean());
     }
 
@@ -730,7 +1071,10 @@ mod tests {
 
         let (fixed, report) = repair(&mesh);
         assert!(report.flipped_faces >= 1);
-        assert!(!analyze(&fixed).inconsistent_winding, "winding should be unified");
+        assert!(
+            !analyze(&fixed).inconsistent_winding,
+            "winding should be unified"
+        );
         assert!(report.after.is_clean(), "{:?}", report.after);
     }
 
@@ -744,14 +1088,20 @@ mod tests {
             Vec3::new(50.1, 50.0, 50.0),
             Vec3::new(50.0, 50.1, 50.0),
         ];
-        assert!(!is_sliver(&[0, 1, 2], &pos), "0.1mm right triangle is valid");
+        assert!(
+            !is_sliver(&[0, 1, 2], &pos),
+            "0.1mm right triangle is valid"
+        );
         // A genuine sliver (1e-7 mm tall over a 1 mm base) must still be caught.
         let sliver = [
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(0.5, 1e-7, 0.0),
         ];
-        assert!(is_sliver(&[0, 1, 2], &sliver), "extreme sliver is degenerate");
+        assert!(
+            is_sliver(&[0, 1, 2], &sliver),
+            "extreme sliver is degenerate"
+        );
     }
 
     #[test]
@@ -762,9 +1112,190 @@ mod tests {
         tris.push(tris[0]); // duplicate
         let h = analyze(&Mesh::new(tris));
         assert!(h.watertight(), "{h:?}");
-        assert_eq!(h.non_manifold_edges, 0, "a duplicate must not read as non-manifold: {h:?}");
+        assert_eq!(
+            h.non_manifold_edges, 0,
+            "a duplicate must not read as non-manifold: {h:?}"
+        );
         assert!(h.is_clean(), "a duplicate alone shouldn't flag: {h:?}");
         assert_eq!(h.duplicate_tris, 1);
+    }
+
+    /// The cube fixture rigidly translated (for multi-shell / joined-shell fixtures).
+    fn translated(mesh: Mesh, d: Vec3) -> Mesh {
+        Mesh::new(
+            mesh.triangles
+                .iter()
+                .map(|t| Triangle::new(t.vertices[0] + d, t.vertices[1] + d, t.vertices[2] + d))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn fin_removed_by_repair() {
+        // The fin from `non_manifold_edge_detected` — repair must actually delete it (a
+        // zero-thickness flap can never print), leaving the clean cube.
+        let mut tris = cube().triangles;
+        tris.push(Triangle::new(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(2.0, 0.5, 0.5),
+        ));
+        let (fixed, report) = repair(&Mesh::new(tris));
+        assert_eq!(report.removed_nonmanifold, 1, "{report:?}");
+        assert!(report.after.is_clean(), "{:?}", report.after);
+        assert_eq!(
+            fixed.triangle_count(),
+            12,
+            "only the fin goes; the cube survives"
+        );
+    }
+
+    #[test]
+    fn membrane_between_joined_cubes_removed() {
+        // Two closed unit cubes sharing the x=1 face — the classic CSG-union artifact. Welding
+        // makes the two coincident interface quads duplicates (one quad's worth is dropped), the
+        // survivor is an internal membrane whose perimeter edges carry three faces. Repair must
+        // peel the membrane and keep the outer 2×1×1 shell.
+        let mut tris = cube().triangles;
+        tris.extend(translated(cube(), Vec3::X).triangles);
+        let (fixed, report) = repair(&Mesh::new(tris));
+        assert_eq!(report.removed_duplicate, 2, "{report:?}");
+        assert!(
+            report.removed_nonmanifold >= 2,
+            "membrane peeled: {report:?}"
+        );
+        assert!(report.after.is_clean(), "{:?}", report.after);
+        assert_eq!(
+            report.after.shells, 1,
+            "one joined shell: {:?}",
+            report.after
+        );
+        assert_eq!(fixed.triangle_count(), 20, "2×1×1 box surface = 10 quads");
+    }
+
+    #[test]
+    fn kissing_shells_left_alone() {
+        // Two closed cubes sharing only an edge (incidence 4). Both surfaces pass *through* the
+        // edge with two faces each — no patch terminates there — so nothing may be deleted:
+        // removing either would eat real geometry. The honest outcome is "still non-manifold".
+        let mut tris = cube().triangles;
+        tris.extend(translated(cube(), Vec3::new(1.0, 1.0, 0.0)).triangles);
+        let (fixed, report) = repair(&Mesh::new(tris));
+        assert_eq!(report.removed_nonmanifold, 0, "{report:?}");
+        assert_eq!(fixed.triangle_count(), 24, "no geometry may be lost");
+        assert!(
+            !report.after.is_clean(),
+            "honestly reported unfixed: {:?}",
+            report.after
+        );
+        assert!(report.after.non_manifold_edges > 0, "{:?}", report.after);
+    }
+
+    #[test]
+    fn concave_nonplanar_hole_filled_cleanly() {
+        // Remove the right face (2 tris) plus an adjacent top triangle → one 5-vertex rim spanning
+        // two planes (concave, non-planar) — the case a naive corner fan folds over. Ear clipping
+        // in the rim's best-fit plane must close it with well-shaped triangles.
+        let tris: Vec<Triangle> = cube()
+            .triangles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (![2usize, 10, 11].contains(&i)).then_some(*t))
+            .collect();
+        let holed = Mesh::new(tris);
+        assert_eq!(analyze(&holed).holes, 1);
+
+        let (fixed, report) = repair(&holed);
+        assert_eq!(report.filled_holes, 1, "{report:?}");
+        assert!(report.after.is_clean(), "{:?}", report.after);
+        let h = analyze(&fixed);
+        assert!(h.watertight(), "{h:?}");
+        assert_eq!(
+            h.degenerate_tris, 0,
+            "the patch must not contain slivers: {h:?}"
+        );
+    }
+
+    #[test]
+    fn debris_shell_removed_but_comparable_shells_kept() {
+        // A 100 mm cube plus a detached 0.5 mm tetrahedron of boolean debris → debris dropped.
+        let big = Mesh::new(
+            cube()
+                .triangles
+                .iter()
+                .map(|t| {
+                    Triangle::new(
+                        t.vertices[0] * 100.0,
+                        t.vertices[1] * 100.0,
+                        t.vertices[2] * 100.0,
+                    )
+                })
+                .collect(),
+        );
+        let v = [
+            Vec3::new(50.0, 50.0, 150.0),
+            Vec3::new(50.5, 50.0, 150.0),
+            Vec3::new(50.0, 50.5, 150.0),
+            Vec3::new(50.0, 50.0, 150.5),
+        ];
+        let idx: [[usize; 3]; 4] = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];
+        let mut tris = big.triangles.clone();
+        tris.extend(idx.iter().map(|t| Triangle::new(v[t[0]], v[t[1]], v[t[2]])));
+        let (fixed, report) = repair(&Mesh::new(tris));
+        assert_eq!(report.removed_shells, 1, "{report:?}");
+        assert_eq!(fixed.triangle_count(), 12);
+        assert_eq!(report.after.shells, 1, "{:?}", report.after);
+
+        // Two comparable disconnected cubes are a legitimate multi-part mesh — both stay.
+        let mut two = cube().triangles;
+        two.extend(translated(cube(), Vec3::new(3.0, 0.0, 0.0)).triangles);
+        let (both, report) = repair(&Mesh::new(two));
+        assert_eq!(report.removed_shells, 0, "{report:?}");
+        assert_eq!(both.triangle_count(), 24);
+    }
+
+    #[test]
+    fn defect_edges_locate_the_problem() {
+        // Holed cube: the four rim edges of the missing x=1 face come back as boundary segments,
+        // still (up to the anti-z-fight lift) in the x=1 plane.
+        let holed = Mesh::new(cube().triangles[..10].to_vec());
+        let (h, d) = analyze_with_defects(&holed);
+        assert_eq!(h.boundary_edges, 4);
+        assert_eq!(d.boundary.len(), 4);
+        assert!(d.non_manifold.is_empty());
+        for seg in &d.boundary {
+            for p in seg {
+                assert!(
+                    (p.x - 1.0).abs() < 1e-2,
+                    "rim segment should hug x=1: {seg:?}"
+                );
+            }
+        }
+
+        // Fin cube: exactly the shared edge is reported as non-manifold.
+        let mut tris = cube().triangles;
+        tris.push(Triangle::new(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(2.0, 0.5, 0.5),
+        ));
+        let (h, d) = analyze_with_defects(&Mesh::new(tris));
+        assert!(h.non_manifold_edges > 0);
+        assert_eq!(d.non_manifold.len(), 1);
+        let seg = d.non_manifold[0];
+        let ys: Vec<f32> = {
+            let mut y: Vec<f32> = seg.iter().map(|p| p.y).collect();
+            y.sort_by(f32::total_cmp);
+            y
+        };
+        assert!(
+            (seg[0].x - 1.0).abs() < 1e-2 && (seg[1].x - 1.0).abs() < 1e-2,
+            "{seg:?}"
+        );
+        assert!(
+            (ys[0] - 0.0).abs() < 1e-2 && (ys[1] - 1.0).abs() < 1e-2,
+            "{seg:?}"
+        );
     }
 
     #[test]
@@ -780,13 +1311,20 @@ mod tests {
             Vec3::new(0.5, 1e-7, 1e-7), // hugs the v0–v1 edge → face (v0,v1,v3) is a sliver
         ];
         let idx: [[usize; 3]; 4] = [[0, 1, 3], [0, 3, 2], [0, 2, 1], [1, 2, 3]];
-        let tetra = Mesh::new(idx.iter().map(|t| Triangle::new(v[t[0]], v[t[1]], v[t[2]])).collect());
+        let tetra = Mesh::new(
+            idx.iter()
+                .map(|t| Triangle::new(v[t[0]], v[t[1]], v[t[2]]))
+                .collect(),
+        );
         let h = analyze(&tetra);
         assert_eq!(h.shells, 1, "{h:?}");
         assert!(h.watertight(), "{h:?}");
         assert_eq!(h.holes, 0, "a sliver must not manufacture a hole: {h:?}");
         assert_eq!(h.non_manifold_edges, 0, "{h:?}");
-        assert!(h.is_clean(), "a watertight mesh with a sliver shouldn't flag: {h:?}");
+        assert!(
+            h.is_clean(),
+            "a watertight mesh with a sliver shouldn't flag: {h:?}"
+        );
         assert_eq!(h.degenerate_tris, 1, "the sliver is still reported: {h:?}");
     }
 }

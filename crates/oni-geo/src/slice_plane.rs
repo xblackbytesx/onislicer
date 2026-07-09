@@ -24,11 +24,7 @@ pub struct Segment2 {
 /// vertex hits rare. (Robust handling of coplanar faces / shared-vertex touches is a documented
 /// refinement — see AGENTS.md.)
 pub fn intersect_triangle_z(v: &[Vec3; 3], plane_z: f32) -> Option<Segment2> {
-    let d = [
-        v[0].z - plane_z,
-        v[1].z - plane_z,
-        v[2].z - plane_z,
-    ];
+    let d = [v[0].z - plane_z, v[1].z - plane_z, v[2].z - plane_z];
 
     // Quick reject: entirely above or entirely below.
     if (d[0] > 0.0 && d[1] > 0.0 && d[2] > 0.0) || (d[0] <= 0.0 && d[1] <= 0.0 && d[2] <= 0.0) {
@@ -53,7 +49,10 @@ pub fn intersect_triangle_z(v: &[Vec3; 3], plane_z: f32) -> Option<Segment2> {
     }
 
     if n == 2 {
-        Some(Segment2 { a: pts[0], b: pts[1] })
+        Some(Segment2 {
+            a: pts[0],
+            b: pts[1],
+        })
     } else {
         // Degenerate (touch / coplanar) — ignore for now.
         None

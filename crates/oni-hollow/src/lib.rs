@@ -94,7 +94,10 @@ mod tests {
             v(0.0, sy, sz),
         ];
         let quad = |a: usize, b: usize, c: usize, d: usize| {
-            [Triangle::new(p[a], p[b], p[c]), Triangle::new(p[a], p[c], p[d])]
+            [
+                Triangle::new(p[a], p[b], p[c]),
+                Triangle::new(p[a], p[c], p[d]),
+            ]
         };
         let mut t = Vec::new();
         t.extend(quad(0, 3, 2, 1));
@@ -116,8 +119,14 @@ mod tests {
         // Inner cavity ≈ [2, 18] on every axis (allow chamfer + voxel slack).
         for axis in 0..3 {
             let (mn, mx) = (bb.min.to_array()[axis], bb.max.to_array()[axis]);
-            assert!((1.4..=2.7).contains(&mn), "inner wall min on axis {axis} = {mn}");
-            assert!((17.3..=18.6).contains(&mx), "inner wall max on axis {axis} = {mx}");
+            assert!(
+                (1.4..=2.7).contains(&mn),
+                "inner wall min on axis {axis} = {mn}"
+            );
+            assert!(
+                (17.3..=18.6).contains(&mx),
+                "inner wall max on axis {axis} = {mx}"
+            );
         }
     }
 
@@ -133,7 +142,11 @@ mod tests {
         let cube = box_mesh(Vec3::ZERO, Vec3::splat(20.0));
         let a = hollow(&cube, 2.0).shell.unwrap();
         let b = hollow(&cube, 2.0).shell.unwrap();
-        assert_eq!(a.triangles.len(), b.triangles.len(), "same input → same geometry");
+        assert_eq!(
+            a.triangles.len(),
+            b.triangles.len(),
+            "same input → same geometry"
+        );
     }
 
     #[test]
@@ -142,7 +155,10 @@ mod tests {
         // model so the test stays light; the per-axis cap path produces the same `under_resolved`.)
         let cube = box_mesh(Vec3::ZERO, Vec3::splat(5.0));
         let out = hollow(&cube, 0.1);
-        assert!(out.under_resolved, "sub-MIN_CELL wall should report under-resolved");
+        assert!(
+            out.under_resolved,
+            "sub-MIN_CELL wall should report under-resolved"
+        );
         assert!(out.shell.is_some(), "still produces a shell");
     }
 }

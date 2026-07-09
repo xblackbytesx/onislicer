@@ -248,7 +248,11 @@ fn list_profiles() -> Result<()> {
     for r in reg.resins() {
         println!(
             "  {:<28} {:<24} {} um, {:.1}s / {:.1}s",
-            r.meta.id, r.meta.name, r.base.layer_height_um, r.base.exposure.normal_s, r.base.exposure.bottom_s
+            r.meta.id,
+            r.meta.name,
+            r.base.layer_height_um,
+            r.base.exposure.normal_s,
+            r.base.exposure.bottom_s
         );
     }
     println!("\nMatched print profiles:");

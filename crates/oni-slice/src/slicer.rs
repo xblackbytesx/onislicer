@@ -35,7 +35,10 @@ impl SliceParams {
     /// Map a world XY point (mm) into fractional pixel coordinates.
     pub fn world_to_pixel(&self, p: Vec2) -> Vec2 {
         let (mx, my) = self.pixel_mm();
-        Vec2::new((p.x - self.plate_origin_mm.x) / mx, (p.y - self.plate_origin_mm.y) / my)
+        Vec2::new(
+            (p.x - self.plate_origin_mm.x) / mx,
+            (p.y - self.plate_origin_mm.y) / my,
+        )
     }
 
     /// Physical build area in millimetres `(x, y)`.

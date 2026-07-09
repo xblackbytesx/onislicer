@@ -11,8 +11,8 @@ use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
 use oni_geo::support::{ManualSupport, SupportEdits, SupportPointKind, SupportStrength};
 use oni_geo::{
-    stl::load_stl_path, Aabb, DrainHole, Mat4, Mesh, MeshHealth, PositionedModel, RaftFootprint,
-    RaftStyle, SupportConfig, SupportStructure, Vec2, Vec3,
+    stl::load_stl_path, Aabb, DefectEdges, DrainHole, Mat4, Mesh, MeshHealth, PositionedModel,
+    RaftFootprint, RaftStyle, RepairReport, SupportConfig, SupportStructure, Vec2, Vec3,
 };
 use oni_hollow::hollow as hollow_mesh;
 use oni_profiles::{
@@ -36,11 +36,17 @@ const PREVIEW_MAX_PX: u32 = 1024;
 const MAX_RECENT: usize = 8;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
-/// Models whose mesh isn't watertight (open holes) — tinted red so the user repairs before slicing.
-/// The red wins over the selection amber (a broken object must read as broken), so there's a brighter
-/// variant for the broken-AND-selected case so the selection is still distinguishable.
-const COLOR_UNHEALTHY: [f32; 3] = [0.85, 0.22, 0.20];
-const COLOR_UNHEALTHY_SEL: [f32; 3] = [1.0, 0.40, 0.30];
+/// Models whose mesh isn't clean (open holes, non-manifold edges, or flipped normals) — tinted dark
+/// red so the user repairs before slicing. The red wins over the selection amber (a broken object
+/// must read as broken), so there's a brighter variant for the broken-AND-selected case so the
+/// selection is still distinguishable.
+const COLOR_UNHEALTHY: [f32; 3] = [0.55, 0.06, 0.05];
+const COLOR_UNHEALTHY_SEL: [f32; 3] = [0.78, 0.16, 0.12];
+/// Defect-location overlay on flagged models — hole rims (bright amber-yellow) and non-manifold
+/// edges (magenta), chosen to read against both the dark-red unhealthy tint and the normal body
+/// color (and distinct from the orange drain markers).
+const COLOR_DEFECT_HOLE: [f32; 3] = [1.0, 0.85, 0.15];
+const COLOR_DEFECT_NM: [f32; 3] = [0.95, 0.25, 0.85];
 /// Support geometry in the viewport (distinct teal so it reads against the model).
 const COLOR_SUPPORT: [f32; 3] = [0.25, 0.72, 0.66];
 /// Islands the auto-supporter couldn't anchor — drawn as red markers so the user can fix them.
@@ -424,11 +430,14 @@ struct SceneObject {
     /// Mesh printability check (holes, non-manifold edges, …), computed on construction and refreshed
     /// after a repair. Drives the build-plate tint and the object-list warning icon.
     health: MeshHealth,
+    /// Where the defects are (local frame): hole-rim + non-manifold edges, drawn as overlay lines on
+    /// flagged models so the user can see what needs repairing. Refreshed with `health`.
+    defects: DefectEdges,
 }
 
 impl SceneObject {
     fn new(name: String, mesh: Mesh, rot: [f32; 3], scale_pct: f32, pos: [f32; 3]) -> Self {
-        let health = oni_geo::analyze(&mesh);
+        let (health, defects) = oni_geo::analyze_with_defects(&mesh);
         Self {
             id: NEXT_OBJ_ID.fetch_add(1, Ordering::Relaxed),
             name,
@@ -450,6 +459,7 @@ impl SceneObject {
             hollow_key: None,
             drain_holes: Vec::new(),
             health,
+            defects,
         }
     }
 
@@ -929,9 +939,12 @@ impl App {
             }
             o.mesh.triangle_count().hash(&mut h);
             // Health proxies geometry changes from a repair (holes filled, faces dropped, etc.).
+            // `inconsistent_winding` is included because a winding-only repair flips faces without
+            // changing the triangle count — no other proxy would move.
             o.health.boundary_edges.hash(&mut h);
             o.health.non_manifold_edges.hash(&mut h);
             o.health.degenerate_tris.hash(&mut h);
+            o.health.inconsistent_winding.hash(&mut h);
             o.drain_holes.len().hash(&mut h);
             for d in &o.drain_holes {
                 for v in [
@@ -1418,17 +1431,20 @@ impl App {
         }
     }
 
-    /// Run the mesh-repair pipeline on object `idx` (weld, drop degenerate/duplicate faces, unify
-    /// winding outward, fill simple holes), replacing its mesh and refreshing its health. The geometry
-    /// changes, so supports and the hollow shell (derived from the old mesh) are dropped as stale.
-    fn repair_object(&mut self, idx: usize) {
-        let Some(obj) = self.objects.get(idx) else {
-            return;
-        };
+    /// Mesh-repair core shared by the per-row Repair button and "Repair all": runs the pipeline
+    /// (weld, drop degenerate/duplicate faces, peel non-manifold fins, drop debris shells, unify
+    /// winding outward, fill holes), replacing the object's mesh and refreshing its health +
+    /// defect overlay. The geometry changes, so supports and the hollow shell (derived from the
+    /// old mesh) are dropped as stale. Callers set the status line and request the repaint.
+    fn repair_object_inner(&mut self, idx: usize) -> Option<RepairReport> {
+        let obj = self.objects.get(idx)?;
         let (mesh, report) = oni_geo::repair(&obj.mesh);
+        // One re-analysis serves both health and the defect overlay (equals `report.after`).
+        let (health, defects) = oni_geo::analyze_with_defects(&mesh);
         let o = &mut self.objects[idx];
         o.mesh = mesh;
-        o.health = report.after.clone();
+        o.health = health;
+        o.defects = defects;
         // Mesh geometry changed → supports + hollow built from the old mesh are no longer valid.
         o.supports = None;
         o.support_xform = None;
@@ -1441,10 +1457,49 @@ impl App {
         o.support_session_key = None;
         o.hollow_shell = None;
         o.hollow_key = None;
+        Some(report)
+    }
+
+    /// Repair a single object (the object list's per-row button).
+    fn repair_object(&mut self, idx: usize) {
+        let Some(report) = self.repair_object_inner(idx) else {
+            return;
+        };
         self.status = report.summary();
         self.needs_rebuild = true;
         // The object-list rows (icon + tooltip) were already built from the pre-repair health this
         // frame; repaint so the next frame reflects the refreshed health instead of going stale.
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Repair every flagged object in one click. All repairs land in the same frame, so the
+    /// history signature diff collapses them into a single undo step.
+    fn repair_all(&mut self) {
+        let flagged: Vec<usize> = (0..self.objects.len())
+            .filter(|&i| !self.objects[i].health.is_clean())
+            .collect();
+        if flagged.is_empty() {
+            return;
+        }
+        let mut clean_now = 0;
+        for &i in &flagged {
+            if let Some(r) = self.repair_object_inner(i) {
+                if r.after.is_clean() {
+                    clean_now += 1;
+                }
+            }
+        }
+        let n = flagged.len();
+        let s = if n == 1 { "" } else { "s" };
+        self.status = if clean_now == n {
+            format!("Repaired {n} model{s} — all clean now.")
+        } else {
+            format!(
+                "Repaired {n} model{s}: {clean_now} now clean, {} still flagged (hover the ⚠ for what remains).",
+                n - clean_now
+            )
+        };
+        self.needs_rebuild = true;
         self.egui_ctx.request_repaint();
     }
 
@@ -2089,16 +2144,15 @@ impl App {
         }
         let build = printer.build_size();
         self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
-        // Tint non-watertight (holed) meshes red on the plate; lesser issues only get a list warning.
-        let unhealthy: Vec<bool> = self
-            .objects
-            .iter()
-            .map(|o| !o.health.watertight())
-            .collect();
+        // Tint broken meshes (holes, non-manifold edges, flipped normals) dark red on the plate —
+        // the same predicate as the object-list ⚠, so the two signals never disagree. Slivers and
+        // duplicate faces deliberately don't flag (see `MeshHealth::is_clean`).
+        let unhealthy: Vec<bool> = self.objects.iter().map(|o| !o.health.is_clean()).collect();
         let mut scene =
             scene_from_models(&models, self.selected, &unhealthy, build, self.over_height);
         add_supports_to_scene(&mut scene, &self.objects);
         add_drain_markers_to_scene(&mut scene, &self.objects);
+        add_defect_markers_to_scene(&mut scene, &self.objects);
         if self.support_edit_active() {
             if let Some(s) = self.selected {
                 add_support_edit_markers(&mut scene, self.objects.get(s), self.selected_support);
@@ -3498,6 +3552,19 @@ impl App {
                 if !self.objects.is_empty() && ui.button("Arrange").clicked() {
                     self.arrange();
                 }
+                let any_flagged = self.objects.iter().any(|o| !o.health.is_clean());
+                if !self.objects.is_empty()
+                    && ui
+                        .add_enabled(any_flagged, egui::Button::new("Repair all"))
+                        .on_hover_text(
+                            "Repair every flagged model: weld vertices, drop bad faces, remove \
+                             non-manifold fins, fix normals, fill holes",
+                        )
+                        .on_disabled_hover_text("No mesh issues detected")
+                        .clicked()
+                {
+                    self.repair_all();
+                }
             });
             // Snapshot name + mesh health so the row body can mutate `self.objects` without a borrow clash.
             let rows: Vec<(String, bool, String)> = self
@@ -3528,7 +3595,10 @@ impl App {
                     if !clean
                         && ui
                             .small_button("Repair")
-                            .on_hover_text("Weld vertices, drop bad faces, fix normals, fill holes")
+                            .on_hover_text(
+                                "Weld vertices, drop bad faces, remove non-manifold fins, fix \
+                                 normals, fill holes",
+                            )
                             .clicked()
                     {
                         to_repair = Some(i);
@@ -5566,8 +5636,9 @@ fn scene_from_models(
 ) -> Scene {
     let mut model = Vec::new();
     for (i, m) in models.iter().enumerate() {
-        // A broken (non-watertight) model must read as red even when it's the selected object — the
-        // freshly-imported object is selected, and that's exactly the one you want flagged.
+        // A broken (holed / non-manifold / flipped-normal) model must read as dark red even when
+        // it's the selected object — the freshly-imported object is selected, and that's exactly
+        // the one you want flagged.
         let sel = Some(i) == selected;
         let bad = unhealthy.get(i).copied().unwrap_or(false);
         let color = match (bad, sel) {
@@ -5850,6 +5921,32 @@ fn add_drain_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
                 }
             }
         }
+    }
+}
+
+/// Overlay the defect locations on every flagged model: hole rims in amber-yellow, non-manifold
+/// edges in magenta, so the dark-red "broken" tint also says *where* it's broken. Segments come
+/// pre-lifted off the surface (see `oni_geo::DefectEdges`) in the object's local frame; they
+/// disappear on their own once a repair makes the health clean.
+fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+    for obj in objects {
+        if obj.health.is_clean() || obj.defects.is_empty() {
+            continue;
+        }
+        let t = obj.positioned().transform;
+        let mut lines = |segs: &[[Vec3; 2]], color: [f32; 3]| {
+            for s in segs {
+                for p in s {
+                    let w = t.transform_point3(*p);
+                    scene.grid.push(LineVertex {
+                        pos: [w.x, w.y, w.z],
+                        color,
+                    });
+                }
+            }
+        };
+        lines(&obj.defects.boundary, COLOR_DEFECT_HOLE);
+        lines(&obj.defects.non_manifold, COLOR_DEFECT_NM);
     }
 }
 

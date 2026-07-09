@@ -61,7 +61,13 @@ pub fn interior_distance_mm(grid: &VoxelGrid) -> Vec<f32> {
 
     let scale = grid.cell / W_FACE as f32;
     d.into_iter()
-        .map(|v| if v >= INF { f32::INFINITY } else { v as f32 * scale })
+        .map(|v| {
+            if v >= INF {
+                f32::INFINITY
+            } else {
+                v as f32 * scale
+            }
+        })
         .collect()
 }
 
@@ -97,9 +103,7 @@ fn forward_offsets() -> Vec<(i32, i32, i32, i32)> {
                     continue;
                 }
                 // Causal = lexicographically before (0,0,0) in (dk, dj, di) order.
-                let before = dk < 0
-                    || (dk == 0 && dj < 0)
-                    || (dk == 0 && dj == 0 && di < 0);
+                let before = dk < 0 || (dk == 0 && dj < 0) || (dk == 0 && dj == 0 && di < 0);
                 if !before {
                     continue;
                 }

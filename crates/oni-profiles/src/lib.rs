@@ -127,7 +127,11 @@ impl PrinterProfile {
         (self.pixel_size_um[0], self.pixel_size_um[1])
     }
     pub fn build_size(&self) -> (f32, f32, f32) {
-        (self.build_volume_mm[0], self.build_volume_mm[1], self.build_volume_mm[2])
+        (
+            self.build_volume_mm[0],
+            self.build_volume_mm[1],
+            self.build_volume_mm[2],
+        )
     }
 }
 
@@ -224,7 +228,11 @@ impl ProfileRegistry {
     }
 
     /// Import a TOML string (single profile or bundle) as a user/community source.
-    pub fn import_str(&mut self, toml_str: &str, source: ProfileSource) -> Result<(), ProfileError> {
+    pub fn import_str(
+        &mut self,
+        toml_str: &str,
+        source: ProfileSource,
+    ) -> Result<(), ProfileError> {
         let file: ProfileFile =
             toml::from_str(toml_str).map_err(|e| ProfileError::Parse(e.to_string()))?;
         self.merge_file(file, source);
@@ -360,7 +368,9 @@ impl ProfileRegistry {
         &'a self,
         printer_id: &'a str,
     ) -> impl Iterator<Item = &'a PrintProfile> + 'a {
-        self.prints.values().filter(move |p| p.printer.0 == printer_id)
+        self.prints
+            .values()
+            .filter(move |p| p.printer.0 == printer_id)
     }
 
     /// Resolve a matched print profile and its referenced printer + resin, validating the links.
@@ -371,20 +381,20 @@ impl ProfileRegistry {
         let print = self
             .print_profile(id)
             .ok_or_else(|| ProfileError::NotFound(id.to_string()))?;
-        let printer = self.printer(&print.printer.0).ok_or_else(|| {
-            ProfileError::DanglingReference {
-                print: id.to_string(),
-                kind: "printer",
-                id: print.printer.0.clone(),
-            }
-        })?;
-        let resin = self.resin(&print.resin.0).ok_or_else(|| {
-            ProfileError::DanglingReference {
+        let printer =
+            self.printer(&print.printer.0)
+                .ok_or_else(|| ProfileError::DanglingReference {
+                    print: id.to_string(),
+                    kind: "printer",
+                    id: print.printer.0.clone(),
+                })?;
+        let resin = self
+            .resin(&print.resin.0)
+            .ok_or_else(|| ProfileError::DanglingReference {
                 print: id.to_string(),
                 kind: "resin",
                 id: print.resin.0.clone(),
-            }
-        })?;
+            })?;
         Ok((print, printer, resin))
     }
 }
@@ -403,11 +413,15 @@ mod tests {
     #[test]
     fn bundled_loads_and_resolves() {
         let reg = ProfileRegistry::with_bundled();
-        assert!(reg.printers().count() >= 3, "expect Mars/Saturn/Jupiter set");
+        assert!(
+            reg.printers().count() >= 3,
+            "expect Mars/Saturn/Jupiter set"
+        );
         // Every matched print profile must resolve its printer + resin.
         let print_ids: Vec<String> = reg.prints().map(|p| p.meta.id.0.clone()).collect();
         for id in print_ids {
-            reg.resolve_print(&id).expect("matched profile must resolve");
+            reg.resolve_print(&id)
+                .expect("matched profile must resolve");
         }
     }
 
@@ -468,7 +482,10 @@ default_format = "goo"
     fn resin_tuned_for_is_optional_and_roundtrips() {
         // Bundled resins (and any older file) omit `tuned_for` → loads as None (generic).
         let reg = ProfileRegistry::with_bundled();
-        assert!(reg.resins().all(|r| r.tuned_for.is_none()), "bundled resins are generic");
+        assert!(
+            reg.resins().all(|r| r.tuned_for.is_none()),
+            "bundled resins are generic"
+        );
 
         // A resin TOML that sets `tuned_for` round-trips.
         let toml = r#"
@@ -480,7 +497,10 @@ base = { layer_height_um = 50, exposure = { normal_s = 2.5, bottom_s = 30.0 }, l
         let mut reg2 = ProfileRegistry::with_bundled();
         reg2.import_str(toml, ProfileSource::User).unwrap();
         let r = reg2.resin("user/grey-saturn").unwrap();
-        assert_eq!(r.tuned_for.as_ref().map(|p| p.0.as_str()), Some("elegoo/saturn-4-ultra"));
+        assert_eq!(
+            r.tuned_for.as_ref().map(|p| p.0.as_str()),
+            Some("elegoo/saturn-4-ultra")
+        );
     }
 
     #[test]
@@ -490,11 +510,17 @@ base = { layer_height_um = 50, exposure = { normal_s = 2.5, bottom_s = 30.0 }, l
 
         let mut generic = reg.resins().next().unwrap().clone();
         generic.tuned_for = None;
-        assert!(reg.resin_targets_printer(&generic, &printer), "generic matches any printer");
+        assert!(
+            reg.resin_targets_printer(&generic, &printer),
+            "generic matches any printer"
+        );
 
         let mut exact = generic.clone();
         exact.tuned_for = Some(ProfileId(printer.clone()));
-        assert!(reg.resin_targets_printer(&exact, &printer), "exact id matches");
+        assert!(
+            reg.resin_targets_printer(&exact, &printer),
+            "exact id matches"
+        );
         assert!(
             !reg.resin_targets_printer(&exact, "elegoo/some-other-printer"),
             "a real-but-different printer does not match"

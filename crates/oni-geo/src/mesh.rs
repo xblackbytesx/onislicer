@@ -22,12 +22,18 @@ impl Triangle {
 
     #[inline]
     pub fn z_min(&self) -> f32 {
-        self.vertices[0].z.min(self.vertices[1].z).min(self.vertices[2].z)
+        self.vertices[0]
+            .z
+            .min(self.vertices[1].z)
+            .min(self.vertices[2].z)
     }
 
     #[inline]
     pub fn z_max(&self) -> f32 {
-        self.vertices[0].z.max(self.vertices[1].z).max(self.vertices[2].z)
+        self.vertices[0]
+            .z
+            .max(self.vertices[1].z)
+            .max(self.vertices[2].z)
     }
 
     /// Apply an affine transform to the triangle, recomputing the normal.

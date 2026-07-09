@@ -33,8 +33,10 @@ impl MultiSlicer {
                 s
             })
             .collect();
-        let drain_holes: Vec<DrainHole> =
-            models.iter().flat_map(|m| m.drain_holes.iter().copied()).collect();
+        let drain_holes: Vec<DrainHole> = models
+            .iter()
+            .flat_map(|m| m.drain_holes.iter().copied())
+            .collect();
         let mut z_min = f32::INFINITY;
         let mut z_max = f32::NEG_INFINITY;
         for s in &slicers {
@@ -122,7 +124,12 @@ fn or_into(dst: &mut LayerBitmap, src: &LayerBitmap) {
 
 /// Erase (set to 0) every pixel of `bm` whose world point at height `plane_z` lies within a drain
 /// hole's capsule. Bounded to each hole's XY bounding box → cheap.
-fn erase_drain_holes(bm: &mut LayerBitmap, plane_z: f32, params: &SliceParams, holes: &[DrainHole]) {
+fn erase_drain_holes(
+    bm: &mut LayerBitmap,
+    plane_z: f32,
+    params: &SliceParams,
+    holes: &[DrainHole],
+) {
     let (mx, my) = params.pixel_mm();
     if mx <= 0.0 || my <= 0.0 || bm.width == 0 || bm.height == 0 {
         return;
@@ -146,7 +153,11 @@ fn erase_drain_holes(bm: &mut LayerBitmap, plane_z: f32, params: &SliceParams, h
         let r2 = r * r;
         for py in py0..=py1 {
             for px in px0..=px1 {
-                let p = Vec3::new(ox + (px as f32 + 0.5) * mx, oy + (py as f32 + 0.5) * my, plane_z);
+                let p = Vec3::new(
+                    ox + (px as f32 + 0.5) * mx,
+                    oy + (py as f32 + 0.5) * my,
+                    plane_z,
+                );
                 if (p - closest_point_on_segment(p, h.a, h.b)).length_squared() <= r2 {
                     bm.set(px, py, 0);
                 }
@@ -186,7 +197,10 @@ mod tests {
             p(0.0, 2.0, 2.0),
         ];
         let q = |a: usize, b: usize, c: usize, d: usize| {
-            [Triangle::new(v[a], v[b], v[c]), Triangle::new(v[a], v[c], v[d])]
+            [
+                Triangle::new(v[a], v[b], v[c]),
+                Triangle::new(v[a], v[c], v[d]),
+            ]
         };
         let mut t = Vec::new();
         t.extend(q(0, 3, 2, 1));
@@ -238,7 +252,11 @@ mod tests {
         let solid = MultiSlicer::new(&[PositionedModel::new(unit_box())]);
         let solid_layer = solid.slice_layer(9, &params).unwrap().bitmap;
         let center = (10, 10); // world ≈ (1.05, 1.05) mm — inside the box
-        assert_eq!(solid_layer.get(center.0, center.1), 255, "box should fill the centre");
+        assert_eq!(
+            solid_layer.get(center.0, center.1),
+            255,
+            "box should fill the centre"
+        );
 
         // A vertical drain hole through the box centre (radius 0.4 mm).
         let mut holed = PositionedModel::new(unit_box());
@@ -249,12 +267,19 @@ mod tests {
         });
         let holed = MultiSlicer::new(&[holed]);
         let holed_layer = holed.slice_layer(9, &params).unwrap().bitmap;
-        assert_eq!(holed_layer.get(center.0, center.1), 0, "drain hole should erase the centre");
+        assert_eq!(
+            holed_layer.get(center.0, center.1),
+            0,
+            "drain hole should erase the centre"
+        );
         assert!(
             holed_layer.lit_pixels() < solid_layer.lit_pixels(),
             "hole removes pixels"
         );
         // A layer far above the box (plane_z ≈ 9.95) is unaffected — both blank there.
-        assert_eq!(holed.slice_layer(99, &params).unwrap().bitmap.lit_pixels(), 0);
+        assert_eq!(
+            holed.slice_layer(99, &params).unwrap().bitmap.lit_pixels(),
+            0
+        );
     }
 }

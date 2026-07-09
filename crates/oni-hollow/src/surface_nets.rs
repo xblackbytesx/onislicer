@@ -21,9 +21,18 @@ fn corner(cid: usize) -> (usize, usize, usize) {
 
 /// The 12 cube edges as corner-id pairs (x-edges, y-edges, z-edges).
 const EDGES: [(usize, usize); 12] = [
-    (0, 1), (2, 3), (4, 5), (6, 7),
-    (0, 2), (1, 3), (4, 6), (5, 7),
-    (0, 4), (1, 5), (2, 6), (3, 7),
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),
+    (0, 2),
+    (1, 3),
+    (4, 6),
+    (5, 7),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
 ];
 
 pub fn extract(grid: &VoxelGrid, dist_mm: &[f32], wall_mm: f32) -> Vec<Triangle> {
