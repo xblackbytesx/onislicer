@@ -87,8 +87,9 @@ const VIEW_OVERLAY_MARGIN: f32 = 12.0;
 /// call sites read intent, not codepoints.
 mod icons {
     pub use egui_phosphor::regular::{
-        ARROW_CLOCKWISE as RESUME, CUBE as BRAND, GEAR_SIX as SETTINGS, PAUSE,
-        PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD, TRASH as DELETE, WARNING as WARN, X as REMOVE,
+        ARROW_CLOCKWISE as RESUME, ARROW_COUNTER_CLOCKWISE as RESET, CUBE as BRAND,
+        GEAR_SIX as SETTINGS, PAUSE, PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD, TRASH as DELETE,
+        WARNING as WARN, X as REMOVE,
     };
 }
 
@@ -442,9 +443,14 @@ struct SceneObject {
     /// The world placement transform the supports were built at, so a plain move / Z-spin can rigidly
     /// transform them to follow the model instead of dropping them.
     support_xform_mat: Option<Mat4>,
-    /// The `SupportConfig` the current supports were generated with — persisted with the project (so
-    /// supports round-trip) and reused for auto-regen, so each object keeps its own settings instead of
-    /// adopting whatever the global UI shows. `None` = unsupported.
+    /// This object's support + raft settings — a **property of the object** (each object on the
+    /// plate can be supported differently, like the industry slicers). The Supports/Raft panels
+    /// edit the selected object's copy; every generation path (Generate, transform regen, manual
+    /// edits) reads it; persisted per object with the project.
+    support_cfg: SupportConfig,
+    /// The `SupportConfig` the current supports were actually built with (may lag `support_cfg`
+    /// when settings were tweaked without regenerating) — persisted with the resolved set so
+    /// loaded supports realize exactly as saved. `None` = unsupported.
     support_cfg_used: Option<SupportConfig>,
     /// Set when supports were dropped by a tilt/scale change and an auto-regeneration is pending.
     support_regen: bool,
@@ -491,6 +497,7 @@ impl SceneObject {
             supports: None,
             support_xform: None,
             support_xform_mat: None,
+            support_cfg: SupportConfig::default(),
             support_cfg_used: None,
             support_regen: false,
             prev_xform: (rot, scale_pct, pos),
@@ -692,10 +699,6 @@ struct App {
     settings: Settings,
     show_settings: bool,
 
-    /// Auto-support tunables, applied when generating supports for the selected object.
-    support_cfg: SupportConfig,
-    support_density: SupportDensity,
-    support_strength: SupportStrength,
     /// When a tilt/scale invalidated supports, the egui-time deadline to auto-regenerate (debounced so
     /// it fires once after the transform settles, never mid-drag).
     support_regen_at: Option<f64>,
@@ -827,10 +830,7 @@ impl App {
             gizmo_mode: GizmoMode::Translate,
             settings,
             show_settings: false,
-            support_cfg: SupportConfig::default(),
             support_regen_at: None,
-            support_density: SupportDensity::Medium,
-            support_strength: SupportStrength::Medium,
             hollow_wall_mm: 1.9,
             hollow_active: None,
             hollow_queue: VecDeque::new(),
@@ -975,6 +975,16 @@ impl App {
             }
             o.support_lift_mm.to_bits().hash(&mut h);
             o.supports.is_some().hash(&mut h);
+            // Braces change the structure without changing `supports.is_some()` (e.g. a regenerate
+            // after toggling Bracing), so they get their own signature component.
+            if let Some(sup) = o.supports.as_ref() {
+                sup.bridges.len().hash(&mut h);
+                for b in &sup.bridges {
+                    for v in [b.a.x, b.a.y, b.a.z, b.b.x, b.b.y, b.b.z, b.radius_mm] {
+                        v.to_bits().hash(&mut h);
+                    }
+                }
+            }
             o.hollow_shell.is_some().hash(&mut h);
             if let Some((s, w)) = o.hollow_key {
                 s.to_bits().hash(&mut h);
@@ -1183,10 +1193,13 @@ impl App {
         self.objects.iter().map(|o| o.positioned()).collect()
     }
 
-    /// Analyze the object and auto-generate supports for its current placement, using the current
-    /// global support settings (the **Generate** button). Synchronous.
+    /// Analyze the object and auto-generate supports for its current placement, using the
+    /// object's own support settings (the **Generate** button). Synchronous.
     fn generate_supports(&mut self, idx: usize) {
-        self.run_support_gen(idx, self.support_cfg);
+        let Some(obj) = self.objects.get(idx) else {
+            return;
+        };
+        self.run_support_gen(idx, obj.support_cfg);
     }
 
     /// Generate supports for `idx` with an explicit config (synchronous). The config is snapshotted onto
@@ -1229,6 +1242,7 @@ impl App {
         let edits = self.objects[idx].world_support_edits(xform_mat);
         let s = session.build(&edits, &pm.drain_holes);
         let n = s.tips.len();
+        let braces = s.bridges.len();
         let unsupported = s.unsupported.len();
         self.objects[idx].supports = Some(s);
         self.objects[idx].support_xform = Some(key);
@@ -1238,26 +1252,29 @@ impl App {
         self.objects[idx].support_session = Some(session);
         self.objects[idx].support_session_key = Some(key);
         self.needs_rebuild = true;
+        let braced = if braces > 0 {
+            format!(" · {braces} brace{}", if braces == 1 { "" } else { "s" })
+        } else {
+            String::new()
+        };
         self.status = if unsupported > 0 {
             format!(
-                "Generated {n} supports · {} {unsupported} point(s) couldn't be placed automatically (shown red) — rotate the model or add manual supports.",
+                "Generated {n} supports{braced} · {} {unsupported} point(s) couldn't be placed automatically (shown red) — rotate the model or add manual supports.",
                 icons::WARN
             )
         } else {
-            format!("Generated {n} supports.")
+            format!("Generated {n} supports{braced}.")
         };
     }
 
-    /// Regenerate object `idx` after a manual-support edit, reusing the config its supports were
-    /// built with (or the panel's current config for a fresh manual-only start), and re-resolve
+    /// Regenerate object `idx` after a manual-support edit with the object's own (live) support
+    /// settings — settings are object properties, so a regen always applies them — and re-resolve
     /// the marker selection by contact proximity — indices shift when the structure rebuilds.
     fn regen_after_edit(&mut self, idx: usize) {
         let keep = self
             .selected_support
             .and_then(|s| self.selected_support_contact(idx, s));
-        let cfg = self.objects[idx]
-            .support_cfg_used
-            .unwrap_or(self.support_cfg);
+        let cfg = self.objects[idx].support_cfg;
         self.run_support_gen(idx, cfg);
         self.selected_support = keep.and_then(|c| {
             let sup = self.objects[idx].supports.as_ref()?;
@@ -1648,11 +1665,9 @@ impl App {
         for id in ids {
             if let Some(idx) = self.objects.iter().position(|o| o.id == id) {
                 self.objects[idx].support_regen = false;
-                // Reuse the object's own settings (falling back to the global default), so a placement
-                // change regenerates with the config it was supported with — not a since-changed UI.
-                let cfg = self.objects[idx]
-                    .support_cfg_used
-                    .unwrap_or(self.support_cfg);
+                // Settings are per-object properties: a placement change regenerates with the
+                // object's own live config, never some other object's or a global UI's.
+                let cfg = self.objects[idx].support_cfg;
                 self.run_support_gen(idx, cfg);
             }
         }
@@ -2960,6 +2975,9 @@ impl App {
                         }),
                         _ => None,
                     },
+                    // The live per-object settings, saved even with no supports generated yet —
+                    // distinct from the as-built `SupportData.config` above.
+                    support_cfg: Some(o.support_cfg),
                     support_edits: o.support_edits.clone(),
                 })
                 .collect(),
@@ -3008,6 +3026,8 @@ impl App {
             .collect();
         let support_data: Vec<Option<oni_project::SupportData>> =
             project.objects.iter().map(|o| o.support.clone()).collect();
+        let support_cfgs: Vec<Option<SupportConfig>> =
+            project.objects.iter().map(|o| o.support_cfg).collect();
         let support_edits: Vec<SupportEdits> = project
             .objects
             .iter()
@@ -3018,6 +3038,19 @@ impl App {
             .into_iter()
             .map(|o| SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm))
             .collect();
+        // Restore each object's live support settings (per-object property). Older files predate
+        // the field — fall back to the as-built config so Generate reproduces what was loaded,
+        // then to defaults.
+        for ((obj, cfg), data) in self
+            .objects
+            .iter_mut()
+            .zip(support_cfgs)
+            .zip(support_data.iter())
+        {
+            obj.support_cfg = cfg
+                .or_else(|| data.as_ref().map(|d| d.config))
+                .unwrap_or_default();
+        }
         // Manual support edits are stored verbatim (local frame) — restore before supports so a
         // later regen re-applies them.
         for (obj, e) in self.objects.iter_mut().zip(support_edits) {
@@ -3897,8 +3930,8 @@ impl App {
             self.set_supports_mode(m);
         }
         match self.supports_mode {
-            SupportsMode::Auto => self.supports_auto_view(ui),
-            SupportsMode::Raft => self.raft_view(ui),
+            SupportsMode::Auto => self.supports_auto_view(ui, s),
+            SupportsMode::Raft => self.raft_view(ui, s),
             SupportsMode::Edit => self.supports_edit_view(ui, s),
         }
         if self.supports_mode == SupportsMode::Edit {
@@ -3948,82 +3981,140 @@ impl App {
 
     /// The Auto sub-view: Density/Strength presets up front, the numeric tuning folded away
     /// behind a collapsed "Advanced" header (Lychee-style — presets are the primary interface).
-    fn supports_auto_view(&mut self, ui: &mut egui::Ui) {
+    /// Every setting edits object `s`'s own `support_cfg` (a per-object property, persisted with
+    /// the project) via a local copy written back at the end.
+    fn supports_auto_view(&mut self, ui: &mut egui::Ui, s: usize) {
+        let Some(mut cfg) = self.objects.get(s).map(|o| o.support_cfg) else {
+            return;
+        };
         section(ui, "Auto-support", |ui| {
-            let prev_density = self.support_density;
+            // The preset combos are **derived from the object's config**, never stored: they show
+            // whichever preset the numbers currently match — "Custom" otherwise — so they always
+            // agree with Advanced, follow the selected object, and restore correctly from a saved
+            // project (the numbers are what persists).
+            let density = SupportDensity::ALL
+                .into_iter()
+                .find(|d| (d.spacing_mm() - cfg.point_spacing_mm).abs() < 1e-4);
             egui::ComboBox::from_label("Density")
-                .selected_text(self.support_density.label())
+                .selected_text(density.map_or("Custom", |d| d.label()))
                 .show_ui(ui, |ui| {
                     for d in SupportDensity::ALL {
-                        ui.selectable_value(&mut self.support_density, d, d.label());
+                        if ui.selectable_label(density == Some(d), d.label()).clicked() {
+                            cfg.point_spacing_mm = d.spacing_mm();
+                        }
                     }
                 });
-            if self.support_density != prev_density {
-                self.support_cfg.point_spacing_mm = self.support_density.spacing_mm();
-            }
-            let prev_strength = self.support_strength;
+            let strength = SupportStrength::ALL.into_iter().find(|s| {
+                let (p, c, b) = s.radii();
+                (cfg.pillar_radius_mm - p).abs() < 1e-4
+                    && (cfg.contact_radius_mm - c).abs() < 1e-4
+                    && (cfg.base_radius_mm - b).abs() < 1e-4
+            });
             egui::ComboBox::from_label("Strength")
-                .selected_text(self.support_strength.label())
+                .selected_text(strength.map_or("Custom", |s| s.label()))
                 .show_ui(ui, |ui| {
                     for st in SupportStrength::ALL {
-                        ui.selectable_value(&mut self.support_strength, st, st.label());
+                        if ui
+                            .selectable_label(strength == Some(st), st.label())
+                            .clicked()
+                        {
+                            apply_strength(st, &mut cfg);
+                        }
                     }
                 });
-            if self.support_strength != prev_strength {
-                apply_strength(self.support_strength, &mut self.support_cfg);
-            }
+            let d = SupportConfig::default();
             egui::CollapsingHeader::new("Advanced")
                 .id_salt("supports-advanced")
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Overhang °");
-                        ui.add(
-                            egui::DragValue::new(&mut self.support_cfg.overhang_angle_deg)
-                                .speed(1.0),
+                        ui.add(egui::DragValue::new(&mut cfg.overhang_angle_deg).speed(1.0));
+                        reset_btn(
+                            ui,
+                            &mut cfg.overhang_angle_deg,
+                            d.overhang_angle_deg,
+                            "the overhang angle",
                         );
                         ui.label("Spacing mm");
-                        ui.add(
-                            egui::DragValue::new(&mut self.support_cfg.point_spacing_mm).speed(0.1),
-                        );
+                        ui.add(egui::DragValue::new(&mut cfg.point_spacing_mm).speed(0.1));
+                        reset_btn(ui, &mut cfg.point_spacing_mm, d.point_spacing_mm, "spacing");
                     });
                     ui.horizontal(|ui| {
                         ui.label("Pillar r");
-                        ui.add(
-                            egui::DragValue::new(&mut self.support_cfg.pillar_radius_mm)
-                                .speed(0.05),
+                        ui.add(egui::DragValue::new(&mut cfg.pillar_radius_mm).speed(0.05));
+                        reset_btn(
+                            ui,
+                            &mut cfg.pillar_radius_mm,
+                            d.pillar_radius_mm,
+                            "the pillar radius",
                         );
                         ui.label("Tip r");
-                        ui.add(
-                            egui::DragValue::new(&mut self.support_cfg.contact_radius_mm)
-                                .speed(0.01),
+                        ui.add(egui::DragValue::new(&mut cfg.contact_radius_mm).speed(0.01));
+                        reset_btn(
+                            ui,
+                            &mut cfg.contact_radius_mm,
+                            d.contact_radius_mm,
+                            "the tip radius",
                         );
                     });
-                    ui.checkbox(
-                        &mut self.support_cfg.allow_on_model,
-                        "Allow supports on model",
-                    );
+                    ui.checkbox(&mut cfg.allow_on_model, "Allow supports on model");
                     ui.horizontal(|ui| {
                         ui.label("Elevation mm");
                         ui.add(
-                            egui::DragValue::new(&mut self.support_cfg.lift_mm)
+                            egui::DragValue::new(&mut cfg.lift_mm)
                                 .speed(0.5)
                                 .range(0.0..=50.0),
                         )
                         .on_hover_text(
                             "Lift the model off the plate when generating supports (0 = flat).",
                         );
+                        reset_btn(ui, &mut cfg.lift_mm, d.lift_mm, "the elevation");
                     });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut cfg.bracing.enabled, "Bracing")
+                            .on_hover_text(
+                            "X-cross braces between neighbouring pillars, regenerated live with \
+                             every support change (auto, manual edits, moves).",
+                        );
+                        // One reset for the whole block (toggle + the three tunables).
+                        reset_btn(ui, &mut cfg.bracing, d.bracing, "all bracing settings");
+                    });
+                    if cfg.bracing.enabled {
+                        ui.horizontal(|ui| {
+                            ui.label("Interval mm");
+                            ui.add(
+                                egui::DragValue::new(&mut cfg.bracing.max_unbraced_height_mm)
+                                    .speed(0.5),
+                            )
+                            .on_hover_text(
+                                "Pillars taller than this get braced, one X per interval of \
+                                 shared height.",
+                            );
+                            ui.label("Max span");
+                            ui.add(egui::DragValue::new(&mut cfg.bracing.max_span_mm).speed(0.2))
+                                .on_hover_text(
+                                    "Only pillars closer than this brace to each other.",
+                                );
+                            ui.label("Brace r");
+                            ui.add(egui::DragValue::new(&mut cfg.bracing.radius_mm).speed(0.02));
+                        });
+                    }
                 });
             // Clamps run unconditionally — the presets above write these fields even while the
             // Advanced foldout is closed.
-            self.support_cfg.overhang_angle_deg =
-                self.support_cfg.overhang_angle_deg.clamp(5.0, 85.0);
-            self.support_cfg.point_spacing_mm = self.support_cfg.point_spacing_mm.clamp(0.5, 20.0);
-            self.support_cfg.pillar_radius_mm = self.support_cfg.pillar_radius_mm.clamp(0.1, 3.0);
-            self.support_cfg.contact_radius_mm =
-                self.support_cfg.contact_radius_mm.clamp(0.05, 1.0);
+            cfg.overhang_angle_deg = cfg.overhang_angle_deg.clamp(5.0, 85.0);
+            cfg.point_spacing_mm = cfg.point_spacing_mm.clamp(0.5, 20.0);
+            cfg.pillar_radius_mm = cfg.pillar_radius_mm.clamp(0.1, 3.0);
+            cfg.contact_radius_mm = cfg.contact_radius_mm.clamp(0.05, 1.0);
+            cfg.bracing.max_unbraced_height_mm =
+                cfg.bracing.max_unbraced_height_mm.clamp(2.0, 100.0);
+            cfg.bracing.max_span_mm = cfg.bracing.max_span_mm.clamp(1.0, 30.0);
+            cfg.bracing.radius_mm = cfg.bracing.radius_mm.clamp(0.1, 2.0);
         });
+        if let Some(o) = self.objects.get_mut(s) {
+            o.support_cfg = cfg;
+        }
     }
 
     /// The Edit sub-view (manual supports): while active, viewport clicks add supports on the
@@ -4113,10 +4204,14 @@ impl App {
         }
     }
 
-    /// The Raft sub-view of the Supports tool (applied on the next Generate).
-    fn raft_view(&mut self, ui: &mut egui::Ui) {
+    /// The Raft sub-view of the Supports tool (applied on the next Generate). Raft settings live
+    /// inside object `s`'s own `support_cfg` (per-object, persisted with the project).
+    fn raft_view(&mut self, ui: &mut egui::Ui, s: usize) {
+        let Some(mut cfg) = self.objects.get(s).map(|o| o.support_cfg) else {
+            return;
+        };
         section(ui, "Raft", |ui| {
-            let mut style_sel: Option<RaftStyle> = self.support_cfg.raft.map(|r| r.style);
+            let mut style_sel: Option<RaftStyle> = cfg.raft.map(|r| r.style);
             let label = match style_sel {
                 None => "None",
                 Some(RaftStyle::Solid) => "Solid",
@@ -4135,15 +4230,15 @@ impl App {
                 });
             // Apply the choice, preserving the other params across style switches.
             match style_sel {
-                None => self.support_cfg.raft = None,
+                None => cfg.raft = None,
                 Some(style) => {
-                    let mut r = self.support_cfg.raft.unwrap_or_default();
+                    let mut r = cfg.raft.unwrap_or_default();
                     r.style = style;
-                    self.support_cfg.raft = Some(r);
+                    cfg.raft = Some(r);
                 }
             }
 
-            if let Some(r) = self.support_cfg.raft.as_mut() {
+            if let Some(r) = cfg.raft.as_mut() {
                 egui::ComboBox::from_label("Footprint")
                     .selected_text(match r.footprint {
                         RaftFootprint::Hull => "Hull (organic)",
@@ -4161,6 +4256,9 @@ impl App {
                             "Rectangle (square)",
                         );
                     });
+                // Per-field resets against the raft defaults (never the raft Type itself: its
+                // default is None, and a subtle reset icon must not delete the raft).
+                let rd = oni_geo::support::Raft::default();
                 ui.horizontal(|ui| {
                     ui.label("Thickness mm");
                     ui.add(
@@ -4168,12 +4266,14 @@ impl App {
                             .speed(0.1)
                             .range(0.2..=10.0),
                     );
+                    reset_btn(ui, &mut r.thickness_mm, rd.thickness_mm, "the thickness");
                     ui.label("Margin mm");
                     ui.add(
                         egui::DragValue::new(&mut r.margin_mm)
                             .speed(0.1)
                             .range(0.0..=20.0),
                     );
+                    reset_btn(ui, &mut r.margin_mm, rd.margin_mm, "the margin");
                 });
                 match r.style {
                     RaftStyle::Grid | RaftStyle::Voronoi => {
@@ -4184,12 +4284,14 @@ impl App {
                                     .speed(0.1)
                                     .range(1.0..=15.0),
                             );
+                            reset_btn(ui, &mut r.cell_mm, rd.cell_mm, "the cell size");
                             ui.label("Wall mm");
                             ui.add(
                                 egui::DragValue::new(&mut r.wall_mm)
                                     .speed(0.05)
                                     .range(0.2..=3.0),
                             );
+                            reset_btn(ui, &mut r.wall_mm, rd.wall_mm, "the wall width");
                         });
                     }
                     RaftStyle::Lip => {
@@ -4200,12 +4302,14 @@ impl App {
                                     .speed(0.1)
                                     .range(0.2..=10.0),
                             );
+                            reset_btn(ui, &mut r.lip_height_mm, rd.lip_height_mm, "the rim height");
                             ui.label("Rim wall mm");
                             ui.add(
                                 egui::DragValue::new(&mut r.wall_mm)
                                     .speed(0.05)
                                     .range(0.2..=3.0),
                             );
+                            reset_btn(ui, &mut r.wall_mm, rd.wall_mm, "the rim wall");
                         });
                     }
                     RaftStyle::Solid => {}
@@ -4214,6 +4318,9 @@ impl App {
                 ui.weak("No raft — supports route straight to the plate.");
             }
         });
+        if let Some(o) = self.objects.get_mut(s) {
+            o.support_cfg = cfg;
+        }
     }
 
     /// Export stage: resin profile, print settings, output format, and the Slice action.
@@ -5559,6 +5666,27 @@ fn setup_style(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(8.0, 4.0);
     ctx.set_style(style);
+}
+
+/// The app-wide **reset-to-default convention** (VS Code/JetBrains-style): renders *nothing* while
+/// `value` equals `default` — panels stay clean in the common case — and once the value deviates,
+/// a small frameless ↺ appears right after the widget it governs. That icon doubles as a "this was
+/// changed" marker (open a loaded project and the deviations are visible at a glance); clicking it
+/// restores the default. Granularity: per-widget for standalone scalars, one icon for a tight
+/// group (e.g. the whole Bracing block). Never attach it where "default" destroys work (a raft's
+/// default style is None — resetting must not delete the raft).
+fn reset_btn<T: PartialEq>(ui: &mut egui::Ui, value: &mut T, default: T, what: &str) -> bool {
+    if *value == default {
+        return false;
+    }
+    let clicked = ui
+        .add(egui::Button::new(egui::RichText::new(icons::RESET).size(11.0).weak()).frame(false))
+        .on_hover_text(format!("Changed — reset {what} to its default"))
+        .clicked();
+    if clicked {
+        *value = default;
+    }
+    clicked
 }
 
 /// A joined segmented control: one rounded inset container holding equal-width segments; the

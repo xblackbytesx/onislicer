@@ -64,6 +64,10 @@ pub struct ProjectObject {
     pub drain_holes: Vec<DrainHoleData>,
     /// Generated supports + raft (resolved set), or `None` if unsupported. Re-realized on load.
     pub support: Option<SupportData>,
+    /// The object's **live** support + raft settings — a per-object property, saved even when no
+    /// supports have been generated yet (distinct from `SupportData.config`, the as-built snapshot
+    /// that realizes the stored structure exactly). `None` only in pre-existing files.
+    pub support_cfg: Option<SupportConfig>,
     /// Manual support edits (local frame): user-placed points, removals, per-support strength
     /// overrides. Stored verbatim so they re-apply on every regeneration after load.
     pub support_edits: SupportEdits,
@@ -143,6 +147,8 @@ struct MetaObject {
     #[serde(default)]
     support: Option<SupportData>,
     #[serde(default)]
+    support_cfg: Option<SupportConfig>,
+    #[serde(default)]
     support_edits: SupportEdits,
 }
 
@@ -166,6 +172,7 @@ impl Meta {
                     hollow_wall_mm: o.hollow_wall_mm,
                     drain_holes: o.drain_holes.clone(),
                     support: o.support.clone(),
+                    support_cfg: o.support_cfg,
                     support_edits: o.support_edits.clone(),
                 })
                 .collect(),
@@ -310,6 +317,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             hollow_wall_mm: m.hollow_wall_mm,
             drain_holes: m.drain_holes,
             support: m.support,
+            support_cfg: m.support_cfg,
             support_edits: m.support_edits,
         })
         .collect();
@@ -583,10 +591,21 @@ mod tests {
                             on_plate: true,
                         }],
                         raft: Some(oni_geo::support::Raft::default()),
+                        bridges: vec![oni_geo::support::Bridge {
+                            a: Vec3::new(1.0, 1.0, 0.8),
+                            b: Vec3::new(3.0, 1.0, 1.6),
+                            radius_mm: 0.5,
+                        }],
                         // Set so the round-trip proves the cached solids are dropped (`#[serde(skip)]`).
                         solids: vec![Mesh::new(vec![Triangle::new(Vec3::ZERO, Vec3::X, Vec3::Y)])],
                         ..Default::default()
                     },
+                }),
+                // The live per-object settings, deliberately different from the as-built
+                // `SupportData.config` above (lift 5.0) to prove both are stored independently.
+                support_cfg: Some(SupportConfig {
+                    point_spacing_mm: 7.5,
+                    ..SupportConfig::default()
                 }),
                 support_edits: SupportEdits {
                     added: vec![oni_geo::support::ManualSupport {
@@ -637,6 +656,19 @@ mod tests {
         assert!(
             sup.structure.solids.is_empty(),
             "solids must be #[serde(skip)] — not stored, rebuilt on load"
+        );
+        // Braces are part of the persisted resolved set (their solids rebuild via `realize`).
+        assert_eq!(sup.structure.bridges.len(), 1);
+        assert!((sup.structure.bridges[0].radius_mm - 0.5).abs() < 1e-6);
+        // The live per-object settings round-trip independently of the as-built snapshot.
+        let live = o
+            .support_cfg
+            .as_ref()
+            .expect("per-object settings persisted");
+        assert!((live.point_spacing_mm - 7.5).abs() < 1e-6);
+        assert!(
+            (live.point_spacing_mm - sup.config.point_spacing_mm).abs() > 1.0,
+            "live vs as-built stay distinct"
         );
         // Per-support radii + manual edits round-trip verbatim.
         assert!((sup.structure.tips[0].pillar_radius_mm - 0.9).abs() < 1e-6);

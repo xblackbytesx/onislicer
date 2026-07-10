@@ -12,6 +12,7 @@
 //! Everything here works in the session's **world (positioned) frame** — the app stores edits in
 //! the object's local frame and transforms them before calling `build`.
 
+use crate::brace;
 use crate::detect::{island_points, overhang_points};
 use crate::route;
 use crate::solid::SolidGrid;
@@ -100,6 +101,10 @@ impl SupportSession {
         }
 
         let mut routed = route::route(&self.grid, &pts, &self.cfg);
+        // Bracing is always-live: this seam is the one funnel for Generate, transform regen,
+        // project load AND every manual-edit click, so braces re-knit with each change and are
+        // never stale (deliberately no separate "create bracings" action).
+        routed.bridges = brace::brace(&self.grid, &routed.pillars, &self.cfg);
         routed.unsupported.extend(hole_blocked);
         let mut structure = SupportStructure {
             points: pts,

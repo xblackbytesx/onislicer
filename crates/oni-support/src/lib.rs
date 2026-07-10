@@ -10,6 +10,7 @@
 //! for island detection). Clean-room: built from the published scaffolding/tree-support papers and
 //! our own slicer, not from any GPL/AGPL slicer source.
 
+mod brace;
 pub mod detect;
 pub mod raft;
 pub mod route;
@@ -281,6 +282,39 @@ mod tests {
             layer.bitmap.lit_pixels() > 0,
             "support pillars should be lit below the overhang"
         );
+    }
+
+    #[test]
+    fn bracing_appears_on_tall_supports_and_stays_manifold() {
+        // A slab floating at z=25: plate pillars ~20+ mm tall, thinned ~3 mm apart — well within
+        // the default bracing gates (interval 3, span 5) → X-braces must appear, live from the
+        // same build that routed the pillars.
+        let slab = box_mesh(Vec3::new(0.0, 0.0, 25.0), Vec3::new(10.0, 10.0, 0.4));
+        let model = PositionedModel::new(slab);
+        let s = AutoSupportGenerator
+            .generate(&model, &SupportConfig::default())
+            .unwrap();
+        assert!(
+            !s.bridges.is_empty(),
+            "tall neighbouring pillars must brace"
+        );
+        // One solid per support column plus one per brace (no raft here) — and every solid is an
+        // independent even-odd fill region, so each must be a clean closed manifold.
+        assert_eq!(s.solids.len(), s.tips.len() + s.bridges.len());
+        for (i, m) in s.solids.iter().enumerate() {
+            let h = oni_geo::analyze(m);
+            assert!(h.is_clean(), "solid {i} must be clean: {h:?}");
+        }
+
+        let off = SupportConfig {
+            bracing: oni_geo::support::Bracing {
+                enabled: false,
+                ..Default::default()
+            },
+            ..SupportConfig::default()
+        };
+        let s2 = AutoSupportGenerator.generate(&model, &off).unwrap();
+        assert!(s2.bridges.is_empty(), "bracing off must mean no braces");
     }
 
     #[test]

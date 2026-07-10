@@ -226,8 +226,10 @@ fn find_clear_column(
 /// True if the tapered cone around the open segment `a..b` — radius `ra` at `a` lerping to `rb`
 /// at `b` — stays outside the model, sampled against the occupancy grid at each point's actual
 /// local radius. (The old check used the thin contact radius for the whole strut, letting the fat
-/// pillar-side end of an angled tip clip geometry the thin end cleared.)
-fn segment_clear_tapered(grid: &SolidGrid, a: Vec3, ra: f32, b: Vec3, rb: f32) -> bool {
+/// pillar-side end of an angled tip clip geometry the thin end cleared.) `pub(crate)` because the
+/// bracing pass reuses it to collision-check brace struts; interior-only sampling means endpoints
+/// on pillar axes are fine.
+pub(crate) fn segment_clear_tapered(grid: &SolidGrid, a: Vec3, ra: f32, b: Vec3, rb: f32) -> bool {
     let steps = ((a - b).length() / grid.cell()).ceil().max(4.0) as usize;
     for i in 1..steps {
         let t = i as f32 / steps as f32;

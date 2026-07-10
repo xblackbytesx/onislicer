@@ -261,11 +261,13 @@ pub struct Bracing {
 
 impl Default for Bracing {
     fn default() -> Self {
+        // Tuned to match the industry tools (LycheeSlicer-style cross brackets): braces every few
+        // mm between close neighbours, struts noticeably thinner than the pillars they tie.
         Self {
             enabled: true,
-            max_unbraced_height_mm: 15.0,
-            max_span_mm: 8.0,
-            radius_mm: 0.5,
+            max_unbraced_height_mm: 3.0,
+            max_span_mm: 5.0,
+            radius_mm: 0.35,
         }
     }
 }
