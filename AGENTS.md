@@ -240,9 +240,15 @@ Manage; the ✎ pencils deep-link into the Manage overlay (right tab) with the s
 resin dropdown is **owned ∩ tuned-for-this-printer** (the two filters compose).
 
 **Modal overlays.** Settings + Manage render via a shared `modal_overlay(ctx, id, title, max_size, add)`
-helper (egui 0.29 has no built-in `Modal`): a dimmed full-screen backdrop `Area` (Order::Foreground) that
-**swallows clicks** (so the panels behind don't react; click-outside closes) + a centered card `Area`
-(Order::Tooltip) with a `Frame::window`, header + ✕, and a scroll body. Esc / ✕ / click-outside close it
+helper (egui 0.29 has no built-in `Modal`): a dimmed full-screen backdrop `Area` (**Order::Middle** —
+above the panels + the startup-registered viewport overlay, since later-registered areas stack higher
+within an order) that **swallows clicks** (so the panels behind don't react; click-outside closes) + a
+centered card `Area` (**Order::Foreground — NOT Tooltip**: egui 0.29 draws ComboBox popups at
+Foreground, so a Tooltip-order card rendered any dropdown opened inside the modal *behind* itself —
+"the selector doesn't open"; at Foreground the popup, registered later, stacks above the card, the
+strictly-lower backdrop can never be press-raised over it, and real tooltips still top everything) with
+a `Frame::window`, header + ✕, and a scroll body. Prefer the `segmented()` control over ComboBox inside
+modals for small fixed choices (Manage tabs, Settings preview quality). Esc / ✕ / click-outside close it
 (returns a `bool`; the caller clears its `show_*` flag). One overlay at a time (opening one clears the
 other's flag).
 

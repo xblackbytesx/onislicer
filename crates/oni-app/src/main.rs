@@ -4547,32 +4547,31 @@ impl App {
                     ui.weak("Takes effect on next launch.");
                 });
                 section(ui, "Preview", |ui| {
-                    let before = self.settings.preview_quality;
-                    egui::ComboBox::from_label("Mask preview quality")
-                        .selected_text(before.label())
-                        .show_ui(ui, |ui| {
-                            for q in [
-                                PreviewQuality::Fast,
-                                PreviewQuality::Balanced,
-                                PreviewQuality::Crisp,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.settings.preview_quality,
-                                    q,
-                                    q.label(),
-                                );
-                            }
-                        });
-                    if self.settings.preview_quality != before {
-                        // preview_params is derived in rebuild(); re-slice the 2D mask + cut cap.
-                        self.needs_rebuild = true;
+                    ui.label("Mask preview quality");
+                    if let Some(q) = segmented(
+                        ui,
+                        "preview-quality",
+                        self.settings.preview_quality,
+                        &[
+                            (PreviewQuality::Fast, "Fast"),
+                            (PreviewQuality::Balanced, "Balanced"),
+                            (PreviewQuality::Crisp, "Crisp"),
+                        ],
+                        22.0,
+                    ) {
+                        if q != self.settings.preview_quality {
+                            self.settings.preview_quality = q;
+                            // preview_params is derived in rebuild(); re-slice the mask + cut cap.
+                            self.needs_rebuild = true;
+                        }
                     }
-                    ui.weak(
-                        "Resolution of the 2D mask and the 3D cross-section cap. Thin features \
-                         (support pillars) read rounder at higher tiers; Crisp costs the most on \
-                         plate-filling prints. Exported files always slice at the printer's full \
-                         native resolution.",
-                    );
+                    ui.weak(format!(
+                        "Resolution of the 2D mask and the 3D cross-section cap ({}). Thin \
+                         features (support pillars) read rounder at higher tiers; Crisp costs the \
+                         most on plate-filling prints. Exported files always slice at the \
+                         printer's full native resolution.",
+                        self.settings.preview_quality.label(),
+                    ));
                 });
                 section(ui, "Debug", |ui| {
                     ui.checkbox(
@@ -5654,9 +5653,12 @@ fn modal_overlay(
     let mut close = false;
     let screen = ctx.screen_rect();
 
-    // Backdrop: dim + absorb clicks (anything outside the card closes the modal).
+    // Backdrop: dim + absorb clicks (anything outside the card closes the modal). `Order::Middle`:
+    // it must cover the panels + the viewport overlay (also Middle, but registered since startup —
+    // areas added later stack higher within an order), yet stay strictly BELOW the Foreground card
+    // so no press/drag sequence can ever raise the backdrop over it.
     egui::Area::new(egui::Id::new(format!("{id}-backdrop")))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let r = ui.allocate_response(screen.size(), egui::Sense::click());
@@ -5668,10 +5670,14 @@ fn modal_overlay(
         });
 
     // Card: centered, content-sized up to `max_size` (and never touching the screen edges).
+    // `Order::Foreground`, NOT `Tooltip`: egui 0.29 renders ComboBox popups at Foreground, so a
+    // Tooltip-order card hid any dropdown opened inside the modal behind itself (it "wouldn't
+    // open"). A popup opened from the card stacks above it (registered later within the same
+    // order), and real tooltips (Tooltip order) keep working on top of everything.
     let cap = (screen.size() - egui::vec2(96.0, 96.0)).max(egui::vec2(320.0, 220.0));
     let card = max_size.min(cap);
     egui::Area::new(egui::Id::new(format!("{id}-card")))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::window(ui.style()).show(ui, |ui| {
