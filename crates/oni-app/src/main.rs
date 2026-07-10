@@ -1730,15 +1730,17 @@ impl App {
         // Same world-space support/raft geometry the layout view draws (`add_supports_to_scene`), minus
         // the unsupported-island markers (a warning, not printed geometry).
         for obj in &self.objects {
-            if let Some(geom) = obj.supports.as_ref().and_then(|s| s.geometry.as_ref()) {
-                for t in &geom.triangles {
-                    let normal = [t.normal.x, t.normal.y, t.normal.z];
-                    for v in t.vertices {
-                        scene.model.push(Vertex {
-                            pos: [v.x, v.y, v.z],
-                            normal,
-                            color: COLOR_SUPPORT,
-                        });
+            if let Some(sup) = obj.supports.as_ref() {
+                for m in &sup.solids {
+                    for t in &m.triangles {
+                        let normal = [t.normal.x, t.normal.y, t.normal.z];
+                        for v in t.vertices {
+                            scene.model.push(Vertex {
+                                pos: [v.x, v.y, v.z],
+                                normal,
+                                color: COLOR_SUPPORT,
+                            });
+                        }
                     }
                 }
             }
@@ -3000,7 +3002,7 @@ impl App {
             obj.support_cfg_used = Some(data.config);
             obj.support_lift_mm = data.config.lift_mm.max(0.0);
             let mut structure = data.structure;
-            structure.geometry = Some(oni_support::realize(&structure, &data.config));
+            structure.solids = oni_support::realize(&structure, &data.config);
             obj.supports = Some(structure);
             let key = obj.xform_key();
             let mat = obj.positioned().transform;
@@ -5781,7 +5783,7 @@ fn fmt_duration(secs: f32) -> String {
 /// Rigidly transform a support structure's world-space geometry by `m` (used to make supports/rafts
 /// follow a plain move or Z-spin without regenerating).
 fn transform_supports(sup: &mut SupportStructure, m: Mat4) {
-    if let Some(g) = sup.geometry.as_mut() {
+    for g in &mut sup.solids {
         *g = g.transformed(&m);
     }
     for p in &mut sup.points {
@@ -5811,8 +5813,8 @@ fn add_supports_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
         let Some(sup) = obj.supports.as_ref() else {
             continue;
         };
-        if let Some(geom) = sup.geometry.as_ref() {
-            for t in &geom.triangles {
+        for m in &sup.solids {
+            for t in &m.triangles {
                 let normal = [t.normal.x, t.normal.y, t.normal.z];
                 for v in t.vertices {
                     scene.model.push(Vertex {

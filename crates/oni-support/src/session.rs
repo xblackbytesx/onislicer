@@ -108,9 +108,9 @@ impl SupportSession {
             bridges: routed.bridges,
             unsupported: routed.unsupported,
             raft: self.cfg.raft,
-            geometry: None,
+            solids: Vec::new(),
         };
-        structure.geometry = Some(realize(&structure, &self.cfg));
+        structure.solids = realize(&structure, &self.cfg);
         structure
     }
 }
@@ -326,12 +326,21 @@ mod tests {
         }
         let modern = realize(&auto, &cfg);
         let old = realize(&legacy, &cfg);
+        let count =
+            |solids: &[oni_geo::Mesh]| -> usize { solids.iter().map(|m| m.triangles.len()).sum() };
         assert_eq!(
-            modern.triangles.len(),
-            old.triangles.len(),
+            count(&modern),
+            count(&old),
             "legacy fallback must reproduce the same geometry"
         );
-        let (ba, bb) = (modern.aabb().unwrap(), old.aabb().unwrap());
+        let bbox = |solids: &[oni_geo::Mesh]| {
+            solids
+                .iter()
+                .filter_map(|m| m.aabb())
+                .reduce(|a, b| a.union(&b))
+                .unwrap()
+        };
+        let (ba, bb) = (bbox(&modern), bbox(&old));
         assert!((ba.min - bb.min).length() < 1e-4 && (ba.max - bb.max).length() < 1e-4);
     }
 }

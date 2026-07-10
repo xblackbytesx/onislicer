@@ -2,8 +2,9 @@
 //! Automatic support generation for OniSlicer.
 //!
 //! Pipeline (per object, on its final placed orientation): **detect** where support is needed
-//! (overhang faces + slice-based islands) → **sample/thin** to discrete contact points → (next
-//! phases) route pillars to the plate/model, brace, and tessellate into `supports.geometry`.
+//! (overhang faces + slice-based islands) → **sample/thin** to discrete contact points → route
+//! pillars to the plate/model, brace, and tessellate into `supports.solids` (one closed solid per
+//! column / raft piece).
 //!
 //! Implements [`oni_geo::SupportGenerator`]; `wasm32`-clean (pure compute, reuses the CPU slicer
 //! for island detection). Clean-room: built from the published scaffolding/tree-support papers and
@@ -46,24 +47,25 @@ impl SupportGenerator for AutoSupportGenerator {
     }
 }
 
-/// Rebuild the world-space support mesh from a resolved structure plus the `SupportConfig` it was
-/// generated with (the config supplies the tip/foot radii + contact depth `tessellate` needs). The raft
-/// (if any) bakes into the same mesh, so it slices and draws with the supports. Deterministic, so it
-/// reproduces the exact geometry — `generate` calls it for fresh supports, and the app calls it on load
-/// to restore `geometry` from the persisted resolved set (tips/pillars/bridges/raft), which never stores
-/// the mesh itself.
-pub fn realize(structure: &SupportStructure, config: &SupportConfig) -> Mesh {
-    let mut mesh = tessellate::tessellate(
+/// Rebuild the world-space support solids from a resolved structure plus the `SupportConfig` it was
+/// generated with (the config supplies the tip/foot radii + contact depth `tessellate` needs): one
+/// closed mesh per support column, plus the raft pieces. Each solid is an independent even-odd fill
+/// region at slice time (see `SupportStructure::solids`), which is what lets the deliberate overlaps
+/// — tip penetration, feet in the raft — union instead of XOR-carving hollow. Deterministic, so it
+/// reproduces the exact geometry — `generate` calls it for fresh supports, and the app calls it on
+/// load to restore `solids` from the persisted resolved set (tips/pillars/bridges/raft), which never
+/// stores the meshes themselves.
+pub fn realize(structure: &SupportStructure, config: &SupportConfig) -> Vec<Mesh> {
+    let mut solids = tessellate::tessellate(
         &structure.tips,
         &structure.pillars,
         &structure.bridges,
         config,
     );
     if let Some(raft_cfg) = &structure.raft {
-        mesh.triangles
-            .extend(raft::build(&structure.pillars, raft_cfg));
+        solids.extend(raft::build(&structure.pillars, raft_cfg));
     }
-    mesh
+    solids
 }
 
 /// Thin **overhang** points to one per `spacing`-sized 3D bucket (XY cell × Z band), preferring
@@ -310,9 +312,13 @@ mod tests {
                 .any(|p| p.on_plate && p.base.z.abs() < 0.05),
             "expected a plate-anchored pillar at z=0"
         );
-        let geom = s.geometry.expect("geometry realized");
-        assert!(!geom.is_empty());
-        let bb = geom.aabb().unwrap();
+        assert!(!s.solids.is_empty(), "solids realized");
+        let bb = s
+            .solids
+            .iter()
+            .filter_map(|m| m.aabb())
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
         assert!(
             bb.min.z < 0.5,
             "supports should reach the plate, min.z={}",
@@ -323,6 +329,11 @@ mod tests {
             "supports should reach the slab, max.z={}",
             bb.max.z
         );
+        // Every realized solid is its own even-odd fill region → each must be a closed manifold.
+        for (i, m) in s.solids.iter().enumerate() {
+            let h = oni_geo::analyze(m);
+            assert!(h.is_clean(), "support solid {i} must be clean: {h:?}");
+        }
     }
 
     #[test]
@@ -343,16 +354,22 @@ mod tests {
         };
         let with_raft = AutoSupportGenerator.generate(&model, &cfg).unwrap();
 
-        let g0 = no_raft.geometry.unwrap();
-        let g1 = with_raft.geometry.unwrap();
+        let count =
+            |s: &SupportStructure| -> usize { s.solids.iter().map(|m| m.triangles.len()).sum() };
         assert!(
-            g1.triangles.len() > g0.triangles.len(),
+            count(&with_raft) > count(&no_raft),
             "raft must add triangles ({} vs {})",
-            g1.triangles.len(),
-            g0.triangles.len()
+            count(&with_raft),
+            count(&no_raft)
         );
         // The raft slab sits at the plate.
-        assert!(g1.aabb().unwrap().min.z < 0.05);
+        let min_z = with_raft
+            .solids
+            .iter()
+            .filter_map(|m| m.aabb())
+            .map(|b| b.min.z)
+            .fold(f32::INFINITY, f32::min);
+        assert!(min_z < 0.05);
     }
 
     #[test]

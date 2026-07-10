@@ -27,7 +27,7 @@ pub struct PositionedModel {
     /// Reserved for Phase 6. `None` in v1. Pre-supported imported meshes need nothing here.
     pub supports: Option<SupportStructure>,
     /// Inner shell from hollowing, in the **same (local) frame as `mesh`** — so it's transformed by
-    /// `transform` alongside the base mesh (unlike `supports.geometry`, which is already world-space).
+    /// `transform` alongside the base mesh (unlike `supports.solids`, which are already world-space).
     pub hollow_shell: Option<Mesh>,
     /// Drain holes (world space) to subtract from the sliced layers. Not geometry — `world_triangles`
     /// ignores them; the slicer reads them directly.
@@ -86,36 +86,53 @@ impl PositionedModel {
         Some(out)
     }
 
-    /// Bake world-space triangles (transform applied once). The slicer holds onto this. Includes
-    /// realized support geometry, which is *already* in world space (not re-transformed).
+    /// Bake world-space triangles (transform applied once): the base mesh + hollow shell
+    /// (transformed) + every realized support solid (already world-space). One flat soup — right
+    /// for the viewport/AABB/picking; the slicer uses [`slice_groups`](Self::slice_groups) instead
+    /// so overlapping solids union rather than XOR under even-odd fill.
     pub fn world_triangles(&self) -> Vec<[Vec3; 3]> {
-        let mut tris: Vec<[Vec3; 3]> = self
-            .mesh
-            .triangles
-            .iter()
-            .map(|t| {
-                [
-                    self.transform.transform_point3(t.vertices[0]),
-                    self.transform.transform_point3(t.vertices[1]),
-                    self.transform.transform_point3(t.vertices[2]),
-                ]
-            })
-            .collect();
-        // Hollow inner shell is in local space → transform it like the base mesh (it offsets the mesh).
-        if let Some(shell) = self.hollow_shell.as_ref() {
-            tris.extend(shell.triangles.iter().map(|t| {
-                [
-                    self.transform.transform_point3(t.vertices[0]),
-                    self.transform.transform_point3(t.vertices[1]),
-                    self.transform.transform_point3(t.vertices[2]),
-                ]
-            }));
-        }
-        // Support geometry is *already* world-space (built in the positioned frame) → appended raw.
-        if let Some(geom) = self.supports.as_ref().and_then(|s| s.geometry.as_ref()) {
-            tris.extend(geom.triangles.iter().map(|t| t.vertices));
+        let mut tris = self.base_world_triangles();
+        if let Some(sup) = self.supports.as_ref() {
+            for m in &sup.solids {
+                tris.extend(m.triangles.iter().map(|t| t.vertices));
+            }
         }
         tris
+    }
+
+    /// The base mesh + hollow inner shell in world space (no supports). They stay one group: the
+    /// nested shell must cut the cavity out of the body via even-odd fill.
+    fn base_world_triangles(&self) -> Vec<[Vec3; 3]> {
+        let xf = |t: &crate::Triangle| {
+            [
+                self.transform.transform_point3(t.vertices[0]),
+                self.transform.transform_point3(t.vertices[1]),
+                self.transform.transform_point3(t.vertices[2]),
+            ]
+        };
+        let mut tris: Vec<[Vec3; 3]> = self.mesh.triangles.iter().map(&xf).collect();
+        if let Some(shell) = self.hollow_shell.as_ref() {
+            tris.extend(shell.triangles.iter().map(&xf));
+        }
+        tris
+    }
+
+    /// Triangle groups for slicing. Group 0 = model + hollow shell (one even-odd region — imported
+    /// meshes can't guarantee winding, and the nested shell relies on even-odd to carve the
+    /// cavity); every realized support solid follows as its own region. The slicer fills each
+    /// group even-odd and **ORs** the results, so the supports' deliberate overlaps — tip
+    /// penetration into the model, embedded on-model bases, feet standing in the raft — union into
+    /// solid material instead of XOR-cancelling into hollow voids.
+    pub fn slice_groups(&self) -> Vec<Vec<[Vec3; 3]>> {
+        let mut groups = vec![self.base_world_triangles()];
+        if let Some(sup) = self.supports.as_ref() {
+            for m in &sup.solids {
+                if !m.is_empty() {
+                    groups.push(m.triangles.iter().map(|t| t.vertices).collect());
+                }
+            }
+        }
+        groups
     }
 
     /// Translate so the model's lowest point rests on the plate (world z = 0).

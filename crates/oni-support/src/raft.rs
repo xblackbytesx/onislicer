@@ -3,17 +3,20 @@
 //!
 //! The footprint (a convex polygon) is derived to **cover every plate base + margin**; the per-pillar
 //! feet (in `tessellate`) sit inside it and guarantee material under each pillar even for sparse
-//! (grid/voronoi) patterns. Everything is additive world-space mesh, unioned with the model by the
-//! slicer — winding is irrelevant (even-odd fill). Clean-room: built from the standard convex-hull /
-//! Bowyer–Watson algorithms, not from any slicer source.
+//! (grid/voronoi) patterns. The raft is emitted as **one closed solid per piece** (the slab, each
+//! wall bar): the slicer fills each solid even-odd and ORs them, so bars crossing at junctions —
+//! and pillar feet standing inside the slab — union into solid material. (A single merged soup
+//! would XOR-cancel exactly those overlaps into hollow gaps.) Clean-room: built from the standard
+//! convex-hull / Bowyer–Watson algorithms, not from any slicer source.
 
 use glam::{Vec2, Vec3};
 use oni_geo::support::{Pillar, Raft, RaftFootprint, RaftStyle};
-use oni_geo::Triangle;
+use oni_geo::{Mesh, Triangle};
 use std::collections::HashMap;
 
-/// Build the raft mesh (world space) from the routed pillars. Empty when no pillar rests on the plate.
-pub fn build(pillars: &[Pillar], cfg: &Raft) -> Vec<Triangle> {
+/// Build the raft solids (world space) from the routed pillars — one closed mesh per piece. Empty
+/// when no pillar rests on the plate.
+pub fn build(pillars: &[Pillar], cfg: &Raft) -> Vec<Mesh> {
     let bases: Vec<Vec2> = pillars
         .iter()
         .filter(|p| p.on_plate)
@@ -27,7 +30,7 @@ pub fn build(pillars: &[Pillar], cfg: &Raft) -> Vec<Triangle> {
         return Vec::new();
     }
 
-    let mut out = Vec::new();
+    let mut out: Vec<Mesh> = Vec::new();
     let t = cfg.thickness_mm.max(0.1);
     let wall = cfg.wall_mm.max(0.1);
     match cfg.style {
@@ -138,27 +141,31 @@ fn convex_hull(pts: &[Vec2]) -> Vec<Vec2> {
 
 // ---------------------------------------------------------------------------- extrusion
 
-/// Extrude a convex polygon into a slab `z ∈ [z0, z1]` (top + bottom caps + side walls).
-fn extrude_convex(poly: &[Vec2], z0: f32, z1: f32, out: &mut Vec<Triangle>) {
+/// Extrude a convex CCW polygon into a slab `z ∈ [z0, z1]` (top + bottom caps + side walls) —
+/// pushed as **one closed solid**.
+fn extrude_convex(poly: &[Vec2], z0: f32, z1: f32, out: &mut Vec<Mesh>) {
     let n = poly.len();
     if n < 3 {
         return;
     }
     let top = |i: usize| Vec3::new(poly[i].x, poly[i].y, z1);
     let bot = |i: usize| Vec3::new(poly[i].x, poly[i].y, z0);
+    let mut tris = Vec::with_capacity(4 * n - 4);
     for i in 1..n - 1 {
-        out.push(Triangle::new(top(0), top(i), top(i + 1)));
-        out.push(Triangle::new(bot(0), bot(i + 1), bot(i)));
+        tris.push(Triangle::new(top(0), top(i), top(i + 1)));
+        tris.push(Triangle::new(bot(0), bot(i + 1), bot(i)));
     }
     for i in 0..n {
         let j = (i + 1) % n;
-        out.push(Triangle::new(bot(i), bot(j), top(j)));
-        out.push(Triangle::new(bot(i), top(j), top(i)));
+        tris.push(Triangle::new(bot(i), bot(j), top(j)));
+        tris.push(Triangle::new(bot(i), top(j), top(i)));
     }
+    out.push(Mesh::new(tris));
 }
 
-/// A rectangular wall bar of cross-section `width × (z1-z0)` following segment `a→b` in XY.
-fn wall_bar(a: Vec2, b: Vec2, width: f32, z0: f32, z1: f32, out: &mut Vec<Triangle>) {
+/// A rectangular wall bar of cross-section `width × (z1-z0)` following segment `a→b` in XY: one
+/// closed solid.
+fn wall_bar(a: Vec2, b: Vec2, width: f32, z0: f32, z1: f32, out: &mut Vec<Mesh>) {
     let dir = b - a;
     let len = dir.length();
     if len < 1e-5 {
@@ -166,12 +173,14 @@ fn wall_bar(a: Vec2, b: Vec2, width: f32, z0: f32, z1: f32, out: &mut Vec<Triang
     }
     let d = dir / len;
     let nrm = Vec2::new(-d.y, d.x) * (width.max(0.05) * 0.5);
-    let rect = [a + nrm, b + nrm, b - nrm, a - nrm];
+    // CCW so the extrusion winds outward.
+    let rect = [a - nrm, b - nrm, b + nrm, a + nrm];
     extrude_convex(&rect, z0, z1, out);
 }
 
-/// A ring wall along the polygon boundary (overlapping bars at corners are fine — the slicer unions).
-fn perimeter_wall(poly: &[Vec2], width: f32, z0: f32, z1: f32, out: &mut Vec<Triangle>) {
+/// A ring wall along the polygon boundary. Bars overlap at every corner — fine, each bar is its
+/// own solid and the slicer ORs them (a merged mesh would XOR the corners hollow).
+fn perimeter_wall(poly: &[Vec2], width: f32, z0: f32, z1: f32, out: &mut Vec<Mesh>) {
     let n = poly.len();
     for i in 0..n {
         wall_bar(poly[i], poly[(i + 1) % n], width, z0, z1, out);
@@ -215,8 +224,8 @@ fn axis_span(poly: &[Vec2], c: f32, vertical: bool) -> Option<(f32, f32)> {
     (hi - lo > 1e-4).then_some((lo, hi))
 }
 
-/// A lattice of axis bars clipped to the convex footprint.
-fn grid(poly: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Triangle>) {
+/// A lattice of axis bars clipped to the convex footprint (one solid per bar).
+fn grid(poly: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Mesh>) {
     let (mn, mx) = bbox(poly);
     let mut x = (mn.x / cell).ceil() * cell;
     while x <= mx.x {
@@ -237,8 +246,8 @@ fn grid(poly: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Tri
 // ---------------------------------------------------------------------------- voronoi
 
 /// A Voronoi "web" of cell walls: jittered-grid seeds → Delaunay → walls between adjacent
-/// circumcenters, clipped to the footprint.
-fn voronoi(poly: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Triangle>) {
+/// circumcenters, clipped to the footprint (one solid per wall).
+fn voronoi(poly: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Mesh>) {
     let seeds = jittered_seeds(poly, cell);
     if seeds.len() < 3 {
         return;
@@ -455,13 +464,15 @@ mod tests {
         }
     }
 
-    fn aabb(tris: &[Triangle]) -> (Vec3, Vec3) {
+    fn aabb(pieces: &[Mesh]) -> (Vec3, Vec3) {
         let mut mn = Vec3::splat(f32::INFINITY);
         let mut mx = Vec3::splat(f32::NEG_INFINITY);
-        for t in tris {
-            for v in t.vertices {
-                mn = mn.min(v);
-                mx = mx.max(v);
+        for m in pieces {
+            for t in &m.triangles {
+                for v in t.vertices {
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
             }
         }
         (mn, mx)
@@ -511,9 +522,18 @@ mod tests {
             RaftStyle::Lip,
             RaftStyle::Voronoi,
         ] {
-            let tris = build(&pillars, &cfg(style));
-            assert!(!tris.is_empty(), "{style:?} raft produced no geometry");
-            let (mn, mx) = aabb(&tris);
+            let pieces = build(&pillars, &cfg(style));
+            assert!(!pieces.is_empty(), "{style:?} raft produced no geometry");
+            // Every piece must be a closed solid on its own: each is an independent even-odd fill
+            // region at slice time, so an open or self-overlapping piece would print wrong.
+            for (i, m) in pieces.iter().enumerate() {
+                let h = oni_geo::analyze(m);
+                assert!(
+                    h.is_clean(),
+                    "{style:?} raft piece {i} must be a watertight manifold solid: {h:?}"
+                );
+            }
+            let (mn, mx) = aabb(&pieces);
             assert!(
                 mn.z >= -1e-3 && mn.z < 0.1,
                 "{style:?} raft must start at z=0, got {}",

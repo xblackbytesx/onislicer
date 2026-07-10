@@ -4,8 +4,9 @@
 //!
 //! The design contract: support generation is a transform `PositionedModel -> PositionedModel`
 //! that fills in `supports = Some(..)`, inserted between layout and slicing. The slicer treats
-//! `supports.geometry` (already in world space) as just more triangles to slice, so pre-supported
-//! imported meshes also "work" with no special handling.
+//! each mesh in `supports.solids` (already in world space) as its own even-odd fill region ORed
+//! onto the model's, so overlaps union into solid material; pre-supported imported meshes still
+//! "work" with no special handling (their supports are simply part of the base mesh).
 
 use crate::mesh::Mesh;
 use crate::model::PositionedModel;
@@ -235,11 +236,15 @@ pub struct SupportStructure {
     /// user (e.g. highlighted) rather than supported by a piercing pillar.
     pub unsupported: Vec<SupportPoint>,
     pub raft: Option<Raft>,
-    /// Realized world-space mesh for the supports; sliced together with the model. Skipped on
-    /// (de)serialization — it's a derived cache, rebuilt from the resolved primitives via
-    /// `oni_support::realize` so projects store the editable support set, not a baked mesh.
+    /// Realized world-space support solids; sliced and drawn together with the model. **One mesh
+    /// per solid piece** (a support column, a raft slab/wall bar, a brace), each a closed,
+    /// self-overlap-free surface: the slicer fills each solid as its own even-odd region and ORs
+    /// them together, so the deliberate overlaps (tip penetration into the model, feet into the
+    /// raft, wall bars crossing) union instead of XOR-carving hollow. Skipped on
+    /// (de)serialization — a derived cache, rebuilt from the resolved primitives via
+    /// `oni_support::realize` so projects store the editable support set, not baked meshes.
     #[serde(skip)]
-    pub geometry: Option<Mesh>,
+    pub solids: Vec<Mesh>,
 }
 
 /// Bracing (cross-bridge) tunables. Generated as a pass over the pillar set, independent of the

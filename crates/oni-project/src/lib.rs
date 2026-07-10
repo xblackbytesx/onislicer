@@ -583,12 +583,8 @@ mod tests {
                             on_plate: true,
                         }],
                         raft: Some(oni_geo::support::Raft::default()),
-                        // Set so the round-trip proves the cached mesh is dropped (`#[serde(skip)]`).
-                        geometry: Some(Mesh::new(vec![Triangle::new(
-                            Vec3::ZERO,
-                            Vec3::X,
-                            Vec3::Y,
-                        )])),
+                        // Set so the round-trip proves the cached solids are dropped (`#[serde(skip)]`).
+                        solids: vec![Mesh::new(vec![Triangle::new(Vec3::ZERO, Vec3::X, Vec3::Y)])],
                         ..Default::default()
                     },
                 }),
@@ -639,8 +635,8 @@ mod tests {
         assert!((sup.config.lift_mm - 5.0).abs() < 1e-3);
         assert!(sup.structure.raft.is_some());
         assert!(
-            sup.structure.geometry.is_none(),
-            "geometry must be #[serde(skip)] — not stored, rebuilt on load"
+            sup.structure.solids.is_empty(),
+            "solids must be #[serde(skip)] — not stored, rebuilt on load"
         );
         // Per-support radii + manual edits round-trip verbatim.
         assert!((sup.structure.tips[0].pillar_radius_mm - 0.9).abs() < 1e-6);

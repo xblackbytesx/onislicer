@@ -37,9 +37,19 @@ impl Edge {
     }
 }
 
-/// CPU slicer holding world-space triangles baked once from a [`PositionedModel`].
-pub struct CpuSlicer {
+/// One even-odd fill region: a set of world-space triangles with its Z extent (for per-layer
+/// culling). Group 0 is the model + hollow shell; each realized support solid is its own group, so
+/// overlapping solids OR together instead of XOR-cancelling (see
+/// [`PositionedModel::slice_groups`]).
+struct TriGroup {
     tris: Vec<[Vec3; 3]>,
+    z_min: f32,
+    z_max: f32,
+}
+
+/// CPU slicer holding world-space triangle groups baked once from a [`PositionedModel`].
+pub struct CpuSlicer {
+    groups: Vec<TriGroup>,
     z_min: f32,
     z_max: f32,
     /// Phase timers (shared across a [`MultiSlicer`](crate::MultiSlicer)'s sub-slicers). A measurement
@@ -49,21 +59,38 @@ pub struct CpuSlicer {
 
 impl CpuSlicer {
     pub fn new(model: &PositionedModel) -> Self {
-        let tris = model.world_triangles();
         let mut z_min = f32::INFINITY;
         let mut z_max = f32::NEG_INFINITY;
-        for t in &tris {
-            for v in t {
-                z_min = z_min.min(v.z);
-                z_max = z_max.max(v.z);
-            }
-        }
-        if tris.is_empty() {
+        let mut any = false;
+        let groups: Vec<TriGroup> = model
+            .slice_groups()
+            .into_iter()
+            .filter(|tris| !tris.is_empty())
+            .map(|tris| {
+                let mut g_min = f32::INFINITY;
+                let mut g_max = f32::NEG_INFINITY;
+                for t in &tris {
+                    for v in t {
+                        g_min = g_min.min(v.z);
+                        g_max = g_max.max(v.z);
+                    }
+                }
+                any = true;
+                z_min = z_min.min(g_min);
+                z_max = z_max.max(g_max);
+                TriGroup {
+                    tris,
+                    z_min: g_min,
+                    z_max: g_max,
+                }
+            })
+            .collect();
+        if !any {
             z_min = 0.0;
             z_max = 0.0;
         }
         Self {
-            tris,
+            groups,
             z_min,
             z_max,
             timings: Arc::new(SliceTimings::default()),
@@ -72,7 +99,7 @@ impl CpuSlicer {
 
     /// Number of world-space triangles this slicer scans per layer (incl. supports + hollow shell).
     pub fn triangle_count(&self) -> usize {
-        self.tris.len()
+        self.groups.iter().map(|g| g.tris.len()).sum()
     }
 
     fn rasterize(&self, plane_z: f32, params: &SliceParams) -> LayerBitmap {
@@ -83,109 +110,123 @@ impl CpuSlicer {
             return bmp;
         }
         let f = params.antialias.factor().max(1) as usize;
-
-        // --- Phase 1: triangle scan — build cross-section edges in pixel space. ---
-        let t_scan = Instant::now();
-        let mut edges: Vec<Edge> = Vec::new();
-        // Pixel bbox of the cross-section, so we only zero/scan the content region (the plate is
-        // mostly empty). Tracked from every segment endpoint, so it conservatively covers the fill.
-        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for tri in &self.tris {
-            let zmin = tri[0].z.min(tri[1].z).min(tri[2].z);
-            let zmax = tri[0].z.max(tri[1].z).max(tri[2].z);
-            if plane_z < zmin || plane_z > zmax {
-                continue;
-            }
-            if let Some(seg) = intersect_triangle_z(tri, plane_z) {
-                let a = params.world_to_pixel(seg.a);
-                let b = params.world_to_pixel(seg.b);
-                min_x = min_x.min(a.x).min(b.x);
-                max_x = max_x.max(a.x).max(b.x);
-                min_y = min_y.min(a.y).min(b.y);
-                max_y = max_y.max(a.y).max(b.y);
-                if let Some(e) = Edge::new(a, b) {
-                    edges.push(e);
-                }
-            }
-        }
-        if edges.is_empty() {
-            self.timings
-                .add_tri_scan(t_scan.elapsed().as_nanos() as u64);
-            return bmp;
-        }
-        edges.sort_by(|a, b| a.y_lo.partial_cmp(&b.y_lo).unwrap_or(Ordering::Equal));
-        self.timings
-            .add_tri_scan(t_scan.elapsed().as_nanos() as u64);
-
-        // Clamp the content bbox to the grid: only rows [py0,py1) and columns [px0,px1) can be lit.
-        let px0 = (min_x.floor().max(0.0) as usize).min(w);
-        let px1 = ((max_x.ceil().max(0.0) as usize) + 1).min(w);
-        let py0 = (min_y.floor().max(0.0) as usize).min(h);
-        let py1 = ((max_y.ceil().max(0.0) as usize) + 1).min(h);
-
-        // --- Phase 2: rasterize — active-edge-table scanline fill into the layer bitmap. ---
-        let t_raster = Instant::now();
         let inv_f = 1.0 / f as f32;
-        let mut active: Vec<usize> = Vec::new();
-        let mut next = 0usize;
-        let mut cov = vec![0f32; w];
-        let mut xs: Vec<f32> = Vec::new();
         let grayscale = matches!(params.antialias, AntiAlias::Grayscale { .. });
 
-        for row in py0..py1 {
-            for c in &mut cov[px0..px1] {
-                *c = 0.0;
-            }
-            for k in 0..f {
-                let scan_y = row as f32 + (k as f32 + 0.5) * inv_f;
-                // Activate edges that have started (sorted by y_lo, scan_y monotonic increasing).
-                while next < edges.len() && edges[next].y_lo <= scan_y {
-                    active.push(next);
-                    next += 1;
-                }
-                // Retire edges fully below the scanline.
-                active.retain(|&e| edges[e].y_hi > scan_y);
-                if active.is_empty() {
-                    continue;
-                }
-                xs.clear();
-                for &e in &active {
-                    let ed = &edges[e];
-                    xs.push(ed.x_lo + (scan_y - ed.y_lo) * ed.dxdy);
-                }
-                xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                // Even-odd fill between crossing pairs.
-                let mut i = 0;
-                while i + 1 < xs.len() {
-                    add_span_coverage(&mut cov, xs[i], xs[i + 1], inv_f, w);
-                    i += 2;
-                }
+        // Buffers reused across groups (a supported model can have many small solid groups).
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut active: Vec<usize> = Vec::new();
+        let mut xs: Vec<f32> = Vec::new();
+        let mut cov = vec![0f32; w];
+
+        // Each group is an independent even-odd region, ORed into the layer (pixel max — the same
+        // composite `MultiSlicer` uses across objects). That's what makes overlapping support
+        // solids union into solid material; a single even-odd pass over everything would XOR the
+        // overlaps into hollow voids.
+        for group in &self.groups {
+            if plane_z < group.z_min || plane_z > group.z_max {
+                continue; // group not present on this layer
             }
 
-            let base = row * w;
-            let out = &mut bmp.pixels[base + px0..base + px1];
-            if grayscale {
-                for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
-                    *dst = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+            // --- Phase 1: triangle scan — build cross-section edges in pixel space. ---
+            let t_scan = Instant::now();
+            edges.clear();
+            // Pixel bbox of the cross-section, so we only zero/scan the content region (the plate
+            // is mostly empty). Tracked from every segment endpoint, so it conservatively covers
+            // the fill.
+            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for tri in &group.tris {
+                let zmin = tri[0].z.min(tri[1].z).min(tri[2].z);
+                let zmax = tri[0].z.max(tri[1].z).max(tri[2].z);
+                if plane_z < zmin || plane_z > zmax {
+                    continue;
                 }
-            } else {
-                for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
-                    if c >= 0.5 {
-                        *dst = 255;
+                if let Some(seg) = intersect_triangle_z(tri, plane_z) {
+                    let a = params.world_to_pixel(seg.a);
+                    let b = params.world_to_pixel(seg.b);
+                    min_x = min_x.min(a.x).min(b.x);
+                    max_x = max_x.max(a.x).max(b.x);
+                    min_y = min_y.min(a.y).min(b.y);
+                    max_y = max_y.max(a.y).max(b.y);
+                    if let Some(e) = Edge::new(a, b) {
+                        edges.push(e);
                     }
                 }
             }
+            self.timings
+                .add_tri_scan(t_scan.elapsed().as_nanos() as u64);
+            if edges.is_empty() {
+                continue;
+            }
+            edges.sort_by(|a, b| a.y_lo.partial_cmp(&b.y_lo).unwrap_or(Ordering::Equal));
+
+            // Clamp the content bbox to the grid: only rows [py0,py1) / columns [px0,px1) can be lit.
+            let px0 = (min_x.floor().max(0.0) as usize).min(w);
+            let px1 = ((max_x.ceil().max(0.0) as usize) + 1).min(w);
+            let py0 = (min_y.floor().max(0.0) as usize).min(h);
+            let py1 = ((max_y.ceil().max(0.0) as usize) + 1).min(h);
+
+            // --- Phase 2: rasterize — active-edge-table scanline fill, ORed into the bitmap. ---
+            let t_raster = Instant::now();
+            active.clear();
+            let mut next = 0usize;
+
+            for row in py0..py1 {
+                for c in &mut cov[px0..px1] {
+                    *c = 0.0;
+                }
+                for k in 0..f {
+                    let scan_y = row as f32 + (k as f32 + 0.5) * inv_f;
+                    // Activate edges that have started (sorted by y_lo, scan_y monotonic increasing).
+                    while next < edges.len() && edges[next].y_lo <= scan_y {
+                        active.push(next);
+                        next += 1;
+                    }
+                    // Retire edges fully below the scanline.
+                    active.retain(|&e| edges[e].y_hi > scan_y);
+                    if active.is_empty() {
+                        continue;
+                    }
+                    xs.clear();
+                    for &e in &active {
+                        let ed = &edges[e];
+                        xs.push(ed.x_lo + (scan_y - ed.y_lo) * ed.dxdy);
+                    }
+                    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                    // Even-odd fill between crossing pairs (within this group only).
+                    let mut i = 0;
+                    while i + 1 < xs.len() {
+                        add_span_coverage(&mut cov, xs[i], xs[i + 1], inv_f, w);
+                        i += 2;
+                    }
+                }
+
+                let base = row * w;
+                let out = &mut bmp.pixels[base + px0..base + px1];
+                if grayscale {
+                    for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
+                        *dst = (*dst).max((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    }
+                } else {
+                    for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
+                        if c >= 0.5 {
+                            *dst = 255;
+                        }
+                    }
+                }
+            }
+            self.timings
+                .add_raster(t_raster.elapsed().as_nanos() as u64);
         }
 
+        // Mirror once, after all groups have composited.
         if params.mirror.flip_x() {
             bmp.flip_x();
         }
         if params.mirror.flip_y() {
             bmp.flip_y();
         }
-        self.timings
-            .add_raster(t_raster.elapsed().as_nanos() as u64);
         bmp
     }
 }
@@ -318,5 +359,35 @@ mod tests {
         // Layer index 50 -> z ~5mm, above the 1mm box: blank.
         let layer = slicer.slice_layer(50, &p).unwrap();
         assert!(layer.bitmap.is_blank());
+    }
+
+    #[test]
+    fn support_solids_union_with_the_model_instead_of_xor() {
+        // A support solid deliberately overlaps the model (tips penetrate, on-model bases embed).
+        // Each solid is its own even-odd fill region ORed onto the model's — a single merged pass
+        // XOR-cancels the overlap and prints the junction HOLLOW (the old "slightly hollow
+        // pillars" bug). The overlap pixel must stay lit.
+        use oni_geo::{support::SupportStructure, Mat4};
+        let mut model = PositionedModel::new(box_mesh(10.0, 10.0, 2.0));
+        // A closed 2×2×2 solid straddling the slab's top at its centre: overlap region z ∈ [1, 2].
+        let column =
+            box_mesh(2.0, 2.0, 2.0).transformed(&Mat4::from_translation(Vec3::new(4.0, 4.0, 1.0)));
+        model.supports = Some(SupportStructure {
+            solids: vec![column],
+            ..Default::default()
+        });
+        let slicer = CpuSlicer::new(&model);
+        let p = params(100, 100.0);
+        // Layer 15 → z = 1.55 mm: inside BOTH the slab (0..2) and the support solid (1..3).
+        let layer = slicer.slice_layer(15, &p).unwrap();
+        assert_eq!(
+            layer.bitmap.get(50, 50),
+            255,
+            "model∩support overlap must stay solid (union, not XOR)"
+        );
+        // And above the slab (z = 2.55 mm) the support alone still prints.
+        let above = slicer.slice_layer(25, &p).unwrap();
+        assert_eq!(above.bitmap.get(50, 50), 255, "support-only region lit");
+        assert_eq!(above.bitmap.get(10, 10), 0, "outside the support: dark");
     }
 }
