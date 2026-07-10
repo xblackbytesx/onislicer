@@ -382,9 +382,19 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   Gizmos pivot about the bbox center: `place_on_plate` centers the mesh on its bbox center (then
   `drop_to_plate` re-seats it), so scale/rotate happen in place. Rotate maps each ring to one Euler
   component (simple, no pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window
-  (`Settings` struct / `show_settings`) holds user prefs — **invert vertical orbit** (default on) and
-  **offer resume on startup** (default on). **Settings + a recent-projects list persist** across
-  sessions via eframe storage (`App::save`/`get_value`, keys `settings` + `recent` + `user_profiles`).
+  (`Settings` struct / `show_settings`) holds user prefs — **invert vertical orbit** (default on),
+  **offer resume on startup** (default on), and **mask preview quality** (`PreviewQuality`:
+  Fast 1024 px/no-AA · **Balanced 2048 px + 4× gray AA (default)** · Crisp 4096 px + AA — sets the
+  resolution the 2D mask + 3D cut cap are sliced at; `preview_params = downscale_params(full,
+  q.max_px())` with AA forced per tier). **The preview is a downscale of the printer, never the
+  export**: exported files always slice at native resolution — a Ø1.2 mm pillar is ~6 preview px at
+  Fast (reads square/jagged; a user bug report) but ~63 px in the exported file. Preview AA is a
+  *shape-fidelity* choice independent of the resin's print AA: the cap shader alpha-tests (≥0.5) a
+  **linear-sampled** R8 texture, so grayscale coverage reconstructs a smooth sub-texel contour; the
+  2D view texture is uploaded `LINEAR` for the same reason. Tier costs are measured worst case
+  (plate-filling layer, re-sliced per clip-drag frame on the UI thread): ~1.5/20/80 ms — raster is
+  bbox-limited, so typical models cost far less. **Settings + a recent-projects list persist**
+  across sessions via eframe storage (`App::save`/`get_value`, keys `settings` + `recent` + `user_profiles`).
   **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
   transforms in standard 3MF parts, our printer/settings/placement **+ the selected resin id** in
   `Metadata/onislicer.json` (the saved resin is re-selected on load if present; its `base` is then

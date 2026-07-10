@@ -30,8 +30,6 @@ use viewport::{
     build_volume_box, plate_grid, Camera, LineVertex, Projection, Scene, Vertex, Viewport,
 };
 
-/// Max raster size for the 2D mask preview (it now fills the central workspace, so go crisp).
-const PREVIEW_MAX_PX: u32 = 1024;
 /// How many entries the recent-projects list / resume offer keeps.
 const MAX_RECENT: usize = 8;
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
@@ -317,6 +315,48 @@ impl ViewMode {
     }
 }
 
+/// Resolution/AA tier for the 2D mask preview and the 3D cross-section cap. Trades preview slice
+/// cost — paid on the UI thread on every clip-slider move / preview refresh — against how
+/// faithfully thin features (support pillars especially: Ø1.2 mm ≈ 6 px at Fast, 11 px at
+/// Balanced, 22 px at Crisp on a 12K printer) read in the mask. **The exported print file always
+/// slices at the printer's full native resolution regardless of this setting.** Worst-case
+/// measured cost per preview re-slice (plate-filling model): Fast ~1.5 ms, Balanced ~20 ms,
+/// Crisp ~80 ms — and the raster is bbox-limited, so typical models cost far less.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum PreviewQuality {
+    Fast,
+    Balanced,
+    Crisp,
+}
+
+impl PreviewQuality {
+    fn max_px(self) -> u32 {
+        match self {
+            PreviewQuality::Fast => 1024,
+            PreviewQuality::Balanced => 2048,
+            PreviewQuality::Crisp => 4096,
+        }
+    }
+
+    /// Preview AA is a shape-fidelity choice, deliberately independent of the resin's print AA:
+    /// the cap shader alpha-tests (≥0.5) a linearly-sampled texture, so grayscale coverage in the
+    /// bitmap reconstructs a smooth sub-texel contour on the cut face.
+    fn antialias(self) -> AntiAlias {
+        match self {
+            PreviewQuality::Fast => AntiAlias::None,
+            _ => AntiAlias::Grayscale { samples: 4 },
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PreviewQuality::Fast => "Fast (1024 px)",
+            PreviewQuality::Balanced => "Balanced (2048 px + AA)",
+            PreviewQuality::Crisp => "Crisp (4096 px + AA)",
+        }
+    }
+}
+
 /// User preferences shown in the Settings window. Persisted across sessions via eframe storage.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -333,6 +373,8 @@ struct Settings {
     /// In the print simulator, animate the plate's Z peel cycle (lift to release the layer from the FEP,
     /// then retract) instead of a smooth monotonic climb. On by default.
     sim_z_peel: bool,
+    /// Mask-preview quality (2D view + 3D cut cap) — see [`PreviewQuality`]. Balanced by default.
+    preview_quality: PreviewQuality,
 }
 
 impl Default for Settings {
@@ -343,6 +385,7 @@ impl Default for Settings {
             realtime_preview: true,
             show_slice_timing: false,
             sim_z_peel: true,
+            preview_quality: PreviewQuality::Balanced,
         }
     }
 }
@@ -2202,7 +2245,10 @@ impl App {
                 self.clip_lo = self.clip_lo.min(count);
                 self.clip_hi = self.clip_hi.clamp(self.clip_lo, count);
             }
-            self.preview_params = Some(downscale_params(full, PREVIEW_MAX_PX));
+            let q = self.settings.preview_quality;
+            let mut preview = downscale_params(full, q.max_px());
+            preview.antialias = q.antialias();
+            self.preview_params = Some(preview);
             self.slicer = Some(slicer);
             self.preview_dirty = true;
             self.cap_idx = None; // force the 3D cross-section cap to re-slice
@@ -3094,8 +3140,10 @@ impl App {
                 size: [layer.bitmap.width as usize, layer.bitmap.height as usize],
                 pixels,
             };
+            // Linear so the preview's grayscale AA reads as a smooth contour when magnified
+            // (nearest turned every preview texel into a hard square).
             self.texture =
-                Some(ctx.load_texture("layer-preview", img, egui::TextureOptions::NEAREST));
+                Some(ctx.load_texture("layer-preview", img, egui::TextureOptions::LINEAR));
         }
         self.preview_dirty = false;
     }
@@ -4497,6 +4545,34 @@ impl App {
                         "Offer to resume recent project on startup",
                     );
                     ui.weak("Takes effect on next launch.");
+                });
+                section(ui, "Preview", |ui| {
+                    let before = self.settings.preview_quality;
+                    egui::ComboBox::from_label("Mask preview quality")
+                        .selected_text(before.label())
+                        .show_ui(ui, |ui| {
+                            for q in [
+                                PreviewQuality::Fast,
+                                PreviewQuality::Balanced,
+                                PreviewQuality::Crisp,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.settings.preview_quality,
+                                    q,
+                                    q.label(),
+                                );
+                            }
+                        });
+                    if self.settings.preview_quality != before {
+                        // preview_params is derived in rebuild(); re-slice the 2D mask + cut cap.
+                        self.needs_rebuild = true;
+                    }
+                    ui.weak(
+                        "Resolution of the 2D mask and the 3D cross-section cap. Thin features \
+                         (support pillars) read rounder at higher tiers; Crisp costs the most on \
+                         plate-filling prints. Exported files always slice at the printer's full \
+                         native resolution.",
+                    );
                 });
                 section(ui, "Debug", |ui| {
                     ui.checkbox(
