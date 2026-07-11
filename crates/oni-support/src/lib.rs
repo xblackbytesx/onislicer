@@ -305,6 +305,23 @@ mod tests {
             let h = oni_geo::analyze(m);
             assert!(h.is_clean(), "solid {i} must be clean: {h:?}");
         }
+        // The ordering contract the edit tool's column picking relies on: `solids[i]` IS tip
+        // `i`'s column — its AABB (grown by the contact embed) must contain the tip's contact.
+        let cfg = SupportConfig::default();
+        for (i, tip) in s.tips.iter().enumerate() {
+            let bb = s.solids[i].aabb().expect("column not empty");
+            let pad = cfg.contact_depth_mm + 1e-3;
+            let c = tip.contact;
+            assert!(
+                c.x >= bb.min.x - pad
+                    && c.x <= bb.max.x + pad
+                    && c.y >= bb.min.y - pad
+                    && c.y <= bb.max.y + pad
+                    && c.z >= bb.min.z - pad
+                    && c.z <= bb.max.z + pad,
+                "solids[{i}] must be tip {i}'s column: contact {c:?} vs bbox {bb:?}"
+            );
+        }
 
         let off = SupportConfig {
             bracing: oni_geo::support::Bracing {

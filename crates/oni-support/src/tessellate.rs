@@ -25,6 +25,12 @@ const FOOT_HEIGHT_MM: f32 = 1.0;
 /// Build the support solids from realized tips, pillars and bridges: one mesh per support column
 /// (a tip fused with the pillar it stands on — they share the `tip.base == pillar.top` point the
 /// router constructed) and one per bridge strut.
+///
+/// **Ordering contract (the viewport indexes by it):** the first `tips.len()` solids are the
+/// per-tip columns **in tip order** — a degenerate column stays as an *empty* mesh at its index
+/// rather than being dropped, so `solids[i] ↔ tips[i]` holds exactly — followed by any unpaired
+/// pillars, then one solid per bridge (`realize` appends raft pieces after). Downstream consumers
+/// skip empty meshes on their own (`slice_groups`/`CpuSlicer` filter; the scene draws nothing).
 pub fn tessellate(
     tips: &[SupportTip],
     pillars: &[Pillar],
@@ -57,7 +63,6 @@ pub fn tessellate(
     for br in bridges {
         solids.push(bridge_solid(br));
     }
-    solids.retain(|m| !m.is_empty());
     solids
 }
 

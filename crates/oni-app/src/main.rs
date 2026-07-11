@@ -47,6 +47,10 @@ const COLOR_DEFECT_HOLE: [f32; 3] = [1.0, 0.85, 0.15];
 const COLOR_DEFECT_NM: [f32; 3] = [0.95, 0.25, 0.85];
 /// Support geometry in the viewport (distinct teal so it reads against the model).
 const COLOR_SUPPORT: [f32; 3] = [0.25, 0.72, 0.66];
+/// Whole-column highlights in the edit tool: a clear blue under the cursor, a deeper saturated
+/// blue once selected — both read against the teal columns, amber markers and red island crosses.
+const COLOR_SUPPORT_HOVER: [f32; 3] = [0.38, 0.62, 0.95];
+const COLOR_SUPPORT_SELECTED: [f32; 3] = [0.22, 0.42, 1.0];
 /// Islands the auto-supporter couldn't anchor — drawn as red markers so the user can fix them.
 const COLOR_UNSUPPORTED: [f32; 3] = [0.95, 0.25, 0.22];
 /// Support-tip pick markers in the edit tool (bright so they read on top of the teal pillars),
@@ -717,6 +721,13 @@ struct App {
     drain_diameter_mm: f32,
     /// The support currently selected in the edit tool (on the selected object).
     selected_support: Option<SupportSel>,
+    /// The support column under the cursor in the edit tool (tip index on the selected object) —
+    /// transient hover state, recomputed per frame, highlights the whole column blue.
+    hovered_support: Option<usize>,
+    /// World-space triangles of the selected object's positioned mesh, cached while the edit tool
+    /// is active (refreshed by `rebuild`) so per-frame hover occlusion and click picking don't
+    /// re-transform the whole mesh on every mouse move.
+    edit_pick_tris: Vec<[Vec3; 3]>,
     /// Strength class newly placed manual supports get; `None` = the panel's global preset.
     place_strength: Option<SupportStrength>,
 
@@ -838,6 +849,8 @@ impl App {
             supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
             selected_support: None,
+            hovered_support: None,
+            edit_pick_tris: Vec::new(),
             place_strength: None,
             recent,
             project_path: None,
@@ -1314,24 +1327,34 @@ impl App {
         let Some(obj) = self.objects.get(sel) else {
             return;
         };
-        let pm = obj.positioned();
-        let t = pm.transform;
-        let tris: Vec<[Vec3; 3]> = pm
-            .mesh
-            .triangles
-            .iter()
-            .map(|tri| {
-                [
-                    t.transform_point3(tri.vertices[0]),
-                    t.transform_point3(tri.vertices[1]),
-                    t.transform_point3(tri.vertices[2]),
-                ]
-            })
-            .collect();
-        let surface_t = ray_mesh_hit(o, d, &tris).map(|(_, _, ht)| ht);
+        // World triangles for occlusion + the add-on-surface hit: the rebuild-maintained cache
+        // while the edit tool is live (it always is when this runs); ad-hoc transform as a
+        // defensive fallback for the one frame a mode flip hasn't rebuilt yet.
+        let xform = obj.positioned().transform;
+        let tris_fallback: Vec<[Vec3; 3]>;
+        let tris: &[[Vec3; 3]] = if self.edit_pick_tris.is_empty() {
+            tris_fallback = obj
+                .mesh
+                .triangles
+                .iter()
+                .map(|tri| {
+                    [
+                        xform.transform_point3(tri.vertices[0]),
+                        xform.transform_point3(tri.vertices[1]),
+                        xform.transform_point3(tri.vertices[2]),
+                    ]
+                })
+                .collect();
+            &tris_fallback
+        } else {
+            &self.edit_pick_tris
+        };
+        let surface_hit = ray_mesh_hit(o, d, tris);
+        let surface_t = surface_hit.map(|(_, _, ht)| ht);
 
-        // 1) Pick a support marker (tips + red unsupported), nearest along the ray — but never one
-        //    hidden behind the surface the user is actually looking at.
+        // 1) Pick a support: the nearest of a contact marker (tips + red unsupported) or a
+        //    column-body hit (the whole pillar is clickable, not just its tip cross) — but never
+        //    one hidden behind the surface the user is actually looking at.
         if let Some(sup) = obj.supports.as_ref() {
             let occlusion = surface_t.unwrap_or(f32::INFINITY) + SUPPORT_PICK_MM;
             let mut best: Option<(f32, SupportSel)> = None;
@@ -1353,23 +1376,25 @@ impl App {
                     consider(p.pos, SupportSel::Unsupported(i));
                 }
             }
+            if let Some((t, i)) = pick_support_column(o, d, sup, occlusion) {
+                if best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, SupportSel::Tip(i)));
+                }
+            }
             if let Some((_, which)) = best {
                 self.selected_support = Some(which);
-                self.needs_rebuild = true; // refresh the marker highlight
+                self.needs_rebuild = true; // refresh the column + marker highlight
                 return;
             }
         }
 
-        // 2) No marker hit → add a manual support where the ray meets the surface.
-        if surface_t.is_none() {
+        // 2) No support hit → add a manual support where the ray meets the surface.
+        let Some((hit, _, _)) = surface_hit else {
             self.status =
-                "Click the model surface to add a support, or a marker to select one.".to_string();
-            return;
-        }
-        let Some((hit, _, _)) = ray_mesh_hit(o, d, &tris) else {
+                "Click the model surface to add a support, or a pillar to select one.".to_string();
             return;
         };
-        let inv = t.inverse();
+        let inv = xform.inverse();
         let fresh_start = obj.supports.is_none();
         let object = &mut self.objects[sel];
         if fresh_start {
@@ -2210,9 +2235,40 @@ impl App {
         let unhealthy: Vec<bool> = self.objects.iter().map(|o| !o.health.is_clean()).collect();
         let mut scene =
             scene_from_models(&models, self.selected, &unhealthy, build, self.over_height);
-        add_supports_to_scene(&mut scene, &self.objects);
+        // Whole-column hover/selection tints apply only while the edit tool is live (mirrors the
+        // marker gating below).
+        let (edit_obj, hovered, selected_col) = if self.support_edit_active() {
+            (self.selected, self.hovered_support, self.selected_support)
+        } else {
+            (None, None, None)
+        };
+        add_supports_to_scene(&mut scene, &self.objects, edit_obj, hovered, selected_col);
         add_drain_markers_to_scene(&mut scene, &self.objects);
         add_defect_markers_to_scene(&mut scene, &self.objects);
+        // Cache the selected object's world triangles while editing supports, so the per-frame
+        // hover pick tests occlusion without re-transforming the whole mesh on every mouse move.
+        self.edit_pick_tris = if self.support_edit_active() {
+            self.selected
+                .and_then(|s| self.objects.get(s))
+                .map(|obj| {
+                    let pm = obj.positioned();
+                    let t = pm.transform;
+                    pm.mesh
+                        .triangles
+                        .iter()
+                        .map(|tri| {
+                            [
+                                t.transform_point3(tri.vertices[0]),
+                                t.transform_point3(tri.vertices[1]),
+                                t.transform_point3(tri.vertices[2]),
+                            ]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if self.support_edit_active() {
             if let Some(s) = self.selected {
                 add_support_edit_markers(&mut scene, self.objects.get(s), self.selected_support);
@@ -2436,6 +2492,34 @@ impl App {
                         self.needs_rebuild = true;
                     }
                 }
+            }
+        }
+
+        // Edit-supports hover: light the whole column under the cursor blue so it's obvious what
+        // a click will select. Recomputed every frame the pointer is over the viewport; a rebuild
+        // fires only when the hovered column actually *changes* (same cost class as one gizmo-drag
+        // frame). Occlusion uses the cached edit tris, so columns behind the model don't glow.
+        if support_edit && !self.sim_active && matches!(self.drag_mode, DragMode::None) {
+            let hovered = response
+                .hover_pos()
+                .filter(|_| !response.dragged())
+                .and_then(|pp| {
+                    let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
+                    let sup = self
+                        .selected
+                        .and_then(|s| self.objects.get(s))
+                        .and_then(|ob| ob.supports.as_ref())?;
+                    let occlusion = ray_mesh_hit(o, d, &self.edit_pick_tris)
+                        .map(|(_, _, t)| t + SUPPORT_PICK_MM)
+                        .unwrap_or(f32::INFINITY);
+                    pick_support_column(o, d, sup, occlusion).map(|(_, i)| i)
+                });
+            if hovered != self.hovered_support {
+                self.hovered_support = hovered;
+                self.needs_rebuild = true;
+            }
+            if hovered.is_some() {
+                response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
 
@@ -3516,6 +3600,7 @@ impl App {
         self.prepare_tool = t;
         if was_edit != self.support_edit_active() {
             self.selected_support = None;
+            self.hovered_support = None;
             self.needs_rebuild = true;
         }
     }
@@ -3526,6 +3611,7 @@ impl App {
         self.supports_mode = m;
         if was_edit != self.support_edit_active() {
             self.selected_support = None;
+            self.hovered_support = None;
             self.needs_rebuild = true;
         }
     }
@@ -3538,6 +3624,7 @@ impl App {
             self.supports_mode = SupportsMode::Auto;
         }
         self.selected_support = None;
+        self.hovered_support = None;
     }
 
     /// The workflow-stage bar: a full-width band under the menubar with the Layout / Prepare /
@@ -3825,6 +3912,7 @@ impl App {
             if self.selected != Some(i) {
                 self.selected = Some(i);
                 self.selected_support = None;
+                self.hovered_support = None;
                 self.needs_rebuild = true;
             }
         }
@@ -4627,7 +4715,7 @@ impl App {
         if self.drain_tool_active() {
             Some("Click surface: add hole · Click hole: remove · Esc: done")
         } else if self.support_edit_active() {
-            Some("Click surface: add · Click marker: select · Del: remove · Esc: done")
+            Some("Click surface: add · Hover/click pillar: select · Del: remove · Esc: done")
         } else {
             None
         }
@@ -6017,20 +6105,42 @@ fn transform_supports(sup: &mut SupportStructure, m: Mat4) {
 }
 
 /// Overlay each object's realized support geometry into the scene, in the distinct support colour,
-/// plus red cross markers for any island the auto-supporter couldn't anchor.
-fn add_supports_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
-    for obj in objects {
+/// plus red cross markers for any island the auto-supporter couldn't anchor. While the edit tool
+/// is live (`edit_obj` = the object being edited), individual columns get the whole-column tints:
+/// blue under the cursor (`hovered`), deeper blue when selected — only the per-tip columns
+/// (`solids[i] ↔ tips[i]`, the tessellation ordering contract) have an editable identity; trailing
+/// bridge/raft solids stay teal.
+fn add_supports_to_scene(
+    scene: &mut Scene,
+    objects: &[SceneObject],
+    edit_obj: Option<usize>,
+    hovered: Option<usize>,
+    selected: Option<SupportSel>,
+) {
+    for (oi, obj) in objects.iter().enumerate() {
         let Some(sup) = obj.supports.as_ref() else {
             continue;
         };
-        for m in &sup.solids {
+        let editing = edit_obj == Some(oi);
+        for (i, m) in sup.solids.iter().enumerate() {
+            let color = if editing && i < sup.tips.len() {
+                if selected == Some(SupportSel::Tip(i)) {
+                    COLOR_SUPPORT_SELECTED
+                } else if hovered == Some(i) {
+                    COLOR_SUPPORT_HOVER
+                } else {
+                    COLOR_SUPPORT
+                }
+            } else {
+                COLOR_SUPPORT
+            };
             for t in &m.triangles {
                 let normal = [t.normal.x, t.normal.y, t.normal.z];
                 for v in t.vertices {
                     scene.model.push(Vertex {
                         pos: [v.x, v.y, v.z],
                         normal,
-                        color: COLOR_SUPPORT,
+                        color,
                     });
                 }
             }
@@ -6178,6 +6288,32 @@ fn ray_aabb(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Nearest ray hit over the *editable* support columns of `sup` within `max_t`, as
+/// `(distance, tip index)`. Only the first `tips.len()` solids are tested — the tessellation
+/// ordering contract (`solids[i] ↔ tips[i]`) gives each an editable identity; trailing
+/// bridge/raft/unpaired solids are not pickable. Solids are already world-space. ~40k triangle
+/// tests for a 200-column forest → sub-millisecond, fine to run per hovered frame.
+fn pick_support_column(
+    o: Vec3,
+    d: Vec3,
+    sup: &SupportStructure,
+    max_t: f32,
+) -> Option<(f32, usize)> {
+    let mut best: Option<(f32, usize)> = None;
+    for (i, m) in sup.solids.iter().take(sup.tips.len()).enumerate() {
+        for tri in &m.triangles {
+            if let Some((t, _)) =
+                ray_triangle(o, d, tri.vertices[0], tri.vertices[1], tri.vertices[2])
+            {
+                if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, i));
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Nearest ray↔triangle hit over world-space triangles → (hit point, geometric normal, distance).

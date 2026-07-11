@@ -240,9 +240,13 @@ pub struct SupportStructure {
     /// per solid piece** (a support column, a raft slab/wall bar, a brace), each a closed,
     /// self-overlap-free surface: the slicer fills each solid as its own even-odd region and ORs
     /// them together, so the deliberate overlaps (tip penetration into the model, feet into the
-    /// raft, wall bars crossing) union instead of XOR-carving hollow. Skipped on
-    /// (de)serialization — a derived cache, rebuilt from the resolved primitives via
-    /// `oni_support::realize` so projects store the editable support set, not baked meshes.
+    /// raft, wall bars crossing) union instead of XOR-carving hollow. **Ordering contract:** the
+    /// first `tips.len()` entries are the per-tip columns in tip order (`solids[i] ↔ tips[i]`;
+    /// a degenerate column is an *empty* mesh at its index, never dropped), then unpaired
+    /// pillars, then bridges, then raft pieces — the app's edit-tool hover/click picking indexes
+    /// columns by this. Skipped on (de)serialization — a derived cache, rebuilt from the resolved
+    /// primitives via `oni_support::realize` so projects store the editable support set, not
+    /// baked meshes.
     #[serde(skip)]
     pub solids: Vec<Mesh>,
 }
