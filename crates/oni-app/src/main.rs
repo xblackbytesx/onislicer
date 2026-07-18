@@ -141,6 +141,34 @@ struct HollowActive {
     rx: mpsc::Receiver<HollowDone>,
 }
 
+/// A queued support generation for one object (by stable id, like `HollowReq`). Deliberately
+/// light: the heavy inputs (positioned mesh, edits, drain holes) are captured when the job
+/// *starts* (`pump_support_gen_queue`), not when it's queued, so a request that waited behind
+/// another picks up the freshest placement + edit set.
+#[derive(Clone, Copy)]
+struct SupportGenReq {
+    id: u64,
+    cfg: SupportConfig,
+}
+
+/// Result of a background support generation, sent back once.
+struct SupportGenDone {
+    req: SupportGenReq,
+    /// Placement the job generated for; if the object moved mid-compute the world-space result is
+    /// for the wrong spot and the apply step regenerates instead of landing it.
+    key: ([f32; 3], f32, [f32; 3]),
+    xform_mat: Mat4,
+    result: Result<(Arc<SupportSession>, SupportStructure), String>,
+}
+
+/// The in-flight support generation (`SupportSession::new` re-voxelizes the whole model — the
+/// expensive half — so it runs off the UI thread). One at a time; the rest wait in
+/// `support_gen_queue`, and a newer request for the same object supersedes its queued one.
+struct SupportGenActive {
+    req: SupportGenReq,
+    rx: mpsc::Receiver<SupportGenDone>,
+}
+
 /// What a viewport drag is currently doing.
 #[derive(Clone, Copy)]
 enum DragMode {
@@ -712,6 +740,10 @@ struct App {
     /// responsive, and load-time multi-object re-hollows don't freeze).
     hollow_active: Option<HollowActive>,
     hollow_queue: VecDeque<HollowReq>,
+    /// In-flight + queued background support generations (the re-voxelizing slow path; edit-tool
+    /// clicks with a warm session stay synchronous). Same shape as the hollow pair above.
+    support_gen_active: Option<SupportGenActive>,
+    support_gen_queue: VecDeque<SupportGenReq>,
     /// Active Prepare-stage tool (Hollow = neutral; Drain/Supports-Edit capture viewport clicks).
     /// Mutate via `set_prepare_tool` so marker/selection invariants hold.
     prepare_tool: PrepareTool,
@@ -845,6 +877,8 @@ impl App {
             hollow_wall_mm: 1.9,
             hollow_active: None,
             hollow_queue: VecDeque::new(),
+            support_gen_active: None,
+            support_gen_queue: VecDeque::new(),
             prepare_tool: PrepareTool::default(),
             supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
@@ -1062,6 +1096,8 @@ impl App {
             && !ctx.wants_keyboard_input()
             && matches!(self.drag_mode, DragMode::None)
             && self.support_regen_at.is_none()
+            && self.support_gen_active.is_none()
+            && self.support_gen_queue.is_empty()
             && self.hollow_active.is_none()
             && self.hollow_queue.is_empty()
     }
@@ -1207,7 +1243,7 @@ impl App {
     }
 
     /// Analyze the object and auto-generate supports for its current placement, using the
-    /// object's own support settings (the **Generate** button). Synchronous.
+    /// object's own support settings (the **Generate** button).
     fn generate_supports(&mut self, idx: usize) {
         let Some(obj) = self.objects.get(idx) else {
             return;
@@ -1215,45 +1251,77 @@ impl App {
         self.run_support_gen(idx, obj.support_cfg);
     }
 
-    /// Generate supports for `idx` with an explicit config (synchronous). The config is snapshotted onto
-    /// the object (`support_cfg_used`) so it persists with the project and drives later auto-regen.
-    fn run_support_gen(&mut self, idx: usize, cfg: SupportConfig) {
+    /// The object's cached detection session, if it matches this placement + config (either one
+    /// differing means the grid / detected points are stale). One predicate shared by the fast
+    /// path and the queue pump so they can never disagree.
+    fn cached_support_session(
+        &self,
+        idx: usize,
+        key: ([f32; 3], f32, [f32; 3]),
+        cfg: &SupportConfig,
+    ) -> Option<Arc<SupportSession>> {
+        self.objects[idx]
+            .support_session
+            .as_ref()
+            .filter(|s| self.objects[idx].support_session_key == Some(key) && s.cfg() == cfg)
+            .cloned()
+    }
+
+    /// Generate supports for `idx` with an explicit config. With a warm cached session (edit-tool
+    /// clicks — re-routing is milliseconds) the result is built + applied synchronously and `true`
+    /// is returned; otherwise the expensive re-voxelization is queued to a background thread
+    /// (`false`) and lands via `poll_support_gen`, keeping the UI responsive.
+    fn run_support_gen(&mut self, idx: usize, cfg: SupportConfig) -> bool {
         let Some(obj) = self.objects.get(idx) else {
-            return;
+            return true;
         };
         if obj.mesh.is_empty() {
             self.status = "Object has no geometry to support.".to_string();
-            return;
+            return true;
         }
         // Elevate the model first, so supports are generated in the lifted frame (the pillars route
-        // down to the plate and a raft has room underneath).
-        self.objects[idx].support_lift_mm = cfg.lift_mm.max(0.0);
+        // down to the plate and a raft has room underneath). If the lift *changes* while old
+        // supports exist, they'd draw/slice at the wrong height for the whole background run —
+        // drop them now (the tilt-invalidation treatment); an unchanged lift keeps them visible
+        // until the replacement lands.
+        let lift = cfg.lift_mm.max(0.0);
+        if self.objects[idx].supports.is_some()
+            && (self.objects[idx].support_lift_mm - lift).abs() > 1e-6
+        {
+            let o = &mut self.objects[idx];
+            o.supports = None;
+            o.support_xform = None;
+            o.support_xform_mat = None;
+            self.needs_rebuild = true;
+        }
+        self.objects[idx].support_lift_mm = lift;
+        let key = self.objects[idx].xform_key();
+        let Some(session) = self.cached_support_session(idx, key, &cfg) else {
+            self.enqueue_support_gen(idx, cfg);
+            return false;
+        };
         let mut pm = self.objects[idx].positioned();
         // Feed drain holes to the generator so support tips are kept off the hole mouths.
         pm.drain_holes = self.objects[idx].world_drain_holes(pm.transform);
-        let xform_mat = pm.transform;
-        let key = self.objects[idx].xform_key();
-        // Reuse the cached detection session when it matches this placement + config (the common
-        // case for edit-tool clicks — re-routing is milliseconds); re-voxelize otherwise.
-        let cached = self.objects[idx]
-            .support_session
-            .as_ref()
-            .filter(|s| self.objects[idx].support_session_key == Some(key) && *s.cfg() == cfg)
-            .cloned();
-        let session = match cached {
-            Some(s) => s,
-            None => match SupportSession::new(&pm, &cfg) {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    self.objects[idx].support_lift_mm = 0.0; // failed — don't leave the model floating
-                    self.status = format!("Support generation failed: {e}");
-                    return;
-                }
-            },
-        };
         // Manual edits are stored local; the session works in the positioned (world) frame.
-        let edits = self.objects[idx].world_support_edits(xform_mat);
+        let edits = self.objects[idx].world_support_edits(pm.transform);
         let s = session.build(&edits, &pm.drain_holes);
+        self.store_support_result(idx, key, pm.transform, cfg, session, s);
+        true
+    }
+
+    /// Land a finished generation on its object (shared by the synchronous fast path and
+    /// `apply_support_gen`): store the structure plus the placement / config / session it was
+    /// built with, and report the outcome on the status line.
+    fn store_support_result(
+        &mut self,
+        idx: usize,
+        key: ([f32; 3], f32, [f32; 3]),
+        xform_mat: Mat4,
+        cfg: SupportConfig,
+        session: Arc<SupportSession>,
+        s: SupportStructure,
+    ) {
         let n = s.tips.len();
         let braces = s.bridges.len();
         let unsupported = s.unsupported.len();
@@ -1280,6 +1348,148 @@ impl App {
         };
     }
 
+    /// Queue a background generation for object `idx` — the slow path that must re-voxelize.
+    /// A newer request supersedes the object's queued one (latest config wins; the pump reads the
+    /// live placement + edits anyway).
+    fn enqueue_support_gen(&mut self, idx: usize, cfg: SupportConfig) {
+        let Some(obj) = self.objects.get(idx) else {
+            return;
+        };
+        let req = SupportGenReq { id: obj.id, cfg };
+        self.support_gen_queue.retain(|r| r.id != req.id);
+        self.support_gen_queue.push_back(req);
+        self.status = "Generating supports…".to_string();
+        self.pump_support_gen_queue();
+    }
+
+    /// Start the next queued support generation if none is running. Inputs (positioned mesh,
+    /// edits, drain holes) are captured here — start time — so a request that waited in the queue
+    /// generates for the freshest state.
+    fn pump_support_gen_queue(&mut self) {
+        if self.support_gen_active.is_some() {
+            return;
+        }
+        while let Some(req) = self.support_gen_queue.pop_front() {
+            let Some(idx) = self.objects.iter().position(|o| o.id == req.id) else {
+                continue; // object gone — skip
+            };
+            let mut pm = self.objects[idx].positioned();
+            pm.drain_holes = self.objects[idx].world_drain_holes(pm.transform);
+            let edits = self.objects[idx].world_support_edits(pm.transform);
+            let key = self.objects[idx].xform_key();
+            let xform_mat = pm.transform;
+            // A session cached while this request waited (an earlier job for the same object
+            // landed one) skips the re-voxelization — the thread only re-routes.
+            let session = self.cached_support_session(idx, key, &req.cfg);
+            let cfg = req.cfg;
+            let (tx, rx) = mpsc::channel();
+            let ctx = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let result = match session {
+                    Some(s) => Ok(s),
+                    None => SupportSession::new(&pm, &cfg)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string()),
+                }
+                .map(|session| {
+                    let structure = session.build(&edits, &pm.drain_holes);
+                    (session, structure)
+                });
+                let _ = tx.send(SupportGenDone {
+                    req,
+                    key,
+                    xform_mat,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+            self.support_gen_active = Some(SupportGenActive { req, rx });
+            return;
+        }
+    }
+
+    /// Drain a finished background support generation and start the next. Called once per frame
+    /// from `update`.
+    fn poll_support_gen(&mut self) {
+        let result = match &self.support_gen_active {
+            Some(a) => a.rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(done) => {
+                self.support_gen_active = None;
+                self.apply_support_gen(done);
+                self.pump_support_gen_queue();
+            }
+            Err(mpsc::TryRecvError::Empty) => {} // still running
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.support_gen_active = None;
+                self.pump_support_gen_queue();
+            }
+        }
+    }
+
+    /// Land a finished background generation on its object (by stable id; a deleted object's late
+    /// result is dropped). A placement that changed mid-compute re-queues with the object's live
+    /// config instead of applying world-space supports built for the old spot.
+    fn apply_support_gen(&mut self, done: SupportGenDone) {
+        let Some(idx) = self.objects.iter().position(|o| o.id == done.req.id) else {
+            return;
+        };
+        match done.result {
+            Ok((session, s)) => {
+                if self.objects[idx].xform_key() != done.key {
+                    let cfg = self.objects[idx].support_cfg;
+                    self.enqueue_support_gen(idx, cfg);
+                    return;
+                }
+                // Preserve the marker selection across the rebuild by contact proximity, like
+                // `regen_after_edit` — indices shift when the structure is replaced.
+                let keep = (self.selected == Some(idx))
+                    .then(|| {
+                        self.selected_support
+                            .and_then(|sel| self.selected_support_contact(idx, sel))
+                    })
+                    .flatten();
+                self.store_support_result(idx, done.key, done.xform_mat, done.req.cfg, session, s);
+                if self.selected == Some(idx) {
+                    self.selected_support = self.resolve_support_selection(idx, keep);
+                }
+            }
+            Err(e) => {
+                // Failed — don't leave the model floating on its lift with nothing under it.
+                if self.objects[idx].supports.is_none() {
+                    self.objects[idx].support_lift_mm = 0.0;
+                    self.needs_rebuild = true;
+                }
+                self.status = format!("Support generation failed: {e}");
+            }
+        }
+    }
+
+    /// True if a support generation is queued or running for the object with this stable id.
+    fn support_gen_pending(&self, id: u64) -> bool {
+        self.support_gen_active
+            .as_ref()
+            .is_some_and(|a| a.req.id == id)
+            || self.support_gen_queue.iter().any(|r| r.id == id)
+    }
+
+    /// Drop any queued/in-flight generation for this object so a late result can't land (supports
+    /// cleared, mesh repaired, or the user cancelled). The worker thread isn't killed — its send
+    /// simply has no receiver.
+    fn cancel_support_gen(&mut self, id: u64) {
+        self.support_gen_queue.retain(|r| r.id != id);
+        if self
+            .support_gen_active
+            .as_ref()
+            .is_some_and(|a| a.req.id == id)
+        {
+            self.support_gen_active = None; // abandon the worker; its result is dropped
+        }
+        self.pump_support_gen_queue();
+    }
+
     /// Regenerate object `idx` after a manual-support edit with the object's own (live) support
     /// settings — settings are object properties, so a regen always applies them — and re-resolve
     /// the marker selection by contact proximity — indices shift when the structure rebuilds.
@@ -1288,14 +1498,21 @@ impl App {
             .selected_support
             .and_then(|s| self.selected_support_contact(idx, s));
         let cfg = self.objects[idx].support_cfg;
-        self.run_support_gen(idx, cfg);
-        self.selected_support = keep.and_then(|c| {
-            let sup = self.objects[idx].supports.as_ref()?;
-            sup.tips
-                .iter()
-                .position(|t| (t.contact - c).length() < 0.3)
-                .map(SupportSel::Tip)
-        });
+        if self.run_support_gen(idx, cfg) {
+            self.selected_support = self.resolve_support_selection(idx, keep);
+        }
+        // Queued to the background instead: `apply_support_gen` re-resolves when it lands.
+    }
+
+    /// Re-resolve a marker selection onto the rebuilt structure: the tip whose contact sits where
+    /// the kept selection's contact was (`None` = nothing survived nearby).
+    fn resolve_support_selection(&self, idx: usize, keep: Option<Vec3>) -> Option<SupportSel> {
+        let c = keep?;
+        let sup = self.objects.get(idx)?.supports.as_ref()?;
+        sup.tips
+            .iter()
+            .position(|t| (t.contact - c).length() < 0.3)
+            .map(SupportSel::Tip)
     }
 
     /// World contact position of a selection in object `idx`'s current structure.
@@ -1499,6 +1716,10 @@ impl App {
     }
 
     fn clear_supports(&mut self, idx: usize) {
+        // A late background result must not resurrect what the user just cleared.
+        if let Some(id) = self.objects.get(idx).map(|o| o.id) {
+            self.cancel_support_gen(id);
+        }
         if let Some(obj) = self.objects.get_mut(idx) {
             obj.supports = None;
             obj.support_xform = None;
@@ -1522,6 +1743,10 @@ impl App {
     /// defect overlay. The geometry changes, so supports and the hollow shell (derived from the
     /// old mesh) are dropped as stale. Callers set the status line and request the repaint.
     fn repair_object_inner(&mut self, idx: usize) -> Option<RepairReport> {
+        // Background results computed from the pre-repair mesh must not land on the repaired one.
+        let id = self.objects.get(idx)?.id;
+        self.cancel_support_gen(id);
+        self.cancel_hollow(id);
         let obj = self.objects.get(idx)?;
         let (mesh, report) = oni_geo::repair(&obj.mesh);
         // One re-analysis serves both health and the defect overlay (equals `report.after`).
@@ -2044,22 +2269,28 @@ impl App {
             || self.hollow_queue.iter().any(|r| r.id == id)
     }
 
-    fn solidify_object(&mut self, idx: usize) {
-        let Some(id) = self.objects.get(idx).map(|o| o.id) else {
-            return;
-        };
-        // Cancel any pending/in-flight hollow for this object so a late result can't re-apply.
+    /// Drop any queued/in-flight hollow for this object so a late result can't re-apply
+    /// (solidified, or the mesh was replaced by a repair). The worker isn't killed — its send
+    /// simply has no receiver.
+    fn cancel_hollow(&mut self, id: u64) {
         self.hollow_queue.retain(|r| r.id != id);
         if self.hollow_active.as_ref().is_some_and(|a| a.req.id == id) {
             self.hollow_active = None; // abandon the worker; its result is dropped
         }
+        self.pump_hollow_queue();
+    }
+
+    fn solidify_object(&mut self, idx: usize) {
+        let Some(id) = self.objects.get(idx).map(|o| o.id) else {
+            return;
+        };
+        self.cancel_hollow(id);
         if let Some(obj) = self.objects.get_mut(idx) {
             obj.hollow_shell = None;
             obj.hollow_key = None;
             self.needs_rebuild = true;
             self.status = "Solid (hollow removed).".to_string();
         }
-        self.pump_hollow_queue();
     }
 
     /// A click in drain-placement mode: remove a hole the ray hits, else add one on the selected
@@ -3269,6 +3500,18 @@ impl App {
         if self.slice_job.is_some() {
             return; // a slice is already running
         }
+        // Background supports/hollows still landing: slicing now would silently export without
+        // them (a failed print, not a slower one) — refuse instead.
+        if self.support_gen_active.is_some() || !self.support_gen_queue.is_empty() {
+            self.status =
+                "Supports are still generating — wait for them to finish, then Slice.".to_string();
+            return;
+        }
+        if self.hollow_active.is_some() || !self.hollow_queue.is_empty() {
+            self.status =
+                "Hollowing is still running — wait for it to finish, then Slice.".to_string();
+            return;
+        }
         let Some(printer) = self.current_printer() else {
             self.status = "No printer selected.".to_string();
             return;
@@ -4028,6 +4271,7 @@ impl App {
 
         let mut do_generate = false;
         let mut do_clear = false;
+        let mut do_cancel = false;
         let has = self
             .objects
             .get(s)
@@ -4039,21 +4283,37 @@ impl App {
             .and_then(|o| o.supports.as_ref())
             .map(|x| x.tips.len())
             .unwrap_or(0);
+        let pending = self
+            .objects
+            .get(s)
+            .map(|o| self.support_gen_pending(o.id))
+            .unwrap_or(false);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("Generate supports").clicked() {
-                do_generate = true;
-            }
-            if has && ui.button("Clear").clicked() {
-                do_clear = true;
-            }
-        });
-        if has {
-            ui.weak(format!("{count} supports on this object."));
+        if pending {
+            // Generation is running on a background thread — offer an abort, not the buttons.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if ui.button("Cancel").clicked() {
+                    do_cancel = true;
+                }
+            });
+            ui.weak("Generating supports… (running in the background)");
         } else {
-            ui.weak("No supports yet — Generate to analyze overhangs + islands.");
+            ui.horizontal(|ui| {
+                if ui.button("Generate supports").clicked() {
+                    do_generate = true;
+                }
+                if has && ui.button("Clear").clicked() {
+                    do_clear = true;
+                }
+            });
+            if has {
+                ui.weak(format!("{count} supports on this object."));
+            } else {
+                ui.weak("No supports yet — Generate to analyze overhangs + islands.");
+            }
+            ui.weak("Raft + elevation apply on the next Generate.");
         }
-        ui.weak("Raft + elevation apply on the next Generate.");
 
         if do_generate {
             // Generate always (re)enables the auto layer; manual edits stay applied on top.
@@ -4064,6 +4324,19 @@ impl App {
         }
         if do_clear {
             self.clear_supports(s);
+        }
+        if do_cancel {
+            if let Some(id) = self.objects.get(s).map(|o| o.id) {
+                self.cancel_support_gen(id);
+            }
+            // The dispatch lifted the model for the pending pillars; nothing landed, so re-seat it.
+            if let Some(o) = self.objects.get_mut(s) {
+                if o.supports.is_none() {
+                    o.support_lift_mm = 0.0;
+                    self.needs_rebuild = true;
+                }
+            }
+            self.status = "Support generation cancelled.".to_string();
         }
     }
 
@@ -5595,6 +5868,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_slice(ctx);
         self.poll_hollow();
+        self.poll_support_gen();
         self.poll_support_regen(ctx);
         self.poll_simulator(ctx);
         // Global keyboard shortcuts (Ctrl+Z/Y/Shift+Z undo-redo, Ctrl+S save, Ctrl+Shift+S save-as).
