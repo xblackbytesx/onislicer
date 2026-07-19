@@ -84,6 +84,7 @@ impl SupportSession {
                 pos: a.pos,
                 kind: SupportPointKind::Manual,
                 strength: a.strength,
+                depth_mm: a.depth_mm,
             });
         }
         let (mut pts, hole_blocked) = avoid_holes(pts, drain_holes, &self.cfg);
@@ -97,6 +98,11 @@ impl SupportSession {
         for (anchor, class) in &edits.overrides {
             if let Some(i) = nearest_within(&pts, *anchor, r_match, false) {
                 pts[i].strength = Some(*class);
+            }
+        }
+        for (anchor, depth) in &edits.depth_overrides {
+            if let Some(i) = nearest_within(&pts, *anchor, r_match, false) {
+                pts[i].depth_mm = Some(*depth);
             }
         }
 
@@ -215,6 +221,7 @@ mod tests {
             added: vec![ManualSupport {
                 pos: Vec3::new(1.7, 1.7, 5.0),
                 strength: Some(SupportStrength::Heavy),
+                depth_mm: None,
             }],
             ..Default::default()
         };
@@ -297,6 +304,7 @@ mod tests {
             added: vec![ManualSupport {
                 pos: spot,
                 strength: None,
+                depth_mm: None,
             }],
             removed: vec![spot],
             ..Default::default()
@@ -317,14 +325,47 @@ mod tests {
     }
 
     #[test]
+    fn depth_override_changes_one_tip_only() {
+        let (s, auto) = slab_session();
+        let target = auto.tips[0].contact;
+        let edits = SupportEdits {
+            depth_overrides: vec![(target, 0.5)],
+            ..Default::default()
+        };
+        let built = s.build(&edits, &[]);
+        assert_eq!(built.tips.len(), auto.tips.len(), "same support count");
+        let deep: Vec<_> = built
+            .tips
+            .iter()
+            .filter(|t| (t.depth_mm - 0.5).abs() < 1e-6)
+            .collect();
+        assert_eq!(deep.len(), 1, "exactly one tip got the depth override");
+        assert!(
+            (deep[0].contact - target).length() < 0.05,
+            "and it's the one that was clicked"
+        );
+        let cfg_depth = s.cfg().contact_depth_mm;
+        assert!(
+            built
+                .tips
+                .iter()
+                .filter(|t| (t.contact - target).length() >= 0.05)
+                .all(|t| (t.depth_mm - cfg_depth).abs() < 1e-6),
+            "every other tip keeps the config default depth"
+        );
+    }
+
+    #[test]
     fn legacy_zero_radius_structures_realize_with_config_radii() {
-        // Structures saved before per-support strength have tip.pillar_radius_mm == 0 and
-        // pillar.foot_radius_mm == 0 (serde defaults) — realize must fall back to the config.
+        // Structures saved before per-support strength/depth have tip.pillar_radius_mm == 0,
+        // tip.depth_mm == 0 and pillar.foot_radius_mm == 0 (serde defaults) — realize must fall
+        // back to the config for all of them.
         let (s, auto) = slab_session();
         let cfg = *s.cfg();
         let mut legacy = auto.clone();
         for t in &mut legacy.tips {
             t.pillar_radius_mm = 0.0;
+            t.depth_mm = 0.0;
         }
         for p in &mut legacy.pillars {
             p.foot_radius_mm = 0.0;

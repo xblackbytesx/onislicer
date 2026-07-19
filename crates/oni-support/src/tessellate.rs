@@ -21,6 +21,9 @@ use std::collections::HashMap;
 const SEG: usize = 24;
 /// Height of the flared foot at a plate-anchored pillar's base (mm).
 const FOOT_HEIGHT_MM: f32 = 1.0;
+/// Ring radius at the very end of the embedded spike — effectively a point (below printer
+/// resolution) while keeping the lathe cap non-degenerate.
+const TIP_APEX_R_MM: f32 = 0.02;
 
 /// Build the support solids from realized tips, pillars and bridges: one mesh per support column
 /// (a tip fused with the pillar it stands on — they share the `tip.base == pillar.top` point the
@@ -139,17 +142,32 @@ fn column(pillar: Option<&Pillar>, tip: Option<&SupportTip>, cfg: &SupportConfig
             });
         }
         // The tip is an oblique cone from the (horizontal) top ring straight to the contact,
-        // extended by `contact_depth` so it embeds in the model. One surface — no elbow ring, no
-        // blend sphere — so it cannot overlap the column it grows from.
+        // then an embedded spike past it. One surface — no elbow ring, no blend sphere — so it
+        // cannot overlap the column it grows from. The cone reaches the contact at exactly the
+        // contact radius (so the entry mark is the advertised tip diameter), and the buried part
+        // tapers to a point over the penetration depth: the removal scar is a shallow cone that
+        // snaps clean, not the old flat-floored plug (which kept the full contact radius at max
+        // depth and left ~0.4 mm-wide divots at default settings).
         let dir = (tip.contact - tip.base).normalize_or_zero();
-        let apex = tip.contact + dir * cfg.contact_depth_mm;
-        let reach = apex - stations.last().map(|s| s.center).unwrap_or(tip.base);
+        let depth = if tip.depth_mm > 0.0 {
+            tip.depth_mm
+        } else {
+            cfg.contact_depth_mm // legacy structures carry no depth — as-built config rules
+        };
+        let reach = tip.contact - stations.last().map(|s| s.center).unwrap_or(tip.base);
         if dir.z > 0.01 && reach.length() > 1e-3 {
             stations.push(Station {
-                center: apex,
-                radius: tip.radius_mm.max(0.02),
+                center: tip.contact,
+                radius: tip.radius_mm.max(TIP_APEX_R_MM),
                 axis: dir,
             });
+            if depth > 1e-3 {
+                stations.push(Station {
+                    center: tip.contact + dir * depth,
+                    radius: TIP_APEX_R_MM,
+                    axis: dir,
+                });
+            }
         }
     }
 
@@ -263,6 +281,7 @@ mod tests {
             base: top,
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
+            depth_mm: 0.0,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1, "tip + its pillar fuse into one column");
@@ -287,6 +306,7 @@ mod tests {
             base: top,
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
+            depth_mm: 0.0,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1);
@@ -302,6 +322,7 @@ mod tests {
             base: Vec3::new(2.0, 2.0, 3.5),
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
+            depth_mm: 0.0,
         };
         let lone_pillar = Pillar {
             base: Vec3::new(9.0, 9.0, 0.0),
@@ -315,6 +336,96 @@ mod tests {
         for (i, s) in solids.iter().enumerate() {
             assert_solid(s, &format!("solid {i}"));
         }
+    }
+
+    #[test]
+    fn tip_embeds_as_a_pointed_spike() {
+        // The buried part must reach the contact at exactly the contact radius (the entry mark is
+        // the advertised tip diameter) and taper to a point `depth` past it — a shallow conical
+        // scar, not the old flat-floored plug that kept the full radius at max depth.
+        let base = Vec3::new(5.0, 5.0, 0.0);
+        let top = Vec3::new(5.0, 5.0, 8.0);
+        let contact = Vec3::new(5.0, 5.0, 11.0);
+        let pil = Pillar {
+            base,
+            top,
+            radius_mm: 0.6,
+            foot_radius_mm: 1.5,
+            on_plate: true,
+        };
+        let tip = SupportTip {
+            contact,
+            base: top,
+            radius_mm: 0.3,
+            pillar_radius_mm: 0.6,
+            depth_mm: 0.25,
+        };
+        let solids = tessellate(&[tip], &[pil], &[], &cfg());
+        assert_solid(&solids[0], "spiked column");
+        let verts: Vec<Vec3> = solids[0]
+            .triangles
+            .iter()
+            .flat_map(|t| t.vertices)
+            .collect();
+        let max_z = verts.iter().map(|v| v.z).fold(f32::MIN, f32::max);
+        assert!(
+            (max_z - (contact.z + 0.25)).abs() < 1e-4,
+            "spike ends exactly at contact + depth, got {max_z}"
+        );
+        let at_surface: Vec<_> = verts
+            .iter()
+            .filter(|v| (v.z - contact.z).abs() < 1e-4)
+            .collect();
+        assert!(!at_surface.is_empty(), "a ring sits on the surface plane");
+        for v in &at_surface {
+            let r = (v.x - 5.0).hypot(v.y - 5.0);
+            assert!(
+                (r - 0.3).abs() < 1e-3,
+                "the surface ring is the contact radius, got {r}"
+            );
+        }
+        for v in verts.iter().filter(|v| v.z > contact.z + 1e-4) {
+            let r = (v.x - 5.0).hypot(v.y - 5.0);
+            assert!(
+                r < 0.3,
+                "the buried spike must stay narrower than the contact: r={r} at z={}",
+                v.z
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_zero_depth_tip_uses_config_depth() {
+        // Tips from projects saved before per-support depth carry depth_mm == 0 — the as-built
+        // config's depth must rule, so old projects realize exactly as saved.
+        let top = Vec3::new(5.0, 5.0, 8.0);
+        let contact = Vec3::new(5.0, 5.0, 11.0);
+        let pil = Pillar {
+            base: Vec3::new(5.0, 5.0, 0.0),
+            top,
+            radius_mm: 0.6,
+            foot_radius_mm: 1.5,
+            on_plate: true,
+        };
+        let tip = SupportTip {
+            contact,
+            base: top,
+            radius_mm: 0.3,
+            pillar_radius_mm: 0.6,
+            depth_mm: 0.0,
+        };
+        let c = cfg();
+        let solids = tessellate(&[tip], &[pil], &[], &c);
+        let max_z = solids[0]
+            .triangles
+            .iter()
+            .flat_map(|t| t.vertices)
+            .map(|v| v.z)
+            .fold(f32::MIN, f32::max);
+        assert!(
+            (max_z - (contact.z + c.contact_depth_mm)).abs() < 1e-4,
+            "legacy tip embeds by the config depth, got {max_z}"
+        );
     }
 
     #[test]

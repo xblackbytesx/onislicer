@@ -582,6 +582,7 @@ mod tests {
                             base: Vec3::new(1.0, 1.0, 2.0),
                             radius_mm: 0.15,
                             pillar_radius_mm: 0.9,
+                            depth_mm: 0.25,
                         }],
                         pillars: vec![oni_geo::support::Pillar {
                             base: Vec3::new(1.0, 1.0, 0.0),
@@ -611,12 +612,14 @@ mod tests {
                     added: vec![oni_geo::support::ManualSupport {
                         pos: Vec3::new(0.3, 0.4, 2.5),
                         strength: Some(oni_geo::support::SupportStrength::Heavy),
+                        depth_mm: Some(0.35),
                     }],
                     removed: vec![Vec3::new(0.8, 0.8, 3.0)],
                     overrides: vec![(
                         Vec3::new(1.0, 1.0, 3.0),
                         oni_geo::support::SupportStrength::Light,
                     )],
+                    depth_overrides: vec![(Vec3::new(1.0, 1.0, 3.0), 0.1)],
                     manual_only: true,
                 },
             }],

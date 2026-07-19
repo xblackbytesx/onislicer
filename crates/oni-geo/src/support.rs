@@ -66,6 +66,18 @@ impl SupportStrength {
         }
     }
 
+    /// How far the tip's embedded spike penetrates past the model surface (mm). Scales with the
+    /// class: the spike tapers to a point, so grip comes from its lateral surface — a Light tip
+    /// (small radius) neither needs nor tolerates a Heavy tip's depth, and its removal scar stays
+    /// proportionate to its contact.
+    pub fn depth_mm(self) -> f32 {
+        match self {
+            SupportStrength::Light => 0.15,
+            SupportStrength::Medium => 0.20,
+            SupportStrength::Heavy => 0.30,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             SupportStrength::Light => "Light",
@@ -84,6 +96,10 @@ pub struct SupportPoint {
     /// preset). Set by manual placement or a per-support override edit.
     #[serde(default)]
     pub strength: Option<SupportStrength>,
+    /// Per-support tip penetration depth override (mm); `None` = the strength class's depth if a
+    /// class is set, else [`SupportConfig::contact_depth_mm`]. An explicit depth wins over both.
+    #[serde(default)]
+    pub depth_mm: Option<f32>,
 }
 
 impl SupportPoint {
@@ -92,6 +108,7 @@ impl SupportPoint {
             pos,
             kind,
             strength: None,
+            depth_mm: None,
         }
     }
 }
@@ -104,6 +121,10 @@ pub struct ManualSupport {
     /// `None` = inherit the global preset at build time.
     #[serde(default)]
     pub strength: Option<SupportStrength>,
+    /// Per-point tip depth override (mm); `None` = class/global default (see
+    /// [`SupportPoint::depth_mm`]).
+    #[serde(default)]
+    pub depth_mm: Option<f32>,
 }
 
 /// Manual edits layered over auto-generation, stored in the object's **local** frame and
@@ -120,6 +141,10 @@ pub struct SupportEdits {
     pub removed: Vec<Vec3>,
     /// Per-support strength overrides: `(contact anchor, class)` applied to the nearest point.
     pub overrides: Vec<(Vec3, SupportStrength)>,
+    /// Per-support tip-depth overrides: `(contact anchor, depth mm)` applied to the nearest
+    /// point. Independent of `overrides` — a point can carry either or both (an explicit depth
+    /// wins over the class's default depth).
+    pub depth_overrides: Vec<(Vec3, f32)>,
     /// When true, the auto-detected points are excluded entirely — the object is supported by
     /// `added` alone. This is the state you get by manually supporting a model that was never
     /// auto-generated; "Generate supports" always switches auto back on.
@@ -131,6 +156,7 @@ impl SupportEdits {
         self.added.is_empty()
             && self.removed.is_empty()
             && self.overrides.is_empty()
+            && self.depth_overrides.is_empty()
             && !self.manual_only
     }
 }
@@ -147,6 +173,11 @@ pub struct SupportTip {
     /// saved before per-support strength) = fall back to `SupportConfig::pillar_radius_mm`.
     #[serde(default)]
     pub pillar_radius_mm: f32,
+    /// Resolved penetration depth of the embedded spike past the contact (mm), carried so the
+    /// stored structure realizes exactly on load. `0` (legacy projects saved before per-support
+    /// depth) = fall back to `SupportConfig::contact_depth_mm`.
+    #[serde(default)]
+    pub depth_mm: f32,
 }
 
 /// A vertical (or near-vertical) support column from `top` (just under the tip) down to `base`.
@@ -200,7 +231,9 @@ pub struct Raft {
     pub footprint: RaftFootprint,
     /// Slab height; the raft occupies world Z in `[0, thickness_mm]`.
     pub thickness_mm: f32,
-    /// How far the footprint extends past the support-base hull/box (mm).
+    /// How far the footprint extends past the support-base hull/box (mm). Also the budget the
+    /// beveled rim draws from: the slope (`bevel_width_mm`) plus the band's plateau must fit
+    /// inside it (`bevel_width_mm ≤ margin_mm − 0.55`), else the bevel halves to fit.
     pub margin_mm: f32,
     /// Grid spacing / Voronoi seed spacing (mm).
     pub cell_mm: f32,
@@ -208,6 +241,19 @@ pub struct Raft {
     pub wall_mm: f32,
     /// Extra height of the raised rim for [`RaftStyle::Lip`] (mm, above `thickness_mm`).
     pub lip_height_mm: f32,
+    /// Height of the thin outer edge of the beveled rim (mm): the raft's outline stays this thin
+    /// so a scraper can scoop under it, and the top slopes up to full `thickness_mm` over
+    /// `bevel_width_mm`. `#[serde(default)]` → `0.0` in projects saved before the bevel existed,
+    /// which — together with a zero `bevel_width_mm` — realizes the legacy square 90° edge
+    /// exactly (a container-level default would silently re-shape saved rafts on load).
+    #[serde(default)]
+    pub edge_height_mm: f32,
+    /// Horizontal run of the slope from the outline in to full thickness (mm). Below 0.2 the
+    /// bevel is off (legacy square edge). The default equals `margin_mm` so pillar feet (which
+    /// sit ≥ margin inside the outline) never pierce the sloped surface; a wider bevel only
+    /// costs cosmetic cone pokes, like pillars poking through the raft top by design.
+    #[serde(default)]
+    pub bevel_width_mm: f32,
 }
 
 impl Default for Raft {
@@ -216,10 +262,14 @@ impl Default for Raft {
             style: RaftStyle::Solid,
             footprint: RaftFootprint::Hull,
             thickness_mm: 1.5,
-            margin_mm: 2.0,
+            // 3.0 = the 2.0 bevel + plateau with room to spare (commercial rafts carry a similar
+            // border), and it keeps pillar feet clear of the sloped rim region.
+            margin_mm: 3.0,
             cell_mm: 3.0,
             wall_mm: 0.8,
             lip_height_mm: 1.5,
+            edge_height_mm: 0.4,
+            bevel_width_mm: 2.0,
         }
     }
 }
@@ -293,7 +343,10 @@ pub struct SupportConfig {
     pub island_min_area_mm2: f32,
     /// Tiny feathered tip contact radius (mm).
     pub contact_radius_mm: f32,
-    /// How far the tip penetrates into the model surface (mm).
+    /// How far the tip's embedded spike penetrates past the model surface (mm). The buried part
+    /// tapers to a point (the scar is a shallow cone, not a flat-floored plug), so grip comes
+    /// from the spike's lateral surface. Global default; a point's strength class or explicit
+    /// per-point depth override takes precedence (see [`SupportPoint::depth_mm`]).
     pub contact_depth_mm: f32,
     /// Length of the tapered cone from the contact up to the pillar body (mm).
     pub tip_length_mm: f32,
@@ -325,7 +378,10 @@ impl Default for SupportConfig {
             point_spacing_mm: 3.0,
             island_min_area_mm2: 0.2,
             contact_radius_mm: 0.15,
-            contact_depth_mm: 0.3,
+            // Medium-parity (the other defaults are the Medium row too): deep enough to weld at
+            // 50 µm layers (4 layers of overlap), shallow enough not to scar. The old 0.3 default
+            // paired with the flat-capped tip left ~0.4 mm-wide, 6-layer-deep divots.
+            contact_depth_mm: 0.2,
             tip_length_mm: 2.5,
             pillar_radius_mm: 0.6,
             base_radius_mm: 1.5,
@@ -354,4 +410,34 @@ pub trait SupportGenerator {
         model: &PositionedModel,
         config: &SupportConfig,
     ) -> Result<SupportStructure, SupportError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_raft_json_loads_with_bevel_off() {
+        // A raft saved before the beveled rim existed carries only the original seven fields.
+        // It must still deserialize, with both bevel fields at 0.0 — the legacy square-edge
+        // geometry — so old projects realize exactly as they were saved.
+        let legacy = r#"{
+            "style": "Solid",
+            "footprint": "Hull",
+            "thickness_mm": 1.5,
+            "margin_mm": 2.0,
+            "cell_mm": 3.0,
+            "wall_mm": 0.8,
+            "lip_height_mm": 1.5
+        }"#;
+        let raft: Raft = serde_json::from_str(legacy).expect("legacy raft must load");
+        assert_eq!(
+            raft.edge_height_mm, 0.0,
+            "missing field defaults to bevel-off"
+        );
+        assert_eq!(raft.bevel_width_mm, 0.0);
+        // New rafts get the bevel by default.
+        let d = Raft::default();
+        assert!(d.edge_height_mm > 0.0 && d.bevel_width_mm > 0.0);
+    }
 }

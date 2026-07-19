@@ -241,16 +241,17 @@ impl SupportDensity {
     }
 }
 
-/// Copy a strength preset's radii into the config — the **global default**; individual supports
-/// can carry their own [`SupportStrength`] class via the edit tool (per-point overrides), which
-/// routing resolves per support. The class + radii table lives in `oni-geo` so both paths use
-/// the same numbers. Combine with density: e.g. dense + Light = many gentle supports (little
-/// scarring), sparse + Heavy = a few strong ones.
+/// Copy a strength preset's radii + tip depth into the config — the **global default**;
+/// individual supports can carry their own [`SupportStrength`] class via the edit tool (per-point
+/// overrides), which routing resolves per support. The class + radii/depth table lives in
+/// `oni-geo` so both paths use the same numbers. Combine with density: e.g. dense + Light =
+/// many gentle supports (little scarring), sparse + Heavy = a few strong ones.
 fn apply_strength(s: SupportStrength, cfg: &mut SupportConfig) {
     let (p, c, b) = s.radii();
     cfg.pillar_radius_mm = p;
     cfg.contact_radius_mm = c;
     cfg.base_radius_mm = b;
+    cfg.contact_depth_mm = s.depth_mm();
 }
 
 /// A support selected in the edit tool, on the selected object: a routed tip, or one of the red
@@ -603,6 +604,7 @@ impl SceneObject {
                 .map(|m| ManualSupport {
                     pos: t.transform_point3(m.pos),
                     strength: m.strength,
+                    depth_mm: m.depth_mm,
                 })
                 .collect(),
             removed: self
@@ -616,6 +618,12 @@ impl SceneObject {
                 .overrides
                 .iter()
                 .map(|(p, s)| (t.transform_point3(*p), *s))
+                .collect(),
+            depth_overrides: self
+                .support_edits
+                .depth_overrides
+                .iter()
+                .map(|(p, d)| (t.transform_point3(*p), *d))
                 .collect(),
             manual_only: self.support_edits.manual_only,
         }
@@ -1070,6 +1078,8 @@ impl App {
                     v.to_bits().hash(&mut h);
                 }
                 m.strength.map(|s| s as u8).unwrap_or(u8::MAX).hash(&mut h);
+                m.depth_mm.is_some().hash(&mut h);
+                m.depth_mm.unwrap_or(0.0).to_bits().hash(&mut h);
             }
             e.removed.len().hash(&mut h);
             for p in &e.removed {
@@ -1083,6 +1093,12 @@ impl App {
                     v.to_bits().hash(&mut h);
                 }
                 (*s as u8).hash(&mut h);
+            }
+            e.depth_overrides.len().hash(&mut h);
+            for (p, d) in &e.depth_overrides {
+                for v in [p.x, p.y, p.z, *d] {
+                    v.to_bits().hash(&mut h);
+                }
             }
         }
         h.finish()
@@ -1622,6 +1638,7 @@ impl App {
         object.support_edits.added.push(ManualSupport {
             pos: inv.transform_point3(hit),
             strength: self.place_strength,
+            depth_mm: None,
         });
         self.regen_after_edit(sel);
         // Select the support that just landed (route may shift the pillar; match the contact).
@@ -1710,6 +1727,44 @@ impl App {
             edits.overrides.retain(|(p, _)| (*p - local).length() > 0.6);
             if let Some(c) = class {
                 edits.overrides.push((local, c));
+            }
+        }
+        self.regen_after_edit(sel);
+    }
+
+    /// Set/clear the selected support's per-point tip-depth override. Mirrors
+    /// `set_selected_strength`: a manual point carries the depth in its `added` entry; an auto
+    /// point gets a positional `depth_overrides` entry (both local-frame, persisted with the
+    /// project, re-applied on every regeneration).
+    fn set_selected_depth(&mut self, depth: Option<f32>) {
+        let Some(sel) = self.selected else { return };
+        let Some(SupportSel::Tip(i)) = self.selected_support else {
+            return;
+        };
+        let Some(contact) = self.selected_support_contact(sel, SupportSel::Tip(i)) else {
+            return;
+        };
+        let is_manual = self
+            .point_for_tip(sel, i)
+            .is_some_and(|p| p.kind == SupportPointKind::Manual);
+        let inv = self.objects[sel].positioned().transform.inverse();
+        let local = inv.transform_point3(contact);
+        let edits = &mut self.objects[sel].support_edits;
+        if is_manual {
+            if let Some(m) = edits.added.iter_mut().min_by(|a, b| {
+                let da = (a.pos - local).length();
+                let db = (b.pos - local).length();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                m.depth_mm = depth;
+            }
+        } else {
+            // One depth override per support: replace any entry anchored on this contact.
+            edits
+                .depth_overrides
+                .retain(|(p, _)| (*p - local).length() > 0.6);
+            if let Some(d) = depth {
+                edits.depth_overrides.push((local, d));
             }
         }
         self.regen_after_edit(sel);
@@ -4370,6 +4425,7 @@ impl App {
                 (cfg.pillar_radius_mm - p).abs() < 1e-4
                     && (cfg.contact_radius_mm - c).abs() < 1e-4
                     && (cfg.base_radius_mm - b).abs() < 1e-4
+                    && (cfg.contact_depth_mm - s.depth_mm()).abs() < 1e-4
             });
             egui::ComboBox::from_label("Strength")
                 .selected_text(strength.map_or("Custom", |s| s.label()))
@@ -4417,6 +4473,25 @@ impl App {
                             &mut cfg.contact_radius_mm,
                             d.contact_radius_mm,
                             "the tip radius",
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Tip depth mm");
+                        ui.add(
+                            egui::DragValue::new(&mut cfg.contact_depth_mm)
+                                .speed(0.01)
+                                .range(0.05..=1.0),
+                        )
+                        .on_hover_text(
+                            "How far the tip's spike embeds past the surface. Deeper grips \
+                             better but scars more; the buried part tapers to a point so it \
+                             snaps off cleanly.",
+                        );
+                        reset_btn(
+                            ui,
+                            &mut cfg.contact_depth_mm,
+                            d.contact_depth_mm,
+                            "the tip depth",
                         );
                     });
                     ui.checkbox(&mut cfg.allow_on_model, "Allow supports on model");
@@ -4468,6 +4543,7 @@ impl App {
             cfg.point_spacing_mm = cfg.point_spacing_mm.clamp(0.5, 20.0);
             cfg.pillar_radius_mm = cfg.pillar_radius_mm.clamp(0.1, 3.0);
             cfg.contact_radius_mm = cfg.contact_radius_mm.clamp(0.05, 1.0);
+            cfg.contact_depth_mm = cfg.contact_depth_mm.clamp(0.05, 1.0);
             cfg.bracing.max_unbraced_height_mm =
                 cfg.bracing.max_unbraced_height_mm.clamp(2.0, 100.0);
             cfg.bracing.max_span_mm = cfg.bracing.max_span_mm.clamp(1.0, 30.0);
@@ -4484,6 +4560,7 @@ impl App {
     fn supports_edit_view(&mut self, ui: &mut egui::Ui, s: usize) {
         let mut do_remove = false;
         let mut set_strength: Option<Option<SupportStrength>> = None;
+        let mut set_depth: Option<Option<f32>> = None;
         section(ui, "Manual edit", |ui| {
             // Standing edits summary (state, not hints).
             if let Some(o) = self.objects.get(s) {
@@ -4493,7 +4570,7 @@ impl App {
                         "{} manual · {} removed · {} override(s){}",
                         e.added.len(),
                         e.removed.len(),
-                        e.overrides.len(),
+                        e.overrides.len() + e.depth_overrides.len(),
                         if e.manual_only { " · manual-only" } else { "" }
                     ));
                 }
@@ -4511,7 +4588,7 @@ impl App {
 
             if let Some(which) = self.selected_support {
                 ui.separator();
-                let (kind_label, cur) = match which {
+                let (kind_label, cur, cur_depth) = match which {
                     SupportSel::Tip(i) => {
                         let p = self.point_for_tip(s, i);
                         let manual = p.is_some_and(|p| p.kind == SupportPointKind::Manual);
@@ -4522,9 +4599,10 @@ impl App {
                                 "Auto support"
                             },
                             p.and_then(|p| p.strength),
+                            p.and_then(|p| p.depth_mm),
                         )
                     }
-                    SupportSel::Unsupported(_) => ("Unplaceable point (red)", None),
+                    SupportSel::Unsupported(_) => ("Unplaceable point (red)", None, None),
                 };
                 ui.strong(format!("Selected: {kind_label}"));
                 if matches!(which, SupportSel::Tip(_)) {
@@ -4540,6 +4618,49 @@ impl App {
                     if sel_class != cur {
                         set_strength = Some(sel_class);
                     }
+                    // Tip depth: shows the resolved value (override > class default > the
+                    // object's global setting); editing creates a per-support override, the ↺
+                    // clears it back to the default — the app-wide reset convention.
+                    let default_depth = cur.map(|c| c.depth_mm()).unwrap_or_else(|| {
+                        self.objects
+                            .get(s)
+                            .map(|o| o.support_cfg.contact_depth_mm)
+                            .unwrap_or(0.2)
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Tip depth");
+                        let resolved = cur_depth.unwrap_or(default_depth);
+                        let mut v = resolved;
+                        let resp = ui
+                            .add(
+                                egui::DragValue::new(&mut v)
+                                    .speed(0.01)
+                                    .range(0.05..=1.0)
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text(
+                                "How far this support's spike embeds past the surface. \
+                                 Editing sets a per-support override.",
+                            );
+                        if resp.changed() && (v - resolved).abs() > 1e-6 {
+                            set_depth = Some(Some(v.clamp(0.05, 1.0)));
+                        }
+                        if cur_depth.is_some()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(icons::RESET).size(11.0).weak(),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(
+                                    "Overridden — reset to the class/global default depth",
+                                )
+                                .clicked()
+                        {
+                            set_depth = Some(None);
+                        }
+                    });
                 }
                 if ui.button("🗑 Remove (Del)").clicked() {
                     do_remove = true;
@@ -4559,6 +4680,9 @@ impl App {
         });
         if let Some(class) = set_strength {
             self.set_selected_strength(class);
+        }
+        if let Some(depth) = set_depth {
+            self.set_selected_depth(depth);
         }
         if do_remove {
             self.remove_selected_support();
@@ -4635,6 +4759,42 @@ impl App {
                             .range(0.0..=20.0),
                     );
                     reset_btn(ui, &mut r.margin_mm, rd.margin_mm, "the margin");
+                });
+                // The scoop-under rim, applied by every style: the outline stays a thin edge
+                // and the top slopes up to full thickness (Lychee/Chitubox-style removal edge).
+                ui.horizontal(|ui| {
+                    ui.label("Edge mm");
+                    ui.add(
+                        egui::DragValue::new(&mut r.edge_height_mm)
+                            .speed(0.05)
+                            .range(0.05..=2.0),
+                    )
+                    .on_hover_text(
+                        "Height of the raft's thin outer edge — what a scraper slides under.",
+                    );
+                    reset_btn(
+                        ui,
+                        &mut r.edge_height_mm,
+                        rd.edge_height_mm,
+                        "the edge height",
+                    );
+                    ui.label("Bevel mm");
+                    ui.add(
+                        egui::DragValue::new(&mut r.bevel_width_mm)
+                            .speed(0.1)
+                            .range(0.0..=8.0),
+                    )
+                    .on_hover_text(
+                        "Sloped rim: the raft thins to the edge height over this width so a \
+                         scraper slides under (≈29° at the defaults). 0 = square edge; wider \
+                         than the margin allows halves to fit.",
+                    );
+                    reset_btn(
+                        ui,
+                        &mut r.bevel_width_mm,
+                        rd.bevel_width_mm,
+                        "the bevel width",
+                    );
                 });
                 match r.style {
                     RaftStyle::Grid | RaftStyle::Voronoi => {

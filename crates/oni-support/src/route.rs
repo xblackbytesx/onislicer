@@ -92,6 +92,7 @@ pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> 
             base: tip_base,
             radius_mm: contact_r,
             pillar_radius_mm: pillar_r,
+            depth_mm: depth_for(p, cfg),
         });
         if l.joint_z > l.z + 0.05 {
             pillars.push(Pillar {
@@ -123,6 +124,17 @@ fn radii_for(p: &SupportPoint, cfg: &SupportConfig) -> (f32, f32, f32) {
             cfg.base_radius_mm,
         ),
     }
+}
+
+/// Tip penetration depth for a point: explicit per-point override, else the strength class's
+/// depth, else the config's global value — the same precedence radii follow.
+fn depth_for(p: &SupportPoint, cfg: &SupportConfig) -> f32 {
+    p.depth_mm
+        .unwrap_or_else(|| match p.strength {
+            Some(s) => s.depth_mm(),
+            None => cfg.contact_depth_mm,
+        })
+        .max(0.0)
 }
 
 /// Pillar-base Z for a landing on a surface whose true top lies somewhere in `(cz, cz + cell]`
@@ -432,6 +444,40 @@ mod tests {
             "no clean route exists for a discretionary point"
         );
         assert_eq!(routed.unsupported.len(), 1);
+    }
+
+    #[test]
+    fn tip_depth_resolves_override_then_class_then_config() {
+        // Depth precedence mirrors the radii: explicit per-point override > strength class's
+        // depth > the config's global value.
+        use oni_geo::support::SupportStrength;
+        let model = PositionedModel::new(box_mesh(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(10.0, 10.0, 0.4),
+        ));
+        let grid = SolidGrid::build(&model);
+        let cfg = SupportConfig::default();
+
+        let mut class_pt = pt(3.0, 3.0, 5.0);
+        class_pt.strength = Some(SupportStrength::Heavy);
+        let mut explicit = pt(7.0, 7.0, 5.0);
+        explicit.strength = Some(SupportStrength::Heavy);
+        explicit.depth_mm = Some(0.42);
+        let plain = pt(5.0, 5.0, 5.0);
+
+        let routed = route(&grid, &[class_pt, explicit, plain], &cfg);
+        assert_eq!(routed.tips.len(), 3);
+        let depth_at = |x: f32| {
+            routed
+                .tips
+                .iter()
+                .find(|t| (t.contact.x - x).abs() < 0.1)
+                .expect("tip routed")
+                .depth_mm
+        };
+        assert!((depth_at(3.0) - SupportStrength::Heavy.depth_mm()).abs() < 1e-6);
+        assert!((depth_at(7.0) - 0.42).abs() < 1e-6, "explicit depth wins");
+        assert!((depth_at(5.0) - cfg.contact_depth_mm).abs() < 1e-6);
     }
 
     #[test]
