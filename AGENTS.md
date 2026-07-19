@@ -340,12 +340,36 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   table + **RLE7** layers). Clean-room from catibo (BSD-2) + UVtools. CTB needs file offsets, so the
   writer **buffers all layers** and emits in `finish`. RLE7 codec is round-trip tested; the container
   has `debug_assert` offset self-checks but **must be validated in UVtools** (open questions: LayerHeader
-  size 36 vs 44, RLE7 bit-0 precision). We do **not** ship the encrypted/DRM-locked tier.
+  size 36 vs 44, RLE7 bit-0 precision).
+- **Encrypted `.ctb`** (`oni-formats/src/ctb_encrypted.rs`, `FormatId::CtbEncrypted`, GUI
+  "Chitubox encrypted (.ctb)", CLI `--format ctb-encrypted`): the **"CBT" container** newer ChiTu
+  boards require (magic `0x12FD0107`, **v4**) — the Saturn 4 / Mars 5 generation rejects the plain
+  writer above. Layout: 48-byte plaintext FileHeader → **288-byte SlicerSettings, AES-256-CBC
+  encrypted** (fixed key/IV, no padding) → two 16-byte-header RLE15 previews → machine name →
+  320-byte CBD disclaimer → 16-byte LayerPointer table → per layer a **88-byte LayerDef + grey-7
+  RLE** (7-bit grey low bits, bit-7 run flag, 1–4 byte lengths — *distinct* from plain CTB's RLE7)
+  **XOR-scrambled** per (`LayerXorKey`=0xEFBEADDE, layer index) via `layer_rle_crypt` → **signature**
+  `AES(SHA-256(ChecksumValue=0xCAFEBABE))` → 4-byte v4 trailer. Crypto via RustCrypto `aes`+`cbc`+
+  `sha2` (pure-Rust, wasm-clean, MIT/Apache — the wasm gate builds them). Clean-room from the UVtools
+  *reader* (no source copied; the AES key/IV are format constants, not secrets). **Verified
+  end-to-end**: a CLI slice for `elegoo/saturn-4-ultra` decrypts to the right bed/res/layer count,
+  the integrity signature recomputes, and layer 0 un-scrambles + RLE-decodes to the exact pixel
+  count. Unit tests: grey-7 RLE round-trip, XOR involution + a hand-computed keystream vector, AES
+  settings round-trip. **⚠️ Still needs hardware/UVtools confirmation** of two machine-specific
+  points: the **machine-name string** must match the printer's expected model token (taken from the
+  profile name), and the **projector/mirror** flag (written `0`/no-extra-mirror to match `ctb.rs`,
+  assuming the rasterizer already orients for the LCD). Per-layer AES (`EncryptedDataLength`) is a
+  read-only concern — we never emit it. **Not yet shipped:** the v5 variant (ResinParameters block)
+  and standard-CTB-with-XOR (v3/v4 magic `0x12FD0106`, plaintext settings + XOR layers) for the
+  in-between printer generation.
 - **NanoDLP** (`oni-formats/src/nanodlp.rs`): a ZIP of 8-bit grayscale layer PNGs (1-indexed
   `N.png`) + `meta.json` + best-effort `plate/info/profile/override.json` + a `3d.png` preview
   (zip+png+serde_json deps; PNGs `Stored`). meta.json + PNGs are well-defined; the other JSON schemas
   are sparse — **validate by importing into NanoDLP**. Buffers layers, builds the archive in `finish`.
-- The GUI output-format picker lists Goo/Ctb/NanoDLP/Svg; CLI uses `--format` (or the output extension).
+- The GUI output-format picker lists Goo/Ctb/Ctb-encrypted/NanoDLP/Svg; CLI uses `--format` (or the
+  output extension). `.ctb` is **ambiguous** (encrypted + unencrypted share it): `from_extension`
+  resolves it to the unencrypted `Ctb`, so the encrypted container must be chosen explicitly (GUI
+  picker, printer `default_format`, or CLI `--format ctb-encrypted`).
 
 ## Roadmap / phase status
 
@@ -506,8 +530,9 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   **no** file DnD on native Wayland (egui#1563 / winit#1881) — `dropped_files` stays empty and the cursor
   shows "forbidden"; works under **X11/XWayland** only (`env -u WAYLAND_DISPLAY …`). Both eframe
   `x11`+`wayland` features are on so the XWayland fallback exists; **+ Add model** is the always-works
-  path. Next: golden-file format tests, expanded (Chitubox/Anycubic/Phrozen)
-  profiles with `default_format=ctb`.
+  path. **Encrypted `.ctb` (`0x12FD0107` "CBT", v4) done** (`ctb_encrypted.rs`; see Format notes) —
+  unblocks the newest ChiTu boards (Saturn 4 / Mars 5). Next: golden-file format tests, expanded
+  (Chitubox/Anycubic/Phrozen) profiles with `default_format=ctb`.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.
 - Phase 4: GPU (`wgpu` compute) slicer.
 - Phase 6 (automatic supports — **brought forward, in progress**): `oni-support` does detection
@@ -522,6 +547,49 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   (the re-voxelizing path runs on a hollow-style job queue; warm-session edit clicks stay
   synchronous — see the row above). Remaining: tree-merge mode, **print-resolution island pass** +
   local-minima detection, multi-object collision awareness, dragging existing tips.
+
+## Competitive gaps vs Lychee / Chitubox / UVtools (prioritized backlog)
+
+Gap analysis against the incumbent slicers, ordered by how hard a migrating user hits each. This is
+the standing "what's missing" list — pull from Tier 1 first.
+
+**Tier 1 — can-I-print-at-all / will-it-fail blockers**
+- **Encrypted CTB — DONE** (`ctb_encrypted.rs`, 2026-07). Follow-ups: the **v5** ResinParameters
+  variant and **standard CTB v4 (`0x12FD0106`) + XOR layers** for the in-between printer generation;
+  other vendors (**Anycubic `.pwmx/.pwma`**, **Phrozen `.prz`**, legacy `.photon/.cbddlp`).
+- **Printer library breadth.** Bundled profiles are Elegoo-only; "my printer isn't listed" is a
+  first-run dealbreaker. Mostly data entry + `default_format` per machine. Pairs with the Phase 2
+  "expanded profiles" note above and the Phase 3 community library.
+- **Pre-flight failure detection.** No print-resolution **island browser** (support detection's
+  island pass is coarse; the simulator defers failure flagging), no **resin-trap / suction-cup
+  detection** (we have manual drain holes but nothing flags *where*). This is why users still run
+  UVtools after slicing. The layer pipeline + 2D view are the substrate to build it on.
+- **Auto-orient.** One-click minimize-supports / minimize-cross-section orientation (Lychee magic
+  menu, Chitubox auto-orient) — the most-used prepare button. The overhang detector already computes
+  the objective function an orienter needs.
+- **Resin volume + cost + print-time estimate.** `SliceSummary` reports layers/triangles/timings
+  only; competitors show ml + cost + time *before* printing. Volume = a pixel-area sum during
+  slicing; cost = one resin-profile field; print-time already exists in the simulator
+  (`estimate_layer_times`) — surface it in the Export summary.
+
+**Tier 2 — daily-workflow conveniences**
+- Object **duplicate / clone ×N** (auto-arrange already exists), object **mirror** (negative-axis
+  scale + winding flip; distinct from the LCD `PrinterProfile.mirror`).
+- **Tree/trunk-merged supports** (Phase 6 "tree-merge mode"), **auto drain-hole placement**
+  (lowest-point detection — noted follow-up), **hollow infill lattice**.
+- **Plane-cut tool** to split oversized models into printable parts with capped cut faces (we only
+  have the render-only clip today).
+- **Wall-thickness / overhang heatmap** view modes (the analysis machinery — SolidGrid, health —
+  exists; only the visualization is missing).
+- **Calibration-print generator** (exposure test matrices) — cheap, high community goodwill.
+
+**Tier 3 — ecosystem (mostly already phased)**
+- Community profile library (Phase 3), multi-plate scenes,
+  text embossing / part tagging, RERF plates, per-support tip dragging (Phase 6 remaining).
+
+**Where we already lead:** mesh analyze+repair with a defect-location overlay (beyond
+Chitubox/Lychee), deterministic re-hollow/re-realize on load (interop-clean 3MF), the upside-down
+peel-cycle simulator, and being open (AGPL) with documented formats.
 
 ## Contribution conventions
 

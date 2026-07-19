@@ -4987,6 +4987,7 @@ impl App {
                         for f in [
                             FormatId::Goo,
                             FormatId::Ctb,
+                            FormatId::CtbEncrypted,
                             FormatId::NanoDlp,
                             FormatId::Svg,
                         ] {
@@ -5628,6 +5629,7 @@ impl App {
                         for f in [
                             FormatId::Goo,
                             FormatId::Ctb,
+                            FormatId::CtbEncrypted,
                             FormatId::NanoDlp,
                             FormatId::Svg,
                         ] {

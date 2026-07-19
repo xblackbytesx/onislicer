@@ -52,8 +52,11 @@ impl Mirror {
 pub enum FormatId {
     /// Elegoo `.goo`.
     Goo,
-    /// Chitubox `.ctb` (Phase 2).
+    /// Chitubox `.ctb`, unencrypted (magic `0x12FD0086`, v2).
     Ctb,
+    /// Chitubox `.ctb`, encrypted "CBT" container (magic `0x12FD0107`, v4). Same extension as
+    /// [`FormatId::Ctb`]; required by newer ChiTu-board printers that reject unencrypted files.
+    CtbEncrypted,
     /// NanoDLP archive (Phase 2).
     NanoDlp,
     /// Vector `.svg` (visual debug).
@@ -66,12 +69,15 @@ impl FormatId {
         match self {
             FormatId::Goo => "goo",
             FormatId::Ctb => "ctb",
+            FormatId::CtbEncrypted => "ctb",
             FormatId::NanoDlp => "nanodlp",
             FormatId::Svg => "svg",
         }
     }
 
-    /// Parse from a file extension (case-insensitive, with or without leading dot).
+    /// Parse from a file extension (case-insensitive, with or without leading dot). `.ctb` is
+    /// ambiguous (encrypted and unencrypted share it) and resolves to the unencrypted
+    /// [`FormatId::Ctb`]; pick [`FormatId::CtbEncrypted`] explicitly for the encrypted container.
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
             "goo" => Some(FormatId::Goo),
@@ -87,6 +93,7 @@ impl FormatId {
         match self {
             FormatId::Goo => "Elegoo (.goo)",
             FormatId::Ctb => "Chitubox (.ctb)",
+            FormatId::CtbEncrypted => "Chitubox encrypted (.ctb)",
             FormatId::NanoDlp => "NanoDLP",
             FormatId::Svg => "SVG (vector)",
         }
@@ -143,14 +150,18 @@ mod tests {
 
     #[test]
     fn format_extension_roundtrip() {
-        for f in [
-            FormatId::Goo,
-            FormatId::Ctb,
-            FormatId::NanoDlp,
-            FormatId::Svg,
-        ] {
+        // Unambiguous formats round-trip exactly; `.ctb` is shared, so parsing it back yields a
+        // format with the same extension (the unencrypted default) rather than the same variant.
+        for f in [FormatId::Goo, FormatId::NanoDlp, FormatId::Svg] {
             assert_eq!(FormatId::from_extension(f.extension()), Some(f));
         }
+        for f in [FormatId::Ctb, FormatId::CtbEncrypted] {
+            assert_eq!(
+                FormatId::from_extension(f.extension()).unwrap().extension(),
+                f.extension()
+            );
+        }
+        assert_eq!(FormatId::from_extension("ctb"), Some(FormatId::Ctb));
         assert_eq!(FormatId::from_extension(".GOO"), Some(FormatId::Goo));
         assert_eq!(FormatId::from_extension("stl"), None);
     }

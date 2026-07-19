@@ -9,6 +9,7 @@
 //! NanoDLP land in Phase 2 behind the same trait.
 
 pub mod ctb;
+pub mod ctb_encrypted;
 pub mod goo;
 pub mod nanodlp;
 pub mod svg;
@@ -72,6 +73,7 @@ pub fn writer_for(id: FormatId) -> Result<Box<dyn FormatWriter>, FormatError> {
     match id {
         FormatId::Goo => Ok(Box::new(goo::GooWriter::new())),
         FormatId::Ctb => Ok(Box::new(ctb::CtbWriter::new())),
+        FormatId::CtbEncrypted => Ok(Box::new(ctb_encrypted::CtbEncryptedWriter::new())),
         FormatId::NanoDlp => Ok(Box::new(nanodlp::NanoDlpWriter::new())),
         FormatId::Svg => Ok(Box::new(svg::SvgWriter::new())),
     }
@@ -82,6 +84,7 @@ pub fn supported_formats() -> &'static [FormatId] {
     &[
         FormatId::Goo,
         FormatId::Ctb,
+        FormatId::CtbEncrypted,
         FormatId::NanoDlp,
         FormatId::Svg,
     ]

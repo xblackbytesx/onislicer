@@ -44,7 +44,7 @@ struct SliceArgs {
     /// Override layer height, micrometres.
     #[arg(long)]
     layer_height: Option<u32>,
-    /// Output format override: goo | svg.
+    /// Output format override: goo | ctb | ctb-encrypted | nanodlp | svg.
     #[arg(long)]
     format: Option<String>,
     /// Override normal exposure (seconds).
@@ -118,8 +118,14 @@ fn run_slice(a: SliceArgs) -> Result<()> {
     }
 
     let format = match &a.format {
-        Some(s) => FormatId::from_extension(s)
-            .ok_or_else(|| anyhow!("unknown format '{s}' (try goo or svg)"))?,
+        // `.ctb` is ambiguous, so accept explicit `ctb-encrypted` / `encrypted` tokens for the
+        // encrypted container; everything else resolves by extension.
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "ctb-encrypted" | "ctb_encrypted" | "encrypted" | "cbt" => FormatId::CtbEncrypted,
+            other => FormatId::from_extension(other).ok_or_else(|| {
+                anyhow!("unknown format '{s}' (try goo, ctb, ctb-encrypted, nanodlp or svg)")
+            })?,
+        },
         None => a
             .output
             .extension()
