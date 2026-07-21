@@ -95,17 +95,17 @@ struct Occupancy {
 /// Voxelize `models` (each positioned, with hollow shell + drain holes + any supports attached)
 /// through the export compositor, so the grid reflects exactly what prints. `None` for no geometry.
 fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Occupancy> {
-    let bb = models
-        .iter()
-        .filter_map(|m| m.world_aabb())
-        .reduce(|a, b| a.union(&b))?;
+    // Size the grid to the **full printable geometry** (base mesh + hollow shell + supports/raft),
+    // not just the base mesh — `world_aabb` alone drops the supports/raft, so island grounding
+    // would never see what actually anchors the model (and the whole model would read as floating).
+    let bb = full_world_aabb(models)?;
     let size = bb.size();
     let max_dim = size.x.max(size.y).max(size.z).max(1.0);
     let cell = (max_dim / params.max_cells_per_axis as f32).max(params.min_cell_mm);
 
-    // Pad one empty cell on every face. Shift the models up so the padded grid's floor sits at world
-    // z = 0 (the slicer measures layers from z = 0): the shifted model rests at z = cell, leaving an
-    // empty layer beneath it, so a cavity open only at the base connects to the exterior.
+    // Pad one empty cell on every face. Shift everything up so the padded grid's floor sits at world
+    // z = 0 (the slicer measures layers from z = 0): the shifted geometry rests at z = cell, leaving
+    // an empty layer beneath it, and the raft/support base lands one cell up = the plate band.
     let shift_z = cell - bb.min.z;
     let ox = bb.min.x - cell;
     let oy = bb.min.y - cell;
@@ -115,14 +115,7 @@ fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Oc
         return None;
     }
 
-    let shifted: Vec<PositionedModel> = models
-        .iter()
-        .map(|m| {
-            let mut m = m.clone();
-            m.translate(Vec3::new(0.0, 0.0, shift_z));
-            m
-        })
-        .collect();
+    let shifted: Vec<PositionedModel> = models.iter().map(|m| shifted_up(m, shift_z)).collect();
 
     let sp = SliceParams {
         resolution: Resolution::new(nx as u32, ny as u32),
@@ -160,6 +153,39 @@ fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Oc
         oy,
         shift_z,
     })
+}
+
+/// World-space AABB over the **full printable geometry** (`world_triangles` = base mesh + hollow
+/// shell + supports/raft solids), for sizing the occupancy grid. `world_aabb` alone covers only the
+/// base mesh.
+fn full_world_aabb(models: &[PositionedModel]) -> Option<Aabb> {
+    let mut verts = models.iter().flat_map(|m| m.world_triangles()).flatten();
+    let first = verts.next()?;
+    let mut bb = Aabb::from_point(first);
+    for v in verts {
+        bb.expand(v);
+    }
+    Some(bb)
+}
+
+/// Translate a positioned model's **entire** printable geometry up by `dz`: the base mesh + hollow
+/// shell move via the transform, but the world-space `supports.solids` and `drain_holes` don't —
+/// they must be translated explicitly, or the grid shift would desync them from the model (leaving
+/// the supports a cell below the model, so it reads as ungrounded).
+fn shifted_up(m: &PositionedModel, dz: f32) -> PositionedModel {
+    let mut m = m.clone();
+    m.translate(Vec3::new(0.0, 0.0, dz));
+    if let Some(sup) = m.supports.as_mut() {
+        let t = glam::Mat4::from_translation(Vec3::new(0.0, 0.0, dz));
+        for solid in &mut sup.solids {
+            *solid = solid.transformed(&t);
+        }
+    }
+    for hole in &mut m.drain_holes {
+        hole.a.z += dz;
+        hole.b.z += dz;
+    }
+    m
 }
 
 /// Detect resin traps in the union of `models`. Empty when there's no geometry.
@@ -758,6 +784,36 @@ mod tests {
                 .islands
                 .is_empty(),
             "a plate-resting box is grounded"
+        );
+    }
+
+    #[test]
+    fn support_solid_grounds_a_floating_model() {
+        // Regression: the occupancy grid must be sized to include the (world-space) support solids
+        // and shift them together with the model — otherwise a supported model reads as one giant
+        // floating island. A box floating at z=5 with a pillar solid from the plate up to it must
+        // ground; without the pillar it must flag.
+        let floater = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::splat(6.0));
+        let mut pm = PositionedModel::new(floater);
+        assert_eq!(
+            detect_preflight(std::slice::from_ref(&pm), &TrapParams::default())
+                .islands
+                .len(),
+            1,
+            "unsupported floater is an island"
+        );
+
+        // A pillar from the plate (z=0) up into the floater grounds it.
+        let pillar = box_mesh(Vec3::new(2.5, 2.5, 0.0), Vec3::new(1.0, 1.0, 5.5));
+        pm.supports = Some(oni_geo::support::SupportStructure {
+            solids: vec![pillar],
+            ..Default::default()
+        });
+        assert!(
+            detect_preflight(std::slice::from_ref(&pm), &TrapParams::default())
+                .islands
+                .is_empty(),
+            "a support solid from the plate must ground the floater"
         );
     }
 }

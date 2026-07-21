@@ -184,7 +184,13 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   space fully enclosed by cured material (a hollow with no drain → suction/blowout); an **island** is
   cured material with no path to the plate (prints detached → falls in the vat). The grid is built
   through `MultiSlicer` (the export compositor, so hollow shell, drains **and** supports/raft are all
-  reflected), padded one empty cell on all faces, shifted so the plate is at grid layer ~1.
+  reflected), padded one empty cell on all faces, shifted so the plate is at grid layer ~1. **Two
+  gotchas the island path exposed (fixed):** size the grid from `full_world_aabb` (`world_triangles`
+  = base + hollow + **supports/raft**), NOT `world_aabb` (base mesh only — it drops the supports, so
+  grounding never sees what anchors the model → the whole model reads as one floating island); and
+  up-shift the **whole** geometry via `shifted_up` (world-space `supports.solids` + `drain_holes`
+  don't move with `PositionedModel::translate`, so they'd desync a cell below the model). Regression-
+  tested (a pillar solid grounds a floating box; removing it flags it).
   `detect_resin_traps` **floods empty from the boundary** — unreached empty = a `ResinTrap`.
   `detect_preflight` additionally **floods solid 26-connected up from the plate** (real z ≈ 0) —
   unreached solid = an `Island`; the 26-conn diagonal reach lets steep-but-attached features stay
