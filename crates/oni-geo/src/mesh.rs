@@ -44,6 +44,15 @@ impl Triangle {
             m.transform_point3(self.vertices[2]),
         )
     }
+
+    /// Surface area of the triangle.
+    #[inline]
+    pub fn area(&self) -> f32 {
+        (self.vertices[1] - self.vertices[0])
+            .cross(self.vertices[2] - self.vertices[0])
+            .length()
+            * 0.5
+    }
 }
 
 /// A triangle-soup mesh (as produced by STL).
@@ -83,6 +92,22 @@ impl Mesh {
         Mesh {
             triangles: self.triangles.iter().map(|t| t.transformed(m)).collect(),
         }
+    }
+
+    /// Signed volume enclosed by the mesh — the tetrahedron/divergence sum `Σ v0·(v1×v2) / 6`
+    /// (accumulated in `f64` so a large watertight mesh doesn't lose precision). For a watertight
+    /// mesh the **magnitude** is the enclosed volume; the sign follows the winding, so callers
+    /// wanting a positive volume take `.abs()`. Rotation/translation-invariant, scales with det —
+    /// so `mesh.signed_volume() * scale³` is the volume at a uniform scale without transforming.
+    pub fn signed_volume(&self) -> f32 {
+        let mut v = 0.0f64;
+        for t in &self.triangles {
+            let a = t.vertices[0].as_dvec3();
+            let b = t.vertices[1].as_dvec3();
+            let c = t.vertices[2].as_dvec3();
+            v += a.dot(b.cross(c));
+        }
+        (v / 6.0) as f32
     }
 }
 

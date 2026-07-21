@@ -152,6 +152,14 @@ pub struct ResinProfile {
     /// the resin picker and labels the resin in the UI.
     #[serde(default)]
     pub tuned_for: Option<ProfileId>,
+    /// Density (g/ml) for the weight estimate. `#[serde(default)]` → `0` in older profiles, which
+    /// the app treats as the generic-resin fallback (~1.1 g/ml). Most UV resins are 1.05–1.25.
+    #[serde(default)]
+    pub density_g_ml: f32,
+    /// Price per litre (in the user's own currency) for the cost estimate. `0` = unknown → the app
+    /// hides the cost line rather than showing a misleading zero.
+    #[serde(default)]
+    pub price_per_liter: f32,
     pub base: PrintSettings,
 }
 

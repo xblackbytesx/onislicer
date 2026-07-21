@@ -7,6 +7,7 @@
 
 pub mod mesh;
 pub mod model;
+pub mod orient;
 pub mod repair;
 pub mod slice_plane;
 pub mod stl;
@@ -15,6 +16,7 @@ pub mod support;
 pub use glam::{Mat4, Quat, Vec2, Vec3};
 pub use mesh::{Aabb, Mesh, Triangle};
 pub use model::{place_on_plate, DrainHole, PositionedModel};
+pub use orient::{best_orientation, OrientQuality, OrientResult};
 pub use repair::{analyze, analyze_with_defects, repair, DefectEdges, MeshHealth, RepairReport};
 pub use slice_plane::{intersect_triangle_z, Segment2};
 pub use stl::{load_stl_bytes, StlError};

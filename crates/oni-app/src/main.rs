@@ -11,8 +11,9 @@ use eframe::egui;
 use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
 use oni_geo::support::{ManualSupport, SupportEdits, SupportPointKind, SupportStrength};
 use oni_geo::{
-    stl::load_stl_path, Aabb, DefectEdges, DrainHole, Mat4, Mesh, MeshHealth, PositionedModel,
-    RaftFootprint, RaftStyle, RepairReport, SupportConfig, SupportStructure, Vec2, Vec3,
+    stl::load_stl_path, Aabb, DefectEdges, DrainHole, Mat4, Mesh, MeshHealth, OrientQuality,
+    PositionedModel, RaftFootprint, RaftStyle, RepairReport, SupportConfig, SupportStructure, Vec2,
+    Vec3,
 };
 use oni_hollow::hollow as hollow_mesh;
 use oni_profiles::{
@@ -96,9 +97,9 @@ const VIEW_OVERLAY_MARGIN: f32 = 12.0;
 /// call sites read intent, not codepoints.
 mod icons {
     pub use egui_phosphor::regular::{
-        ARROW_CLOCKWISE as RESUME, ARROW_COUNTER_CLOCKWISE as RESET, CUBE as BRAND,
-        GEAR_SIX as SETTINGS, PAUSE, PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD, TRASH as DELETE,
-        WARNING as WARN, X as REMOVE,
+        ARROW_CLOCKWISE as RESUME, ARROW_COUNTER_CLOCKWISE as RESET, COMPASS_TOOL as ORIENT,
+        CUBE as BRAND, GEAR_SIX as SETTINGS, PAUSE, PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD,
+        TRASH as DELETE, WARNING as WARN, X as REMOVE,
     };
 }
 
@@ -126,6 +127,20 @@ static NEXT_OBJ_ID: AtomicU64 = AtomicU64::new(1);
 /// object. The key lets `poll_traps` discard a result whose object was moved/reshaped mid-compute
 /// (its world-space traps would otherwise pin to the new position).
 type TrapCheckResult = Vec<(u64, u64, Vec<ResinTrap>)>;
+
+/// Pre-slice estimate of a print's resin use and time (see `App::print_estimate`).
+struct PrintEstimate {
+    /// Cured-resin volume (millilitres): model walls (minus hollow cavity) + supports + raft.
+    volume_ml: f32,
+    /// Volume × the resin's density.
+    weight_g: f32,
+    /// Volume × the resin's price/litre; `None` when the resin has no price set.
+    cost: Option<f32>,
+    /// Total print time (seconds) from exposure + lift/retract motion.
+    seconds: f32,
+    /// Layer count the time is based on (print height ÷ layer height).
+    layers: usize,
+}
 
 /// A queued/in-flight hollow request (one object). `scale` is captured at request time for the
 /// wall-thickness compensation; `report` updates the status line (off for load-time re-hollows).
@@ -424,6 +439,14 @@ struct Settings {
     /// hides). Supports stay visible while the Supports ▸ Edit tool is active regardless, so you can
     /// always see what you're editing.
     show_supports: bool,
+    /// Auto-orient search precision (`OrientQuality`). Balanced by default; Thorough spends more
+    /// compute for the last fraction of a degree on gnarly meshes.
+    #[serde(default = "default_orient_quality")]
+    orient_quality: OrientQuality,
+}
+
+fn default_orient_quality() -> OrientQuality {
+    OrientQuality::Balanced
 }
 
 impl Default for Settings {
@@ -436,6 +459,7 @@ impl Default for Settings {
             sim_z_peel: true,
             preview_quality: PreviewQuality::Balanced,
             show_supports: true,
+            orient_quality: OrientQuality::Balanced,
         }
     }
 }
@@ -2233,6 +2257,102 @@ impl App {
         cum
     }
 
+    /// Total print time (seconds) for `layers` layers, from the resin's exposure + the lift/retract
+    /// motion per layer — the same model `estimate_layer_times` accumulates, as a closed total.
+    fn estimate_total_seconds(&self, layers: usize) -> f32 {
+        if layers == 0 {
+            return 0.0;
+        }
+        let s = self.settings_from_ui();
+        let bottom = s.bottom_layers as usize;
+        let trans = s.exposure.transition_layers as usize;
+        let per_min = |v: f32| if v > 0.0 { 60.0 / v } else { 0.0 };
+        let motion = s.lift.lift_height_mm * per_min(s.lift.lift_speed_mm_min)
+            + s.lift.lift_height_mm * per_min(s.lift.retract_speed_mm_min)
+            + s.lift.rest_before_lift_s
+            + s.lift.rest_after_lift_s
+            + s.exposure.light_off_delay_s;
+        let mut t = 0.0f32;
+        for i in 0..layers {
+            let exposure = if i < bottom {
+                s.exposure.bottom_s
+            } else if trans > 0 && i < bottom + trans {
+                let k = (i - bottom + 1) as f32 / (trans + 1) as f32;
+                s.exposure.bottom_s + (s.exposure.normal_s - s.exposure.bottom_s) * k
+            } else {
+                s.exposure.normal_s
+            };
+            t += exposure + motion;
+        }
+        t
+    }
+
+    /// Pre-slice estimate of resin volume / weight / cost / time from the current scene + resin.
+    /// **Volume comes from mesh geometry**, not a slice: each object's wall = |model signed volume|
+    /// − |hollow cavity signed volume|, uniformly scaled (`× scale³`), plus its support + raft
+    /// solids (already world-scaled) — so it updates live and instantly. Time reuses the exposure +
+    /// motion model over the layer count derived from the tallest object; cost/weight use the
+    /// resin's price/density.
+    fn print_estimate(&self) -> PrintEstimate {
+        let mut vol_mm3 = 0.0f64;
+        for o in &self.objects {
+            let scale = (o.scale_pct / 100.0) as f64;
+            let s3 = scale * scale * scale;
+            let model = o.mesh.signed_volume().abs() as f64 * s3;
+            let cavity = o
+                .hollow_shell
+                .as_ref()
+                .map(|m| m.signed_volume().abs() as f64 * s3)
+                .unwrap_or(0.0);
+            let wall = (model - cavity).max(0.0);
+            let supports = o
+                .supports
+                .as_ref()
+                .map(|sup| {
+                    sup.solids
+                        .iter()
+                        .map(|m| m.signed_volume().abs() as f64)
+                        .sum::<f64>()
+                })
+                .unwrap_or(0.0);
+            vol_mm3 += wall + supports;
+        }
+        let volume_ml = (vol_mm3 / 1000.0) as f32; // 1 ml = 1000 mm³
+        let resin = self.current_resin();
+        let density = resin
+            .as_ref()
+            .map(|r| {
+                if r.density_g_ml > 0.0 {
+                    r.density_g_ml
+                } else {
+                    1.1
+                }
+            })
+            .unwrap_or(1.1);
+        let cost = resin.as_ref().and_then(|r| {
+            (r.price_per_liter > 0.0).then_some(volume_ml / 1000.0 * r.price_per_liter)
+        });
+
+        let top_z = self
+            .object_aabbs
+            .iter()
+            .map(|bb| bb.max.z)
+            .fold(0.0f32, f32::max);
+        let lh = (self.layer_height_um as f32 / 1000.0).max(1e-4);
+        let layers = if top_z > 0.0 {
+            (top_z / lh).ceil() as usize
+        } else {
+            0
+        };
+        PrintEstimate {
+            volume_ml,
+            weight_g: volume_ml * density,
+            cost,
+            seconds: self.estimate_total_seconds(layers),
+            layers,
+        }
+    }
+
     /// Number of layers printed by `sim_elapsed_s` (drives the clip reveal).
     fn sim_layer_for_elapsed(&self) -> u32 {
         self.sim_layer_cum
@@ -2603,6 +2723,40 @@ impl App {
             o.pos[1] = ch * ((i / cols) as f32 + 0.5);
         }
         self.needs_rebuild = true;
+    }
+
+    /// Auto-orient object `idx` to minimize the surface area needing support (the same overhang
+    /// criterion the generator uses, so it directly reduces the support count). Replaces the
+    /// object's rotation; `rebuild`'s tilt-detection then invalidates + regenerates any supports for
+    /// the new pose. Synchronous — fast for typical models; a brief hitch only on huge meshes at the
+    /// Thorough tier (backgrounding is the noted follow-up). Precision from `Settings.orient_quality`.
+    fn auto_orient(&mut self, idx: usize) {
+        let Some(o) = self.objects.get(idx) else {
+            return;
+        };
+        if o.mesh.is_empty() {
+            self.status = "Object has no geometry to orient.".to_string();
+            return;
+        }
+        let overhang = o.support_cfg.overhang_angle_deg;
+        let cur = o.rot;
+        let quality = self.settings.orient_quality;
+        match oni_geo::best_orientation(&o.mesh, overhang, cur, quality) {
+            Some(res) => {
+                self.objects[idx].rot = res.euler_deg;
+                self.needs_rebuild = true;
+                let (before, after) = (res.overhang_area_before, res.overhang_area_after);
+                let pct = if before > 1e-3 {
+                    ((1.0 - after / before) * 100.0).max(0.0)
+                } else {
+                    0.0
+                };
+                self.status = format!(
+                    "Auto-oriented · overhang area {before:.0} → {after:.0} mm² (−{pct:.0}%).",
+                );
+            }
+            None => self.status = "Couldn't orient this object.".to_string(),
+        }
     }
 
     /// Recompute object AABBs, the viewport scene, and the slicer/preview from current objects.
@@ -4421,7 +4575,19 @@ impl App {
         });
 
         if let Some(s) = self.selected {
+            let mut do_orient = false;
             section(ui, "Transform", |ui| {
+                if ui
+                    .button(format!("{} Auto-orient", icons::ORIENT))
+                    .on_hover_text(
+                        "Rotate the model to minimize the area needing support (fewer, shorter \
+                         pillars). Precision is set in Settings.",
+                    )
+                    .clicked()
+                {
+                    do_orient = true;
+                }
+                ui.add_space(4.0);
                 form(ui, "transform", |ui| {
                     ui.label("Gizmo").on_hover_text(
                         "Which drag handle shows on the model. Only a drag on a gizmo arm \
@@ -4488,6 +4654,9 @@ impl App {
                     }
                 });
             });
+            if do_orient {
+                self.auto_orient(s);
+            }
         } else if !self.objects.is_empty() {
             ui.weak("Select an object to move, rotate or scale it.");
         }
@@ -5347,6 +5516,45 @@ impl App {
             ui.weak("Change the printer or resin in the bar at the top.");
         });
 
+        section(ui, "Estimate", |ui| {
+            if self.objects.is_empty() {
+                ui.weak("Add a model to estimate resin + time.");
+            } else {
+                let est = self.print_estimate();
+                form(ui, "export-estimate", |ui| {
+                    ui.label("Resin volume").on_hover_text(
+                        "Cured resin: model walls (minus any hollow cavity) plus supports and raft.",
+                    );
+                    ui.label(format!("{:.1} ml", est.volume_ml));
+                    ui.end_row();
+                    ui.label("Weight")
+                        .on_hover_text("Volume × the resin's density (set in the resin editor).");
+                    ui.label(format!("{:.0} g", est.weight_g));
+                    ui.end_row();
+                    if let Some(c) = est.cost {
+                        ui.label("Cost").on_hover_text(
+                            "Volume × the resin's price per litre (set in the resin editor).",
+                        );
+                        ui.label(format!("≈ {c:.2}"));
+                        ui.end_row();
+                    }
+                    ui.label("Print time").on_hover_text(
+                        "From the resin's exposure + lift/retract motion over the layer count.",
+                    );
+                    ui.label(format!(
+                        "{} · {} layers",
+                        fmt_duration(est.seconds),
+                        est.layers
+                    ));
+                    ui.end_row();
+                });
+                if est.cost.is_none() {
+                    ui.weak("Set a price/L in the resin editor to estimate cost.");
+                }
+                ui.weak("Estimate — the exact volume comes from the slice.");
+            }
+        });
+
         section(ui, "Output", |ui| {
             form(ui, "export-output", |ui| {
                 ui.label("Format");
@@ -5613,6 +5821,27 @@ impl App {
                          printer's full native resolution.",
                         self.settings.preview_quality.label(),
                     ));
+                });
+                section(ui, "Auto-orient", |ui| {
+                    ui.label("Search precision");
+                    if let Some(q) = segmented(
+                        ui,
+                        "orient-quality",
+                        self.settings.orient_quality,
+                        &[
+                            (OrientQuality::Fast, "Fast"),
+                            (OrientQuality::Balanced, "Balanced"),
+                            (OrientQuality::Thorough, "Thorough"),
+                        ],
+                        22.0,
+                    ) {
+                        self.settings.orient_quality = q;
+                    }
+                    ui.weak(
+                        "How many candidate orientations the Auto-orient button searches. Thorough \
+                         spends more compute for the last fraction of a degree on complex meshes; \
+                         Balanced is near-optimal for most models.",
+                    );
                 });
                 section(ui, "Debug", |ui| {
                     ui.checkbox(
@@ -6183,6 +6412,31 @@ impl App {
                     })
                     .response
                     .on_hover_text("Which printer this resin was tuned for (filters the resin list). Generic = any printer.");
+            });
+        });
+        section(ui, "Material (for the estimate)", |ui| {
+            form(ui, "resin-material", |ui| {
+                ui.label("Density")
+                    .on_hover_text("Resin density for the weight estimate (g/ml). Most UV resins are 1.05–1.25; 0 uses the ~1.1 fallback.");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.density_g_ml)
+                            .speed(0.01)
+                            .range(0.0..=3.0)
+                            .suffix(" g/ml"),
+                    )
+                    .changed();
+                ui.end_row();
+                ui.label("Price / L")
+                    .on_hover_text("Price per litre in your own currency, for the cost estimate. 0 hides the cost line.");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut r.price_per_liter)
+                            .speed(0.5)
+                            .range(0.0..=100000.0),
+                    )
+                    .changed();
+                ui.end_row();
             });
         });
         section(ui, "Layers", |ui| {
