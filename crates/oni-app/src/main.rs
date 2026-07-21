@@ -21,7 +21,7 @@ use oni_profiles::{
     ResinProfile,
 };
 use oni_slice::{
-    detect_resin_traps, MultiSlicer, ResinTrap, SliceParams, SliceSummary, Slicer, TrapParams,
+    detect_preflight, Island, MultiSlicer, ResinTrap, SliceParams, SliceSummary, Slicer, TrapParams,
 };
 use oni_support::SupportSession;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
@@ -70,6 +70,9 @@ const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
 /// Resin-trap markers — an alarming hot magenta-red wireframe box around each enclosed void, read
 /// as a "fix this before printing" warning (distinct from the orange drain markers you fix it with).
 const COLOR_TRAP: [f32; 3] = [1.0, 0.15, 0.45];
+/// Island (ungrounded solid) markers — a bright cyan wireframe box, maximally distinct from the
+/// magenta trap boxes / orange drains / red unsupported crosses.
+const COLOR_ISLAND: [f32; 3] = [0.15, 0.9, 1.0];
 /// "Front of the printer" marker — a warm accent so it reads as an orientation cue, distinct from the
 /// cool grid/build-box. A fixed reference: whatever you face toward it is what prints at the printer's front.
 const FRONT_MARKER_COLOR: [f32; 3] = [0.85, 0.60, 0.25];
@@ -123,10 +126,10 @@ struct SliceJob {
 /// right object even if the object list changed while it computed.
 static NEXT_OBJ_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A finished whole-plate resin-trap check: `(object id, geometry key at job start, traps)` per
-/// object. The key lets `poll_traps` discard a result whose object was moved/reshaped mid-compute
-/// (its world-space traps would otherwise pin to the new position).
-type TrapCheckResult = Vec<(u64, u64, Vec<ResinTrap>)>;
+/// A finished whole-plate pre-flight check: `(object id, geometry key at job start, traps, islands)`
+/// per object. The key lets `poll_preflight` discard a result whose object was moved/reshaped
+/// mid-compute (its world-space regions would otherwise pin to the new position).
+type PreflightResult = Vec<(u64, u64, Vec<ResinTrap>, Vec<Island>)>;
 
 /// Pre-slice estimate of a print's resin use and time (see `App::print_estimate`).
 struct PrintEstimate {
@@ -555,12 +558,14 @@ struct SceneObject {
     /// Where the defects are (local frame): hole-rim + non-manifold edges, drawn as overlay lines on
     /// flagged models so the user can see what needs repairing. Refreshed with `health`.
     defects: DefectEdges,
-    /// Resin traps (enclosed voids) found by the last pre-flight check, in **world** space. Advisory
-    /// only (not persisted, not part of the undo signature); cleared when the object's geometry moves
-    /// or reshapes (see `trap_key`), so stale markers never linger.
+    /// Resin traps (enclosed voids) + islands (ungrounded solid) found by the last pre-flight check,
+    /// in **world** space. Advisory only (not persisted, not part of the undo signature); cleared
+    /// when the object's geometry moves/reshapes/re-supports (see `preflight_key`), so stale markers
+    /// never linger.
     traps: Vec<ResinTrap>,
-    /// The geometry key `traps` were computed for; when it no longer matches, the markers are stale.
-    trap_key: Option<u64>,
+    islands: Vec<Island>,
+    /// The geometry key the pre-flight results were computed for; a mismatch means they're stale.
+    preflight_key: Option<u64>,
 }
 
 impl SceneObject {
@@ -590,7 +595,8 @@ impl SceneObject {
             health,
             defects,
             traps: Vec::new(),
-            trap_key: None,
+            islands: Vec::new(),
+            preflight_key: None,
         }
     }
 
@@ -619,19 +625,10 @@ impl SceneObject {
         pm
     }
 
-    /// Positioned model with its hollow shell + drain holes but **no supports** — the "final
-    /// printable model geometry" resin-trap detection runs on (supports don't seal cavities, and
-    /// detection should be independent of whether supports have been generated).
-    fn positioned_for_trap(&self) -> PositionedModel {
-        let mut pm = self.positioned();
-        pm.hollow_shell = self.hollow_shell.clone();
-        pm.drain_holes = self.world_drain_holes(pm.transform);
-        pm
-    }
-
-    /// Hash of everything that changes the trap geometry (placement, elevation, hollow, drains), so
-    /// stale trap markers can be dropped when the model moves or is re-hollowed/re-drained.
-    fn trap_key(&self) -> u64 {
+    /// Hash of everything that changes the **pre-flight** geometry (placement, elevation, hollow,
+    /// drains, and the support structure — supports ground islands), so stale trap/island markers
+    /// can be dropped when the model moves, is re-hollowed/re-drained, or is (re)supported.
+    fn preflight_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for v in self.rot {
@@ -660,6 +657,17 @@ impl SceneObject {
                 d.length_mm,
             ] {
                 v.to_bits().hash(&mut h);
+            }
+        }
+        // Supports change island grounding: a re-generate that anchors an island removes it, so the
+        // structure's presence + size feed the key (the world tips are re-resolved on each regen).
+        match self.supports.as_ref() {
+            None => 0usize.hash(&mut h),
+            Some(sup) => {
+                (sup.tips.len() + 1).hash(&mut h);
+                sup.pillars.len().hash(&mut h);
+                sup.bridges.len().hash(&mut h);
+                sup.unsupported.len().hash(&mut h);
             }
         }
         h.finish()
@@ -849,7 +857,14 @@ struct App {
     /// In-flight whole-plate resin-trap check (a background thread voxelizes + flood-fills each
     /// object). One at a time; the receiver yields `(object id, traps)` per object. `Some` = running
     /// (the "Check" button is disabled and shows a spinner).
-    trap_job: Option<mpsc::Receiver<TrapCheckResult>>,
+    preflight_job: Option<mpsc::Receiver<PreflightResult>>,
+    /// Set when the user pressed Slice and we're waiting on a pre-flight check before deciding
+    /// whether to gate (see `request_slice`).
+    pending_slice: bool,
+    /// The pre-flight acknowledgment modal: shown with `preflight_issues` when Slice found problems;
+    /// the user can Slice anyway or cancel.
+    show_preflight_gate: bool,
+    preflight_issues: Vec<String>,
     /// Active Prepare-stage tool (Hollow = neutral; Drain/Supports-Edit capture viewport clicks).
     /// Mutate via `set_prepare_tool` so marker/selection invariants hold.
     prepare_tool: PrepareTool,
@@ -985,7 +1000,10 @@ impl App {
             hollow_queue: VecDeque::new(),
             support_gen_active: None,
             support_gen_queue: VecDeque::new(),
-            trap_job: None,
+            preflight_job: None,
+            pending_slice: false,
+            show_preflight_gate: false,
+            preflight_issues: Vec::new(),
             prepare_tool: PrepareTool::default(),
             supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
@@ -1544,11 +1562,13 @@ impl App {
         }
     }
 
-    /// Kick off the whole-plate resin-trap pre-flight check on a background thread (voxelizing +
-    /// flood-filling each object would freeze the UI for a plate of detailed models). Inputs are
-    /// snapshotted on the UI thread; results land via `poll_traps`, keyed to each object's stable id.
-    fn start_trap_check(&mut self) {
-        if self.trap_job.is_some() {
+    /// Kick off the whole-plate **pre-flight** check on a background thread (voxelizing +
+    /// flood-filling each object would freeze the UI for a plate of detailed models). One
+    /// voxelization of the final printable geometry (`positioned_for_slice` — model + hollow +
+    /// drain + supports/raft) finds both **resin traps** and **islands**. Inputs are snapshotted on
+    /// the UI thread; results land via `poll_preflight`, keyed to each object's stable id.
+    fn run_preflight_check(&mut self) {
+        if self.preflight_job.is_some() {
             return; // already running
         }
         if self.objects.is_empty() {
@@ -1560,76 +1580,150 @@ impl App {
         let jobs: Vec<(u64, u64, PositionedModel)> = self
             .objects
             .iter()
-            .map(|o| (o.id, o.trap_key(), o.positioned_for_trap()))
+            .map(|o| (o.id, o.preflight_key(), o.positioned_for_slice()))
             .collect();
         let (tx, rx) = mpsc::channel();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let params = TrapParams::default();
-            let out: TrapCheckResult = jobs
+            let out: PreflightResult = jobs
                 .into_iter()
                 .map(|(id, key, pm)| {
-                    (
-                        id,
-                        key,
-                        detect_resin_traps(std::slice::from_ref(&pm), &params),
-                    )
+                    let r = detect_preflight(std::slice::from_ref(&pm), &params);
+                    (id, key, r.traps, r.islands)
                 })
                 .collect();
             let _ = tx.send(out);
             ctx.request_repaint();
         });
-        self.trap_job = Some(rx);
-        self.status = "Checking for resin traps…".to_string();
+        self.preflight_job = Some(rx);
+        self.status = "Running pre-flight checks…".to_string();
     }
 
-    /// Drain a finished trap check: store each object's traps (by stable id) + the geometry key they
-    /// were computed for, and report the total. Called once per frame from `update`.
-    fn poll_traps(&mut self) {
-        let result = match &self.trap_job {
+    /// Drain a finished pre-flight check: store each object's traps + islands (by stable id) and the
+    /// geometry key they were computed for; report totals. If a Slice was waiting on this check
+    /// (`pending_slice`), continue into the gate. Called once per frame from `update`.
+    fn poll_preflight(&mut self) {
+        let result = match &self.preflight_job {
             Some(rx) => rx.try_recv(),
             None => return,
         };
         match result {
             Ok(results) => {
-                self.trap_job = None;
-                let (mut total, mut affected, mut stale) = (0usize, 0usize, 0usize);
-                for (id, key, traps) in results {
+                self.preflight_job = None;
+                let (mut traps, mut islands, mut stale) = (0usize, 0usize, 0usize);
+                for (id, key, t, isl) in results {
                     if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
                         // Discard a result whose object moved/reshaped since the job started — its
-                        // world-space traps are for the old placement. Rebuild's stale-clear drops
-                        // any leftover markers, so it ends up unmarked until the next check.
-                        if o.trap_key() != key {
+                        // world-space regions are for the old placement.
+                        if o.preflight_key() != key {
                             stale += 1;
                             continue;
                         }
-                        if !traps.is_empty() {
-                            total += traps.len();
-                            affected += 1;
-                        }
-                        o.traps = traps;
-                        o.trap_key = Some(key);
+                        traps += t.len();
+                        islands += isl.len();
+                        o.traps = t;
+                        o.islands = isl;
+                        o.preflight_key = Some(key);
                     }
                 }
-                self.status = match (total, stale) {
-                    (0, 0) => "No resin traps found — safe to slice.".to_string(),
-                    (_, 0) => format!(
-                        "{} {total} resin trap(s) on {affected} object(s) — add a drain hole to each enclosed void (magenta boxes).",
-                        icons::WARN
-                    ),
-                    (0, _) => format!(
-                        "{} {stale} object(s) moved during the check — press Check again.",
-                        icons::WARN
-                    ),
-                    (_, _) => format!(
-                        "{} {total} trap(s) on {affected} object(s); {stale} object(s) moved mid-check — re-check them.",
-                        icons::WARN
-                    ),
+                self.status = if traps == 0 && islands == 0 && stale == 0 {
+                    "Pre-flight clear — no traps or islands.".to_string()
+                } else {
+                    let mut parts = Vec::new();
+                    if traps > 0 {
+                        parts.push(format!("{traps} resin trap(s)"));
+                    }
+                    if islands > 0 {
+                        parts.push(format!("{islands} island(s)"));
+                    }
+                    if stale > 0 {
+                        parts.push(format!("{stale} object(s) changed mid-check"));
+                    }
+                    format!("{} Pre-flight: {}.", icons::WARN, parts.join(" · "))
                 };
                 self.needs_rebuild = true;
+                // A Slice was waiting on this check → now decide whether to gate.
+                if self.pending_slice {
+                    self.pending_slice = false;
+                    self.gate_or_slice();
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {} // still running
-            Err(mpsc::TryRecvError::Disconnected) => self.trap_job = None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.preflight_job = None;
+                self.pending_slice = false;
+            }
+        }
+    }
+
+    /// True when every object's pre-flight results reflect its current geometry (nothing stale).
+    fn preflight_fresh(&self) -> bool {
+        !self.objects.is_empty()
+            && self
+                .objects
+                .iter()
+                .all(|o| o.preflight_key == Some(o.preflight_key()))
+    }
+
+    /// The Slice-button entry point: ensure a fresh pre-flight, then gate. If the check is stale or
+    /// never-run, kick it off and continue via `poll_preflight` once it lands; if it's fresh, gate
+    /// immediately. Refuses while other geometry jobs are still in flight (they'd feed an incomplete
+    /// grid).
+    fn request_slice(&mut self) {
+        if self.slice_job.is_some() {
+            return; // already slicing
+        }
+        if self.support_gen_active.is_some()
+            || !self.support_gen_queue.is_empty()
+            || self.hollow_active.is_some()
+            || !self.hollow_queue.is_empty()
+        {
+            self.status = "Supports/hollowing still running — wait, then Slice.".to_string();
+            return;
+        }
+        if self.preflight_job.is_some() {
+            self.pending_slice = true; // a check is mid-flight; gate when it lands
+            return;
+        }
+        if self.preflight_fresh() {
+            self.gate_or_slice();
+        } else {
+            self.pending_slice = true;
+            self.run_preflight_check();
+        }
+    }
+
+    /// Collect the pre-flight warnings; if any, raise the acknowledgment modal, else slice straight
+    /// away. The user can always proceed from the modal — it's a heads-up, not a hard block.
+    fn gate_or_slice(&mut self) {
+        let mut issues = Vec::new();
+        if self.over_height {
+            issues.push("A model exceeds the printer's build height.".to_string());
+        }
+        let unhealthy = self.objects.iter().filter(|o| !o.health.is_clean()).count();
+        if unhealthy > 0 {
+            issues.push(format!(
+                "{unhealthy} model(s) have mesh issues (holes / non-manifold edges)."
+            ));
+        }
+        let traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
+        if traps > 0 {
+            issues.push(format!(
+                "{traps} resin trap(s) — enclosed cavities that won't drain (magenta boxes)."
+            ));
+        }
+        let islands: usize = self.objects.iter().map(|o| o.islands.len()).sum();
+        if islands > 0 {
+            issues.push(format!(
+                "{islands} island(s) — material not connected to the plate; prints detached (cyan boxes)."
+            ));
+        }
+        if issues.is_empty() {
+            self.slice();
+        } else {
+            self.preflight_issues = issues;
+            self.show_preflight_gate = true;
         }
     }
 
@@ -2776,9 +2870,12 @@ impl App {
 
             // Drop trap markers the moment the geometry they were found on changes (move, re-hollow,
             // drain edit) — a magenta box floating off its void would mislead. A re-check re-runs them.
-            if !o.traps.is_empty() && o.trap_key != Some(o.trap_key()) {
+            if (!o.traps.is_empty() || !o.islands.is_empty())
+                && o.preflight_key != Some(o.preflight_key())
+            {
                 o.traps.clear();
-                o.trap_key = None;
+                o.islands.clear();
+                o.preflight_key = None;
             }
 
             if o.supports.is_some() {
@@ -2861,7 +2958,7 @@ impl App {
         }
         add_drain_markers_to_scene(&mut scene, &self.objects);
         add_defect_markers_to_scene(&mut scene, &self.objects);
-        add_trap_markers_to_scene(&mut scene, &self.objects);
+        add_preflight_markers_to_scene(&mut scene, &self.objects);
         // Cache the selected object's world triangles while editing supports, so the per-frame
         // hover pick tests occlusion without re-transforming the whole mesh on every mouse move.
         self.edit_pick_tris = if self.support_edit_active() {
@@ -4799,18 +4896,21 @@ impl App {
         if do_solid {
             self.solidify_object(s);
         }
-        // Pre-flight trap check, reachable here (right after hollowing) and in the Drain panel.
-        self.preflight_traps_section(ui);
+        // Pre-flight check, reachable here (right after hollowing) and in the Drain panel.
+        self.preflight_section(ui);
     }
 
-    /// The resin-trap pre-flight control, shared by the **Hollow** and **Drain** tool panels so it's
-    /// reachable wherever you'd think to check — right after hollowing, or right after draining a
-    /// flagged void. Whole-plate, backgrounded (see `start_trap_check`).
-    fn preflight_traps_section(&mut self, ui: &mut egui::Ui) {
+    /// The pre-flight control, shared by the **Hollow** and **Drain** tool panels so it's reachable
+    /// wherever you'd think to check. One pass flags **resin traps** (enclosed voids, magenta) and
+    /// **islands** (material not connected to the plate — including in pre-supported/supportless
+    /// models — cyan). Whole-plate, backgrounded (see `run_preflight_check`); also runs
+    /// automatically when you Slice.
+    fn preflight_section(&mut self, ui: &mut egui::Ui) {
         let mut do_check = false;
-        let running = self.trap_job.is_some();
-        let plate_traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
-        section(ui, "Resin traps (pre-flight)", |ui| {
+        let running = self.preflight_job.is_some();
+        let traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
+        let islands: usize = self.objects.iter().map(|o| o.islands.len()).sum();
+        section(ui, "Pre-flight checks", |ui| {
             if running {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -4819,31 +4919,42 @@ impl App {
             } else {
                 ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
                     if ui
-                        .button("Check for resin traps")
+                        .button("Check traps + islands")
                         .on_hover_text(
-                            "Voxelizes each object with its hollow cavity + drain holes and flags \
-                             any enclosed void that can't drain (shown as magenta boxes).",
+                            "Voxelizes each object's final printable geometry (hollow, drains, \
+                             supports) and flags enclosed voids that can't drain (magenta) and \
+                             material not connected to the plate (cyan).",
                         )
                         .clicked()
                     {
                         do_check = true;
                     }
                 });
-                if plate_traps > 0 {
+                if traps > 0 {
                     ui.colored_label(
                         WARN,
                         format!(
-                            "{} {plate_traps} trap(s) on the plate — drain each magenta box.",
+                            "{} {traps} resin trap(s) — drain each magenta box.",
                             icons::WARN
                         ),
                     );
-                } else {
-                    ui.weak("Enclosed voids trap resin — check after hollowing / draining.");
+                }
+                if islands > 0 {
+                    ui.colored_label(
+                        WARN,
+                        format!(
+                            "{} {islands} island(s) — cyan boxes float free; support or reorient them.",
+                            icons::WARN
+                        ),
+                    );
+                }
+                if traps == 0 && islands == 0 {
+                    ui.weak("Flags undrainable cavities + floating geometry. Also runs on Slice.");
                 }
             }
         });
         if do_check {
-            self.start_trap_check();
+            self.run_preflight_check();
         }
     }
 
@@ -4890,7 +5001,7 @@ impl App {
             self.status = "Cleared drain holes.".to_string();
         }
         // Pre-flight trap check, also reachable here so you can re-check right after draining.
-        self.preflight_traps_section(ui);
+        self.preflight_section(ui);
     }
 
     /// Supports tool panel: Auto | Raft | Edit sub-mode pills, one sub-view at a time. Edit is
@@ -5601,18 +5712,27 @@ impl App {
             if ui.button("Cancel").clicked() {
                 job.cancel.cancel();
             }
+        } else if self.pending_slice {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Running pre-flight before slicing…");
+            });
         } else {
             ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
                 let btn = egui::Button::new(egui::RichText::new("Slice…").strong())
                     .fill(ACCENT.gamma_multiply(0.85));
-                if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                if ui
+                    .add_sized([ui.available_width(), 30.0], btn)
+                    .on_hover_text("Runs the pre-flight checks first; warns before slicing if anything's flagged.")
+                    .clicked()
+                {
                     do_slice = true;
                 }
             });
         }
 
         if do_slice {
-            self.slice();
+            self.request_slice();
         }
     }
 
@@ -5621,8 +5741,9 @@ impl App {
     /// before export, and confirms "ready" when nothing is flagged.
     fn export_preflight(&mut self, ui: &mut egui::Ui) {
         let unhealthy = self.objects.iter().filter(|o| !o.health.is_clean()).count();
-        let trap_objs = self.objects.iter().filter(|o| !o.traps.is_empty()).count();
         let trap_total: usize = self.objects.iter().map(|o| o.traps.len()).sum();
+        let island_total: usize = self.objects.iter().map(|o| o.islands.len()).sum();
+        let fresh = self.preflight_fresh();
         section(ui, "Pre-flight", |ui| {
             if self.over_height {
                 ui.colored_label(
@@ -5642,15 +5763,77 @@ impl App {
             if trap_total > 0 {
                 ui.colored_label(
                     WARN,
-                    format!("{} {trap_total} resin trap(s) on {trap_objs} object(s) — drain in Prepare ▸ Drain.", icons::WARN),
+                    format!(
+                        "{} {trap_total} resin trap(s) — drain in Prepare ▸ Drain.",
+                        icons::WARN
+                    ),
                 );
             }
-            if !self.over_height && unhealthy == 0 && trap_total == 0 {
+            if island_total > 0 {
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "{} {island_total} island(s) — support or reorient (Prepare / Layout).",
+                        icons::WARN
+                    ),
+                );
+            }
+            let clean = !self.over_height && unhealthy == 0 && trap_total == 0 && island_total == 0;
+            if clean && fresh {
+                ui.weak("✓ Pre-flight clear.");
+            } else if clean {
                 ui.weak(
-                    "No issues flagged. Run the resin-trap check in Prepare for hollowed models.",
+                    "Traps/islands not checked for the current geometry — they'll run on Slice.",
                 );
             }
         });
+    }
+
+    /// The pre-flight acknowledgment modal (raised by `gate_or_slice` when Slice found problems).
+    /// The user can **Slice anyway** — it's a heads-up, never a hard block — or Cancel. Slicing
+    /// proceeds only on explicit acknowledgment.
+    fn preflight_gate_window(&mut self, ctx: &egui::Context) {
+        if !self.show_preflight_gate {
+            return;
+        }
+        let issues = self.preflight_issues.clone();
+        let mut do_slice = false;
+        let mut cancel = false;
+        let close = modal_overlay(
+            ctx,
+            "preflight-gate",
+            "Pre-flight warnings",
+            egui::vec2(480.0, 420.0),
+            |ui| {
+                ui.label(
+                    "These may cause a failed print. Slicing anyway is fine — it's your call:",
+                );
+                ui.add_space(8.0);
+                for issue in &issues {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(WARN, icons::WARN);
+                        ui.label(issue);
+                    });
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let btn = egui::Button::new(egui::RichText::new("Slice anyway").strong())
+                        .fill(ACCENT.gamma_multiply(0.85));
+                    if ui.add(btn).clicked() {
+                        do_slice = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            },
+        );
+        if do_slice {
+            self.show_preflight_gate = false;
+            self.slice();
+        } else if cancel || close {
+            self.show_preflight_gate = false;
+        }
     }
 
     /// Full-width app status bar: last action on the left (truncating), contextual key hints for
@@ -6698,7 +6881,7 @@ impl eframe::App for App {
         self.poll_hollow();
         self.poll_support_gen();
         self.poll_support_regen(ctx);
-        self.poll_traps();
+        self.poll_preflight();
         self.poll_simulator(ctx);
         // Global keyboard shortcuts (Ctrl+Z/Y/Shift+Z undo-redo, Ctrl+S save, Ctrl+Shift+S save-as).
         // COMMAND = Ctrl/⌘ per platform. Skipped while a text field is focused so it keeps its own
@@ -6738,6 +6921,7 @@ impl eframe::App for App {
         self.handle_file_drops(ctx);
         self.settings_window(ctx);
         self.manage_window(ctx);
+        self.preflight_gate_window(ctx);
         egui::TopBottomPanel::top("menubar").show(ctx, |ui| self.menu_bar(ui));
         // Project scope (printer + resin + build volume) sits directly under the menubar — above the
         // workflow stages, since it's a project-wide choice, not a per-stage step.
@@ -7394,14 +7578,21 @@ fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     }
 }
 
-/// Draw a magenta-red wireframe box around each resin trap found by the last pre-flight check.
-/// Traps are already in world space (detection returns world coordinates), so they draw directly.
-/// They go in the **overlay** channel (depth-test disabled) because a trap is an *enclosed* void —
-/// its box sits inside the model and the opaque surface would otherwise hide it entirely.
-fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+/// Draw the pre-flight markers: a **magenta** wireframe box around each resin trap and a **cyan**
+/// one around each island. Both are already world-space and go in the **overlay** channel
+/// (depth-test disabled), so a box inside/behind the model still shows.
+fn add_preflight_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     for obj in objects {
         for trap in &obj.traps {
             wire_box(&mut scene.overlay, trap.aabb.min, trap.aabb.max, COLOR_TRAP);
+        }
+        for island in &obj.islands {
+            wire_box(
+                &mut scene.overlay,
+                island.aabb.min,
+                island.aabb.max,
+                COLOR_ISLAND,
+            );
         }
     }
 }

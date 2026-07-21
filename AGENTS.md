@@ -179,42 +179,42 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   invalidation), drawn as orange ring markers, and **persisted verbatim** in the project
   (`ProjectObject.drain_holes`). UI: a Drain holes section in the Prepare tab. (Auto lowest-point
   placement + conical holes are noted follow-ups.)
-- **Resin-trap pre-flight** (`oni-slice/src/trap.rs`, `detect_resin_traps`). A **resin trap** is an
-  empty pocket fully enclosed by cured material (a hollowed cavity with no drain) — it traps uncured
-  resin and causes suction-cup delamination or a blowout. Detection voxelizes the **final printable
-  geometry** through `MultiSlicer` (the export compositor, so the hollow cavity is carved even-odd
-  **and** drain channels are subtracted), pads one empty cell on all six faces, **flood-fills the
-  empty cells from the boundary**, and reports every empty component the flood can't reach as a
-  `ResinTrap` (world AABB + centroid + volume). Because it's the real compositor, adding a drain hole
-  opens a channel and the trap clears — the "did my drain actually release it?" loop is exact.
-  Supports are excluded (they don't seal cavities; detection is independent of support state).
-  **THE GOTCHA (learned the hard way):** the scanline rasterizer drops a whole row when a triangle
+- **Pre-flight checks** (`oni-slice/src/trap.rs`) — **resin traps** + **islands**, the mirror-image
+  failures, from **one voxelization** of the final printable geometry. A **resin trap** is empty
+  space fully enclosed by cured material (a hollow with no drain → suction/blowout); an **island** is
+  cured material with no path to the plate (prints detached → falls in the vat). The grid is built
+  through `MultiSlicer` (the export compositor, so hollow shell, drains **and** supports/raft are all
+  reflected), padded one empty cell on all faces, shifted so the plate is at grid layer ~1.
+  `detect_resin_traps` **floods empty from the boundary** — unreached empty = a `ResinTrap`.
+  `detect_preflight` additionally **floods solid 26-connected up from the plate** (real z ≈ 0) —
+  unreached solid = an `Island`; the 26-conn diagonal reach lets steep-but-attached features stay
+  grounded on the coarse grid (matching the support detector's 3×3-dilation tolerance). One grid
+  serves both: **supports are attached** (islands need them to see what anchors the model) and thin
+  exterior geometry can't seal a cavity, so traps are unaffected. Both report world AABB + centroid +
+  volume; capped at 256³ cells (min 0.3 mm), min-volume + 4-cell floors drop specks. **THE GOTCHA
+  (learned the hard way for traps):** the scanline rasterizer drops a whole row when a triangle
   diagonal's cross-section endpoint lands exactly on the row's single scan line (even crossings
-  cancel); at coarse voxel resolution that 1-row gap tunnels through a wall and a sealed cavity
-  leaks (false negative). Fixed by voxelizing with **`AntiAlias::Grayscale{samples:4}` and treating
-  any nonzero coverage as solid** — multiple sub-scanlines mean at least one avoids the degeneracy,
-  so walls stay watertight (over-sealing edge cells is the safe direction; it can never open a false
-  channel through solid material). Per-object; capped at 256³ cells (min 0.3 mm), min-volume + 4-cell
-  floors drop voxel specks. **App wiring** (`oni-app`): `SceneObject.traps: Vec<ResinTrap>` (world
-  space, advisory — not persisted, not in the undo signature) + a `trap_key` hash of the trap
-  geometry (placement/lift/hollow/drains); a **whole-plate background job** (`trap_job`,
-  `start_trap_check`/`poll_traps` — one at a time, keyed to stable object ids) runs it off the UI
-  thread (a per-object `SolidGrid`-cost sweep would freeze a full plate). The job snapshots each
-  object's `trap_key()` at start; `poll_traps` **discards any result whose object moved/reshaped
-  mid-compute** (key mismatch → its world-space traps are for the old placement), reports how many
-  were skipped, and leaves them unmarked until re-checked. UI: a **Resin traps**
-  section in the Prepare ▸ Hollow panel with a "Check for resin traps" button (spinner while
-  running) + a plate-total warning; each trap draws as a **magenta wireframe box**
-  (`add_trap_markers_to_scene` / `COLOR_TRAP`, distinct from the orange drain markers you fix it
-  with). **The box goes in the `Scene::overlay` channel, NOT `grid`** — a trap is an *enclosed*
-  void, so its box sits inside the model and the opaque surface would hide it; the overlay pass
-  (`overlay_pipeline` in `viewport.rs`) is a LineList drawn **last with depth-test disabled**
-  (`make_pipeline(.., depth_test=false)` → `CompareFunction::Always`, no depth write) so it renders
-  *through* geometry. (Surface markers — drain/defect/unsupported — stay in `grid`, depth-tested and
-  normal-lifted, since they're on the outer surface.) Markers auto-clear in `rebuild` when
-  `trap_key` changes (stale geometry). Verified
-  end-to-end (real surface-nets hollow shell → 1 trap → drain hole → 0). Follow-ups: print-resolution
-  island/suction-cup pass (open-bottom cups that seal enough to suck), click-a-trap-to-drop-a-drain.
+  cancel); at coarse resolution that 1-row gap tunnels through a wall and a sealed cavity leaks.
+  Fixed by voxelizing with **`AntiAlias::Grayscale{samples:4}`, any nonzero coverage = solid** — a
+  sub-scanline dodges the degeneracy, walls stay watertight (over-sealing edge cells is the safe
+  direction). **App wiring** (`oni-app`): `SceneObject.{traps,islands}` (world-space, advisory —
+  not persisted, not in undo) + a `preflight_key` hash of the pre-flight geometry
+  (placement/lift/hollow/drains **and the support structure**, since supports ground islands); a
+  **whole-plate background job** (`preflight_job`, `run_preflight_check`/`poll_preflight`, input =
+  `positioned_for_slice`) runs it off the UI thread, snapshots each object's key at start and
+  **discards any result whose object changed mid-compute**. UI: a **Pre-flight checks** section in
+  Prepare ▸ Hollow **and** Drain (shared `preflight_section`) with a "Check traps + islands" button;
+  traps draw as **magenta** wire boxes, islands as **cyan** (`COLOR_ISLAND`), both in the
+  `Scene::overlay` channel (depth-test-disabled `overlay_pipeline`, drawn last) so a box inside/behind
+  the model still shows. Markers auto-clear in `rebuild` on `preflight_key` change. **Export gate
+  (decided 2026-07, user):** Slice routes through `request_slice` → if the pre-flight is stale/unrun
+  it **auto-runs** first (`pending_slice`), then `gate_or_slice` collects issues (over-height, mesh,
+  traps, islands) and, if any, raises the **`preflight_gate_window` acknowledgment modal** — "Slice
+  anyway" / "Cancel". Printing is **never hard-blocked** (your call), but you always see the warning
+  first; a clean plate slices with no modal. Verified end-to-end: one voxelization finds a trap +
+  an island together; a floating box is flagged, the same box on the plate is grounded, a pillar
+  clears it. Follow-ups: suction-cup detection (open-bottom cups that seal enough to suck — the trap
+  flood only catches fully-enclosed voids), click-a-region-to-fix.
 - **Auto-orient** (`oni-geo/src/orient.rs`, `best_orientation`). Rotates a model to minimize the
   area needing support. **Objective = supported overhang area** — the exact criterion the generator
   uses (`normal·down > cos(overhang_angle)`), so minimizing it minimizes the support points (and
@@ -476,10 +476,10 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   then `ui.end_row()`; numeric fields carry unit suffixes and **every input has a tooltip**. Panels
   **show everything by default** (user-chosen over hide-behind-Advanced): the Supports "Advanced"
   `CollapsingHeader` now `default_open(true)` — all params visible on load, still collapsible; the
-  `reset_btn` ↺ still marks per-field deviations. **Pre-flight surfacing:** the resin-trap check is a
-  shared `preflight_traps_section` shown in **both** the Hollow and Drain tool panels (reachable
-  right after hollowing *or* draining), and Export shows an `export_preflight` summary (over-height +
-  mesh issues + traps) above Slice as a final gate.
+  `reset_btn` ↺ still marks per-field deviations. **Pre-flight surfacing:** the unified traps+islands
+  check is a shared `preflight_section` shown in **both** the Hollow and Drain tool panels, Export
+  shows an `export_preflight` summary above Slice, and Slice itself runs it + gates via the
+  `preflight_gate_window` modal (see the pre-flight contract note above).
   The **view controls** (Projection + 3D/2D combos, and a **Supports** visibility checkbox) float in
   `viewport_overlay`: an `egui::Area` pinned **snug in the central rect's top-right corner** (pivot
   RIGHT_TOP, `VIEW_OVERLAY_MARGIN` = 12 px; `fixed_pos` against the computed rect tracks
@@ -651,12 +651,12 @@ the standing "what's missing" list — pull from Tier 1 first.
 - **Printer library breadth.** Bundled profiles are Elegoo-only; "my printer isn't listed" is a
   first-run dealbreaker. Mostly data entry + `default_format` per machine. Pairs with the Phase 2
   "expanded profiles" note above and the Phase 3 community library.
-- **Pre-flight failure detection.** **Resin-trap detection is DONE** (`trap.rs`, 2026-07 — enclosed
-  voids flagged as magenta boxes, cleared by drain holes; see Format/Prepare notes). Remaining: a
-  print-resolution **island browser** (support detection's island pass is coarse; the simulator
-  defers failure flagging) and **suction-cup detection** (open-bottom cavities that seal enough to
-  suck on peel — the trap flood only catches fully-enclosed voids). The layer pipeline + 2D view are
-  the substrate for the island browser.
+- **Pre-flight failure detection.** **Traps + islands are DONE** (`trap.rs`, 2026-07 — one
+  voxelization flags enclosed voids (magenta) and ungrounded solid (cyan); runs on demand and on
+  Slice behind an acknowledgment gate; covers pre-supported/supportless models since it checks the
+  final geometry, not the generator's output — see the Prepare contract note). Remaining:
+  **suction-cup detection** (open-bottom cavities that seal enough to suck on peel — the trap flood
+  only catches fully-enclosed voids); a per-layer **failure browser** in the simulator.
 - **Auto-orient — DONE** (`orient.rs`, 2026-07; Layout ▸ Transform button + `Settings.orient_quality`
   Fast/Balanced/Thorough — see the key-contracts note). Follow-up: background the Thorough tier on
   huge meshes (~2 s today); optional secondary objectives (minimize footprint/cross-section, keep

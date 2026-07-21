@@ -24,4 +24,6 @@ pub use multi::MultiSlicer;
 pub use rle::{runs, Run, Runs};
 pub use slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
 pub use timings::SliceTimings;
-pub use trap::{detect_resin_traps, ResinTrap, TrapParams};
+pub use trap::{
+    detect_preflight, detect_resin_traps, Island, PreflightReport, ResinTrap, TrapParams,
+};

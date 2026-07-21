@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Resin-trap (enclosed-void) pre-flight detection.
+//! Pre-flight geometry checks: **resin traps** and **islands** — mirror-image failures found from
+//! one voxelization of the final printable geometry.
 //!
-//! A **resin trap** is a pocket of empty space fully enclosed by cured material: uncured resin can't
-//! escape it during the print, causing suction-cup delamination on peel or a pressure blowout. The
-//! classic case is a model hollowed with no drain hole — the cavity is sealed.
+//! A **resin trap** is empty space fully enclosed by cured material (a hollow with no drain): resin
+//! can't escape it, causing suction delamination on peel or a blowout. An **island** is the opposite
+//! — cured material with no path down to the build plate: it prints detached and falls into the vat.
 //!
-//! Detection voxelizes the **final printable geometry** — the model with its hollow cavity carved
-//! and its drain channels cut — into a 3D occupancy grid, then flood-fills the *empty* cells from
-//! the grid boundary. Any empty cell the flood can't reach is enclosed → a trap. Crucially the grid
-//! is built through [`MultiSlicer`], the same compositor the exporter uses, so the hollow shell
-//! (carved even-odd) **and** the drain holes (`erase_drain_holes` subtracts them from the composited
-//! layer) are both reflected: adding a drain hole opens a channel from the cavity to the boundary,
-//! the flood reaches it, and the trap clears — exactly the "did my drain actually release it?" loop.
+//! Both come from a single occupancy grid built through [`MultiSlicer`] (the same compositor the
+//! exporter uses, so the hollow shell, drain holes **and** any supports/raft are all reflected).
+//! [`detect_resin_traps`] flood-fills the *empty* cells from the grid boundary — any empty cell it
+//! can't reach is enclosed = a **trap** (so adding a drain hole opens a channel and clears it).
+//! [`detect_preflight`] additionally floods the *solid* cells (26-connected) up from the plate — any
+//! solid cell it can't reach is floating = an **island** (so a support pillar to the plate grounds
+//! it and clears it). Because islands need the supports attached to see what anchors the model but
+//! traps are unaffected by thin exterior geometry, one grid serves both.
 //!
-//! The grid is padded one empty cell on all six faces so the exterior is a single connected shell to
-//! seed from (a cavity open only at the model's base still counts as drained). Supports are **not**
-//! included: they don't seal cavities and detection should be independent of support state. Results
-//! come back in the models' own world frame.
+//! The grid is padded one empty cell on all six faces (the exterior is a single connected shell to
+//! seed the trap flood from), shifted up so the plate sits at grid layer ~1. Results are in the
+//! models' own world frame.
 
 use crate::multi::MultiSlicer;
 use crate::slicer::{SliceParams, Slicer};
@@ -24,7 +25,7 @@ use glam::{Vec2, Vec3};
 use oni_geo::{Aabb, PositionedModel};
 use oni_types::{AntiAlias, Mirror, Resolution};
 
-/// One detected enclosed void, in world coordinates.
+/// One detected enclosed void (resin trap), in world coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResinTrap {
     /// World-space bounding box of the enclosed empty region.
@@ -35,12 +36,32 @@ pub struct ResinTrap {
     pub volume_mm3: f32,
 }
 
-/// Detection tuning.
+/// One detected **island** — a region of cured material with no path down to the build plate. It
+/// prints detached (falls into the vat / cures in the wrong place). The mirror image of a trap: a
+/// trap is enclosed *empty*, an island is ungrounded *solid*.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Island {
+    /// World-space bounding box of the floating solid region.
+    pub aabb: Aabb,
+    /// World centroid — where to point a support or the user's attention.
+    pub centroid: Vec3,
+    /// Approximate floating volume (voxel count × cell³), mm³.
+    pub volume_mm3: f32,
+}
+
+/// Both pre-flight findings from a single voxelization of the final printable geometry.
+#[derive(Debug, Clone, Default)]
+pub struct PreflightReport {
+    pub traps: Vec<ResinTrap>,
+    pub islands: Vec<Island>,
+}
+
+/// Detection tuning (shared by traps + islands).
 #[derive(Debug, Clone, Copy)]
 pub struct TrapParams {
-    /// Ignore voids smaller than this (mm³) — voxel-scale specks aren't print failures.
+    /// Ignore regions smaller than this (mm³) — voxel-scale specks aren't print failures.
     pub min_volume_mm3: f32,
-    /// Per-axis cell cap (bounds memory: 256³ ≈ 16 M cells × 2 masks ≈ 33 MB).
+    /// Per-axis cell cap (bounds memory: 256³ ≈ 16 M cells × a few masks ≈ tens of MB).
     pub max_cells_per_axis: usize,
     /// Floor on the voxel edge (mm); the grid never gets finer than this even for tiny models.
     pub min_cell_mm: f32,
@@ -56,16 +77,28 @@ impl Default for TrapParams {
     }
 }
 
-/// Detect resin traps in the union of `models` (each already positioned, with its hollow shell +
-/// drain holes attached; supports are ignored). Empty when there's no geometry.
-pub fn detect_resin_traps(models: &[PositionedModel], params: &TrapParams) -> Vec<ResinTrap> {
+/// The voxelized occupancy grid of the final printable geometry, plus the frame data to map cells
+/// back to world coordinates. `occ` is indexed `(k*ny + j)*nx + i`; `(ox, oy)` is the world XY of
+/// cell (0,0)'s min corner; the whole grid is shifted up by `shift_z` (subtract it to un-shift Z),
+/// with a one-cell empty margin on every face.
+struct Occupancy {
+    occ: Vec<bool>,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cell: f32,
+    ox: f32,
+    oy: f32,
+    shift_z: f32,
+}
+
+/// Voxelize `models` (each positioned, with hollow shell + drain holes + any supports attached)
+/// through the export compositor, so the grid reflects exactly what prints. `None` for no geometry.
+fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Occupancy> {
     let bb = models
         .iter()
         .filter_map(|m| m.world_aabb())
-        .reduce(|a, b| a.union(&b));
-    let Some(bb) = bb else {
-        return Vec::new();
-    };
+        .reduce(|a, b| a.union(&b))?;
     let size = bb.size();
     let max_dim = size.x.max(size.y).max(size.z).max(1.0);
     let cell = (max_dim / params.max_cells_per_axis as f32).max(params.min_cell_mm);
@@ -79,7 +112,7 @@ pub fn detect_resin_traps(models: &[PositionedModel], params: &TrapParams) -> Ve
     let span = |extent: f32| ((extent + 2.0 * cell) / cell).ceil() as usize + 1;
     let (nx, ny, nz) = (span(size.x), span(size.y), span(size.z));
     if nx == 0 || ny == 0 || nz == 0 {
-        return Vec::new();
+        return None;
     }
 
     let shifted: Vec<PositionedModel> = models
@@ -117,8 +150,38 @@ pub fn detect_resin_traps(models: &[PositionedModel], params: &TrapParams) -> Ve
             }
         }
     }
+    Some(Occupancy {
+        occ,
+        nx,
+        ny,
+        nz,
+        cell,
+        ox,
+        oy,
+        shift_z,
+    })
+}
 
-    detect_in_occupancy(&occ, nx, ny, nz, cell, ox, oy, shift_z, params)
+/// Detect resin traps in the union of `models`. Empty when there's no geometry.
+pub fn detect_resin_traps(models: &[PositionedModel], params: &TrapParams) -> Vec<ResinTrap> {
+    match build_occupancy(models, params) {
+        Some(g) => traps_in_occupancy(&g, params),
+        None => Vec::new(),
+    }
+}
+
+/// The full pre-flight: one voxelization of the final printable geometry (model + hollow + drain +
+/// **supports/raft**), then extract **both** enclosed voids (traps) and ungrounded solid (islands).
+/// Supports must be attached for the island grounding to see what actually anchors the model; they
+/// don't affect traps (thin exterior geometry can't seal a cavity), so one grid serves both.
+pub fn detect_preflight(models: &[PositionedModel], params: &TrapParams) -> PreflightReport {
+    match build_occupancy(models, params) {
+        Some(g) => PreflightReport {
+            traps: traps_in_occupancy(&g, params),
+            islands: islands_in_occupancy(&g, params),
+        },
+        None => PreflightReport::default(),
+    }
 }
 
 /// The flood-fill core, split out so it can be unit-tested on hand-built occupancy. `occ` is indexed
@@ -217,7 +280,12 @@ fn detect_in_occupancy(
                 if comp.len() < min_cells {
                     continue;
                 }
-                traps.push(trap_from_cells(&comp, cell, ox, oy, shift_z));
+                let (aabb, centroid, volume_mm3) = region_from_cells(&comp, cell, ox, oy, shift_z);
+                traps.push(ResinTrap {
+                    aabb,
+                    centroid,
+                    volume_mm3,
+                });
             }
         }
     }
@@ -265,15 +333,156 @@ fn flood(
     }
 }
 
-/// Build a world-frame trap from a component's cells. Cell `(i,j,k)` spans world (shifted) box
-/// `[ox+i·cell, ox+(i+1)·cell] × … × [k·cell, (k+1)·cell]`; the Z is un-shifted by `shift_z`.
-fn trap_from_cells(
+/// `traps_in_occupancy` / `islands_in_occupancy`: adapt the packed [`Occupancy`] to the arg-list
+/// cores below (which the unit tests drive directly on hand-built grids).
+fn traps_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<ResinTrap> {
+    detect_in_occupancy(
+        &g.occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z, params,
+    )
+}
+fn islands_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<Island> {
+    islands_in_grid(
+        &g.occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z, params,
+    )
+}
+
+/// Island detection: **solid** cells with no path down to the build plate print detached. Flood
+/// grounding **26-connected** (in-plane + vertical + diagonals) up from the cells touching the
+/// plate (real z ≈ 0); the diagonal reach lets a steep-but-attached feature that shifts a cell per
+/// layer stay grounded on the coarse grid (the same tolerance the support detector's 3×3 dilation
+/// gives). Any solid cell the flood misses is floating → grouped into components = islands.
+#[allow(clippy::too_many_arguments)]
+fn islands_in_grid(
+    occ: &[bool],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cell: f32,
+    ox: f32,
+    oy: f32,
+    shift_z: f32,
+    params: &TrapParams,
+) -> Vec<Island> {
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+    let n = nx * ny * nz;
+    // 26-connected neighbour offsets (all but the centre).
+    let mut nbr: Vec<(isize, isize, isize)> = Vec::with_capacity(26);
+    for dk in -1..=1 {
+        for dj in -1..=1 {
+            for di in -1..=1 {
+                if (di, dj, dk) != (0, 0, 0) {
+                    nbr.push((di, dj, dk));
+                }
+            }
+        }
+    }
+    let push_solid = |ni: isize, nj: isize, nk: isize, mask: &mut [bool], st: &mut Vec<_>| {
+        if ni < 0 || nj < 0 || nk < 0 || ni as usize >= nx || nj as usize >= ny || nk as usize >= nz
+        {
+            return;
+        }
+        let (ui, uj, uk) = (ni as usize, nj as usize, nk as usize);
+        let c = idx(ui, uj, uk);
+        if occ[c] && !mask[c] {
+            mask[c] = true;
+            st.push((ui, uj, uk));
+        }
+    };
+
+    // 1) Seed grounding from solid cells touching the plate (world z within one cell of 0), then
+    //    flood 26-connected over solid.
+    let mut grounded = vec![false; n];
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    for k in 0..nz {
+        let real_z_top = (k as f32 + 1.0) * cell - shift_z; // cell's upper face in world Z
+        if real_z_top > cell {
+            continue; // above the plate band
+        }
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = idx(i, j, k);
+                if occ[c] && !grounded[c] {
+                    grounded[c] = true;
+                    stack.push((i, j, k));
+                }
+            }
+        }
+    }
+    while let Some((i, j, k)) = stack.pop() {
+        for &(di, dj, dk) in &nbr {
+            push_solid(
+                i as isize + di,
+                j as isize + dj,
+                k as isize + dk,
+                &mut grounded,
+                &mut stack,
+            );
+        }
+    }
+
+    // 2) Ungrounded solid = floating; group into 26-connected components.
+    let mut seen = vec![false; n];
+    let mut islands = Vec::new();
+    let cell3 = cell * cell * cell;
+    let min_cells = (params.min_volume_mm3 / cell3).ceil() as usize;
+    let min_cells = min_cells.max(4);
+    for k0 in 0..nz {
+        for j0 in 0..ny {
+            for i0 in 0..nx {
+                let c = idx(i0, j0, k0);
+                if !occ[c] || grounded[c] || seen[c] {
+                    continue;
+                }
+                let mut comp: Vec<(usize, usize, usize)> = Vec::new();
+                stack.clear();
+                stack.push((i0, j0, k0));
+                seen[c] = true;
+                while let Some((i, j, k)) = stack.pop() {
+                    comp.push((i, j, k));
+                    for &(di, dj, dk) in &nbr {
+                        let (ni, nj, nk) = (i as isize + di, j as isize + dj, k as isize + dk);
+                        if ni < 0
+                            || nj < 0
+                            || nk < 0
+                            || ni as usize >= nx
+                            || nj as usize >= ny
+                            || nk as usize >= nz
+                        {
+                            continue;
+                        }
+                        let (ui, uj, uk) = (ni as usize, nj as usize, nk as usize);
+                        let nc = idx(ui, uj, uk);
+                        if occ[nc] && !grounded[nc] && !seen[nc] {
+                            seen[nc] = true;
+                            stack.push((ui, uj, uk));
+                        }
+                    }
+                }
+                if comp.len() < min_cells {
+                    continue;
+                }
+                let (aabb, centroid, volume_mm3) = region_from_cells(&comp, cell, ox, oy, shift_z);
+                islands.push(Island {
+                    aabb,
+                    centroid,
+                    volume_mm3,
+                });
+            }
+        }
+    }
+    islands.sort_by(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));
+    islands
+}
+
+/// World-frame `(aabb, centroid, volume)` for a component's cells. Cell `(i,j,k)` spans the shifted
+/// box `[ox+i·cell, ox+(i+1)·cell] × … × [k·cell, (k+1)·cell]`; Z is un-shifted by `shift_z`.
+fn region_from_cells(
     cells: &[(usize, usize, usize)],
     cell: f32,
     ox: f32,
     oy: f32,
     shift_z: f32,
-) -> ResinTrap {
+) -> (Aabb, Vec3, f32) {
     let (mut i0, mut j0, mut k0) = (usize::MAX, usize::MAX, usize::MAX);
     let (mut i1, mut j1, mut k1) = (0usize, 0usize, 0usize);
     let (mut sx, mut sy, mut sz) = (0.0f64, 0.0f64, 0.0f64);
@@ -299,11 +508,11 @@ fn trap_from_cells(
         oy + (j1 + 1) as f32 * cell,
         (k1 + 1) as f32 * cell - shift_z,
     );
-    ResinTrap {
-        aabb: Aabb { min, max },
-        centroid: Vec3::new((sx / m) as f32, (sy / m) as f32, (sz / m) as f32),
-        volume_mm3: cells.len() as f32 * cell * cell * cell,
-    }
+    (
+        Aabb { min, max },
+        Vec3::new((sx / m) as f32, (sy / m) as f32, (sz / m) as f32),
+        cells.len() as f32 * cell * cell * cell,
+    )
 }
 
 #[cfg(test)]
@@ -468,6 +677,87 @@ mod tests {
         assert!(
             detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default()).is_empty(),
             "a drained cavity must no longer trap"
+        );
+    }
+
+    // --- Islands (ungrounded solid) ---
+
+    /// Islands with `shift_z = 1` (= one cell), matching the real detector where a plate-resting
+    /// model's base lands one cell above the empty bottom pad. So the plate band is grid layer 1.
+    fn detect_islands(occ: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<Island> {
+        islands_in_grid(
+            occ,
+            nx,
+            ny,
+            nz,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            &TrapParams {
+                min_volume_mm3: 0.0,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn grounded_column_is_not_an_island() {
+        // A solid column from the plate band (k=1) up: connected to the plate → grounded.
+        let (nx, ny, nz) = (5, 5, 10);
+        let occ = grid(nx, ny, nz, |i, j, k| {
+            i == 2 && j == 2 && (1..=8).contains(&k)
+        });
+        assert!(
+            detect_islands(&occ, nx, ny, nz).is_empty(),
+            "a grounded column is fine"
+        );
+    }
+
+    #[test]
+    fn floating_block_is_an_island() {
+        // A 2×2×2 block up at k=5..6 with an empty gap below it → not grounded → one island.
+        let (nx, ny, nz) = (7, 7, 10);
+        let occ = grid(nx, ny, nz, |i, j, k| {
+            (2..=3).contains(&i) && (2..=3).contains(&j) && (5..=6).contains(&k)
+        });
+        let is = detect_islands(&occ, nx, ny, nz);
+        assert_eq!(is.len(), 1, "the floating block is one island");
+        assert_eq!(is[0].volume_mm3, 8.0);
+    }
+
+    #[test]
+    fn island_clears_once_a_pillar_grounds_it() {
+        // Same floating block, now with a column down to the plate band → grounded, no island.
+        let (nx, ny, nz) = (7, 7, 10);
+        let block = |i: usize, j: usize, k: usize| {
+            (2..=3).contains(&i) && (2..=3).contains(&j) && (5..=6).contains(&k)
+        };
+        let pillar = |i: usize, j: usize, k: usize| i == 2 && j == 2 && (1..=5).contains(&k);
+        let occ = grid(nx, ny, nz, |i, j, k| block(i, j, k) || pillar(i, j, k));
+        assert!(
+            detect_islands(&occ, nx, ny, nz).is_empty(),
+            "a pillar to the plate grounds the block"
+        );
+    }
+
+    #[test]
+    fn floating_mesh_end_to_end_is_an_island() {
+        // A solid box floating 5 mm above the plate (no supports) → prints detached → island.
+        let floater = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::splat(8.0));
+        let pm = PositionedModel::new(floater);
+        let report = detect_preflight(std::slice::from_ref(&pm), &TrapParams::default());
+        assert_eq!(report.islands.len(), 1, "a floating box is one island");
+        assert!(report.traps.is_empty(), "a solid box has no cavity");
+
+        // The same box resting on the plate is grounded → no island.
+        let grounded = box_mesh(Vec3::ZERO, Vec3::splat(8.0));
+        let pm = PositionedModel::new(grounded);
+        assert!(
+            detect_preflight(std::slice::from_ref(&pm), &TrapParams::default())
+                .islands
+                .is_empty(),
+            "a plate-resting box is grounded"
         );
     }
 }
