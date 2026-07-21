@@ -4185,6 +4185,157 @@ impl App {
             });
     }
 
+    /// Project-scope bar (Printer + Resin + build volume) directly under the menubar. The printer
+    /// sets the build volume / over-height check / default format and the resin sets exposure +
+    /// motion, so both are **project-wide** choices — not an Export-stage afterthought. It states
+    /// what the project targets; the pre-flight checks live in the Prepare tools.
+    fn project_bar(&mut self, ctx: &egui::Context) {
+        let prev_printer = self.printer_idx;
+        let prev_resin = self.resin_idx;
+        let mut open_printer_editor = false;
+        let mut open_resin_editor = false;
+
+        // Read-only display data (the combo closures only mutate the selection indices).
+        let printer_names: Vec<String> = self
+            .printer_ids
+            .iter()
+            .map(|id| {
+                self.reg
+                    .printer(id)
+                    .map(|p| p.meta.name.clone())
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect();
+        let resin_names: Vec<String> = self
+            .resin_ids
+            .iter()
+            .map(|id| {
+                self.reg
+                    .resin(id)
+                    .map(|r| r.meta.name.clone())
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect();
+        let cur_printer = self.current_printer();
+        let printer_id: Option<String> = cur_printer.as_ref().map(|p| p.meta.id.0.clone());
+        // Resin picker shows generics + resins tuned for the selected printer (see resin affinity).
+        let resin_visible: Vec<bool> = self
+            .resin_ids
+            .iter()
+            .map(|id| match &printer_id {
+                Some(pid) => self
+                    .reg
+                    .resin(id)
+                    .is_none_or(|r| self.reg.resin_targets_printer(r, pid.as_str())),
+                None => true,
+            })
+            .collect();
+        let build = cur_printer.as_ref().map(|p| p.build_size());
+        let over_height = self.over_height;
+        let top_z = self
+            .object_aabbs
+            .iter()
+            .map(|bb| bb.max.z)
+            .fold(0.0_f32, f32::max);
+
+        egui::TopBottomPanel::top("project-bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_gray(27))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Printer").color(ACCENT).strong());
+                    egui::ComboBox::from_id_salt("project-printer")
+                        .selected_text(
+                            printer_names
+                                .get(self.printer_idx)
+                                .cloned()
+                                .unwrap_or_else(|| "—".into()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (i, name) in printer_names.iter().enumerate() {
+                                ui.selectable_value(&mut self.printer_idx, i, name.clone());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Target printer — sets the build volume, over-height check and default format.");
+                    if ui
+                        .button(icons::EDIT)
+                        .on_hover_text("Edit printer")
+                        .clicked()
+                    {
+                        open_printer_editor = true;
+                    }
+
+                    ui.add_space(16.0);
+                    ui.label(egui::RichText::new("Resin").color(ACCENT).strong());
+                    egui::ComboBox::from_id_salt("project-resin")
+                        .selected_text(
+                            resin_names
+                                .get(self.resin_idx)
+                                .cloned()
+                                .unwrap_or_else(|| "—".into()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (i, name) in resin_names.iter().enumerate() {
+                                // Only this printer's resins (+ generics); keep the current
+                                // selection visible so it's never silently lost after a retag.
+                                if resin_visible[i] || i == self.resin_idx {
+                                    ui.selectable_value(&mut self.resin_idx, i, name.clone());
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Print resin — sets exposure times, bottom layers and lift/retract motion.");
+                    if ui.button(icons::EDIT).on_hover_text("Edit resin").clicked() {
+                        open_resin_editor = true;
+                    }
+
+                    // Build-volume readout + over-height warning, pinned to the right edge.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match build {
+                            Some((x, y, z)) => {
+                                if over_height {
+                                    ui.colored_label(WARN, format!("{} {top_z:.0} > {z:.0} mm Z", icons::WARN))
+                                        .on_hover_text("A model exceeds the printer's build height — scale down or reposition it.");
+                                    ui.add_space(10.0);
+                                }
+                                ui.weak(format!("{x:.0}×{y:.0}×{z:.0} mm"))
+                                    .on_hover_text("Printer build volume (X × Y × Z).");
+                            }
+                            None => {
+                                ui.colored_label(WARN, "No printer — Manage ▸ Printers");
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Deferred side effects (mirror the old Export-tab handling).
+        if self.printer_idx != prev_printer {
+            self.frame_build_volume();
+            self.ensure_valid_resin();
+            self.needs_rebuild = true;
+        }
+        if self.resin_idx != prev_resin {
+            self.needs_rebuild = true;
+        }
+        if open_printer_editor {
+            self.manage_tab = ManageTab::Printers;
+            self.show_manage = true;
+            self.show_settings = false;
+            self.begin_edit_printer();
+        }
+        if open_resin_editor {
+            self.manage_tab = ManageTab::Resins;
+            self.show_manage = true;
+            self.show_settings = false;
+            self.begin_edit_resin();
+        }
+    }
+
     /// Layout stage: objects on the plate + the selected object's transform (the only stage with
     /// active gizmos — drag a gizmo arm to move/rotate/scale; the body and empty space orbit).
     fn layout_tab(&mut self, ui: &mut egui::Ui) {
@@ -4271,55 +4422,71 @@ impl App {
 
         if let Some(s) = self.selected {
             section(ui, "Transform", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Gizmo");
-                    changed |= ui
-                        .selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move")
-                        .changed();
-                    changed |= ui
-                        .selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate")
-                        .changed();
-                    changed |= ui
-                        .selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale")
-                        .changed();
-                    changed |= ui
-                        .selectable_value(&mut self.gizmo_mode, GizmoMode::None, "None")
-                        .on_hover_text("Hide the gizmo and lock transforms (drag just orbits).")
-                        .changed();
+                form(ui, "transform", |ui| {
+                    ui.label("Gizmo").on_hover_text(
+                        "Which drag handle shows on the model. Only a drag on a gizmo arm \
+                         transforms; a drag on the body or empty space orbits the camera.",
+                    );
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut self.gizmo_mode, GizmoMode::None, "None")
+                            .on_hover_text("Hide the gizmo and lock transforms (drag just orbits).")
+                            .changed();
+                    });
+                    ui.end_row();
+                    if let Some(o) = self.objects.get_mut(s) {
+                        ui.label("Rotate °")
+                            .on_hover_text("Orientation about each axis (degrees). Tilting X/Y regenerates supports.");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X "))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y "))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z "))
+                                .changed();
+                        });
+                        ui.end_row();
+                        ui.label("Scale %").on_hover_text(
+                            "Uniform scale of the model (percent of its imported size).",
+                        );
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut o.scale_pct)
+                                    .speed(0.5)
+                                    .suffix(" %"),
+                            )
+                            .changed();
+                        ui.end_row();
+                        o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
+                        ui.label("Position mm").on_hover_text(
+                            "Placement on the plate: X/Y across the bed, Z lifts off the plate.",
+                        );
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X "))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y "))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z "))
+                                .changed();
+                        });
+                        ui.end_row();
+                    }
                 });
-                if let Some(o) = self.objects.get_mut(s) {
-                    ui.horizontal(|ui| {
-                        ui.label("Rotate °");
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X "))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y "))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z "))
-                            .changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Scale %");
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut o.scale_pct).speed(0.5))
-                            .changed();
-                    });
-                    o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Position mm");
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X "))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y "))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z "))
-                            .changed();
-                    });
-                }
             });
         } else if !self.objects.is_empty() {
             ui.weak("Select an object to move, rotate or scale it.");
@@ -4371,8 +4538,9 @@ impl App {
         let names: Vec<String> = self.objects.iter().map(|o| o.name.clone()).collect();
         let current = self.selected.and_then(|s| names.get(s).cloned());
         let mut pick: Option<usize> = None;
-        ui.horizontal(|ui| {
-            ui.label("Object");
+        form(ui, "prepare-object-row", |ui| {
+            ui.label("Object")
+                .on_hover_text("Which object the tools below act on — switch objects without leaving the active tool.");
             egui::ComboBox::from_id_salt("prepare-object")
                 .selected_text(current.unwrap_or_else(|| "Select an object…".into()))
                 .show_ui(ui, |ui| {
@@ -4382,6 +4550,7 @@ impl App {
                         }
                     }
                 });
+            ui.end_row();
         });
         if let Some(i) = pick {
             if self.selected != Some(i) {
@@ -4416,20 +4585,33 @@ impl App {
                 .get(s)
                 .map(|o| o.hollow_shell.is_some())
                 .unwrap_or(false);
-            ui.horizontal(|ui| {
-                ui.label("Wall thickness mm");
+            form(ui, "hollow", |ui| {
+                ui.label("Wall thickness")
+                    .on_hover_text("Thickness of the shell left behind (mm). Thinner saves resin but risks weak/warped walls; hollowing carves an inner shell this far inside the surface.");
                 ui.add(
                     egui::DragValue::new(&mut self.hollow_wall_mm)
                         .speed(0.1)
-                        .range(0.2..=10.0),
+                        .range(0.2..=10.0)
+                        .suffix(" mm"),
                 );
+                ui.end_row();
             });
+            ui.add_space(2.0);
             ui.add_enabled_ui(!pending, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Hollow").clicked() {
+                    if ui
+                        .button("Hollow")
+                        .on_hover_text("Carve the cavity at the wall thickness above (background).")
+                        .clicked()
+                    {
                         do_hollow = true;
                     }
-                    if has && ui.button("Solid").clicked() {
+                    if has
+                        && ui
+                            .button("Solid")
+                            .on_hover_text("Remove the cavity and make the model solid again.")
+                            .clicked()
+                    {
                         do_solid = true;
                     }
                 });
@@ -4448,13 +4630,18 @@ impl App {
         if do_solid {
             self.solidify_object(s);
         }
+        // Pre-flight trap check, reachable here (right after hollowing) and in the Drain panel.
+        self.preflight_traps_section(ui);
+    }
 
-        // Resin-trap pre-flight: flags enclosed voids (a hollowed cavity with no drain) that would
-        // trap uncured resin — the classic failed-print cause. Whole-plate check, backgrounded.
+    /// The resin-trap pre-flight control, shared by the **Hollow** and **Drain** tool panels so it's
+    /// reachable wherever you'd think to check — right after hollowing, or right after draining a
+    /// flagged void. Whole-plate, backgrounded (see `start_trap_check`).
+    fn preflight_traps_section(&mut self, ui: &mut egui::Ui) {
         let mut do_check = false;
         let running = self.trap_job.is_some();
         let plate_traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
-        section(ui, "Resin traps", |ui| {
+        section(ui, "Resin traps (pre-flight)", |ui| {
             if running {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -4466,7 +4653,7 @@ impl App {
                         .button("Check for resin traps")
                         .on_hover_text(
                             "Voxelizes each object with its hollow cavity + drain holes and flags \
-                             any enclosed void that can't drain.",
+                             any enclosed void that can't drain (shown as magenta boxes).",
                         )
                         .clicked()
                     {
@@ -4482,7 +4669,7 @@ impl App {
                         ),
                     );
                 } else {
-                    ui.weak("Enclosed voids trap resin — check after hollowing / before slicing.");
+                    ui.weak("Enclosed voids trap resin — check after hollowing / draining.");
                 }
             }
         });
@@ -4501,19 +4688,29 @@ impl App {
                 .get(s)
                 .map(|o| o.drain_holes.len())
                 .unwrap_or(0);
-            ui.horizontal(|ui| {
-                ui.label("Diameter mm");
-                ui.add(
-                    egui::DragValue::new(&mut self.drain_diameter_mm)
-                        .speed(0.1)
-                        .range(1.0..=8.0),
-                );
-                if count > 0 && ui.button("Clear").clicked() {
-                    do_clear_drain = true;
-                }
+            form(ui, "drain", |ui| {
+                ui.label("Diameter")
+                    .on_hover_text("Diameter of each drain channel (mm). The depth auto-derives from the hollow wall so a hole always reaches the cavity.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.drain_diameter_mm)
+                            .speed(0.1)
+                            .range(1.0..=8.0)
+                            .suffix(" mm"),
+                    );
+                    if count > 0
+                        && ui
+                            .button("Clear")
+                            .on_hover_text("Remove all drain holes from this object.")
+                            .clicked()
+                    {
+                        do_clear_drain = true;
+                    }
+                });
+                ui.end_row();
             });
             ui.weak(format!(
-                "{count} hole(s) · drains the cavity through the wall."
+                "{count} hole(s) · click the surface to add, a hole to remove."
             ));
         });
         if do_clear_drain {
@@ -4523,6 +4720,8 @@ impl App {
             self.needs_rebuild = true;
             self.status = "Cleared drain holes.".to_string();
         }
+        // Pre-flight trap check, also reachable here so you can re-check right after draining.
+        self.preflight_traps_section(ui);
     }
 
     /// Supports tool panel: Auto | Raft | Edit sub-mode pills, one sub-view at a time. Edit is
@@ -4629,15 +4828,6 @@ impl App {
             let density = SupportDensity::ALL
                 .into_iter()
                 .find(|d| (d.spacing_mm() - cfg.point_spacing_mm).abs() < 1e-4);
-            egui::ComboBox::from_label("Density")
-                .selected_text(density.map_or("Custom", |d| d.label()))
-                .show_ui(ui, |ui| {
-                    for d in SupportDensity::ALL {
-                        if ui.selectable_label(density == Some(d), d.label()).clicked() {
-                            cfg.point_spacing_mm = d.spacing_mm();
-                        }
-                    }
-                });
             let strength = SupportStrength::ALL.into_iter().find(|s| {
                 let (p, c, b) = s.radii();
                 (cfg.pillar_radius_mm - p).abs() < 1e-4
@@ -4645,115 +4835,113 @@ impl App {
                     && (cfg.base_radius_mm - b).abs() < 1e-4
                     && (cfg.contact_depth_mm - s.depth_mm()).abs() < 1e-4
             });
-            egui::ComboBox::from_label("Strength")
-                .selected_text(strength.map_or("Custom", |s| s.label()))
-                .show_ui(ui, |ui| {
-                    for st in SupportStrength::ALL {
-                        if ui
-                            .selectable_label(strength == Some(st), st.label())
-                            .clicked()
-                        {
-                            apply_strength(st, &mut cfg);
+            form(ui, "supports-presets", |ui| {
+                ui.label("Density").on_hover_text(
+                    "How many support points — closer spacing means more, denser supports.",
+                );
+                egui::ComboBox::from_id_salt("sup-density")
+                    .selected_text(density.map_or("Custom", |d| d.label()))
+                    .show_ui(ui, |ui| {
+                        for d in SupportDensity::ALL {
+                            if ui.selectable_label(density == Some(d), d.label()).clicked() {
+                                cfg.point_spacing_mm = d.spacing_mm();
+                            }
                         }
-                    }
-                });
+                    });
+                ui.end_row();
+                ui.label("Strength").on_hover_text(
+                    "Support thickness preset — sets pillar, tip and foot radii plus tip depth.",
+                );
+                egui::ComboBox::from_id_salt("sup-strength")
+                    .selected_text(strength.map_or("Custom", |s| s.label()))
+                    .show_ui(ui, |ui| {
+                        for st in SupportStrength::ALL {
+                            if ui
+                                .selectable_label(strength == Some(st), st.label())
+                                .clicked()
+                            {
+                                apply_strength(st, &mut cfg);
+                            }
+                        }
+                    });
+                ui.end_row();
+            });
             let d = SupportConfig::default();
+            // One param per row, grid-aligned (label | value ↺). A reset ↺ appears only when the
+            // value differs from its default. Advanced starts open (show everything) but collapses.
             egui::CollapsingHeader::new("Advanced")
                 .id_salt("supports-advanced")
-                .default_open(false)
+                .default_open(true)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Overhang °");
-                        ui.add(egui::DragValue::new(&mut cfg.overhang_angle_deg).speed(1.0));
-                        reset_btn(
-                            ui,
-                            &mut cfg.overhang_angle_deg,
-                            d.overhang_angle_deg,
-                            "the overhang angle",
-                        );
-                        ui.label("Spacing mm");
-                        ui.add(egui::DragValue::new(&mut cfg.point_spacing_mm).speed(0.1));
-                        reset_btn(ui, &mut cfg.point_spacing_mm, d.point_spacing_mm, "spacing");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Pillar r");
-                        ui.add(egui::DragValue::new(&mut cfg.pillar_radius_mm).speed(0.05));
-                        reset_btn(
-                            ui,
-                            &mut cfg.pillar_radius_mm,
-                            d.pillar_radius_mm,
-                            "the pillar radius",
-                        );
-                        ui.label("Tip r");
-                        ui.add(egui::DragValue::new(&mut cfg.contact_radius_mm).speed(0.01));
-                        reset_btn(
-                            ui,
-                            &mut cfg.contact_radius_mm,
-                            d.contact_radius_mm,
-                            "the tip radius",
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Tip depth mm");
-                        ui.add(
-                            egui::DragValue::new(&mut cfg.contact_depth_mm)
-                                .speed(0.01)
-                                .range(0.05..=1.0),
-                        )
-                        .on_hover_text(
-                            "How far the tip's spike embeds past the surface. Deeper grips \
-                             better but scars more; the buried part tapers to a point so it \
-                             snaps off cleanly.",
-                        );
-                        reset_btn(
-                            ui,
-                            &mut cfg.contact_depth_mm,
-                            d.contact_depth_mm,
-                            "the tip depth",
-                        );
-                    });
-                    ui.checkbox(&mut cfg.allow_on_model, "Allow supports on model");
-                    ui.horizontal(|ui| {
-                        ui.label("Elevation mm");
-                        ui.add(
-                            egui::DragValue::new(&mut cfg.lift_mm)
-                                .speed(0.5)
-                                .range(0.0..=50.0),
-                        )
-                        .on_hover_text(
-                            "Lift the model off the plate when generating supports (0 = flat).",
-                        );
-                        reset_btn(ui, &mut cfg.lift_mm, d.lift_mm, "the elevation");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut cfg.bracing.enabled, "Bracing")
-                            .on_hover_text(
-                            "X-cross braces between neighbouring pillars, regenerated live with \
-                             every support change (auto, manual edits, moves).",
-                        );
-                        // One reset for the whole block (toggle + the three tunables).
-                        reset_btn(ui, &mut cfg.bracing, d.bracing, "all bracing settings");
-                    });
-                    if cfg.bracing.enabled {
+                    form(ui, "supports-advanced-grid", |ui| {
+                        ui.label("Overhang °")
+                            .on_hover_text("Downward faces shallower than this angle from horizontal need support (higher = more gets supported).");
                         ui.horizontal(|ui| {
-                            ui.label("Interval mm");
-                            ui.add(
-                                egui::DragValue::new(&mut cfg.bracing.max_unbraced_height_mm)
-                                    .speed(0.5),
-                            )
-                            .on_hover_text(
-                                "Pillars taller than this get braced, one X per interval of \
-                                 shared height.",
-                            );
-                            ui.label("Max span");
-                            ui.add(egui::DragValue::new(&mut cfg.bracing.max_span_mm).speed(0.2))
-                                .on_hover_text(
-                                    "Only pillars closer than this brace to each other.",
-                                );
-                            ui.label("Brace r");
-                            ui.add(egui::DragValue::new(&mut cfg.bracing.radius_mm).speed(0.02));
+                            ui.add(egui::DragValue::new(&mut cfg.overhang_angle_deg).speed(1.0).suffix(" °"));
+                            reset_btn(ui, &mut cfg.overhang_angle_deg, d.overhang_angle_deg, "the overhang angle");
                         });
-                    }
+                        ui.end_row();
+                        ui.label("Spacing")
+                            .on_hover_text("Target distance between support points on overhangs and islands (mm).");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut cfg.point_spacing_mm).speed(0.1).suffix(" mm"));
+                            reset_btn(ui, &mut cfg.point_spacing_mm, d.point_spacing_mm, "spacing");
+                        });
+                        ui.end_row();
+                        ui.label("Pillar radius")
+                            .on_hover_text("Radius of the support pillar body (mm).");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut cfg.pillar_radius_mm).speed(0.05).suffix(" mm"));
+                            reset_btn(ui, &mut cfg.pillar_radius_mm, d.pillar_radius_mm, "the pillar radius");
+                        });
+                        ui.end_row();
+                        ui.label("Tip radius")
+                            .on_hover_text("Radius where the tip touches the model (mm) — smaller leaves a smaller scar.");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut cfg.contact_radius_mm).speed(0.01).suffix(" mm"));
+                            reset_btn(ui, &mut cfg.contact_radius_mm, d.contact_radius_mm, "the tip radius");
+                        });
+                        ui.end_row();
+                        ui.label("Tip depth")
+                            .on_hover_text("How far the tip's spike embeds past the surface (mm). Deeper grips better but scars more; the buried part tapers to a point so it snaps off cleanly.");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut cfg.contact_depth_mm).speed(0.01).range(0.05..=1.0).suffix(" mm"));
+                            reset_btn(ui, &mut cfg.contact_depth_mm, d.contact_depth_mm, "the tip depth");
+                        });
+                        ui.end_row();
+                        ui.label("Elevation")
+                            .on_hover_text("Lift the model off the plate when generating supports so the pillars (and a raft) have room underneath (0 = flat).");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut cfg.lift_mm).speed(0.5).range(0.0..=50.0).suffix(" mm"));
+                            reset_btn(ui, &mut cfg.lift_mm, d.lift_mm, "the elevation");
+                        });
+                        ui.end_row();
+                        ui.label("On model")
+                            .on_hover_text("Let pillars land on lower model surfaces instead of always routing to the plate.");
+                        ui.checkbox(&mut cfg.allow_on_model, "Allow supports on model");
+                        ui.end_row();
+                        ui.label("Bracing")
+                            .on_hover_text("X-cross braces between neighbouring pillars, regenerated live with every support change.");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut cfg.bracing.enabled, "Enabled");
+                            reset_btn(ui, &mut cfg.bracing, d.bracing, "all bracing settings");
+                        });
+                        ui.end_row();
+                        if cfg.bracing.enabled {
+                            ui.label("  Interval")
+                                .on_hover_text("Pillars taller than this get braced, one X per interval of shared height (mm).");
+                            ui.add(egui::DragValue::new(&mut cfg.bracing.max_unbraced_height_mm).speed(0.5).suffix(" mm"));
+                            ui.end_row();
+                            ui.label("  Max span")
+                                .on_hover_text("Only pillars closer together than this brace to each other (mm).");
+                            ui.add(egui::DragValue::new(&mut cfg.bracing.max_span_mm).speed(0.2).suffix(" mm"));
+                            ui.end_row();
+                            ui.label("  Brace radius")
+                                .on_hover_text("Radius of each brace strut (mm).");
+                            ui.add(egui::DragValue::new(&mut cfg.bracing.radius_mm).speed(0.02).suffix(" mm"));
+                            ui.end_row();
+                        }
+                    });
                 });
             // Clamps run unconditionally — the presets above write these fields even while the
             // Advanced foldout is closed.
@@ -4795,14 +4983,19 @@ impl App {
             }
 
             // Placement class for new supports; "Default" = the global preset (Auto sub-mode).
-            egui::ComboBox::from_label("Place as")
-                .selected_text(self.place_strength.map_or("Default", |c| c.label()))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.place_strength, None, "Default");
-                    for c in SupportStrength::ALL {
-                        ui.selectable_value(&mut self.place_strength, Some(c), c.label());
-                    }
-                });
+            form(ui, "place-as", |ui| {
+                ui.label("Place as")
+                    .on_hover_text("Strength class for supports you add by clicking the surface. Default = the object's global preset.");
+                egui::ComboBox::from_id_salt("place-as")
+                    .selected_text(self.place_strength.map_or("Default", |c| c.label()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.place_strength, None, "Default");
+                        for c in SupportStrength::ALL {
+                            ui.selectable_value(&mut self.place_strength, Some(c), c.label());
+                        }
+                    });
+                ui.end_row();
+            });
 
             if let Some(which) = self.selected_support {
                 ui.separator();
@@ -4824,63 +5017,69 @@ impl App {
                 };
                 ui.strong(format!("Selected: {kind_label}"));
                 if matches!(which, SupportSel::Tip(_)) {
-                    let mut sel_class = cur;
-                    egui::ComboBox::from_label("Strength")
-                        .selected_text(sel_class.map_or("Default", |c| c.label()))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut sel_class, None, "Default");
-                            for c in SupportStrength::ALL {
-                                ui.selectable_value(&mut sel_class, Some(c), c.label());
-                            }
-                        });
-                    if sel_class != cur {
-                        set_strength = Some(sel_class);
-                    }
-                    // Tip depth: shows the resolved value (override > class default > the
-                    // object's global setting); editing creates a per-support override, the ↺
-                    // clears it back to the default — the app-wide reset convention.
                     let default_depth = cur.map(|c| c.depth_mm()).unwrap_or_else(|| {
                         self.objects
                             .get(s)
                             .map(|o| o.support_cfg.contact_depth_mm)
                             .unwrap_or(0.2)
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Tip depth");
-                        let resolved = cur_depth.unwrap_or(default_depth);
-                        let mut v = resolved;
-                        let resp = ui
-                            .add(
+                    form(ui, "sel-support", |ui| {
+                        let mut sel_class = cur;
+                        ui.label("Strength")
+                            .on_hover_text("Override this one support's thickness class. Default = the object's global preset.");
+                        egui::ComboBox::from_id_salt("sel-strength")
+                            .selected_text(sel_class.map_or("Default", |c| c.label()))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut sel_class, None, "Default");
+                                for c in SupportStrength::ALL {
+                                    ui.selectable_value(&mut sel_class, Some(c), c.label());
+                                }
+                            });
+                        ui.end_row();
+                        if sel_class != cur {
+                            set_strength = Some(sel_class);
+                        }
+                        // Tip depth: shows the resolved value (override > class default > the
+                        // object's global setting); editing creates a per-support override, the ↺
+                        // clears it back to the default — the app-wide reset convention.
+                        ui.label("Tip depth")
+                            .on_hover_text("How far this support's spike embeds past the surface (mm). Editing sets a per-support override.");
+                        ui.horizontal(|ui| {
+                            let resolved = cur_depth.unwrap_or(default_depth);
+                            let mut v = resolved;
+                            let resp = ui.add(
                                 egui::DragValue::new(&mut v)
                                     .speed(0.01)
                                     .range(0.05..=1.0)
                                     .suffix(" mm"),
-                            )
-                            .on_hover_text(
-                                "How far this support's spike embeds past the surface. \
-                                 Editing sets a per-support override.",
                             );
-                        if resp.changed() && (v - resolved).abs() > 1e-6 {
-                            set_depth = Some(Some(v.clamp(0.05, 1.0)));
-                        }
-                        if cur_depth.is_some()
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(icons::RESET).size(11.0).weak(),
+                            if resp.changed() && (v - resolved).abs() > 1e-6 {
+                                set_depth = Some(Some(v.clamp(0.05, 1.0)));
+                            }
+                            if cur_depth.is_some()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(icons::RESET).size(11.0).weak(),
+                                        )
+                                        .frame(false),
                                     )
-                                    .frame(false),
-                                )
-                                .on_hover_text(
-                                    "Overridden — reset to the class/global default depth",
-                                )
-                                .clicked()
-                        {
-                            set_depth = Some(None);
-                        }
+                                    .on_hover_text(
+                                        "Overridden — reset to the class/global default depth",
+                                    )
+                                    .clicked()
+                            {
+                                set_depth = Some(None);
+                            }
+                        });
+                        ui.end_row();
                     });
                 }
-                if ui.button("🗑 Remove (Del)").clicked() {
+                if ui
+                    .button(format!("{} Remove (Del)", icons::DELETE))
+                    .on_hover_text("Delete this support (or press Del).")
+                    .clicked()
+                {
                     do_remove = true;
                 }
             } else {
@@ -4922,15 +5121,21 @@ impl App {
                 Some(RaftStyle::Lip) => "Lip",
                 Some(RaftStyle::Voronoi) => "Voronoi",
             };
-            egui::ComboBox::from_label("Type")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut style_sel, None, "None");
-                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Solid), "Solid");
-                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Grid), "Grid");
-                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Lip), "Lip");
-                    ui.selectable_value(&mut style_sel, Some(RaftStyle::Voronoi), "Voronoi");
-                });
+            form(ui, "raft-type", |ui| {
+                ui.label("Type").on_hover_text(
+                    "Base platform under the supports for plate adhesion + easy removal. None = pillars go straight to the plate.",
+                );
+                egui::ComboBox::from_id_salt("raft-type")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut style_sel, None, "None");
+                        ui.selectable_value(&mut style_sel, Some(RaftStyle::Solid), "Solid");
+                        ui.selectable_value(&mut style_sel, Some(RaftStyle::Grid), "Grid");
+                        ui.selectable_value(&mut style_sel, Some(RaftStyle::Lip), "Lip");
+                        ui.selectable_value(&mut style_sel, Some(RaftStyle::Voronoi), "Voronoi");
+                    });
+                ui.end_row();
+            });
             // Apply the choice, preserving the other params across style switches.
             match style_sel {
                 None => cfg.raft = None,
@@ -4942,117 +5147,152 @@ impl App {
             }
 
             if let Some(r) = cfg.raft.as_mut() {
-                egui::ComboBox::from_label("Footprint")
-                    .selected_text(match r.footprint {
-                        RaftFootprint::Hull => "Hull (organic)",
-                        RaftFootprint::Rectangle => "Rectangle (square)",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut r.footprint,
-                            RaftFootprint::Hull,
-                            "Hull (organic)",
-                        );
-                        ui.selectable_value(
-                            &mut r.footprint,
-                            RaftFootprint::Rectangle,
-                            "Rectangle (square)",
-                        );
-                    });
                 // Per-field resets against the raft defaults (never the raft Type itself: its
                 // default is None, and a subtle reset icon must not delete the raft).
                 let rd = oni_geo::support::Raft::default();
-                ui.horizontal(|ui| {
-                    ui.label("Thickness mm");
-                    ui.add(
-                        egui::DragValue::new(&mut r.thickness_mm)
-                            .speed(0.1)
-                            .range(0.2..=10.0),
-                    );
-                    reset_btn(ui, &mut r.thickness_mm, rd.thickness_mm, "the thickness");
-                    ui.label("Margin mm");
-                    ui.add(
-                        egui::DragValue::new(&mut r.margin_mm)
-                            .speed(0.1)
-                            .range(0.0..=20.0),
-                    );
-                    reset_btn(ui, &mut r.margin_mm, rd.margin_mm, "the margin");
-                });
-                // The scoop-under rim, applied by every style: the outline stays a thin edge
-                // and the top slopes up to full thickness (Lychee/Chitubox-style removal edge).
-                ui.horizontal(|ui| {
-                    ui.label("Edge mm");
-                    ui.add(
-                        egui::DragValue::new(&mut r.edge_height_mm)
-                            .speed(0.05)
-                            .range(0.05..=2.0),
-                    )
-                    .on_hover_text(
-                        "Height of the raft's thin outer edge — what a scraper slides under.",
-                    );
-                    reset_btn(
-                        ui,
-                        &mut r.edge_height_mm,
-                        rd.edge_height_mm,
-                        "the edge height",
-                    );
-                    ui.label("Bevel mm");
-                    ui.add(
-                        egui::DragValue::new(&mut r.bevel_width_mm)
-                            .speed(0.1)
-                            .range(0.0..=8.0),
-                    )
-                    .on_hover_text(
-                        "Sloped rim: the raft thins to the edge height over this width so a \
-                         scraper slides under (≈29° at the defaults). 0 = square edge; wider \
-                         than the margin allows halves to fit.",
-                    );
-                    reset_btn(
-                        ui,
-                        &mut r.bevel_width_mm,
-                        rd.bevel_width_mm,
-                        "the bevel width",
-                    );
-                });
-                match r.style {
-                    RaftStyle::Grid | RaftStyle::Voronoi => {
-                        ui.horizontal(|ui| {
-                            ui.label("Cell mm");
-                            ui.add(
-                                egui::DragValue::new(&mut r.cell_mm)
-                                    .speed(0.1)
-                                    .range(1.0..=15.0),
+                form(ui, "raft-params", |ui| {
+                    ui.label("Footprint")
+                        .on_hover_text("Hull hugs the support cloud (organic); Rectangle is a square bounding box.");
+                    egui::ComboBox::from_id_salt("raft-footprint")
+                        .selected_text(match r.footprint {
+                            RaftFootprint::Hull => "Hull (organic)",
+                            RaftFootprint::Rectangle => "Rectangle (square)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut r.footprint,
+                                RaftFootprint::Hull,
+                                "Hull (organic)",
                             );
-                            reset_btn(ui, &mut r.cell_mm, rd.cell_mm, "the cell size");
-                            ui.label("Wall mm");
-                            ui.add(
-                                egui::DragValue::new(&mut r.wall_mm)
-                                    .speed(0.05)
-                                    .range(0.2..=3.0),
+                            ui.selectable_value(
+                                &mut r.footprint,
+                                RaftFootprint::Rectangle,
+                                "Rectangle (square)",
                             );
-                            reset_btn(ui, &mut r.wall_mm, rd.wall_mm, "the wall width");
                         });
-                    }
-                    RaftStyle::Lip => {
-                        ui.horizontal(|ui| {
-                            ui.label("Rim height mm");
-                            ui.add(
-                                egui::DragValue::new(&mut r.lip_height_mm)
-                                    .speed(0.1)
-                                    .range(0.2..=10.0),
+                    ui.end_row();
+                    ui.label("Thickness")
+                        .on_hover_text("Height of the raft slab (mm).");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut r.thickness_mm)
+                                .speed(0.1)
+                                .range(0.2..=10.0)
+                                .suffix(" mm"),
+                        );
+                        reset_btn(ui, &mut r.thickness_mm, rd.thickness_mm, "the thickness");
+                    });
+                    ui.end_row();
+                    ui.label("Margin")
+                        .on_hover_text("How far the raft extends past the support footprint (mm). Also the budget the beveled rim draws from.");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut r.margin_mm)
+                                .speed(0.1)
+                                .range(0.0..=20.0)
+                                .suffix(" mm"),
+                        );
+                        reset_btn(ui, &mut r.margin_mm, rd.margin_mm, "the margin");
+                    });
+                    ui.end_row();
+                    // The scoop-under rim, applied by every style.
+                    ui.label("Edge").on_hover_text(
+                        "Height of the raft's thin outer edge — what a scraper slides under (mm).",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut r.edge_height_mm)
+                                .speed(0.05)
+                                .range(0.05..=2.0)
+                                .suffix(" mm"),
+                        );
+                        reset_btn(
+                            ui,
+                            &mut r.edge_height_mm,
+                            rd.edge_height_mm,
+                            "the edge height",
+                        );
+                    });
+                    ui.end_row();
+                    ui.label("Bevel")
+                        .on_hover_text("The rim thins to the edge height over this width so a scraper slides under (≈29° at defaults). 0 = square edge; wider than the margin allows halves to fit.");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut r.bevel_width_mm)
+                                .speed(0.1)
+                                .range(0.0..=8.0)
+                                .suffix(" mm"),
+                        );
+                        reset_btn(
+                            ui,
+                            &mut r.bevel_width_mm,
+                            rd.bevel_width_mm,
+                            "the bevel width",
+                        );
+                    });
+                    ui.end_row();
+                    match r.style {
+                        RaftStyle::Grid | RaftStyle::Voronoi => {
+                            ui.label("Cell")
+                                .on_hover_text("Grid spacing / Voronoi seed spacing (mm) — larger cells save resin.");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut r.cell_mm)
+                                        .speed(0.1)
+                                        .range(1.0..=15.0)
+                                        .suffix(" mm"),
+                                );
+                                reset_btn(ui, &mut r.cell_mm, rd.cell_mm, "the cell size");
+                            });
+                            ui.end_row();
+                            ui.label("Wall")
+                                .on_hover_text("Thickness of the grid / voronoi bars (mm).");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut r.wall_mm)
+                                        .speed(0.05)
+                                        .range(0.2..=3.0)
+                                        .suffix(" mm"),
+                                );
+                                reset_btn(ui, &mut r.wall_mm, rd.wall_mm, "the wall width");
+                            });
+                            ui.end_row();
+                        }
+                        RaftStyle::Lip => {
+                            ui.label("Rim height").on_hover_text(
+                                "Extra height of the raised perimeter rim above the slab (mm).",
                             );
-                            reset_btn(ui, &mut r.lip_height_mm, rd.lip_height_mm, "the rim height");
-                            ui.label("Rim wall mm");
-                            ui.add(
-                                egui::DragValue::new(&mut r.wall_mm)
-                                    .speed(0.05)
-                                    .range(0.2..=3.0),
-                            );
-                            reset_btn(ui, &mut r.wall_mm, rd.wall_mm, "the rim wall");
-                        });
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut r.lip_height_mm)
+                                        .speed(0.1)
+                                        .range(0.2..=10.0)
+                                        .suffix(" mm"),
+                                );
+                                reset_btn(
+                                    ui,
+                                    &mut r.lip_height_mm,
+                                    rd.lip_height_mm,
+                                    "the rim height",
+                                );
+                            });
+                            ui.end_row();
+                            ui.label("Rim wall")
+                                .on_hover_text("Thickness of the raised rim wall (mm).");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut r.wall_mm)
+                                        .speed(0.05)
+                                        .range(0.2..=3.0)
+                                        .suffix(" mm"),
+                                );
+                                reset_btn(ui, &mut r.wall_mm, rd.wall_mm, "the rim wall");
+                            });
+                            ui.end_row();
+                        }
+                        RaftStyle::Solid => {}
                     }
-                    RaftStyle::Solid => {}
-                }
+                });
             } else {
                 ui.weak("No raft — supports route straight to the plate.");
             }
@@ -5062,142 +5302,53 @@ impl App {
         }
     }
 
-    /// Export stage: resin profile, print settings, output format, and the Slice action.
+    /// Export stage: a read-only print-job summary (printer/resin are set in the project bar),
+    /// output format, the pre-flight readout, and the Slice action.
     fn export_tab(&mut self, ui: &mut egui::Ui) {
-        let prev_printer = self.printer_idx;
-        let prev_resin = self.resin_idx;
-        let mut open_printer_editor = false;
-        let mut open_resin_editor = false;
         let mut do_slice = false;
 
-        // Precompute read-only display data so the combo closures only mutate the selection indices.
-        let printer_names: Vec<String> = self
-            .printer_ids
-            .iter()
-            .map(|id| {
-                self.reg
-                    .printer(id)
-                    .map(|p| p.meta.name.clone())
-                    .unwrap_or_else(|| id.clone())
-            })
-            .collect();
-        let resin_names: Vec<String> = self
-            .resin_ids
-            .iter()
-            .map(|id| {
-                self.reg
-                    .resin(id)
-                    .map(|r| r.meta.name.clone())
-                    .unwrap_or_else(|| id.clone())
-            })
-            .collect();
+        // Read-only summary of the resolved print job — printer/resin are chosen in the project bar.
         let cur_printer = self.current_printer();
         let cur_resin = self.current_resin();
-        // Resin picker filters by the selected printer: show generics + resins tuned for this printer.
-        let printer_id: Option<String> = cur_printer.as_ref().map(|p| p.meta.id.0.clone());
-        let resin_visible: Vec<bool> = self
-            .resin_ids
-            .iter()
-            .map(|id| match &printer_id {
-                Some(pid) => self
-                    .reg
-                    .resin(id)
-                    .is_none_or(|r| self.reg.resin_targets_printer(r, pid.as_str())),
-                None => true,
-            })
-            .collect();
-        let resin_tuned_label: Option<String> = cur_resin.as_ref().map(|r| {
-            match r
-                .tuned_for
-                .as_ref()
-                .and_then(|pid| self.reg.printer(&pid.0))
-            {
-                Some(p) => format!("Tuned for {}", p.meta.name),
-                None => "Generic · any printer".to_string(),
-            }
-        });
-        let over_height = self.over_height;
-        let top_z = self
-            .object_aabbs
-            .iter()
-            .map(|bb| bb.max.z)
-            .fold(0.0_f32, f32::max);
-
-        section(ui, "Printer", |ui| {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("printer-combo")
-                    .selected_text(
-                        printer_names
-                            .get(self.printer_idx)
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (i, name) in printer_names.iter().enumerate() {
-                            ui.selectable_value(&mut self.printer_idx, i, name.clone());
-                        }
-                    });
-                if ui
-                    .button(icons::EDIT)
-                    .on_hover_text("Edit printer")
-                    .clicked()
-                {
-                    open_printer_editor = true;
+        section(ui, "Print job", |ui| {
+            form(ui, "export-job", |ui| {
+                ui.label("Printer");
+                ui.label(
+                    cur_printer
+                        .as_ref()
+                        .map_or("—".into(), |p| p.meta.name.clone()),
+                );
+                ui.end_row();
+                ui.label("Resin");
+                ui.label(
+                    cur_resin
+                        .as_ref()
+                        .map_or("—".into(), |r| r.meta.name.clone()),
+                );
+                ui.end_row();
+                if let Some(r) = &cur_resin {
+                    let s = &r.base;
+                    ui.label("Layer / exposure");
+                    ui.label(format!(
+                        "{} µm · {:.1}s / {:.0}s bottom",
+                        s.layer_height_um, s.exposure.normal_s, s.exposure.bottom_s
+                    ));
+                    ui.end_row();
+                    ui.label("Lift / retract");
+                    ui.label(format!(
+                        "{:.0} mm @ {:.0} · {:.0} mm/min",
+                        s.lift.lift_height_mm,
+                        s.lift.lift_speed_mm_min,
+                        s.lift.retract_speed_mm_min
+                    ));
+                    ui.end_row();
                 }
             });
-            if let Some(p) = &cur_printer {
-                let (x, y, z) = p.build_size();
-                ui.weak(format!("Build volume · {x:.0}×{y:.0}×{z:.0} mm"));
-                if over_height {
-                    ui.colored_label(WARN, format!("{} {top_z:.0} > {z:.0} mm Z", icons::WARN));
-                }
-            } else {
-                ui.weak("No printers in your library — Manage ▸ Printers to add the ones you own.");
-            }
-        });
-
-        section(ui, "Resin", |ui| {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("resin-combo")
-                    .selected_text(
-                        resin_names
-                            .get(self.resin_idx)
-                            .cloned()
-                            .unwrap_or_else(|| "—".into()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (i, name) in resin_names.iter().enumerate() {
-                            // Only this printer's resins (+ generics); always keep the current
-                            // selection visible so it's never silently lost after a retag.
-                            if resin_visible[i] || i == self.resin_idx {
-                                ui.selectable_value(&mut self.resin_idx, i, name.clone());
-                            }
-                        }
-                    });
-                if ui.button(icons::EDIT).on_hover_text("Edit resin").clicked() {
-                    open_resin_editor = true;
-                }
-            });
-            if let Some(r) = &cur_resin {
-                let s = &r.base;
-                if let Some(lbl) = &resin_tuned_label {
-                    ui.weak(lbl.as_str());
-                }
-                ui.weak(format!(
-                    "{} µm · {:.1}s / {:.0}s · {} bottom",
-                    s.layer_height_um, s.exposure.normal_s, s.exposure.bottom_s, s.bottom_layers
-                ));
-                ui.weak(format!(
-                    "lift {:.0} mm @ {:.0} · retract {:.0} mm/min",
-                    s.lift.lift_height_mm, s.lift.lift_speed_mm_min, s.lift.retract_speed_mm_min
-                ));
-            } else {
-                ui.weak("No resins in your library — Manage ▸ Resins to add the ones you use.");
-            }
+            ui.weak("Change the printer or resin in the bar at the top.");
         });
 
         section(ui, "Output", |ui| {
-            ui.horizontal(|ui| {
+            form(ui, "export-output", |ui| {
                 ui.label("Format");
                 egui::ComboBox::from_id_salt("output-format")
                     .selected_text(self.format.display_name())
@@ -5211,15 +5362,22 @@ impl App {
                         ] {
                             ui.selectable_value(&mut self.format, f, f.display_name());
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("File format written for your printer. Encrypted .ctb is required by newer ChiTu boards.");
+                ui.end_row();
+                ui.label("Realtime preview");
+                ui.checkbox(&mut self.settings.realtime_preview, "")
+                    .on_hover_text(
+                    "Watch layers build in the 2D view while exporting — no effect on slice speed.",
+                );
+                ui.end_row();
             });
         });
 
+        self.export_preflight(ui);
+
         ui.add_space(6.0);
-        ui.checkbox(&mut self.settings.realtime_preview, "Realtime preview")
-            .on_hover_text(
-                "Watch layers build in the 2D view while exporting — no effect on slice speed.",
-            );
         if let Some(job) = &self.slice_job {
             // A slice is running on a background thread — show progress + a cancel, not the button.
             let (d, t) = (
@@ -5245,32 +5403,46 @@ impl App {
             });
         }
 
-        // Deferred side effects (avoid borrowing self inside the closures above).
-        if self.printer_idx != prev_printer {
-            self.frame_build_volume();
-            self.ensure_valid_resin();
-            self.needs_rebuild = true;
-        }
-        if self.resin_idx != prev_resin {
-            self.needs_rebuild = true;
-        }
-        // The ✎ pencils deep-link into the Manage overlay (right tab); the detail pane edits the
-        // currently-selected profile inline — no separate editor window.
-        if open_printer_editor {
-            self.manage_tab = ManageTab::Printers;
-            self.show_manage = true;
-            self.show_settings = false;
-            self.begin_edit_printer();
-        }
-        if open_resin_editor {
-            self.manage_tab = ManageTab::Resins;
-            self.show_manage = true;
-            self.show_settings = false;
-            self.begin_edit_resin();
-        }
         if do_slice {
             self.slice();
         }
+    }
+
+    /// Pre-flight readout above the Slice button: surfaces the checks the user might miss —
+    /// mesh issues (Layout ▸ Repair) and resin traps (Prepare ▸ Drain) — so a bad print is caught
+    /// before export, and confirms "ready" when nothing is flagged.
+    fn export_preflight(&mut self, ui: &mut egui::Ui) {
+        let unhealthy = self.objects.iter().filter(|o| !o.health.is_clean()).count();
+        let trap_objs = self.objects.iter().filter(|o| !o.traps.is_empty()).count();
+        let trap_total: usize = self.objects.iter().map(|o| o.traps.len()).sum();
+        section(ui, "Pre-flight", |ui| {
+            if self.over_height {
+                ui.colored_label(
+                    WARN,
+                    format!("{} A model exceeds the build height.", icons::WARN),
+                );
+            }
+            if unhealthy > 0 {
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "{} {unhealthy} model(s) have mesh issues — repair in the Layout stage.",
+                        icons::WARN
+                    ),
+                );
+            }
+            if trap_total > 0 {
+                ui.colored_label(
+                    WARN,
+                    format!("{} {trap_total} resin trap(s) on {trap_objs} object(s) — drain in Prepare ▸ Drain.", icons::WARN),
+                );
+            }
+            if !self.over_height && unhealthy == 0 && trap_total == 0 {
+                ui.weak(
+                    "No issues flagged. Run the resin-trap check in Prepare for hollowed models.",
+                );
+            }
+        });
     }
 
     /// Full-width app status bar: last action on the left (truncating), contextual key hints for
@@ -6313,8 +6485,11 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.manage_window(ctx);
         egui::TopBottomPanel::top("menubar").show(ctx, |ui| self.menu_bar(ui));
-        // The stage band sits directly under the menubar; the (transient) resume banner stacks
-        // below the navigation chrome.
+        // Project scope (printer + resin + build volume) sits directly under the menubar — above the
+        // workflow stages, since it's a project-wide choice, not a per-stage step.
+        self.project_bar(ctx);
+        // The stage band sits under the project bar; the (transient) resume banner stacks below the
+        // navigation chrome.
         self.stage_bar(ctx);
         self.resume_banner(ctx);
         // Added before the side panel so the bottom bar claims the full window width.
@@ -6529,6 +6704,17 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
         add(ui);
     });
     ui.add_space(4.0);
+}
+
+/// A two-column **label | control** grid — the shared alignment primitive so every panel's labels
+/// line up in one column and their controls in the next (the ad-hoc `horizontal(label, input)`
+/// rows staggered because labels differ in width). Put a `ui.label(...)` then the control(s) per
+/// row and call `ui.end_row()`; the label column auto-sizes to the widest label.
+fn form(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| add(ui));
 }
 
 /// A centered **modal**: a dimmed full-screen backdrop that swallows clicks (so the panels behind don't

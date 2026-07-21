@@ -319,11 +319,12 @@ modals for small fixed choices (Manage tabs, Settings preview quality). Esc / �
 (returns a `bool`; the caller clears its `show_*` flag). One overlay at a time (opening one clears the
 other's flag).
 
-**GUI selection + editing.** The Print tab is a slim **selectors + summary** panel: a Printer dropdown
-and a Resin dropdown (by name, from your **library**, the resin one also **filtered to the selected
-printer** — generics + that printer's tuned resins, see "Resin↔printer affinity" above), each with a ✎
-that deep-links into the Manage overlay (right tab) editing that profile, plus a read-only summary, output
-format, and Slice. The old brand→type→color→µm cascade was retired in favour of the flat resin selector.
+**GUI selection + editing.** The Printer + Resin dropdowns live in the **project bar** (see
+"Navigation hierarchy") — by name, from your **library**, the resin one **filtered to the selected
+printer** (generics + that printer's tuned resins, see "Resin↔printer affinity" above), each with a ✎
+that deep-links into the Manage overlay (right tab) editing that profile. The **Export** stage keeps
+only a read-only Print-job summary, output format, the pre-flight readout, and Slice. The old
+brand→type→color→µm cascade was retired in favour of the flat resin selector.
 Profile editing (`printer_editor_form`/`resin_editor_form`, the Manage detail pane) is
 **fork-on-first-change**: `begin_edit_*` only snapshots (no fork — just *looking* at a built-in never spawns
 a `(custom)`), and the **first actual `changed`** forks a `User` copy (`fork_printer`/`fork_resin`, id/name
@@ -419,14 +420,24 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   The `slice_to_*` APIs take `&[PositionedModel]`. The viewport supports **click-to-select**
   (`Camera::ray` unprojects + AABB ray-picking; **right-drag pans** via `Camera::basis`, scroll zooms);
   clicking blank space **deselects** (`selected: Option<usize>`).
-  **Navigation hierarchy (decided)** — three horizontal nav layers, each visually distinct so the
+  **Navigation hierarchy (decided)** — horizontal nav layers, each visually distinct so the
   chrome self-explains: (1) a **plain-text menubar** (`menu_bar`: bar-scoped style — 12.5 pt button
   text, tight padding, and **transparent backgrounds in every widget state** so entries read as
   links, not buttons — feedback is text-colour only (gray → bright on hover, `ACCENT` while a menu
   is open); menu *popups* keep normal styling since they rebuild from `ctx.style()`; brand = small
   amber icon + regular-weight name; **no widgets other than menus** — the view controls moved out);
+  (1b) a **project bar** (`project_bar`, a `TopBottomPanel` under the menubar, `from_gray(27)`
+  fill) holding the **Printer + Resin selectors** (each with an ✎ deep-link into the Manage overlay)
+  and a right-aligned **build-volume readout + over-height warning**. **Decided (2026-07, user):
+  printer/resin are project scope, not an Export step** — the printer sets the build volume /
+  over-height check / default format and the resin sets exposure + motion, so they belong above the
+  workflow stages and stay visible in every stage (they used to live three tabs deep in Export). The
+  resin picker is still filtered to generics + resins tuned for the selected printer, and the
+  printer/resin change side-effects (`frame_build_volume`/`ensure_valid_resin`/`needs_rebuild`,
+  editor deep-links) moved here from `export_tab`; Export is now a slim read-only **Print job**
+  summary + Output format + **Pre-flight** readout + Slice.
   (2) a **full-width stage band** (`stage_bar`, a `TopBottomPanel` with the darker `STAGE_BAR_FILL`
-  frame directly under the menubar) holding the Layout/Prepare/Export tabs centered as **real
+  frame directly under the project bar) holding the Layout/Prepare/Export tabs centered as **real
   filled tabs**, hand-painted (measured-width centering; 30 px tall, 14.5 pt; active = amber fill
   `ACCENT@0.85` + white text — the Slice-button treatment; hover = subtle gray fill; same switch
   semantics as the old `tab_bar`, which it replaced — the side panel now starts straight at the
@@ -434,6 +445,17 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   (rounded `SEGMENT_BG` inset container, equal-width hand-painted segments, active = faint
   amber-tint fill so it stays quieter than the stage tabs; used by the Prepare tool strip at 26 px,
   the Supports Auto/Raft/Edit row at 22 px, and the Manage modal's Printers/Resins tabs).
+  **Panel alignment (decided, user):** every tool panel's rows go through the **`form(ui, id, add)`**
+  helper — a 2-column `egui::Grid` (**label | control**) — so labels line up in one column and
+  controls in the next (the old ad-hoc `horizontal(label, input)` rows staggered because label
+  widths differ). Convention: `ui.label("…").on_hover_text("what it affects")` then the control(s),
+  then `ui.end_row()`; numeric fields carry unit suffixes and **every input has a tooltip**. Panels
+  **show everything by default** (user-chosen over hide-behind-Advanced): the Supports "Advanced"
+  `CollapsingHeader` now `default_open(true)` — all params visible on load, still collapsible; the
+  `reset_btn` ↺ still marks per-field deviations. **Pre-flight surfacing:** the resin-trap check is a
+  shared `preflight_traps_section` shown in **both** the Hollow and Drain tool panels (reachable
+  right after hollowing *or* draining), and Export shows an `export_preflight` summary (over-height +
+  mesh issues + traps) above Slice as a final gate.
   The **view controls** (Projection + 3D/2D combos, and a **Supports** visibility checkbox) float in
   `viewport_overlay`: an `egui::Area` pinned **snug in the central rect's top-right corner** (pivot
   RIGHT_TOP, `VIEW_OVERLAY_MARGIN` = 12 px; `fixed_pos` against the computed rect tracks
