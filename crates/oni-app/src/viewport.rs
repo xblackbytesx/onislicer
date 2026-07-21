@@ -229,9 +229,14 @@ impl Camera {
 }
 
 /// Renderable geometry: all object triangles (with colour) + the plate grid.
+#[derive(Default)]
 pub struct Scene {
     pub model: Vec<Vertex>,
     pub grid: Vec<LineVertex>,
+    /// Overlay lines drawn **last with depth-testing disabled**, so they show *through* opaque
+    /// geometry — for markers that sit inside a model (e.g. resin-trap boxes in a hollow cavity)
+    /// and would otherwise be hidden behind its surface.
+    pub overlay: Vec<LineVertex>,
 }
 
 /// Wireframe of the build volume's height: 4 vertical corner edges + the top rectangle, rising to
@@ -293,12 +298,16 @@ pub struct Viewport {
     queue: Arc<wgpu::Queue>,
     model_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    /// Depth-test-disabled line pipeline for the `Scene::overlay` channel (see-through markers).
+    overlay_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     model_vbuf: Option<wgpu::Buffer>,
     model_count: u32,
     grid_vbuf: Option<wgpu::Buffer>,
     grid_count: u32,
+    overlay_vbuf: Option<wgpu::Buffer>,
+    overlay_count: u32,
     // Clip-plane cap (the solid cross-section at the cut). `cap_tex`/`cap_bind_group` are recreated
     // only when the slice resolution changes; the quad VB is rebuilt whenever the cut moves.
     cap_pipeline: wgpu::RenderPipeline,
@@ -406,8 +415,22 @@ impl Viewport {
             model_vbl,
             wgpu::PrimitiveTopology::TriangleList,
             format,
+            true,
         );
         let grid_pipeline = make_pipeline(
+            &device,
+            &layout,
+            &shader,
+            "vs_line",
+            "fs_line",
+            line_vbl.clone(),
+            wgpu::PrimitiveTopology::LineList,
+            format,
+            true,
+        );
+        // Same line shader, but depth-test disabled so these lines draw over opaque geometry — for
+        // markers inside a model (resin-trap boxes) that would otherwise be hidden by its surface.
+        let overlay_pipeline = make_pipeline(
             &device,
             &layout,
             &shader,
@@ -416,6 +439,7 @@ impl Viewport {
             line_vbl,
             wgpu::PrimitiveTopology::LineList,
             format,
+            false,
         );
 
         // Cap pipeline: group 0 reuses the camera uniforms; group 1 is the slice texture + sampler.
@@ -480,6 +504,7 @@ impl Viewport {
             cap_vbl,
             wgpu::PrimitiveTopology::TriangleList,
             format,
+            true,
         );
 
         Self {
@@ -487,12 +512,15 @@ impl Viewport {
             queue: rs.queue.clone(),
             model_pipeline,
             grid_pipeline,
+            overlay_pipeline,
             uniform_buf,
             bind_group,
             model_vbuf: None,
             model_count: 0,
             grid_vbuf: None,
             grid_count: 0,
+            overlay_vbuf: None,
+            overlay_count: 0,
             cap_pipeline,
             cap_bgl,
             cap_sampler,
@@ -526,6 +554,15 @@ impl Viewport {
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("viewport-grid-vb"),
                     contents: bytemuck::cast_slice(&scene.grid),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        });
+        self.overlay_count = scene.overlay.len() as u32;
+        self.overlay_vbuf = (!scene.overlay.is_empty()).then(|| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("viewport-overlay-vb"),
+                    contents: bytemuck::cast_slice(&scene.overlay),
                     usage: wgpu::BufferUsages::VERTEX,
                 })
         });
@@ -761,12 +798,21 @@ impl Viewport {
                     pass.draw(0..self.cap_count, 0..1);
                 }
             }
+            // Overlay lines last, depth-test disabled → they draw over everything (see-through
+            // markers for geometry hidden inside the model).
+            if let Some(vb) = &self.overlay_vbuf {
+                pass.set_pipeline(&self.overlay_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..self.overlay_count, 0..1);
+            }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         self.tex_id
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn make_pipeline(
     device: &wgpu::Device,
@@ -777,6 +823,9 @@ fn make_pipeline(
     vbl: wgpu::VertexBufferLayout,
     topology: wgpu::PrimitiveTopology,
     format: wgpu::TextureFormat,
+    // `true` = normal opaque depth (test Less, write); `false` = an overlay pass that ignores the
+    // depth buffer (test Always, no write), so it draws over everything already rendered.
+    depth_test: bool,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
@@ -798,8 +847,12 @@ fn make_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::Less,
+            depth_write_enabled: depth_test,
+            depth_compare: if depth_test {
+                wgpu::CompareFunction::Less
+            } else {
+                wgpu::CompareFunction::Always
+            },
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

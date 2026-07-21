@@ -179,6 +179,42 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   invalidation), drawn as orange ring markers, and **persisted verbatim** in the project
   (`ProjectObject.drain_holes`). UI: a Drain holes section in the Prepare tab. (Auto lowest-point
   placement + conical holes are noted follow-ups.)
+- **Resin-trap pre-flight** (`oni-slice/src/trap.rs`, `detect_resin_traps`). A **resin trap** is an
+  empty pocket fully enclosed by cured material (a hollowed cavity with no drain) — it traps uncured
+  resin and causes suction-cup delamination or a blowout. Detection voxelizes the **final printable
+  geometry** through `MultiSlicer` (the export compositor, so the hollow cavity is carved even-odd
+  **and** drain channels are subtracted), pads one empty cell on all six faces, **flood-fills the
+  empty cells from the boundary**, and reports every empty component the flood can't reach as a
+  `ResinTrap` (world AABB + centroid + volume). Because it's the real compositor, adding a drain hole
+  opens a channel and the trap clears — the "did my drain actually release it?" loop is exact.
+  Supports are excluded (they don't seal cavities; detection is independent of support state).
+  **THE GOTCHA (learned the hard way):** the scanline rasterizer drops a whole row when a triangle
+  diagonal's cross-section endpoint lands exactly on the row's single scan line (even crossings
+  cancel); at coarse voxel resolution that 1-row gap tunnels through a wall and a sealed cavity
+  leaks (false negative). Fixed by voxelizing with **`AntiAlias::Grayscale{samples:4}` and treating
+  any nonzero coverage as solid** — multiple sub-scanlines mean at least one avoids the degeneracy,
+  so walls stay watertight (over-sealing edge cells is the safe direction; it can never open a false
+  channel through solid material). Per-object; capped at 256³ cells (min 0.3 mm), min-volume + 4-cell
+  floors drop voxel specks. **App wiring** (`oni-app`): `SceneObject.traps: Vec<ResinTrap>` (world
+  space, advisory — not persisted, not in the undo signature) + a `trap_key` hash of the trap
+  geometry (placement/lift/hollow/drains); a **whole-plate background job** (`trap_job`,
+  `start_trap_check`/`poll_traps` — one at a time, keyed to stable object ids) runs it off the UI
+  thread (a per-object `SolidGrid`-cost sweep would freeze a full plate). The job snapshots each
+  object's `trap_key()` at start; `poll_traps` **discards any result whose object moved/reshaped
+  mid-compute** (key mismatch → its world-space traps are for the old placement), reports how many
+  were skipped, and leaves them unmarked until re-checked. UI: a **Resin traps**
+  section in the Prepare ▸ Hollow panel with a "Check for resin traps" button (spinner while
+  running) + a plate-total warning; each trap draws as a **magenta wireframe box**
+  (`add_trap_markers_to_scene` / `COLOR_TRAP`, distinct from the orange drain markers you fix it
+  with). **The box goes in the `Scene::overlay` channel, NOT `grid`** — a trap is an *enclosed*
+  void, so its box sits inside the model and the opaque surface would hide it; the overlay pass
+  (`overlay_pipeline` in `viewport.rs`) is a LineList drawn **last with depth-test disabled**
+  (`make_pipeline(.., depth_test=false)` → `CompareFunction::Always`, no depth write) so it renders
+  *through* geometry. (Surface markers — drain/defect/unsupported — stay in `grid`, depth-tested and
+  normal-lifted, since they're on the outer surface.) Markers auto-clear in `rebuild` when
+  `trap_key` changes (stale geometry). Verified
+  end-to-end (real surface-nets hollow shell → 1 trap → drain hole → 0). Follow-ups: print-resolution
+  island/suction-cup pass (open-bottom cups that seal enough to suck), click-a-trap-to-drop-a-drain.
 - **Mesh health + repair** (`oni-geo/src/repair.rs`). STL is triangle soup with no shared vertices, so
   both steps first **weld** coincident vertices, then build an **edge→face adjacency** map. Welding uses a
   spatial hash with a **3×3×3 neighbour search** (`tol = max_dim·1e-5`) so copies of a point that straddle a
@@ -398,10 +434,18 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   (rounded `SEGMENT_BG` inset container, equal-width hand-painted segments, active = faint
   amber-tint fill so it stays quieter than the stage tabs; used by the Prepare tool strip at 26 px,
   the Supports Auto/Raft/Edit row at 22 px, and the Manage modal's Printers/Resins tabs).
-  The **view controls** (Projection + 3D/2D combos) float in `viewport_overlay`: an `egui::Area`
-  pinned **snug in the central rect's top-right corner** (pivot RIGHT_TOP, `VIEW_OVERLAY_MARGIN`
-  = 12 px; `fixed_pos` against the computed rect tracks banner/simulator stacking; input is claimed
-  only over the pill, so orbit/click pass through elsewhere). The clip slider shares that edge, so
+  The **view controls** (Projection + 3D/2D combos, and a **Supports** visibility checkbox) float in
+  `viewport_overlay`: an `egui::Area` pinned **snug in the central rect's top-right corner** (pivot
+  RIGHT_TOP, `VIEW_OVERLAY_MARGIN` = 12 px; `fixed_pos` against the computed rect tracks
+  banner/simulator stacking; input is claimed only over the pill, so orbit/click pass through
+  elsewhere). The **Supports checkbox** (`Settings.show_supports`, persisted, default on) appears
+  only when an object has supports; unchecking skips `add_supports_to_scene` in `rebuild` so the
+  support+raft geometry stops occluding the model and the trap/drain/defect markers — **view-only**
+  (never touches `positioned_for_slice`, so export always includes supports). Forced visible (and the
+  checkbox greyed) while the Supports ▸ Edit tool is active — you must see what you edit — and in 2D;
+  exiting edit re-hides via the existing rebuild-on-`support_edit_active()`-flip. (Transparency
+  instead of hide would need a per-vertex alpha channel + a depth-sorted transparent pass; hide fully
+  serves the diagnosis goal.) The clip slider shares that edge, so
   `clip_track` starts its track 58 px below the viewport top — overlay and top handle can't collide
   at any handle position.
   **Workflow stages (`enum Tab`): Layout → Prepare → Export** (Lychee-style), gating what a left-drag
@@ -453,7 +497,8 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   `drop_to_plate` re-seats it), so scale/rotate happen in place. Rotate maps each ring to one Euler
   component (simple, no pivot-TRS refactor). Cached per-object world AABBs in `object_aabbs`. A **Settings** window
   (`Settings` struct / `show_settings`) holds user prefs — **invert vertical orbit** (default on),
-  **offer resume on startup** (default on), and **mask preview quality** (`PreviewQuality`:
+  **offer resume on startup** (default on), **show supports** (default on; the viewport-overlay
+  Supports checkbox, see the view-controls note above), and **mask preview quality** (`PreviewQuality`:
   Fast 1024 px/no-AA · **Balanced 2048 px + 4× gray AA (default)** · Crisp 4096 px + AA — sets the
   resolution the 2D mask + 3D cut cap are sliced at; `preview_params = downscale_params(full,
   q.max_px())` with AA forced per tier). **The preview is a downscale of the printer, never the
@@ -560,10 +605,12 @@ the standing "what's missing" list — pull from Tier 1 first.
 - **Printer library breadth.** Bundled profiles are Elegoo-only; "my printer isn't listed" is a
   first-run dealbreaker. Mostly data entry + `default_format` per machine. Pairs with the Phase 2
   "expanded profiles" note above and the Phase 3 community library.
-- **Pre-flight failure detection.** No print-resolution **island browser** (support detection's
-  island pass is coarse; the simulator defers failure flagging), no **resin-trap / suction-cup
-  detection** (we have manual drain holes but nothing flags *where*). This is why users still run
-  UVtools after slicing. The layer pipeline + 2D view are the substrate to build it on.
+- **Pre-flight failure detection.** **Resin-trap detection is DONE** (`trap.rs`, 2026-07 — enclosed
+  voids flagged as magenta boxes, cleared by drain holes; see Format/Prepare notes). Remaining: a
+  print-resolution **island browser** (support detection's island pass is coarse; the simulator
+  defers failure flagging) and **suction-cup detection** (open-bottom cavities that seal enough to
+  suck on peel — the trap flood only catches fully-enclosed voids). The layer pipeline + 2D view are
+  the substrate for the island browser.
 - **Auto-orient.** One-click minimize-supports / minimize-cross-section orientation (Lychee magic
   menu, Chitubox auto-orient) — the most-used prepare button. The overhang detector already computes
   the objective function an orienter needs.

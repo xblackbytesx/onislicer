@@ -15,6 +15,7 @@ pub mod multi;
 pub mod rle;
 pub mod slicer;
 pub mod timings;
+pub mod trap;
 
 pub use bitmap::LayerBitmap;
 pub use cpu::CpuSlicer;
@@ -23,3 +24,4 @@ pub use multi::MultiSlicer;
 pub use rle::{runs, Run, Runs};
 pub use slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
 pub use timings::SliceTimings;
+pub use trap::{detect_resin_traps, ResinTrap, TrapParams};

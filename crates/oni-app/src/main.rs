@@ -19,7 +19,9 @@ use oni_profiles::{
     PrintSettings, PrinterProfile, ProfileFile, ProfileId, ProfileRegistry, ProfileSource,
     ResinProfile,
 };
-use oni_slice::{MultiSlicer, SliceParams, SliceSummary, Slicer};
+use oni_slice::{
+    detect_resin_traps, MultiSlicer, ResinTrap, SliceParams, SliceSummary, Slicer, TrapParams,
+};
 use oni_support::SupportSession;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
 use std::collections::VecDeque;
@@ -64,6 +66,9 @@ const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
 /// Drain-hole markers — a vivid orange that pops against the model + supports.
 const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
+/// Resin-trap markers — an alarming hot magenta-red wireframe box around each enclosed void, read
+/// as a "fix this before printing" warning (distinct from the orange drain markers you fix it with).
+const COLOR_TRAP: [f32; 3] = [1.0, 0.15, 0.45];
 /// "Front of the printer" marker — a warm accent so it reads as an orientation cue, distinct from the
 /// cool grid/build-box. A fixed reference: whatever you face toward it is what prints at the printer's front.
 const FRONT_MARKER_COLOR: [f32; 3] = [0.85, 0.60, 0.25];
@@ -116,6 +121,11 @@ struct SliceJob {
 /// Monotonic object ids — stable across list edits, so a background hollow result maps back to the
 /// right object even if the object list changed while it computed.
 static NEXT_OBJ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A finished whole-plate resin-trap check: `(object id, geometry key at job start, traps)` per
+/// object. The key lets `poll_traps` discard a result whose object was moved/reshaped mid-compute
+/// (its world-space traps would otherwise pin to the new position).
+type TrapCheckResult = Vec<(u64, u64, Vec<ResinTrap>)>;
 
 /// A queued/in-flight hollow request (one object). `scale` is captured at request time for the
 /// wall-thickness compensation; `report` updates the status line (off for load-time re-hollows).
@@ -409,6 +419,11 @@ struct Settings {
     sim_z_peel: bool,
     /// Mask-preview quality (2D view + 3D cut cap) — see [`PreviewQuality`]. Balanced by default.
     preview_quality: PreviewQuality,
+    /// Draw support + raft geometry in the 3D viewport. On by default; turn off to unocclude the
+    /// model for diagnosis (e.g. reading the resin-trap boxes or drain markers a support forest
+    /// hides). Supports stay visible while the Supports ▸ Edit tool is active regardless, so you can
+    /// always see what you're editing.
+    show_supports: bool,
 }
 
 impl Default for Settings {
@@ -420,6 +435,7 @@ impl Default for Settings {
             show_slice_timing: false,
             sim_z_peel: true,
             preview_quality: PreviewQuality::Balanced,
+            show_supports: true,
         }
     }
 }
@@ -515,6 +531,12 @@ struct SceneObject {
     /// Where the defects are (local frame): hole-rim + non-manifold edges, drawn as overlay lines on
     /// flagged models so the user can see what needs repairing. Refreshed with `health`.
     defects: DefectEdges,
+    /// Resin traps (enclosed voids) found by the last pre-flight check, in **world** space. Advisory
+    /// only (not persisted, not part of the undo signature); cleared when the object's geometry moves
+    /// or reshapes (see `trap_key`), so stale markers never linger.
+    traps: Vec<ResinTrap>,
+    /// The geometry key `traps` were computed for; when it no longer matches, the markers are stale.
+    trap_key: Option<u64>,
 }
 
 impl SceneObject {
@@ -543,6 +565,8 @@ impl SceneObject {
             drain_holes: Vec::new(),
             health,
             defects,
+            traps: Vec::new(),
+            trap_key: None,
         }
     }
 
@@ -569,6 +593,52 @@ impl SceneObject {
         pm.hollow_shell = self.hollow_shell.clone();
         pm.drain_holes = self.world_drain_holes(pm.transform);
         pm
+    }
+
+    /// Positioned model with its hollow shell + drain holes but **no supports** — the "final
+    /// printable model geometry" resin-trap detection runs on (supports don't seal cavities, and
+    /// detection should be independent of whether supports have been generated).
+    fn positioned_for_trap(&self) -> PositionedModel {
+        let mut pm = self.positioned();
+        pm.hollow_shell = self.hollow_shell.clone();
+        pm.drain_holes = self.world_drain_holes(pm.transform);
+        pm
+    }
+
+    /// Hash of everything that changes the trap geometry (placement, elevation, hollow, drains), so
+    /// stale trap markers can be dropped when the model moves or is re-hollowed/re-drained.
+    fn trap_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for v in self.rot {
+            v.to_bits().hash(&mut h);
+        }
+        self.scale_pct.to_bits().hash(&mut h);
+        for v in self.pos {
+            v.to_bits().hash(&mut h);
+        }
+        self.support_lift_mm.to_bits().hash(&mut h);
+        self.hollow_shell.is_some().hash(&mut h);
+        if let Some((s, w)) = self.hollow_key {
+            s.to_bits().hash(&mut h);
+            w.to_bits().hash(&mut h);
+        }
+        self.drain_holes.len().hash(&mut h);
+        for d in &self.drain_holes {
+            for v in [
+                d.point.x,
+                d.point.y,
+                d.point.z,
+                d.dir.x,
+                d.dir.y,
+                d.dir.z,
+                d.radius_mm,
+                d.length_mm,
+            ] {
+                v.to_bits().hash(&mut h);
+            }
+        }
+        h.finish()
     }
 
     /// Drain holes as world-space capsules at placement transform `t` (empty when there are none).
@@ -752,6 +822,10 @@ struct App {
     /// clicks with a warm session stay synchronous). Same shape as the hollow pair above.
     support_gen_active: Option<SupportGenActive>,
     support_gen_queue: VecDeque<SupportGenReq>,
+    /// In-flight whole-plate resin-trap check (a background thread voxelizes + flood-fills each
+    /// object). One at a time; the receiver yields `(object id, traps)` per object. `Some` = running
+    /// (the "Check" button is disabled and shows a spinner).
+    trap_job: Option<mpsc::Receiver<TrapCheckResult>>,
     /// Active Prepare-stage tool (Hollow = neutral; Drain/Supports-Edit capture viewport clicks).
     /// Mutate via `set_prepare_tool` so marker/selection invariants hold.
     prepare_tool: PrepareTool,
@@ -887,6 +961,7 @@ impl App {
             hollow_queue: VecDeque::new(),
             support_gen_active: None,
             support_gen_queue: VecDeque::new(),
+            trap_job: None,
             prepare_tool: PrepareTool::default(),
             supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
@@ -1442,6 +1517,95 @@ impl App {
                 self.support_gen_active = None;
                 self.pump_support_gen_queue();
             }
+        }
+    }
+
+    /// Kick off the whole-plate resin-trap pre-flight check on a background thread (voxelizing +
+    /// flood-filling each object would freeze the UI for a plate of detailed models). Inputs are
+    /// snapshotted on the UI thread; results land via `poll_traps`, keyed to each object's stable id.
+    fn start_trap_check(&mut self) {
+        if self.trap_job.is_some() {
+            return; // already running
+        }
+        if self.objects.is_empty() {
+            self.status = "Nothing to check — add a model first.".to_string();
+            return;
+        }
+        // Snapshot (id, geometry key, final-geometry model) per object now; the worker owns them.
+        // The key is re-checked on apply so a mid-compute move discards its stale result.
+        let jobs: Vec<(u64, u64, PositionedModel)> = self
+            .objects
+            .iter()
+            .map(|o| (o.id, o.trap_key(), o.positioned_for_trap()))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let params = TrapParams::default();
+            let out: TrapCheckResult = jobs
+                .into_iter()
+                .map(|(id, key, pm)| {
+                    (
+                        id,
+                        key,
+                        detect_resin_traps(std::slice::from_ref(&pm), &params),
+                    )
+                })
+                .collect();
+            let _ = tx.send(out);
+            ctx.request_repaint();
+        });
+        self.trap_job = Some(rx);
+        self.status = "Checking for resin traps…".to_string();
+    }
+
+    /// Drain a finished trap check: store each object's traps (by stable id) + the geometry key they
+    /// were computed for, and report the total. Called once per frame from `update`.
+    fn poll_traps(&mut self) {
+        let result = match &self.trap_job {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(results) => {
+                self.trap_job = None;
+                let (mut total, mut affected, mut stale) = (0usize, 0usize, 0usize);
+                for (id, key, traps) in results {
+                    if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+                        // Discard a result whose object moved/reshaped since the job started — its
+                        // world-space traps are for the old placement. Rebuild's stale-clear drops
+                        // any leftover markers, so it ends up unmarked until the next check.
+                        if o.trap_key() != key {
+                            stale += 1;
+                            continue;
+                        }
+                        if !traps.is_empty() {
+                            total += traps.len();
+                            affected += 1;
+                        }
+                        o.traps = traps;
+                        o.trap_key = Some(key);
+                    }
+                }
+                self.status = match (total, stale) {
+                    (0, 0) => "No resin traps found — safe to slice.".to_string(),
+                    (_, 0) => format!(
+                        "{} {total} resin trap(s) on {affected} object(s) — add a drain hole to each enclosed void (magenta boxes).",
+                        icons::WARN
+                    ),
+                    (0, _) => format!(
+                        "{} {stale} object(s) moved during the check — press Check again.",
+                        icons::WARN
+                    ),
+                    (_, _) => format!(
+                        "{} {total} trap(s) on {affected} object(s); {stale} object(s) moved mid-check — re-check them.",
+                        icons::WARN
+                    ),
+                };
+                self.needs_rebuild = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {} // still running
+            Err(mpsc::TryRecvError::Disconnected) => self.trap_job = None,
         }
     }
 
@@ -2456,6 +2620,13 @@ impl App {
             let moved = cur != o.prev_xform;
             o.prev_xform = cur;
 
+            // Drop trap markers the moment the geometry they were found on changes (move, re-hollow,
+            // drain edit) — a magenta box floating off its void would mislead. A re-check re-runs them.
+            if !o.traps.is_empty() && o.trap_key != Some(o.trap_key()) {
+                o.traps.clear();
+                o.trap_key = None;
+            }
+
             if o.supports.is_some() {
                 let built = o.support_xform.unwrap_or(cur);
                 if built != cur {
@@ -2528,9 +2699,15 @@ impl App {
         } else {
             (None, None, None)
         };
-        add_supports_to_scene(&mut scene, &self.objects, edit_obj, hovered, selected_col);
+        // Support/raft geometry is skippable (the "Show supports" toggle) so a support forest can't
+        // hide the model or the trap/drain markers — but always drawn while editing supports, so
+        // you can see what you're editing.
+        if self.settings.show_supports || self.support_edit_active() {
+            add_supports_to_scene(&mut scene, &self.objects, edit_obj, hovered, selected_col);
+        }
         add_drain_markers_to_scene(&mut scene, &self.objects);
         add_defect_markers_to_scene(&mut scene, &self.objects);
+        add_trap_markers_to_scene(&mut scene, &self.objects);
         // Cache the selected object's world triangles while editing supports, so the per-frame
         // hover pick tests occlusion without re-transforming the whole mesh on every mouse move.
         self.edit_pick_tris = if self.support_edit_active() {
@@ -4271,6 +4448,47 @@ impl App {
         if do_solid {
             self.solidify_object(s);
         }
+
+        // Resin-trap pre-flight: flags enclosed voids (a hollowed cavity with no drain) that would
+        // trap uncured resin — the classic failed-print cause. Whole-plate check, backgrounded.
+        let mut do_check = false;
+        let running = self.trap_job.is_some();
+        let plate_traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
+        section(ui, "Resin traps", |ui| {
+            if running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Checking all objects…");
+                });
+            } else {
+                ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
+                    if ui
+                        .button("Check for resin traps")
+                        .on_hover_text(
+                            "Voxelizes each object with its hollow cavity + drain holes and flags \
+                             any enclosed void that can't drain.",
+                        )
+                        .clicked()
+                    {
+                        do_check = true;
+                    }
+                });
+                if plate_traps > 0 {
+                    ui.colored_label(
+                        WARN,
+                        format!(
+                            "{} {plate_traps} trap(s) on the plate — drain each magenta box.",
+                            icons::WARN
+                        ),
+                    );
+                } else {
+                    ui.weak("Enclosed voids trap resin — check after hollowing / before slicing.");
+                }
+            }
+        });
+        if do_check {
+            self.start_trap_check();
+        }
     }
 
     /// Drain-hole tool panel — while this tool is selected, viewport clicks add/remove holes
@@ -5081,6 +5299,10 @@ impl App {
     /// collides. The `Area` claims pointer input only over its own rect, so orbit/click work
     /// everywhere else.
     fn viewport_overlay(&mut self, ctx: &egui::Context, viewport: egui::Rect) {
+        // Precomputed to avoid re-borrowing `self` inside the nested overlay closures.
+        let has_supports = self.objects.iter().any(|o| o.supports.is_some());
+        let supports_toggle_enabled =
+            self.view_mode == ViewMode::Solid3D && !self.support_edit_active();
         egui::Area::new(egui::Id::new("view-overlay"))
             .order(egui::Order::Middle)
             .pivot(egui::Align2::RIGHT_TOP)
@@ -5134,6 +5356,24 @@ impl App {
                                 .on_hover_text("Workspace view");
                             if self.view_mode != prev_view && self.view_mode == ViewMode::Mask2D {
                                 self.preview_dirty = true;
+                            }
+                            // A quick support-visibility toggle, shown only when there's something
+                            // to hide (any object has supports). Handy for reading the trap/drain
+                            // markers a support forest occludes. Greyed in 2D (supports aren't 3D
+                            // geometry there) and while editing supports (forced visible).
+                            if has_supports {
+                                ui.add_enabled_ui(supports_toggle_enabled, |ui| {
+                                    if ui
+                                        .checkbox(&mut self.settings.show_supports, "Supports")
+                                        .on_hover_text(
+                                            "Show support + raft geometry (off unoccludes the \
+                                             model for diagnosis)",
+                                        )
+                                        .changed()
+                                    {
+                                        self.needs_rebuild = true;
+                                    }
+                                });
                             }
                         });
                     });
@@ -6032,6 +6272,7 @@ impl eframe::App for App {
         self.poll_hollow();
         self.poll_support_gen();
         self.poll_support_regen(ctx);
+        self.poll_traps();
         self.poll_simulator(ctx);
         // Global keyboard shortcuts (Ctrl+Z/Y/Shift+Z undo-redo, Ctrl+S save, Ctrl+Shift+S save-as).
         // COMMAND = Ctrl/⌘ per platform. Skipped while a text field is focused so it keeps its own
@@ -6403,7 +6644,11 @@ fn scene_from_models(
     let mut grid = plate_grid(build.0, build.1);
     grid.extend(build_volume_box(build.0, build.1, build.2, box_color));
     front_marker(build, &mut model);
-    Scene { model, grid }
+    Scene {
+        model,
+        grid,
+        overlay: Vec::new(),
+    }
 }
 
 /// A fixed "front of the printer" indicator: a wide, very shallow filled triangle on the ground just
@@ -6470,6 +6715,7 @@ fn sim_scene(models: &[PositionedModel], build: (f32, f32, f32)) -> Scene {
     Scene {
         model,
         grid: Vec::new(),
+        overlay: Vec::new(),
     }
 }
 
@@ -6705,6 +6951,50 @@ fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
         };
         lines(&obj.defects.boundary, COLOR_DEFECT_HOLE);
         lines(&obj.defects.non_manifold, COLOR_DEFECT_NM);
+    }
+}
+
+/// Draw a magenta-red wireframe box around each resin trap found by the last pre-flight check.
+/// Traps are already in world space (detection returns world coordinates), so they draw directly.
+/// They go in the **overlay** channel (depth-test disabled) because a trap is an *enclosed* void —
+/// its box sits inside the model and the opaque surface would otherwise hide it entirely.
+fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+    for obj in objects {
+        for trap in &obj.traps {
+            wire_box(&mut scene.overlay, trap.aabb.min, trap.aabb.max, COLOR_TRAP);
+        }
+    }
+}
+
+/// Append the 12 edges of an axis-aligned box (world min→max) to a `LineVertex` buffer.
+fn wire_box(v: &mut Vec<LineVertex>, min: Vec3, max: Vec3, color: [f32; 3]) {
+    let c = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+    let corners = [
+        c(min.x, min.y, min.z),
+        c(max.x, min.y, min.z),
+        c(max.x, max.y, min.z),
+        c(min.x, max.y, min.z),
+        c(min.x, min.y, max.z),
+        c(max.x, min.y, max.z),
+        c(max.x, max.y, max.z),
+        c(min.x, max.y, max.z),
+    ];
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0), // bottom
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4), // top
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7), // verticals
+    ];
+    for &(a, b) in &EDGES {
+        line(v, corners[a], corners[b], color);
     }
 }
 
