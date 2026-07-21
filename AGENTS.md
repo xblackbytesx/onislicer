@@ -192,12 +192,18 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   don't move with `PositionedModel::translate`, so they'd desync a cell below the model). Regression-
   tested (a pillar solid grounds a floating box; removing it flags it).
   `detect_resin_traps` **floods empty from the boundary** — unreached empty = a `ResinTrap`.
-  `detect_preflight` additionally **floods solid 26-connected up from the plate** (real z ≈ 0) —
-  unreached solid = an `Island`; the 26-conn diagonal reach lets steep-but-attached features stay
-  grounded on the coarse grid (matching the support detector's 3×3-dilation tolerance). One grid
-  serves both: **supports are attached** (islands need them to see what anchors the model) and thin
-  exterior geometry can't seal a cavity, so traps are unaffected. Both report world AABB + centroid +
-  volume; capped at 256³ cells (min 0.3 mm), min-volume + 4-cell floors drop specks. **THE GOTCHA
+  `detect_preflight` additionally finds islands **per layer** (carried-up 3×3-dilated `grounded`
+  mask; each layer's ungrounded 2D solid component that isn't on the plate = one island), so
+  `Island` is a **localized point** (`{ pos: Vec3 }` at the component's first-appearance layer /
+  centroid — where a support tip belongs), NOT a whole floating volume: a big unsupported overhang
+  yields one point at its first layer; a fully-floating object a handful at its lowest features. That
+  makes each finding a discrete "missing support here" spot the camera can jump to (see the browser
+  below), instead of one giant AABB that (before) engulfed the whole model. The carried-up dilation
+  lets steep-but-attached features stay grounded on the coarse grid (matching the support detector's
+  3×3-dilation tolerance). One grid serves both: **supports are attached** (islands need them to see
+  what anchors the model) and thin exterior geometry can't seal a cavity, so traps are unaffected.
+  Traps report world AABB + centroid + volume; capped at 256³ cells (min 0.3 mm), min-volume +
+  4-cell floors (and `MIN_ISLAND_CELLS`) drop specks. **THE GOTCHA
   (learned the hard way for traps):** the scanline rasterizer drops a whole row when a triangle
   diagonal's cross-section endpoint lands exactly on the row's single scan line (even crossings
   cancel); at coarse resolution that 1-row gap tunnels through a wall and a sealed cavity leaks.
@@ -210,9 +216,16 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   `positioned_for_slice`) runs it off the UI thread, snapshots each object's key at start and
   **discards any result whose object changed mid-compute**. UI: a **Pre-flight checks** section in
   Prepare ▸ Hollow **and** Drain (shared `preflight_section`) with a "Check traps + islands" button;
-  traps draw as **magenta** wire boxes, islands as **cyan** (`COLOR_ISLAND`), both in the
-  `Scene::overlay` channel (depth-test-disabled `overlay_pipeline`, drawn last) so a box inside/behind
-  the model still shows. Markers auto-clear in `rebuild` on `preflight_key` change. **Export gate
+  traps draw as **magenta** wire boxes, islands as **cyan wire balls** (`wire_sphere`, 3 orthogonal
+  circles; `COLOR_ISLAND`), both in the `Scene::overlay` channel (depth-test-disabled
+  `overlay_pipeline`, drawn last) so a marker inside/behind the model still shows. **Island browser
+  (Lychee-style, 2026-07, user):** when islands remain, the section shows a ◀ Prev / "Island i/N" /
+  Next ▶ stepper over `selected_island` (flat index across all objects' `island_positions()`);
+  stepping calls `focus_island` — the selected ball is drawn **bigger + brighter**
+  (`COLOR_ISLAND_SEL`, r 2.6 vs 1.5 mm) and the orbit camera **re-targets and centers** it
+  (`cam.target = pos`, distance clamped 15–55 mm), so you fly straight to each missing-support spot
+  instead of hunting a box. `selected_island` resets on new pre-flight results and is clamped if the
+  island list shrinks after a rehollow. Markers auto-clear in `rebuild` on `preflight_key` change. **Export gate
   (decided 2026-07, user):** Slice routes through `request_slice` → if the pre-flight is stale/unrun
   it **auto-runs** first (`pending_slice`), then `gate_or_slice` collects issues (over-height, mesh,
   traps, islands) and, if any, raises the **`preflight_gate_window` acknowledgment modal** — "Slice

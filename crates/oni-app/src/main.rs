@@ -70,9 +70,11 @@ const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
 /// Resin-trap markers — an alarming hot magenta-red wireframe box around each enclosed void, read
 /// as a "fix this before printing" warning (distinct from the orange drain markers you fix it with).
 const COLOR_TRAP: [f32; 3] = [1.0, 0.15, 0.45];
-/// Island (ungrounded solid) markers — a bright cyan wireframe box, maximally distinct from the
-/// magenta trap boxes / orange drains / red unsupported crosses.
+/// Island (missing-support spot) markers — a bright cyan ball at each point, maximally distinct
+/// from the magenta trap boxes / orange drains / red unsupported crosses. The browsed one gets a
+/// bigger, near-white ball so it's unmistakable.
 const COLOR_ISLAND: [f32; 3] = [0.15, 0.9, 1.0];
+const COLOR_ISLAND_SEL: [f32; 3] = [0.8, 1.0, 1.0];
 /// "Front of the printer" marker — a warm accent so it reads as an orientation cue, distinct from the
 /// cool grid/build-box. A fixed reference: whatever you face toward it is what prints at the printer's front.
 const FRONT_MARKER_COLOR: [f32; 3] = [0.85, 0.60, 0.25];
@@ -865,6 +867,9 @@ struct App {
     /// the user can Slice anyway or cancel.
     show_preflight_gate: bool,
     preflight_issues: Vec<String>,
+    /// Browsed island: a flat index across every object's island points (the `island_positions`
+    /// order). Drives the highlighted marker + camera focus; cleared/clamped when the set changes.
+    selected_island: Option<usize>,
     /// Active Prepare-stage tool (Hollow = neutral; Drain/Supports-Edit capture viewport clicks).
     /// Mutate via `set_prepare_tool` so marker/selection invariants hold.
     prepare_tool: PrepareTool,
@@ -1004,6 +1009,7 @@ impl App {
             pending_slice: false,
             show_preflight_gate: false,
             preflight_issues: Vec::new(),
+            selected_island: None,
             prepare_tool: PrepareTool::default(),
             supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
@@ -1643,7 +1649,8 @@ impl App {
                     format!("{} Pre-flight: {}.", icons::WARN, parts.join(" · "))
                 };
                 self.needs_rebuild = true;
-                // A Slice was waiting on this check → now decide whether to gate.
+                self.selected_island = None; // the island set changed — reset the browser
+                                             // A Slice was waiting on this check → now decide whether to gate.
                 if self.pending_slice {
                     self.pending_slice = false;
                     self.gate_or_slice();
@@ -1664,6 +1671,29 @@ impl App {
                 .objects
                 .iter()
                 .all(|o| o.preflight_key == Some(o.preflight_key()))
+    }
+
+    /// All island points across every object, in object order — the flat list `selected_island`
+    /// indexes and the browser steps through.
+    fn island_positions(&self) -> Vec<Vec3> {
+        self.objects
+            .iter()
+            .flat_map(|o| o.islands.iter().map(|i| i.pos))
+            .collect()
+    }
+
+    /// Point the orbit camera at island `idx` (of `island_positions`) and zoom to a close-up, so
+    /// the highlighted marker is centred and easy to find. Never zooms *out* past a comfortable
+    /// frame. `needs_rebuild` re-tints the selected marker.
+    fn focus_island(&mut self, idx: usize) {
+        let positions = self.island_positions();
+        let Some(&pos) = positions.get(idx) else {
+            return;
+        };
+        self.selected_island = Some(idx);
+        self.cam.target = pos;
+        self.cam.distance = self.cam.distance.clamp(15.0, 55.0);
+        self.needs_rebuild = true;
     }
 
     /// The Slice-button entry point: ensure a fresh pre-flight, then gate. If the check is stale or
@@ -1716,7 +1746,7 @@ impl App {
         let islands: usize = self.objects.iter().map(|o| o.islands.len()).sum();
         if islands > 0 {
             issues.push(format!(
-                "{islands} island(s) — material not connected to the plate; prints detached (cyan boxes)."
+                "{islands} island(s) — material not connected to the plate; prints detached (cyan balls)."
             ));
         }
         if issues.is_empty() {
@@ -2921,6 +2951,13 @@ impl App {
                 self.enqueue_hollow(idx, wall, false);
             }
         }
+        // Keep the island browser index valid — a stale-clear or re-check can shrink the list.
+        if self
+            .selected_island
+            .is_some_and(|i| i >= self.island_positions().len())
+        {
+            self.selected_island = None;
+        }
         let mut models = self.positioned_models();
         // AABBs/over-height use the outer mesh only (world_aabb ignores the shell). Attaching the
         // local hollow shell lets `scene_from_models` draw it (via world_triangles) so the layer-clip
@@ -2958,7 +2995,7 @@ impl App {
         }
         add_drain_markers_to_scene(&mut scene, &self.objects);
         add_defect_markers_to_scene(&mut scene, &self.objects);
-        add_preflight_markers_to_scene(&mut scene, &self.objects);
+        add_preflight_markers_to_scene(&mut scene, &self.objects, self.selected_island);
         // Cache the selected object's world triangles while editing supports, so the per-frame
         // hover pick tests occlusion without re-transforming the whole mesh on every mouse move.
         self.edit_pick_tris = if self.support_edit_active() {
@@ -4907,9 +4944,11 @@ impl App {
     /// automatically when you Slice.
     fn preflight_section(&mut self, ui: &mut egui::Ui) {
         let mut do_check = false;
+        let mut do_focus: Option<usize> = None;
         let running = self.preflight_job.is_some();
         let traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
         let islands: usize = self.objects.iter().map(|o| o.islands.len()).sum();
+        let sel_island = self.selected_island;
         section(ui, "Pre-flight checks", |ui| {
             if running {
                 ui.horizontal(|ui| {
@@ -4943,10 +4982,38 @@ impl App {
                     ui.colored_label(
                         WARN,
                         format!(
-                            "{} {islands} island(s) — cyan boxes float free; support or reorient them.",
+                            "{} {islands} island(s) — cyan balls mark where a support is missing.",
                             icons::WARN
                         ),
                     );
+                    // Browser: step the camera through each island point (Lychee-style).
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("◀ Prev")
+                            .on_hover_text("Focus the previous island")
+                            .clicked()
+                        {
+                            do_focus = Some(match sel_island {
+                                Some(i) if i > 0 => i - 1,
+                                _ => islands - 1,
+                            });
+                        }
+                        ui.label(match sel_island {
+                            Some(i) => format!("Island {}/{}", i + 1, islands),
+                            None => format!("—/{islands}"),
+                        });
+                        if ui
+                            .button("Next ▶")
+                            .on_hover_text("Focus the next island")
+                            .clicked()
+                        {
+                            do_focus = Some(match sel_island {
+                                Some(i) if i + 1 < islands => i + 1,
+                                _ => 0,
+                            });
+                        }
+                    });
+                    ui.weak("Centres the camera on each cyan ball — add a tip (Supports ▸ Edit) or reorient.");
                 }
                 if traps == 0 && islands == 0 {
                     ui.weak("Flags undrainable cavities + floating geometry. Also runs on Slice.");
@@ -4955,6 +5022,9 @@ impl App {
         });
         if do_check {
             self.run_preflight_check();
+        }
+        if let Some(i) = do_focus {
+            self.focus_island(i);
         }
     }
 
@@ -7578,21 +7648,53 @@ fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     }
 }
 
-/// Draw the pre-flight markers: a **magenta** wireframe box around each resin trap and a **cyan**
-/// one around each island. Both are already world-space and go in the **overlay** channel
-/// (depth-test disabled), so a box inside/behind the model still shows.
-fn add_preflight_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+/// Draw the pre-flight markers: a **magenta** wireframe box around each resin trap and a **cyan
+/// ball** at each island point (the browsed one, `selected_island` in the flat island order, gets a
+/// bigger near-white ball). All go in the **overlay** channel (depth-test disabled), so a marker
+/// inside/behind the model still shows.
+fn add_preflight_markers_to_scene(
+    scene: &mut Scene,
+    objects: &[SceneObject],
+    selected_island: Option<usize>,
+) {
     for obj in objects {
         for trap in &obj.traps {
             wire_box(&mut scene.overlay, trap.aabb.min, trap.aabb.max, COLOR_TRAP);
         }
+    }
+    let mut flat = 0usize;
+    for obj in objects {
         for island in &obj.islands {
-            wire_box(
-                &mut scene.overlay,
-                island.aabb.min,
-                island.aabb.max,
-                COLOR_ISLAND,
-            );
+            let (r, color) = if selected_island == Some(flat) {
+                (2.6, COLOR_ISLAND_SEL)
+            } else {
+                (1.5, COLOR_ISLAND)
+            };
+            wire_sphere(&mut scene.overlay, island.pos, r, color);
+            flat += 1;
+        }
+    }
+}
+
+/// A small wireframe "ball" at `center` — three orthogonal circles, so it reads as a sphere from
+/// any angle. Appended to a `LineVertex` buffer (the overlay channel).
+fn wire_sphere(v: &mut Vec<LineVertex>, center: Vec3, r: f32, color: [f32; 3]) {
+    const SEG: usize = 20;
+    for axis in 0..3 {
+        let mut prev = Vec3::ZERO;
+        for s in 0..=SEG {
+            let a = std::f32::consts::TAU * s as f32 / SEG as f32;
+            let (c, si) = (a.cos() * r, a.sin() * r);
+            let p = center
+                + match axis {
+                    0 => Vec3::new(0.0, c, si),
+                    1 => Vec3::new(c, 0.0, si),
+                    _ => Vec3::new(c, si, 0.0),
+                };
+            if s > 0 {
+                line(v, prev, p, color);
+            }
+            prev = p;
         }
     }
 }

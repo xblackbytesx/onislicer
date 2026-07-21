@@ -36,17 +36,15 @@ pub struct ResinTrap {
     pub volume_mm3: f32,
 }
 
-/// One detected **island** — a region of cured material with no path down to the build plate. It
-/// prints detached (falls into the vat / cures in the wrong place). The mirror image of a trap: a
-/// trap is enclosed *empty*, an island is ungrounded *solid*.
+/// One detected **island** — a **localized spot** where cured material first appears with no path
+/// down to the plate below it, so it prints detached. This is the per-layer anchor point (where a
+/// support tip belongs), not the whole floating volume: a big unsupported overhang yields one point
+/// at its first layer, and a fully-floating object a handful of points at its lowest features — so
+/// each is a discrete "missing support here" location you can jump the camera to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Island {
-    /// World-space bounding box of the floating solid region.
-    pub aabb: Aabb,
-    /// World centroid — where to point a support or the user's attention.
-    pub centroid: Vec3,
-    /// Approximate floating volume (voxel count × cell³), mm³.
-    pub volume_mm3: f32,
+    /// World position of the missing-support spot.
+    pub pos: Vec3,
 }
 
 /// Both pre-flight findings from a single voxelization of the final printable geometry.
@@ -204,7 +202,7 @@ pub fn detect_preflight(models: &[PositionedModel], params: &TrapParams) -> Pref
     match build_occupancy(models, params) {
         Some(g) => PreflightReport {
             traps: traps_in_occupancy(&g, params),
-            islands: islands_in_occupancy(&g, params),
+            islands: islands_in_occupancy(&g),
         },
         None => PreflightReport::default(),
     }
@@ -366,17 +364,23 @@ fn traps_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<ResinTrap> {
         &g.occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z, params,
     )
 }
-fn islands_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<Island> {
-    islands_in_grid(
-        &g.occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z, params,
-    )
+fn islands_in_occupancy(g: &Occupancy) -> Vec<Island> {
+    islands_in_grid(&g.occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z)
 }
 
-/// Island detection: **solid** cells with no path down to the build plate print detached. Flood
-/// grounding **26-connected** (in-plane + vertical + diagonals) up from the cells touching the
-/// plate (real z ≈ 0); the diagonal reach lets a steep-but-attached feature that shifts a cell per
-/// layer stay grounded on the coarse grid (the same tolerance the support detector's 3×3 dilation
-/// gives). Any solid cell the flood misses is floating → grouped into components = islands.
+/// Drop island components smaller than this many cells — a stray edge voxel (the AA "any coverage =
+/// solid" thickens outlines) isn't a real missing support.
+const MIN_ISLAND_CELLS: usize = 2;
+
+/// **Per-layer island detection** — one localized anchor point per spot where a support is missing.
+/// Sweeping up, a **grounded mask is carried from the layer below** (3×3-dilated so steep-but-
+/// attached features stay grounded on the coarse grid — the support detector's tolerance). On each
+/// layer, 2D-flood the solid into connected components: a component is grounded if it's on the plate
+/// band (real z ≈ 0) or touches a carried-grounded cell; an **ungrounded** one emits an island point
+/// at its centroid. Then *every* cell of the layer becomes grounded for the next — so a floating
+/// column is flagged once at its base (not all the way up), and a big unsupported overhang gets one
+/// point at its first layer. That's the "put a tip here" semantics, and — run on the final geometry
+/// with supports attached — it flags exactly the spots existing supports *don't* already anchor.
 #[allow(clippy::too_many_arguments)]
 fn islands_in_grid(
     occ: &[bool],
@@ -387,117 +391,96 @@ fn islands_in_grid(
     ox: f32,
     oy: f32,
     shift_z: f32,
-    params: &TrapParams,
 ) -> Vec<Island> {
-    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
-    let n = nx * ny * nz;
-    // 26-connected neighbour offsets (all but the centre).
-    let mut nbr: Vec<(isize, isize, isize)> = Vec::with_capacity(26);
-    for dk in -1..=1 {
-        for dj in -1..=1 {
-            for di in -1..=1 {
-                if (di, dj, dk) != (0, 0, 0) {
-                    nbr.push((di, dj, dk));
-                }
-            }
-        }
-    }
-    let push_solid = |ni: isize, nj: isize, nk: isize, mask: &mut [bool], st: &mut Vec<_>| {
-        if ni < 0 || nj < 0 || nk < 0 || ni as usize >= nx || nj as usize >= ny || nk as usize >= nz
-        {
-            return;
-        }
-        let (ui, uj, uk) = (ni as usize, nj as usize, nk as usize);
-        let c = idx(ui, uj, uk);
-        if occ[c] && !mask[c] {
-            mask[c] = true;
-            st.push((ui, uj, uk));
-        }
-    };
-
-    // 1) Seed grounding from solid cells touching the plate (world z within one cell of 0), then
-    //    flood 26-connected over solid.
-    let mut grounded = vec![false; n];
-    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
-    for k in 0..nz {
-        let real_z_top = (k as f32 + 1.0) * cell - shift_z; // cell's upper face in world Z
-        if real_z_top > cell {
-            continue; // above the plate band
-        }
-        for j in 0..ny {
-            for i in 0..nx {
-                let c = idx(i, j, k);
-                if occ[c] && !grounded[c] {
-                    grounded[c] = true;
-                    stack.push((i, j, k));
-                }
-            }
-        }
-    }
-    while let Some((i, j, k)) = stack.pop() {
-        for &(di, dj, dk) in &nbr {
-            push_solid(
-                i as isize + di,
-                j as isize + dj,
-                k as isize + dk,
-                &mut grounded,
-                &mut stack,
-            );
-        }
-    }
-
-    // 2) Ungrounded solid = floating; group into 26-connected components.
-    let mut seen = vec![false; n];
+    let n2 = nx * ny;
+    let mut grounded = vec![false; n2]; // carried-up grounded mask (per layer)
+    let mut visited = vec![false; n2];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut comp: Vec<usize> = Vec::new();
     let mut islands = Vec::new();
-    let cell3 = cell * cell * cell;
-    let min_cells = (params.min_volume_mm3 / cell3).ceil() as usize;
-    let min_cells = min_cells.max(4);
-    for k0 in 0..nz {
-        for j0 in 0..ny {
-            for i0 in 0..nx {
-                let c = idx(i0, j0, k0);
-                if !occ[c] || grounded[c] || seen[c] {
-                    continue;
+    for k in 0..nz {
+        let base = k * n2;
+        let layer = &occ[base..base + n2];
+        let real_z = (k as f32 + 0.5) * cell - shift_z;
+        let on_plate = real_z <= cell; // this layer touches the build plate → grounded
+        let mut new_grounded = vec![false; n2];
+        visited.iter_mut().for_each(|v| *v = false);
+        for start in 0..n2 {
+            if !layer[start] || visited[start] {
+                continue;
+            }
+            comp.clear();
+            stack.clear();
+            stack.push(start);
+            visited[start] = true;
+            let mut comp_grounded = on_plate;
+            while let Some(c) = stack.pop() {
+                comp.push(c);
+                if grounded[c] {
+                    comp_grounded = true;
                 }
-                let mut comp: Vec<(usize, usize, usize)> = Vec::new();
-                stack.clear();
-                stack.push((i0, j0, k0));
-                seen[c] = true;
-                while let Some((i, j, k)) = stack.pop() {
-                    comp.push((i, j, k));
-                    for &(di, dj, dk) in &nbr {
-                        let (ni, nj, nk) = (i as isize + di, j as isize + dj, k as isize + dk);
-                        if ni < 0
-                            || nj < 0
-                            || nk < 0
-                            || ni as usize >= nx
-                            || nj as usize >= ny
-                            || nk as usize >= nz
-                        {
-                            continue;
-                        }
-                        let (ui, uj, uk) = (ni as usize, nj as usize, nk as usize);
-                        let nc = idx(ui, uj, uk);
-                        if occ[nc] && !grounded[nc] && !seen[nc] {
-                            seen[nc] = true;
-                            stack.push((ui, uj, uk));
-                        }
+                let (x, y) = (c % nx, c / nx);
+                let mut visit = |nc: usize, st: &mut Vec<usize>| {
+                    if layer[nc] && !visited[nc] {
+                        visited[nc] = true;
+                        st.push(nc);
                     }
+                };
+                if x > 0 {
+                    visit(c - 1, &mut stack);
                 }
-                if comp.len() < min_cells {
-                    continue;
+                if x + 1 < nx {
+                    visit(c + 1, &mut stack);
                 }
-                let (aabb, centroid, volume_mm3) = region_from_cells(&comp, cell, ox, oy, shift_z);
+                if y > 0 {
+                    visit(c - nx, &mut stack);
+                }
+                if y + 1 < ny {
+                    visit(c + nx, &mut stack);
+                }
+            }
+            if !comp_grounded && comp.len() >= MIN_ISLAND_CELLS {
+                let (mut sx, mut sy) = (0.0f64, 0.0f64);
+                for &c in &comp {
+                    sx += (c % nx) as f64;
+                    sy += (c / nx) as f64;
+                }
+                let m = comp.len() as f64;
+                let px = (sx / m) as f32 + 0.5;
+                let py = (sy / m) as f32 + 0.5;
                 islands.push(Island {
-                    aabb,
-                    centroid,
-                    volume_mm3,
+                    pos: Vec3::new(ox + px * cell, oy + py * cell, real_z),
                 });
             }
+            for &c in &comp {
+                new_grounded[c] = true;
+            }
+        }
+        grounded = dilate3x3(&new_grounded, nx, ny);
+    }
+    islands
+}
+
+/// 3×3 dilation of a per-layer mask (separable), so the carried-up grounded mask tolerates a
+/// steep feature drifting one cell sideways per layer without re-flagging it as a fresh island.
+fn dilate3x3(mask: &[bool], nx: usize, ny: usize) -> Vec<bool> {
+    let mut h = vec![false; mask.len()];
+    for j in 0..ny {
+        let row = j * nx;
+        for i in 0..nx {
+            h[row + i] =
+                mask[row + i] || (i > 0 && mask[row + i - 1]) || (i + 1 < nx && mask[row + i + 1]);
         }
     }
-    islands.sort_by(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));
-    islands
+    let mut out = vec![false; mask.len()];
+    for j in 0..ny {
+        let row = j * nx;
+        for i in 0..nx {
+            out[row + i] =
+                h[row + i] || (j > 0 && h[row - nx + i]) || (j + 1 < ny && h[row + nx + i]);
+        }
+    }
+    out
 }
 
 /// World-frame `(aabb, centroid, volume)` for a component's cells. Cell `(i,j,k)` spans the shifted
@@ -711,20 +694,7 @@ mod tests {
     /// Islands with `shift_z = 1` (= one cell), matching the real detector where a plate-resting
     /// model's base lands one cell above the empty bottom pad. So the plate band is grid layer 1.
     fn detect_islands(occ: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<Island> {
-        islands_in_grid(
-            occ,
-            nx,
-            ny,
-            nz,
-            1.0,
-            0.0,
-            0.0,
-            1.0,
-            &TrapParams {
-                min_volume_mm3: 0.0,
-                ..Default::default()
-            },
-        )
+        islands_in_grid(occ, nx, ny, nz, 1.0, 0.0, 0.0, 1.0)
     }
 
     #[test]
@@ -742,14 +712,20 @@ mod tests {
 
     #[test]
     fn floating_block_is_an_island() {
-        // A 2×2×2 block up at k=5..6 with an empty gap below it → not grounded → one island.
+        // A 2×2×2 block up at k=5..6 with an empty gap below it → one island point at its base
+        // layer (k=5 → world z = k+0.5 - shift_z = 4.5), centred over the block (i,j ≈ 2.5+0.5).
         let (nx, ny, nz) = (7, 7, 10);
         let occ = grid(nx, ny, nz, |i, j, k| {
             (2..=3).contains(&i) && (2..=3).contains(&j) && (5..=6).contains(&k)
         });
         let is = detect_islands(&occ, nx, ny, nz);
-        assert_eq!(is.len(), 1, "the floating block is one island");
-        assert_eq!(is[0].volume_mm3, 8.0);
+        assert_eq!(is.len(), 1, "one anchor point at the block's base");
+        assert!(
+            (is[0].pos.z - 4.5).abs() < 1e-3,
+            "point at the base layer, got {}",
+            is[0].pos.z
+        );
+        assert!((is[0].pos.x - 3.0).abs() < 0.6 && (is[0].pos.y - 3.0).abs() < 0.6);
     }
 
     #[test]
@@ -773,7 +749,7 @@ mod tests {
         let floater = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::splat(8.0));
         let pm = PositionedModel::new(floater);
         let report = detect_preflight(std::slice::from_ref(&pm), &TrapParams::default());
-        assert_eq!(report.islands.len(), 1, "a floating box is one island");
+        assert!(!report.islands.is_empty(), "a floating box is flagged");
         assert!(report.traps.is_empty(), "a solid box has no cavity");
 
         // The same box resting on the plate is grounded → no island.
@@ -795,12 +771,11 @@ mod tests {
         // ground; without the pillar it must flag.
         let floater = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::splat(6.0));
         let mut pm = PositionedModel::new(floater);
-        assert_eq!(
-            detect_preflight(std::slice::from_ref(&pm), &TrapParams::default())
+        assert!(
+            !detect_preflight(std::slice::from_ref(&pm), &TrapParams::default())
                 .islands
-                .len(),
-            1,
-            "unsupported floater is an island"
+                .is_empty(),
+            "unsupported floater is flagged"
         );
 
         // A pillar from the plate (z=0) up into the floater grounds it.
