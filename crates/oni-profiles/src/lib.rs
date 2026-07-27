@@ -478,6 +478,27 @@ mod tests {
     }
 
     #[test]
+    fn printer_tuned_resins_target_only_their_printer() {
+        let reg = ProfileRegistry::with_bundled();
+        let tuned = reg
+            .resin("elegoo/standard-grey-saturn4ultra16k-50")
+            .expect("tuned resin present");
+        assert_eq!(
+            tuned.tuned_for.as_ref().map(|p| p.0.as_str()),
+            Some("elegoo/saturn-4-ultra-16k")
+        );
+        // A printer-tuned resin shows in the picker for its printer, hidden for a different one.
+        assert!(reg.resin_targets_printer(tuned, "elegoo/saturn-4-ultra-16k"));
+        assert!(!reg.resin_targets_printer(tuned, "elegoo/mars-5-ultra"));
+        // Its `tuned_for` must point at a printer that actually exists (no dangling tune target).
+        let target = &tuned.tuned_for.as_ref().unwrap().0;
+        assert!(reg.printer(target).is_some(), "tuned_for target must exist");
+        // Generic resins still show for that printer alongside the tuned one.
+        let generic = reg.resin("elegoo/standard-grey").unwrap();
+        assert!(reg.resin_targets_printer(generic, "elegoo/saturn-4-ultra-16k"));
+    }
+
+    #[test]
     fn user_overrides_bundled() {
         let mut reg = ProfileRegistry::with_bundled();
         let first = reg.printers().next().unwrap().meta.id.0.clone();
@@ -532,12 +553,23 @@ default_format = "goo"
 
     #[test]
     fn resin_tuned_for_is_optional_and_roundtrips() {
-        // Bundled resins (and any older file) omit `tuned_for` → loads as None (generic).
+        // `tuned_for` is optional: a resin that omits it loads as None (generic). The bundle now
+        // ships **both** — most resins are generic, plus a few printer-tuned first-party ones.
         let reg = ProfileRegistry::with_bundled();
         assert!(
-            reg.resins().all(|r| r.tuned_for.is_none()),
-            "bundled resins are generic"
+            reg.resins().any(|r| r.tuned_for.is_none()),
+            "generic (untuned) resins exist"
         );
+        assert!(
+            reg.resins().any(|r| r.tuned_for.is_some()),
+            "printer-tuned resins exist"
+        );
+        // A specific generic resin loads with no tune target.
+        assert!(reg
+            .resin("elegoo/standard-grey")
+            .unwrap()
+            .tuned_for
+            .is_none());
 
         // A resin TOML that sets `tuned_for` round-trips.
         let toml = r#"

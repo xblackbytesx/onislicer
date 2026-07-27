@@ -4703,6 +4703,28 @@ impl App {
                 None => true,
             })
             .collect();
+        // Whether each resin is tuned **for the currently selected printer** — so the picker groups
+        // "tuned for this printer" vs generic under headers. (A resin tuned for a *different* printer
+        // is normally filtered out; if force-shown as the live selection, or tuned to a since-deleted
+        // printer, it falls under generic rather than mislabelling the tuned header.) Precomputed here
+        // so the dropdown closure holds no `self.reg` borrow.
+        let resin_tuned: Vec<bool> = self
+            .resin_ids
+            .iter()
+            .map(|id| {
+                match (
+                    &printer_id,
+                    self.reg.resin(id).and_then(|r| r.tuned_for.as_ref()),
+                ) {
+                    (Some(pid), Some(t)) => &t.0 == pid,
+                    _ => false,
+                }
+            })
+            .collect();
+        let tuned_header = cur_printer
+            .as_ref()
+            .map(|p| p.meta.name.clone())
+            .unwrap_or_else(|| "this printer".to_string());
         let build = cur_printer.as_ref().map(|p| p.build_size());
         let over_height = self.over_height;
         let top_z = self
@@ -4752,16 +4774,34 @@ impl App {
                                 .unwrap_or_else(|| "—".into()),
                         )
                         .show_ui(ui, |ui| {
-                            for (i, name) in resin_names.iter().enumerate() {
-                                // Only this printer's resins (+ generics); keep the current
-                                // selection visible so it's never silently lost after a retag.
-                                if resin_visible[i] || i == self.resin_idx {
-                                    ui.selectable_value(&mut self.resin_idx, i, name.clone());
+                            // Show this printer's resins (+ generics); keep the current selection
+                            // visible so it's never silently lost after a retag. Grouped under
+                            // headers so **tuned-for-this-printer** resins are obvious vs generic.
+                            let shown = |i: usize| resin_visible[i] || i == self.resin_idx;
+                            let tuned: Vec<usize> =
+                                (0..resin_names.len()).filter(|&i| shown(i) && resin_tuned[i]).collect();
+                            let generic: Vec<usize> =
+                                (0..resin_names.len()).filter(|&i| shown(i) && !resin_tuned[i]).collect();
+                            // Only add group headers when there's actually a tuned set to separate;
+                            // otherwise it's a plain flat list (the common case).
+                            if !tuned.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("Tuned for {tuned_header}"))
+                                        .small()
+                                        .color(ACCENT),
+                                );
+                                for i in tuned {
+                                    ui.selectable_value(&mut self.resin_idx, i, resin_names[i].clone());
                                 }
+                                ui.separator();
+                                ui.label(egui::RichText::new("Generic / any printer").small().weak());
+                            }
+                            for i in generic {
+                                ui.selectable_value(&mut self.resin_idx, i, resin_names[i].clone());
                             }
                         })
                         .response
-                        .on_hover_text("Print resin — sets exposure times, bottom layers and lift/retract motion.");
+                        .on_hover_text("Print resin — sets exposure times, bottom layers and lift/retract motion. Resins tuned for the selected printer are grouped at the top.");
                     if ui.button(icons::EDIT).on_hover_text("Edit resin").clicked() {
                         open_resin_editor = true;
                     }

@@ -370,6 +370,25 @@ manufacturer-**range** baselines (vendors publish ranges + "test on your printer
 file header; printer specs were cross-checked ≥2 sources. Phrozen `mirror`/CTB-encryption version are
 "confirm on first print" (kept `mirror = none`, `ctb` unencrypted v2).
 
+**Printer-tuned resins (`tuned_for`, 2026-07, user).** A curated set of **first-party** profiles —
+Elegoo Standard Grey on the current-gen Elegoo printers (Saturn 4 Ultra 12K/16K, Mars 5 Ultra, Saturn 3
+Ultra, Mars 4 Ultra), 50 + 35 µm — from Elegoo's own per-printer setting sheet. These set
+`ResinProfile.tuned_for` to the printer id, so `resin_targets_printer` shows them in the picker **only**
+when that printer is selected. **Deliberately explicit, never silent** (user requirement): a tuned
+profile is just a differently-named resin you pick yourself ("Elegoo Standard Grey — <Printer> · NN µm"),
+its settings fully visible in the resin editor — the app still slices from `current_resin().base`, so
+choosing a printer never rewrites a resin's numbers. **The resin picker groups them** under an accent
+"**Tuned for <printer>**" header (resins whose `tuned_for` == the selected printer) above a "Generic /
+any printer" header — so tuned vs generic is obvious at a glance instead of buried in a flat list
+(headers only appear when a tuned set exists; `resin_tuned` precomputed to keep the dropdown closure
+free of a `self.reg` borrow). Tuning any resin (e.g. a SUNLU one via the editor's "Tuned for" field)
+makes it appear in that printer's group automatically. The dormant `PrintProfile` matched-combo /
+auto-apply path is **intentionally left unused** for this reason. Scope is "high confidence only":
+same-generation exposure deltas are small (the 16K panel is the main differentiator), so this stays a
+short, sourced list rather than a Lychee-style matrix; cross-brand combos remain generic. Tests
+(`printer_tuned_resins_target_only_their_printer`) assert a tuned resin targets only its (existing)
+printer.
+
 **Resin↔printer affinity (soft):** since exposure/lift genuinely differ per printer, `ResinProfile` has an
 optional `tuned_for: Option<ProfileId>` (`#[serde(default)]`; `None` = generic/any printer; bundled resins
 stay generic). It is a **UI hint + picker filter, never a slice constraint** — `build_params` still pairs

@@ -52,6 +52,28 @@ color = "Black"
 density_g_ml = 1.10
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, bottom_s = 33.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
+# Printer-tuned (cross-brand): SUNLU ABS-Like Black on the Elegoo Saturn 4 Ultra 12K. Not first-party
+# manufacturer data — a principled estimate from SUNLU's ABS-Like range nudged for that printer's COB
+# engine. `tuned_for` groups it under the Saturn 4 Ultra 12K in the resin picker. Validate with a test.
+
+[[resins]]
+meta = { id = "sunlu/abs-like-black-saturn4ultra-50", schema_version = 1, name = "SUNLU ABS-Like Black — Saturn 4 Ultra 12K · 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "ABS-Like"
+color = "Black"
+tuned_for = "elegoo/saturn-4-ultra"
+density_g_ml = 1.10
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 34.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sunlu/abs-like-black-saturn4ultra-35", schema_version = 1, name = "SUNLU ABS-Like Black — Saturn 4 Ultra 12K · 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "ABS-Like"
+color = "Black"
+tuned_for = "elegoo/saturn-4-ultra"
+density_g_ml = 1.10
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, bottom_s = 31.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
 [[resins]]
 meta = { id = "sunlu/water-washable-grey", schema_version = 1, name = "SUNLU Water-Washable Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
