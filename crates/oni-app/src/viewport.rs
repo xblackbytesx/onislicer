@@ -51,6 +51,19 @@ fn fs_model(in: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color * d, 1.0);
 }
 
+// Attention-point sphere shader: **bright + nearly flat** (high ambient floor 0.7, only a touch of
+// shading for 3D form) and **no layer-range clip discard**, so a marker pops against the model's own
+// shaded surface instead of dissolving into it. Paired with a depth-tested, back-face-culled pipeline
+// so each convex ball reads as a solid nub half-embedded in the surface (near hemisphere only,
+// occluded by the model where it dips below).
+@fragment
+fn fs_overlay_tri(in: VOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.normal);
+    let l = normalize(u.light_dir.xyz);
+    let d = abs(dot(n, l)) * 0.3 + 0.7;
+    return vec4<f32>(in.color * d, 1.0);
+}
+
 struct LineOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
@@ -237,6 +250,10 @@ pub struct Scene {
     /// geometry — for markers that sit inside a model (e.g. resin-trap boxes in a hollow cavity)
     /// and would otherwise be hidden behind its surface.
     pub overlay: Vec<LineVertex>,
+    /// Marker **triangles** — the attention-point spheres (islands / unplaceable supports). Drawn
+    /// **depth-tested** (occluded by the model, so each ball sits half-embedded in its surface) with
+    /// a bright, nearly-flat, clip-less shader (`fs_overlay_tri`) so they pop against the model.
+    pub overlay_tris: Vec<Vertex>,
 }
 
 /// Wireframe of the build volume's height: 4 vertical corner edges + the top rectangle, rising to
@@ -300,6 +317,9 @@ pub struct Viewport {
     grid_pipeline: wgpu::RenderPipeline,
     /// Depth-test-disabled line pipeline for the `Scene::overlay` channel (see-through markers).
     overlay_pipeline: wgpu::RenderPipeline,
+    /// Depth-tested, back-face-culled **triangle** pipeline for `Scene::overlay_tris` (bright,
+    /// half-embedded attention spheres).
+    overlay_tri_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     model_vbuf: Option<wgpu::Buffer>,
@@ -308,6 +328,8 @@ pub struct Viewport {
     grid_count: u32,
     overlay_vbuf: Option<wgpu::Buffer>,
     overlay_count: u32,
+    overlay_tri_vbuf: Option<wgpu::Buffer>,
+    overlay_tri_count: u32,
     // Clip-plane cap (the solid cross-section at the cut). `cap_tex`/`cap_bind_group` are recreated
     // only when the slice resolution changes; the quad VB is rebuilt whenever the cut moves.
     cap_pipeline: wgpu::RenderPipeline,
@@ -412,10 +434,11 @@ impl Viewport {
             &shader,
             "vs_model",
             "fs_model",
-            model_vbl,
+            model_vbl.clone(),
             wgpu::PrimitiveTopology::TriangleList,
             format,
             true,
+            false,
         );
         let grid_pipeline = make_pipeline(
             &device,
@@ -427,6 +450,7 @@ impl Viewport {
             wgpu::PrimitiveTopology::LineList,
             format,
             true,
+            false,
         );
         // Same line shader, but depth-test disabled so these lines draw over opaque geometry — for
         // markers inside a model (resin-trap boxes) that would otherwise be hidden by its surface.
@@ -440,6 +464,22 @@ impl Viewport {
             wgpu::PrimitiveTopology::LineList,
             format,
             false,
+            false,
+        );
+        // Attention-point spheres: bright, clip-less marker shader, **depth-tested** (so each ball is
+        // occluded by the model and reads as a half-embedded nub) + back-face culled (near hemisphere
+        // only, so the buried half never paints over the surface).
+        let overlay_tri_pipeline = make_pipeline(
+            &device,
+            &layout,
+            &shader,
+            "vs_model",
+            "fs_overlay_tri",
+            model_vbl,
+            wgpu::PrimitiveTopology::TriangleList,
+            format,
+            true,
+            true,
         );
 
         // Cap pipeline: group 0 reuses the camera uniforms; group 1 is the slice texture + sampler.
@@ -505,6 +545,7 @@ impl Viewport {
             wgpu::PrimitiveTopology::TriangleList,
             format,
             true,
+            false,
         );
 
         Self {
@@ -513,6 +554,7 @@ impl Viewport {
             model_pipeline,
             grid_pipeline,
             overlay_pipeline,
+            overlay_tri_pipeline,
             uniform_buf,
             bind_group,
             model_vbuf: None,
@@ -521,6 +563,8 @@ impl Viewport {
             grid_count: 0,
             overlay_vbuf: None,
             overlay_count: 0,
+            overlay_tri_vbuf: None,
+            overlay_tri_count: 0,
             cap_pipeline,
             cap_bgl,
             cap_sampler,
@@ -563,6 +607,15 @@ impl Viewport {
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("viewport-overlay-vb"),
                     contents: bytemuck::cast_slice(&scene.overlay),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        });
+        self.overlay_tri_count = scene.overlay_tris.len() as u32;
+        self.overlay_tri_vbuf = (!scene.overlay_tris.is_empty()).then(|| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("viewport-overlay-tri-vb"),
+                    contents: bytemuck::cast_slice(&scene.overlay_tris),
                     usage: wgpu::BufferUsages::VERTEX,
                 })
         });
@@ -798,8 +851,15 @@ impl Viewport {
                     pass.draw(0..self.cap_count, 0..1);
                 }
             }
-            // Overlay lines last, depth-test disabled → they draw over everything (see-through
-            // markers for geometry hidden inside the model).
+            // Marker spheres (attention points) — depth-tested against the model just drawn, so each
+            // is occluded/half-embedded — then the see-through overlay lines (trap boxes) last, so a
+            // trap outline stays crisp over everything.
+            if let Some(vb) = &self.overlay_tri_vbuf {
+                pass.set_pipeline(&self.overlay_tri_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..self.overlay_tri_count, 0..1);
+            }
             if let Some(vb) = &self.overlay_vbuf {
                 pass.set_pipeline(&self.overlay_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
@@ -826,6 +886,9 @@ fn make_pipeline(
     // `true` = normal opaque depth (test Less, write); `false` = an overlay pass that ignores the
     // depth buffer (test Always, no write), so it draws over everything already rendered.
     depth_test: bool,
+    // `true` = cull back faces (CCW front) — for depth-disabled solid convex markers, this keeps
+    // only the near hemisphere so a sphere reads correctly without a depth buffer to sort it.
+    cull_back: bool,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
@@ -840,7 +903,7 @@ fn make_pipeline(
             topology,
             strip_index_format: None,
             front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
+            cull_mode: cull_back.then_some(wgpu::Face::Back),
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,

@@ -54,8 +54,6 @@ const COLOR_SUPPORT: [f32; 3] = [0.25, 0.72, 0.66];
 /// blue once selected — both read against the teal columns, amber markers and red island crosses.
 const COLOR_SUPPORT_HOVER: [f32; 3] = [0.38, 0.62, 0.95];
 const COLOR_SUPPORT_SELECTED: [f32; 3] = [0.22, 0.42, 1.0];
-/// Islands the auto-supporter couldn't anchor — drawn as red markers so the user can fix them.
-const COLOR_UNSUPPORTED: [f32; 3] = [0.95, 0.25, 0.22];
 /// Support-tip pick markers in the edit tool (bright so they read on top of the teal pillars),
 /// and the amber highlight for the selected one.
 const COLOR_TIP_MARKER: [f32; 3] = [0.55, 0.95, 0.88];
@@ -70,11 +68,17 @@ const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
 /// Resin-trap markers — an alarming hot magenta-red wireframe box around each enclosed void, read
 /// as a "fix this before printing" warning (distinct from the orange drain markers you fix it with).
 const COLOR_TRAP: [f32; 3] = [1.0, 0.15, 0.45];
-/// Island (missing-support spot) markers — a bright cyan ball at each point, maximally distinct
-/// from the magenta trap boxes / orange drains / red unsupported crosses. The browsed one gets a
-/// bigger, near-white ball so it's unmistakable.
-const COLOR_ISLAND: [f32; 3] = [0.15, 0.9, 1.0];
-const COLOR_ISLAND_SEL: [f32; 3] = [0.8, 1.0, 1.0];
+/// **Attention-point** markers — a small, half-embedded (depth-tested), tip-sized ball at every spot
+/// that needs a support, in two **bright, saturated** severities so they never dissolve into the
+/// shaded model: **Critical** (an *island* = geometry that WILL print detached) is vivid red;
+/// **Warning** (an *unplaceable* auto-support = an overhang that may sag) is vivid cyan. The **browsed**
+/// one keeps its size but switches to a lighter/glowing tint of the same colour to mark "in view".
+const COLOR_ATTN_CRIT: [f32; 3] = [1.0, 0.12, 0.10];
+const COLOR_ATTN_CRIT_SEL: [f32; 3] = [1.0, 0.55, 0.50];
+const COLOR_ATTN_WARN: [f32; 3] = [0.0, 0.85, 1.0];
+const COLOR_ATTN_WARN_SEL: [f32; 3] = [0.6, 1.0, 1.0];
+/// De-dup radius (mm): a Warning within this of a Critical is the same failed anchor → drop it.
+const ATTN_DEDUP_MM: f32 = 1.5;
 /// "Front of the printer" marker — a warm accent so it reads as an orientation cue, distinct from the
 /// cool grid/build-box. A fixed reference: whatever you face toward it is what prints at the printer's front.
 const FRONT_MARKER_COLOR: [f32; 3] = [0.85, 0.60, 0.25];
@@ -284,13 +288,33 @@ fn apply_strength(s: SupportStrength, cfg: &mut SupportConfig) {
     cfg.contact_depth_mm = s.depth_mm();
 }
 
-/// A support selected in the edit tool, on the selected object: a routed tip, or one of the red
-/// unsupported markers. Indices are into the object's *current* structure; re-resolved by contact
-/// proximity after each regeneration.
+/// A support selected in the edit tool, on the selected object: a routed tip. The index is into the
+/// object's *current* structure; re-resolved by contact proximity after each regeneration.
+/// (Unplaceable points are no longer selected here — they're surfaced through the attention-point
+/// browser instead; see [`AttentionPoint`].)
 #[derive(Clone, Copy, PartialEq)]
 enum SupportSel {
     Tip(usize),
-    Unsupported(usize),
+}
+
+/// How bad a "needs a support here" spot is — drives the marker colour + browser label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Severity {
+    /// An **island**: cured geometry with no path to the plate — it WILL print detached. (red)
+    Critical,
+    /// An **unplaceable auto-support**: an overhang the router couldn't anchor — it may sag or lose
+    /// detail, but the surface is otherwise attached. (amber)
+    Warning,
+}
+
+/// A unified "this spot needs a support" marker, gathered from both detectors (pre-flight islands +
+/// the generator's unplaceable points), de-duplicated, and browsable with camera-centering. World
+/// space; `object` indexes [`App::objects`] so "Add support here" can snap into that object's frame.
+#[derive(Clone, Copy)]
+struct AttentionPoint {
+    pos: Vec3,
+    severity: Severity,
+    object: usize,
 }
 
 /// Which workflow stage the left tools panel is showing. The stages run left→right: **Layout**
@@ -867,9 +891,9 @@ struct App {
     /// the user can Slice anyway or cancel.
     show_preflight_gate: bool,
     preflight_issues: Vec<String>,
-    /// Browsed island: a flat index across every object's island points (the `island_positions`
-    /// order). Drives the highlighted marker + camera focus; cleared/clamped when the set changes.
-    selected_island: Option<usize>,
+    /// Browsed attention point: a flat index into `attention_points()` (islands + unplaceable
+    /// supports). Drives the highlighted marker + camera focus; cleared/clamped when the set changes.
+    selected_attention: Option<usize>,
     /// Active Prepare-stage tool (Hollow = neutral; Drain/Supports-Edit capture viewport clicks).
     /// Mutate via `set_prepare_tool` so marker/selection invariants hold.
     prepare_tool: PrepareTool,
@@ -1009,7 +1033,7 @@ impl App {
             pending_slice: false,
             show_preflight_gate: false,
             preflight_issues: Vec::new(),
-            selected_island: None,
+            selected_attention: None,
             prepare_tool: PrepareTool::default(),
             supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
@@ -1479,7 +1503,7 @@ impl App {
         };
         self.status = if unsupported > 0 {
             format!(
-                "Generated {n} supports{braced} · {} {unsupported} point(s) couldn't be placed automatically (shown red) — rotate the model or add manual supports.",
+                "Generated {n} supports{braced} · {} {unsupported} point(s) couldn't be placed automatically (amber balls) — browse them under Supports ▸ Edit and Add support here, or reorient.",
                 icons::WARN
             )
         } else {
@@ -1595,7 +1619,29 @@ impl App {
             let out: PreflightResult = jobs
                 .into_iter()
                 .map(|(id, key, pm)| {
-                    let r = detect_preflight(std::slice::from_ref(&pm), &params);
+                    let mut r = detect_preflight(std::slice::from_ref(&pm), &params);
+                    // Snap each island (a voxel-centroid that sits up to ~1 cell *inside* the shell —
+                    // and the cell grows with print size) onto the real model surface, so its marker
+                    // stays half-embedded even on large prints. Snapped to the **base model** only
+                    // (not supports/raft), matching where "Add support here" attaches. Warnings are
+                    // contacts, already on-surface. Done on the worker so the UI never pays for it.
+                    let tris: Vec<[Vec3; 3]> = pm
+                        .mesh
+                        .triangles
+                        .iter()
+                        .map(|t| {
+                            [
+                                pm.transform.transform_point3(t.vertices[0]),
+                                pm.transform.transform_point3(t.vertices[1]),
+                                pm.transform.transform_point3(t.vertices[2]),
+                            ]
+                        })
+                        .collect();
+                    for isl in &mut r.islands {
+                        if let Some(q) = closest_point_on_tris(isl.pos, &tris) {
+                            isl.pos = q;
+                        }
+                    }
                     (id, key, r.traps, r.islands)
                 })
                 .collect();
@@ -1649,8 +1695,8 @@ impl App {
                     format!("{} Pre-flight: {}.", icons::WARN, parts.join(" · "))
                 };
                 self.needs_rebuild = true;
-                self.selected_island = None; // the island set changed — reset the browser
-                                             // A Slice was waiting on this check → now decide whether to gate.
+                self.selected_attention = None; // the finding set changed — reset the browser
+                                                // A Slice was waiting on this check → now decide whether to gate.
                 if self.pending_slice {
                     self.pending_slice = false;
                     self.gate_or_slice();
@@ -1673,25 +1719,52 @@ impl App {
                 .all(|o| o.preflight_key == Some(o.preflight_key()))
     }
 
-    /// All island points across every object, in object order — the flat list `selected_island`
-    /// indexes and the browser steps through.
-    fn island_positions(&self) -> Vec<Vec3> {
-        self.objects
-            .iter()
-            .flat_map(|o| o.islands.iter().map(|i| i.pos))
-            .collect()
+    /// Every "needs a support" spot across all objects, unified + de-duplicated: pre-flight
+    /// **islands** (Critical — will detach) first, then the generator's **unplaceable** points
+    /// (Warning — may sag), dropping any Warning within [`ATTN_DEDUP_MM`] of a Critical (the common
+    /// case where a failed island anchor is flagged by both). This is the flat list
+    /// `selected_attention` indexes and the browser steps through.
+    fn attention_points(&self) -> Vec<AttentionPoint> {
+        let mut pts: Vec<AttentionPoint> = Vec::new();
+        for (oi, o) in self.objects.iter().enumerate() {
+            for island in &o.islands {
+                pts.push(AttentionPoint {
+                    pos: island.pos,
+                    severity: Severity::Critical,
+                    object: oi,
+                });
+            }
+        }
+        let n_crit = pts.len();
+        for (oi, o) in self.objects.iter().enumerate() {
+            let Some(sup) = o.supports.as_ref() else {
+                continue;
+            };
+            for p in &sup.unsupported {
+                let dup = pts[..n_crit]
+                    .iter()
+                    .any(|c| (c.pos - p.pos).length() < ATTN_DEDUP_MM);
+                if !dup {
+                    pts.push(AttentionPoint {
+                        pos: p.pos,
+                        severity: Severity::Warning,
+                        object: oi,
+                    });
+                }
+            }
+        }
+        pts
     }
 
-    /// Point the orbit camera at island `idx` (of `island_positions`) and zoom to a close-up, so
-    /// the highlighted marker is centred and easy to find. Never zooms *out* past a comfortable
-    /// frame. `needs_rebuild` re-tints the selected marker.
-    fn focus_island(&mut self, idx: usize) {
-        let positions = self.island_positions();
-        let Some(&pos) = positions.get(idx) else {
+    /// Point the orbit camera at attention point `idx` (of `attention_points`) and zoom to a
+    /// close-up, so the highlighted marker is centred and easy to find. Never zooms *out* past a
+    /// comfortable frame. `needs_rebuild` re-tints the selected marker.
+    fn focus_attention(&mut self, idx: usize) {
+        let Some(&ap) = self.attention_points().get(idx) else {
             return;
         };
-        self.selected_island = Some(idx);
-        self.cam.target = pos;
+        self.selected_attention = Some(idx);
+        self.cam.target = ap.pos;
         self.cam.distance = self.cam.distance.clamp(15.0, 55.0);
         self.needs_rebuild = true;
     }
@@ -1746,7 +1819,7 @@ impl App {
         let islands: usize = self.objects.iter().map(|o| o.islands.len()).sum();
         if islands > 0 {
             issues.push(format!(
-                "{islands} island(s) — material not connected to the plate; prints detached (cyan balls)."
+                "{islands} island(s) — material not connected to the plate; prints detached (red balls)."
             ));
         }
         if issues.is_empty() {
@@ -1832,6 +1905,55 @@ impl App {
         // Queued to the background instead: `apply_support_gen` re-resolves when it lands.
     }
 
+    /// "Add support here" from the attention browser: drop a manual support that anchors attention
+    /// point `idx`. Island (Critical) points are voxel-centroids that sit slightly *inside* the
+    /// mesh, so we snap to the nearest surface point of that point's object first; unplaceable
+    /// (Warning) points are already valid surface contacts and snap onto themselves. Then re-run the
+    /// pre-flight so a newly-grounded island leaves the browser.
+    fn add_support_at_attention(&mut self, idx: usize) {
+        let Some(ap) = self.attention_points().get(idx).copied() else {
+            return;
+        };
+        let oi = ap.object;
+        let Some(obj) = self.objects.get(oi) else {
+            return;
+        };
+        let xform = obj.positioned().transform;
+        let world_tris: Vec<[Vec3; 3]> = obj
+            .mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                [
+                    xform.transform_point3(t.vertices[0]),
+                    xform.transform_point3(t.vertices[1]),
+                    xform.transform_point3(t.vertices[2]),
+                ]
+            })
+            .collect();
+        let contact = closest_point_on_tris(ap.pos, &world_tris).unwrap_or(ap.pos);
+        let fresh_start = obj.supports.is_none();
+        let place = self.place_strength;
+        let local = xform.inverse().transform_point3(contact);
+        {
+            let object = &mut self.objects[oi];
+            if fresh_start {
+                object.support_edits.manual_only = true;
+            }
+            object.support_edits.added.push(ManualSupport {
+                pos: local,
+                strength: place,
+                depth_mm: None,
+            });
+        }
+        self.selected = Some(oi);
+        self.selected_attention = None;
+        self.regen_after_edit(oi);
+        // A support may have grounded the island — re-check so the browser drops the cleared spot.
+        self.run_preflight_check();
+        self.status = "Added a support at the flagged spot.".to_string();
+    }
+
     /// Re-resolve a marker selection onto the rebuilt structure: the tip whose contact sits where
     /// the kept selection's contact was (`None` = nothing survived nearby).
     fn resolve_support_selection(&self, idx: usize, keep: Option<Vec3>) -> Option<SupportSel> {
@@ -1848,7 +1970,6 @@ impl App {
         let sup = self.objects.get(idx)?.supports.as_ref()?;
         match sel {
             SupportSel::Tip(i) => sup.tips.get(i).map(|t| t.contact),
-            SupportSel::Unsupported(i) => sup.unsupported.get(i).map(|p| p.pos),
         }
     }
 
@@ -1896,10 +2017,13 @@ impl App {
         };
         let surface_hit = ray_mesh_hit(o, d, tris);
         let surface_t = surface_hit.map(|(_, _, ht)| ht);
+        // Whether this object has no auto layer yet (hoisted so the object borrow ends by step 1,
+        // freeing `&mut self` for the attention-sphere fix between the pick and the surface add).
+        let fresh_start = obj.supports.is_none();
 
-        // 1) Pick a support: the nearest of a contact marker (tips + red unsupported) or a
-        //    column-body hit (the whole pillar is clickable, not just its tip cross) — but never
-        //    one hidden behind the surface the user is actually looking at.
+        // 1) Pick a support: the nearest of a tip contact marker or a column-body hit (the whole
+        //    pillar is clickable, not just its tip cross) — but never one hidden behind the surface
+        //    the user is actually looking at.
         if let Some(sup) = obj.supports.as_ref() {
             let occlusion = surface_t.unwrap_or(f32::INFINITY) + SUPPORT_PICK_MM;
             let mut best: Option<(f32, SupportSel)> = None;
@@ -1917,9 +2041,6 @@ impl App {
                 for (i, tip) in sup.tips.iter().enumerate() {
                     consider(tip.contact, SupportSel::Tip(i));
                 }
-                for (i, p) in sup.unsupported.iter().enumerate() {
-                    consider(p.pos, SupportSel::Unsupported(i));
-                }
             }
             if let Some((t, i)) = pick_support_column(o, d, sup, occlusion) {
                 if best.is_none_or(|(bt, _)| t < bt) {
@@ -1933,6 +2054,30 @@ impl App {
             }
         }
 
+        // 1.5) Click an attention sphere → anchor it (add a support at that spot). Occlusion-gated to
+        //      match the rendering: the embedded balls are only clickable in front of the surface
+        //      you're looking at (never a ball hidden behind the near wall). After pillar-select (an
+        //      existing pillar still selects), before add-on-surface.
+        {
+            let attn = self.attention_points();
+            let occ = surface_t.map(|t| t + ATTN_R + SUPPORT_PICK_MM);
+            let mut best: Option<(f32, usize)> = None;
+            for (i, ap) in attn.iter().enumerate() {
+                let along = (ap.pos - o).dot(d);
+                if along <= 0.0 || occ.is_some_and(|occ| along > occ) {
+                    continue;
+                }
+                let dist = (ap.pos - (o + d * along)).length();
+                if dist <= ATTN_R && best.is_none_or(|(bt, _)| along < bt) {
+                    best = Some((along, i));
+                }
+            }
+            if let Some((_, i)) = best {
+                self.add_support_at_attention(i);
+                return;
+            }
+        }
+
         // 2) No support hit → add a manual support where the ray meets the surface.
         let Some((hit, _, _)) = surface_hit else {
             self.status =
@@ -1940,7 +2085,6 @@ impl App {
             return;
         };
         let inv = xform.inverse();
-        let fresh_start = obj.supports.is_none();
         let object = &mut self.objects[sel];
         if fresh_start {
             // Manually supporting an object that was never auto-generated: don't surprise-spawn
@@ -1977,11 +2121,6 @@ impl App {
         let is_manual = match which {
             SupportSel::Tip(i) => self
                 .point_for_tip(sel, i)
-                .is_some_and(|p| p.kind == SupportPointKind::Manual),
-            SupportSel::Unsupported(i) => self.objects[sel]
-                .supports
-                .as_ref()
-                .and_then(|s| s.unsupported.get(i))
                 .is_some_and(|p| p.kind == SupportPointKind::Manual),
         };
         let inv = self.objects[sel].positioned().transform.inverse();
@@ -2951,12 +3090,13 @@ impl App {
                 self.enqueue_hollow(idx, wall, false);
             }
         }
-        // Keep the island browser index valid — a stale-clear or re-check can shrink the list.
+        // Keep the attention browser index valid — a stale-clear, re-check, or a newly-placed
+        // support can shrink the list.
         if self
-            .selected_island
-            .is_some_and(|i| i >= self.island_positions().len())
+            .selected_attention
+            .is_some_and(|i| i >= self.attention_points().len())
         {
-            self.selected_island = None;
+            self.selected_attention = None;
         }
         let mut models = self.positioned_models();
         // AABBs/over-height use the outer mesh only (world_aabb ignores the shell). Attaching the
@@ -2995,7 +3135,9 @@ impl App {
         }
         add_drain_markers_to_scene(&mut scene, &self.objects);
         add_defect_markers_to_scene(&mut scene, &self.objects);
-        add_preflight_markers_to_scene(&mut scene, &self.objects, self.selected_island);
+        add_trap_markers_to_scene(&mut scene, &self.objects);
+        let attn = self.attention_points();
+        add_attention_markers_to_scene(&mut scene, &attn, self.selected_attention);
         // Cache the selected object's world triangles while editing supports, so the per-frame
         // hover pick tests occlusion without re-transforming the whole mesh on every mouse move.
         self.edit_pick_tris = if self.support_edit_active() {
@@ -4938,17 +5080,17 @@ impl App {
     }
 
     /// The pre-flight control, shared by the **Hollow** and **Drain** tool panels so it's reachable
-    /// wherever you'd think to check. One pass flags **resin traps** (enclosed voids, magenta) and
-    /// **islands** (material not connected to the plate — including in pre-supported/supportless
-    /// models — cyan). Whole-plate, backgrounded (see `run_preflight_check`); also runs
-    /// automatically when you Slice.
+    /// wherever you'd think to check. One pass flags **resin traps** (enclosed voids, magenta boxes)
+    /// and **islands** (material not connected to the plate — including in pre-supported/supportless
+    /// models — red attention balls). Whole-plate, backgrounded (see `run_preflight_check`); also
+    /// runs automatically when you Slice. Browsing/fixing the balls is the shared attention browser.
     fn preflight_section(&mut self, ui: &mut egui::Ui) {
         let mut do_check = false;
         let mut do_focus: Option<usize> = None;
         let running = self.preflight_job.is_some();
         let traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
-        let islands: usize = self.objects.iter().map(|o| o.islands.len()).sum();
-        let sel_island = self.selected_island;
+        let attn = self.attention_points();
+        let sel = self.selected_attention;
         section(ui, "Pre-flight checks", |ui| {
             if running {
                 ui.horizontal(|ui| {
@@ -4962,7 +5104,7 @@ impl App {
                         .on_hover_text(
                             "Voxelizes each object's final printable geometry (hollow, drains, \
                              supports) and flags enclosed voids that can't drain (magenta) and \
-                             material not connected to the plate (cyan).",
+                             material not connected to the plate (attention spheres).",
                         )
                         .clicked()
                     {
@@ -4978,44 +5120,13 @@ impl App {
                         ),
                     );
                 }
-                if islands > 0 {
-                    ui.colored_label(
-                        WARN,
-                        format!(
-                            "{} {islands} island(s) — cyan balls mark where a support is missing.",
-                            icons::WARN
-                        ),
-                    );
-                    // Browser: step the camera through each island point (Lychee-style).
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("◀ Prev")
-                            .on_hover_text("Focus the previous island")
-                            .clicked()
-                        {
-                            do_focus = Some(match sel_island {
-                                Some(i) if i > 0 => i - 1,
-                                _ => islands - 1,
-                            });
-                        }
-                        ui.label(match sel_island {
-                            Some(i) => format!("Island {}/{}", i + 1, islands),
-                            None => format!("—/{islands}"),
-                        });
-                        if ui
-                            .button("Next ▶")
-                            .on_hover_text("Focus the next island")
-                            .clicked()
-                        {
-                            do_focus = Some(match sel_island {
-                                Some(i) if i + 1 < islands => i + 1,
-                                _ => 0,
-                            });
-                        }
-                    });
-                    ui.weak("Centres the camera on each cyan ball — add a tip (Supports ▸ Edit) or reorient.");
+                if !attn.is_empty() {
+                    // Browse-only here: step the camera through each spot. Fixing (adding a support)
+                    // lives in the Supports ▸ Edit panel's copy of this browser.
+                    (do_focus, _) = attention_browser_ui(ui, &attn, sel, false);
+                    ui.weak("Centres the camera on each ball — add a tip (Supports ▸ Edit) or reorient.");
                 }
-                if traps == 0 && islands == 0 {
+                if traps == 0 && attn.is_empty() {
                     ui.weak("Flags undrainable cavities + floating geometry. Also runs on Slice.");
                 }
             }
@@ -5024,7 +5135,7 @@ impl App {
             self.run_preflight_check();
         }
         if let Some(i) = do_focus {
-            self.focus_island(i);
+            self.focus_attention(i);
         }
     }
 
@@ -5347,26 +5458,23 @@ impl App {
                 ui.end_row();
             });
 
-            if let Some(which) = self.selected_support {
+            if let Some(SupportSel::Tip(i)) = self.selected_support {
                 ui.separator();
-                let (kind_label, cur, cur_depth) = match which {
-                    SupportSel::Tip(i) => {
-                        let p = self.point_for_tip(s, i);
-                        let manual = p.is_some_and(|p| p.kind == SupportPointKind::Manual);
-                        (
-                            if manual {
-                                "Manual support"
-                            } else {
-                                "Auto support"
-                            },
-                            p.and_then(|p| p.strength),
-                            p.and_then(|p| p.depth_mm),
-                        )
-                    }
-                    SupportSel::Unsupported(_) => ("Unplaceable point (red)", None, None),
+                let (kind_label, cur, cur_depth) = {
+                    let p = self.point_for_tip(s, i);
+                    let manual = p.is_some_and(|p| p.kind == SupportPointKind::Manual);
+                    (
+                        if manual {
+                            "Manual support"
+                        } else {
+                            "Auto support"
+                        },
+                        p.and_then(|p| p.strength),
+                        p.and_then(|p| p.depth_mm),
+                    )
                 };
                 ui.strong(format!("Selected: {kind_label}"));
-                if matches!(which, SupportSel::Tip(_)) {
+                {
                     let default_depth = cur.map(|c| c.depth_mm()).unwrap_or_else(|| {
                         self.objects
                             .get(s)
@@ -5445,6 +5553,18 @@ impl App {
                 do_remove = true;
             }
         });
+        // Attention-point browser + one-click fix: browse each spot that still needs a support
+        // (islands red, unplaceable overhangs amber) and anchor the focused one right here.
+        let attn = self.attention_points();
+        let mut do_focus: Option<usize> = None;
+        let mut do_add: Option<usize> = None;
+        if !attn.is_empty() {
+            let sel = self.selected_attention;
+            section(ui, "Needs support", |ui| {
+                (do_focus, do_add) = attention_browser_ui(ui, &attn, sel, true);
+                ui.weak("Browse each spot; Add support here anchors the focused one.");
+            });
+        }
         if let Some(class) = set_strength {
             self.set_selected_strength(class);
         }
@@ -5453,6 +5573,12 @@ impl App {
         }
         if do_remove {
             self.remove_selected_support();
+        }
+        if let Some(i) = do_focus {
+            self.focus_attention(i);
+        }
+        if let Some(i) = do_add {
+            self.add_support_at_attention(i);
         }
     }
 
@@ -7342,6 +7468,7 @@ fn scene_from_models(
         model,
         grid,
         overlay: Vec::new(),
+        overlay_tris: Vec::new(),
     }
 }
 
@@ -7410,6 +7537,7 @@ fn sim_scene(models: &[PositionedModel], build: (f32, f32, f32)) -> Scene {
         model,
         grid: Vec::new(),
         overlay: Vec::new(),
+        overlay_tris: Vec::new(),
     }
 }
 
@@ -7521,28 +7649,14 @@ fn add_supports_to_scene(
                 }
             }
         }
-        // Red 3D cross at each unsupported island.
-        for p in &sup.unsupported {
-            let c = p.pos;
-            let r = 1.2;
-            for d in [Vec3::X, Vec3::Y, Vec3::Z] {
-                scene.grid.push(LineVertex {
-                    pos: [(c - d * r).x, (c - d * r).y, (c - d * r).z],
-                    color: COLOR_UNSUPPORTED,
-                });
-                scene.grid.push(LineVertex {
-                    pos: [(c + d * r).x, (c + d * r).y, (c + d * r).z],
-                    color: COLOR_UNSUPPORTED,
-                });
-            }
-        }
+        // Unplaceable points are no longer drawn here — they surface as amber attention-point
+        // spheres (see `add_attention_markers_to_scene`), unified with the pre-flight islands.
     }
 }
 
 /// Pick markers for the edit-supports tool: a small 3-axis cross at every tip contact of the
-/// selected object (bright teal), amber + larger for the selected one. The red unsupported
-/// crosses are drawn unconditionally by `add_supports_to_scene`; a selected one additionally
-/// gets the amber highlight here.
+/// selected object (bright teal), amber + larger for the selected one. (Unplaceable points aren't
+/// drawn here — they surface as attention-point spheres via `add_attention_markers_to_scene`.)
 fn add_support_edit_markers(
     scene: &mut Scene,
     obj: Option<&SceneObject>,
@@ -7574,11 +7688,6 @@ fn add_support_edit_markers(
                 COLOR_TIP_MARKER
             },
         );
-    }
-    if let Some(SupportSel::Unsupported(i)) = selected {
-        if let Some(p) = sup.unsupported.get(i) {
-            cross(p.pos, 1.4, COLOR_TIP_SELECTED);
-        }
     }
 }
 
@@ -7648,53 +7757,167 @@ fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     }
 }
 
-/// Draw the pre-flight markers: a **magenta** wireframe box around each resin trap and a **cyan
-/// ball** at each island point (the browsed one, `selected_island` in the flat island order, gets a
-/// bigger near-white ball). All go in the **overlay** channel (depth-test disabled), so a marker
-/// inside/behind the model still shows.
-fn add_preflight_markers_to_scene(
-    scene: &mut Scene,
-    objects: &[SceneObject],
-    selected_island: Option<usize>,
-) {
+/// Draw a **magenta** wireframe box around each resin trap, in the **overlay** line channel
+/// (depth-test disabled) so a box inside a hollow cavity still shows.
+fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     for obj in objects {
         for trap in &obj.traps {
             wire_box(&mut scene.overlay, trap.aabb.min, trap.aabb.max, COLOR_TRAP);
         }
     }
-    let mut flat = 0usize;
-    for obj in objects {
-        for island in &obj.islands {
-            let (r, color) = if selected_island == Some(flat) {
-                (2.6, COLOR_ISLAND_SEL)
-            } else {
-                (1.5, COLOR_ISLAND)
-            };
-            wire_sphere(&mut scene.overlay, island.pos, r, color);
-            flat += 1;
-        }
+}
+
+/// Radius (mm) of the attention-point spheres. Small because the marker sits half-in the surface
+/// (a tip-sized nub, not a beach ball); the browsed one keeps this size and only changes colour.
+const ATTN_R: f32 = 0.6;
+
+/// Draw the unified **attention-point** markers: a small, bright, half-embedded ball at every spot
+/// that needs a support — vivid red for Critical (islands), vivid cyan for Warning (unplaceable
+/// supports). All go in the **depth-tested, back-face-culled** `overlay_tris` channel, so each is
+/// occluded by the model and reads as a nub sunk into its surface — you only see the ones on
+/// surfaces facing you (no all-of-them-through-the-model soup). The **browsed** one (`selected`)
+/// keeps the same size + embedding and only switches to the lighter "in view" tint.
+fn add_attention_markers_to_scene(
+    scene: &mut Scene,
+    points: &[AttentionPoint],
+    selected: Option<usize>,
+) {
+    for (i, ap) in points.iter().enumerate() {
+        let color = match (ap.severity, selected == Some(i)) {
+            (Severity::Critical, false) => COLOR_ATTN_CRIT,
+            (Severity::Critical, true) => COLOR_ATTN_CRIT_SEL,
+            (Severity::Warning, false) => COLOR_ATTN_WARN,
+            (Severity::Warning, true) => COLOR_ATTN_WARN_SEL,
+        };
+        solid_sphere(&mut scene.overlay_tris, ap.pos, ATTN_R, color);
     }
 }
 
-/// A small wireframe "ball" at `center` — three orthogonal circles, so it reads as a sphere from
-/// any angle. Appended to a `LineVertex` buffer (the overlay channel).
-fn wire_sphere(v: &mut Vec<LineVertex>, center: Vec3, r: f32, color: [f32; 3]) {
-    const SEG: usize = 20;
-    for axis in 0..3 {
-        let mut prev = Vec3::ZERO;
-        for s in 0..=SEG {
-            let a = std::f32::consts::TAU * s as f32 / SEG as f32;
-            let (c, si) = (a.cos() * r, a.sin() * r);
-            let p = center
-                + match axis {
-                    0 => Vec3::new(0.0, c, si),
-                    1 => Vec3::new(c, 0.0, si),
-                    _ => Vec3::new(c, si, 0.0),
+/// The attention-point browser widget (shared by the pre-flight section and the Supports ▸ Edit
+/// panel): a severity summary, a ◀ Prev / "Point i/N · severity" / Next ▶ stepper over `sel`, and —
+/// when `allow_add` — an "Add support here" button for the focused point. Returns
+/// `(new_focus, add_index)` for the caller to apply (`focus_attention` / `add_support_at_attention`);
+/// `add_index` is the focused point's index when the button is clicked. Assumes `points` is
+/// non-empty. A free function so it has no `&self` borrow to fight.
+fn attention_browser_ui(
+    ui: &mut egui::Ui,
+    points: &[AttentionPoint],
+    sel: Option<usize>,
+    allow_add: bool,
+) -> (Option<usize>, Option<usize>) {
+    let n = points.len();
+    let n_crit = points
+        .iter()
+        .filter(|p| p.severity == Severity::Critical)
+        .count();
+    let n_warn = n - n_crit;
+    let mut focus = None;
+    let mut add = None;
+    if n_crit > 0 {
+        ui.colored_label(
+            WARN,
+            format!(
+                "{} {n_crit} island(s) — will print detached (red).",
+                icons::WARN
+            ),
+        );
+    }
+    if n_warn > 0 {
+        ui.colored_label(
+            WARN,
+            format!(
+                "{} {n_warn} unsupported overhang(s) — may sag (amber).",
+                icons::WARN
+            ),
+        );
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .button("◀ Prev")
+            .on_hover_text("Focus the previous point")
+            .clicked()
+        {
+            focus = Some(match sel {
+                Some(i) if i > 0 => i - 1,
+                _ => n - 1,
+            });
+        }
+        ui.label(match sel {
+            Some(i) => {
+                let sev = match points[i].severity {
+                    Severity::Critical => "critical",
+                    Severity::Warning => "warning",
                 };
-            if s > 0 {
-                line(v, prev, p, color);
+                format!("Point {}/{n} · {sev}", i + 1)
             }
-            prev = p;
+            None => format!("—/{n}"),
+        });
+        if ui
+            .button("Next ▶")
+            .on_hover_text("Focus the next point")
+            .clicked()
+        {
+            focus = Some(match sel {
+                Some(i) if i + 1 < n => i + 1,
+                _ => 0,
+            });
+        }
+    });
+    if allow_add {
+        if let Some(i) = sel {
+            let hint = match points[i].severity {
+                Severity::Critical => {
+                    "Anchor this island: drop a manual support at the nearest surface point."
+                }
+                Severity::Warning => "Anchor this overhang: drop a manual support here.",
+            };
+            if ui
+                .button(format!("{} Add support here", icons::ADD))
+                .on_hover_text(hint)
+                .clicked()
+            {
+                add = Some(i);
+            }
+        } else {
+            ui.weak("Step to a point, then Add support here.");
+        }
+    }
+    (focus, add)
+}
+
+/// A solid UV-sphere (outward-facing CCW triangles with per-vertex outward normals) appended to a
+/// `Vertex` buffer — for the depth-tested, back-face-culled attention markers.
+fn solid_sphere(out: &mut Vec<Vertex>, center: Vec3, r: f32, color: [f32; 3]) {
+    const RINGS: usize = 8; // latitude bands (0..π)
+    const SECT: usize = 12; // longitude sectors (0..2π)
+    let dir = |i: usize, j: usize| -> Vec3 {
+        let theta = std::f32::consts::PI * i as f32 / RINGS as f32;
+        let phi = std::f32::consts::TAU * j as f32 / SECT as f32;
+        Vec3::new(
+            theta.sin() * phi.cos(),
+            theta.sin() * phi.sin(),
+            theta.cos(),
+        )
+    };
+    for i in 0..RINGS {
+        for j in 0..SECT {
+            // Two triangles per quad, wound CCW as seen from outside (see the winding derivation:
+            // (i,j),(i+1,j),(i+1,j+1) and (i,j),(i+1,j+1),(i,j+1) both face outward).
+            for d in [
+                dir(i, j),
+                dir(i + 1, j),
+                dir(i + 1, j + 1),
+                dir(i, j),
+                dir(i + 1, j + 1),
+                dir(i, j + 1),
+            ] {
+                let p = center + d * r;
+                out.push(Vertex {
+                    pos: [p.x, p.y, p.z],
+                    normal: [d.x, d.y, d.z],
+                    color,
+                });
+            }
         }
     }
 }
@@ -7786,6 +8009,65 @@ fn ray_mesh_hit(o: Vec3, d: Vec3, tris: &[[Vec3; 3]]) -> Option<(Vec3, Vec3, f32
         }
     }
     best.map(|(t, n)| (o + d * t, n, t))
+}
+
+/// Closest point to `p` on a soup of world triangles (per-triangle closest, nearest wins). `None`
+/// for an empty soup. Used to snap an island's voxel-centroid marker onto the real surface before
+/// dropping a manual support there.
+fn closest_point_on_tris(p: Vec3, tris: &[[Vec3; 3]]) -> Option<Vec3> {
+    let mut best: Option<(f32, Vec3)> = None;
+    for t in tris {
+        let q = closest_point_on_tri(p, t[0], t[1], t[2]);
+        let d2 = (q - p).length_squared();
+        if best.is_none_or(|(bd, _)| d2 < bd) {
+            best = Some((d2, q));
+        }
+    }
+    best.map(|(_, q)| q)
+}
+
+/// Closest point to `p` on triangle `abc` (Ericson, *Real-Time Collision Detection*): classifies `p`
+/// against the triangle's Voronoi regions (vertices, edges, face) and returns the barycentric point.
+fn closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
 }
 
 /// Möller–Trumbore ray↔triangle (two-sided) → (distance, geometric normal).
@@ -8190,4 +8472,69 @@ fn file_stem(path: &std::path::Path) -> String {
     path.file_stem()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| file_name(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A unit quad in the z=0 plane, centred at the origin ([-1,1]²), as two triangles.
+    fn quad_z0() -> [[Vec3; 3]; 2] {
+        let a = Vec3::new(-1.0, -1.0, 0.0);
+        let b = Vec3::new(1.0, -1.0, 0.0);
+        let c = Vec3::new(1.0, 1.0, 0.0);
+        let d = Vec3::new(-1.0, 1.0, 0.0);
+        [[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn snap_projects_onto_the_face() {
+        // A point above the middle of the quad snaps straight down to the plane, same x/y.
+        let tris = quad_z0();
+        let q = closest_point_on_tris(Vec3::new(0.3, -0.2, 5.0), &tris).unwrap();
+        assert!((q - Vec3::new(0.3, -0.2, 0.0)).length() < 1e-4, "got {q:?}");
+    }
+
+    #[test]
+    fn snap_clamps_to_edge_and_vertex() {
+        let tris = quad_z0();
+        // Outside past the +x edge → clamps to x=1 (edge), y preserved.
+        let e = closest_point_on_tris(Vec3::new(5.0, 0.4, 0.0), &tris).unwrap();
+        assert!((e - Vec3::new(1.0, 0.4, 0.0)).length() < 1e-4, "edge {e:?}");
+        // Past the +x+y corner → clamps to the (1,1) vertex.
+        let v = closest_point_on_tris(Vec3::new(9.0, 9.0, 3.0), &tris).unwrap();
+        assert!(
+            (v - Vec3::new(1.0, 1.0, 0.0)).length() < 1e-4,
+            "corner {v:?}"
+        );
+    }
+
+    #[test]
+    fn empty_soup_snaps_to_nothing() {
+        assert!(closest_point_on_tris(Vec3::ZERO, &[]).is_none());
+    }
+
+    #[test]
+    fn solid_sphere_is_outward_wound_and_watertight_ish() {
+        // Every triangle's geometric normal should point outward (same side as its centroid minus
+        // the sphere centre) — that's what back-face culling relies on to show the near hemisphere.
+        let mut v = Vec::new();
+        let center = Vec3::new(2.0, -1.0, 3.0);
+        solid_sphere(&mut v, center, 1.5, [1.0, 0.0, 0.0]);
+        assert!(!v.is_empty());
+        for tri in v.chunks_exact(3) {
+            let p = |i: usize| Vec3::from_array(tri[i].pos);
+            let (a, b, c) = (p(0), p(1), p(2));
+            let gn = (b - a).cross(c - a);
+            if gn.length_squared() < 1e-9 {
+                continue; // degenerate pole triangle
+            }
+            let outward = (a + b + c) / 3.0 - center;
+            assert!(
+                gn.dot(outward) > 0.0,
+                "triangle wound inward: n·out = {}",
+                gn.dot(outward)
+            );
+        }
+    }
 }
