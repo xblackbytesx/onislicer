@@ -353,6 +353,23 @@ still carries the `(vendor, material, color)` facets for display/library groupin
 (printer+resin+tuned-settings join) remains in the schema for bundled per-µm presets and export/compat,
 but is **not** on the app's active path.
 
+**Bundled catalog (expanded 2026-07).** Data is TOML embedded via `include_str!`, **one file per brand**
+under `crates/oni-profiles/profiles/` (`elegoo.toml`, `phrozen.toml`, `anycubic.toml`, `sunlu.toml`,
+`sirayatech.toml`); `bundled.rs` parses + concatenates them into one `ProfileFile`. Adding a brand = drop
+a `.toml` + one `include_str!`. **Printers are limited to formats we write:** Elegoo `.goo` (Mars/Saturn/
+Jupiter incl. Mars 5 / 5 Ultra / 4 Max, Saturn 3 / 4 / 4 Ultra 16K) and Phrozen ChiTu `.ctb` (Sonic Mini/
+Mighty/Mega 8K — the non-"S" models; the "S" variants use the unsupported `.PRZ`). **Anycubic printers are
+absent by design** (Photon Workshop format unsupported) — but Anycubic **resins** are bundled (resins are
+printer-agnostic). **Since the app slices from `current_resin().base` (no layer-height picker), each resin
+ships as separate `…-50`/`…-35` entries** (id + "— NN µm" name); the 35 µm exposure is the 50 µm baseline
+scaled for the thinner layer. Resins carry `density_g_ml` (weight estimate); `price_per_liter` left 0
+(region-specific → cost line hidden). **Accuracy invariant** (test `bundled_printer_specs_are_consistent`):
+every printer's `build_volume_mm == resolution × pixel_size_um / 1000` (so the advertised, slightly-rounded
+build volume is stored as the derived value) and `default_format ∈ {goo, ctb}`. Exposures are
+manufacturer-**range** baselines (vendors publish ranges + "test on your printer"), disclaimed in each
+file header; printer specs were cross-checked ≥2 sources. Phrozen `mirror`/CTB-encryption version are
+"confirm on first print" (kept `mirror = none`, `ctb` unencrypted v2).
+
 **Resin↔printer affinity (soft):** since exposure/lift genuinely differ per printer, `ResinProfile` has an
 optional `tuned_for: Option<ProfileId>` (`#[serde(default)]`; `None` = generic/any printer; bundled resins
 stay generic). It is a **UI hint + picker filter, never a slice constraint** — `build_params` still pairs
@@ -546,13 +563,28 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   **Workflow stages (`enum Tab`): Layout → Prepare → Export** (Lychee-style), gating what a left-drag
   does so the model never moves by accident:
   - **Layout** (`layout_tab`): Objects list + the selected object's Transform. The **only** stage with
-    active **transform gizmos** (`gizmo_mode`: None/Move/Rotate/Scale toggle) — translate/scale arms
-    (ray-vs-axis, `closest_axis_param`) + rotate rings (ray-vs-ring-plane, `ray_ring_angle`/
-    `pick_gizmo_ring`), per-vertex-colored lines (Move arms = wireframe arrowheads, Scale = cubes).
-    **Gizmo-only manipulation**: a left-drag moves/rotates/scales **only** when it grabs a gizmo arm;
-    a drag on the body or empty space **orbits** (there is no drag-to-move-on-plate — removed). `None`
-    hides the gizmo and locks transforms (drag just orbits). Precise nudging via the Rotate/Scale/
-    Position DragValues.
+    active **transform gizmos** (`gizmo_mode`: Move/Rotate/Scale toggle — there's always one; the old
+    `None` mode was **removed 2026-07** as redundant with per-object lock and "leave Layout to just
+    inspect") — translate/scale arms (ray-vs-axis, `closest_axis_param`) + rotate rings
+    (ray-vs-ring-plane, `ray_ring_angle`/`pick_gizmo_ring`), per-vertex-colored lines (Move arms =
+    wireframe arrowheads, Scale = cubes). **Gizmo-only manipulation**: a left-drag moves/rotates/scales
+    **only** when it grabs a gizmo arm; a drag on the body or empty space **orbits** (there is no
+    drag-to-move-on-plate — removed). Precise nudging via the Rotate/Scale/Position DragValues.
+    **Per-object lock (`SceneObject.locked`, 2026-07, user):** a generic lock (not per-property — one
+    toggle, industry-standard) so an object can't be nudged by accident. Toggled from a lock icon in
+    the Objects row (closed accent lock when locked); when the selected object is locked the gizmo is
+    hidden + non-interactive (drag orbits — this is what `None` used to do), the whole Transform
+    section is `add_enabled_ui(false)` with a Locked banner + Unlock button, and `arrange()` skips it.
+    Gated in the viewport via a `selected_locked` bool hoisted before the `vp` borrow. **Persisted**
+    (`ProjectObject.locked` + `MetaObject`'s `#[serde(default)]`, round-trip-tested).
+    **Object naming:** imported objects take the **file stem** (`file_stem`; multi-mesh files get
+    `stem 2/3/…`) — the 3MF importer only hands back placeholder `object N` names, so the app overrides
+    them at import. The Objects row shows a `truncate_name(…, 22)` label with the full name on hover.
+    **User rename** (2026-07): right-click a row (context menu → Rename) *or* double-click it → the
+    label swaps for an inline `TextEdit` (`App::rename = Some((idx, buf))`, `rename_focus` grabs the
+    caret once); **Enter or click-away commits** (empty = keep old), **Esc cancels**, and it's dropped
+    if the list changes (remove). The name is already persisted (`ProjectObject.name`), so a rename
+    survives save/load — no new plumbing.
   - **Prepare** (`prepare_tab`): Lychee-style **one tool at a time** — an object picker row (switch
     objects while a tool captures clicks) + a segmented **tool strip** (`PrepareTool`: Hollow |
     Drain holes | Supports) showing exactly one contextual panel (`hollow_panel`/`drain_panel`/

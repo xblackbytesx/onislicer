@@ -71,6 +71,9 @@ pub struct ProjectObject {
     /// Manual support edits (local frame): user-placed points, removals, per-support strength
     /// overrides. Stored verbatim so they re-apply on every regeneration after load.
     pub support_edits: SupportEdits,
+    /// Locked against transforms (move/rotate/scale) so it can't be nudged by accident. Persisted so
+    /// a locked object stays locked across save/load.
+    pub locked: bool,
 }
 
 /// A full slicing project.
@@ -150,6 +153,8 @@ struct MetaObject {
     support_cfg: Option<SupportConfig>,
     #[serde(default)]
     support_edits: SupportEdits,
+    #[serde(default)]
+    locked: bool,
 }
 
 impl Meta {
@@ -174,6 +179,7 @@ impl Meta {
                     support: o.support.clone(),
                     support_cfg: o.support_cfg,
                     support_edits: o.support_edits.clone(),
+                    locked: o.locked,
                 })
                 .collect(),
         }
@@ -319,6 +325,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             support: m.support,
             support_cfg: m.support_cfg,
             support_edits: m.support_edits,
+            locked: m.locked,
         })
         .collect();
 
@@ -622,6 +629,7 @@ mod tests {
                     depth_overrides: vec![(Vec3::new(1.0, 1.0, 3.0), 0.1)],
                     manual_only: true,
                 },
+                locked: true,
             }],
             resin_id: Some("elegoo/standard-grey".into()),
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
@@ -688,6 +696,7 @@ mod tests {
             oni_geo::support::SupportStrength::Light
         );
         assert!(o.support_edits.manual_only);
+        assert!(o.locked, "lock state round-trips");
         assert_eq!(loaded.resin_id.as_deref(), Some("elegoo/standard-grey"));
         assert_eq!(
             loaded.print_profile_id.as_deref(),

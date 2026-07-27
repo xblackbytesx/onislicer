@@ -1,0 +1,85 @@
+# Bundled Anycubic **resin** profiles for OniSlicer (generic — usable on any printer).
+#
+# NOTE: Anycubic *printers* use the Photon Workshop format (.pwmx/.pm5/.pm7), which OniSlicer
+# does not write yet, so no Anycubic printers are bundled. These resins are printer-agnostic.
+# Exposures are manufacturer-range baselines for an 8K/mono panel — test on your printer.
+
+[[resins]]
+meta = { id = "anycubic/standard-grey", schema_version = 1, name = "Anycubic Standard Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Standard"
+color = "Grey"
+density_g_ml = 1.10
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.5, bottom_s = 32.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/standard-grey-35", schema_version = 1, name = "Anycubic Standard Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Standard"
+color = "Grey"
+density_g_ml = 1.10
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.0, bottom_s = 29.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/abs-like-grey", schema_version = 1, name = "Anycubic ABS-Like Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "ABS-Like"
+color = "Grey"
+density_g_ml = 1.13
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 36.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/abs-like-grey-35", schema_version = 1, name = "Anycubic ABS-Like Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "ABS-Like"
+color = "Grey"
+density_g_ml = 1.13
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.2, bottom_s = 33.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/water-washable-grey", schema_version = 1, name = "Anycubic Water-Washable Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Water-Washable"
+color = "Grey"
+density_g_ml = 1.15
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.3, bottom_s = 32.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/water-washable-grey-35", schema_version = 1, name = "Anycubic Water-Washable Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Water-Washable"
+color = "Grey"
+density_g_ml = 1.15
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 1.9, bottom_s = 29.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/tough-grey", schema_version = 1, name = "Anycubic Tough Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Tough"
+color = "Grey"
+density_g_ml = 1.10
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 3.0, bottom_s = 40.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/tough-grey-35", schema_version = 1, name = "Anycubic Tough Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Tough"
+color = "Grey"
+density_g_ml = 1.10
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.4, bottom_s = 36.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/plant-based-grey", schema_version = 1, name = "Anycubic Plant-Based Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Plant-Based"
+color = "Grey"
+density_g_ml = 1.08
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.5, bottom_s = 32.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "anycubic/plant-based-grey-35", schema_version = 1, name = "Anycubic Plant-Based Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "Plant-Based"
+color = "Grey"
+density_g_ml = 1.08
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.0, bottom_s = 29.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }

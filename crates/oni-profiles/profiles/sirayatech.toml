@@ -1,0 +1,70 @@
+# Bundled Siraya Tech **resin** profiles for OniSlicer (generic — usable on any printer).
+#
+# Siraya sells product-named lines rather than plain "standard/abs" — Fast (ABS-like, fast-curing),
+# Blu (tough, blue-tinted), Sculpt (high-detail), Build (rigid/drillable). Exposures are
+# manufacturer-range baselines for an 8K/mono panel — test on your printer. (The flexible Tenacious
+# line is intentionally omitted: it wants >=80 µm layers and unusual exposure, out of the 50/35 set.)
+
+[[resins]]
+meta = { id = "sirayatech/fast-grey", schema_version = 1, name = "Siraya Tech Fast Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "ABS-Like"
+color = "Grey"
+density_g_ml = 1.08
+base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.2, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sirayatech/fast-grey-35", schema_version = 1, name = "Siraya Tech Fast Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "ABS-Like"
+color = "Grey"
+density_g_ml = 1.08
+base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 1.8, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sirayatech/blu", schema_version = 1, name = "Siraya Tech Blu — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "Tough"
+color = "Blue"
+density_g_ml = 1.19
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.6, bottom_s = 34.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sirayatech/blu-35", schema_version = 1, name = "Siraya Tech Blu — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "Tough"
+color = "Blue"
+density_g_ml = 1.19
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.1, bottom_s = 31.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sirayatech/sculpt-grey", schema_version = 1, name = "Siraya Tech Sculpt Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "Standard"
+color = "Grey"
+density_g_ml = 1.18
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 36.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sirayatech/sculpt-grey-35", schema_version = 1, name = "Siraya Tech Sculpt Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "Standard"
+color = "Grey"
+density_g_ml = 1.18
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.2, bottom_s = 33.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sirayatech/build", schema_version = 1, name = "Siraya Tech Build — 50 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "Tough"
+color = "Grey"
+density_g_ml = 1.10
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.5, bottom_s = 33.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sirayatech/build-35", schema_version = 1, name = "Siraya Tech Build — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Siraya Tech"
+material = "Tough"
+color = "Grey"
+density_g_ml = 1.10
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.0, bottom_s = 30.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }

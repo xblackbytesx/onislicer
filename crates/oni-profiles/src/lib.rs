@@ -434,6 +434,50 @@ mod tests {
     }
 
     #[test]
+    fn bundled_printer_specs_are_consistent() {
+        use oni_types::FormatId;
+        let reg = ProfileRegistry::with_bundled();
+        for p in reg.printers() {
+            let id = &p.meta.id.0;
+            // Bundled printers must target a container the slicer actually writes for real hardware.
+            assert!(
+                matches!(p.default_format, FormatId::Goo | FormatId::Ctb),
+                "{id}: bundled printer format must be goo or ctb, got {:?}",
+                p.default_format
+            );
+            // build_volume must equal resolution * pixel pitch (pixel-accurate mapping invariant).
+            let (rx, ry) = (p.resolution.x as f32, p.resolution.y as f32);
+            let ex = rx * p.pixel_size_um[0] / 1000.0;
+            let ey = ry * p.pixel_size_um[1] / 1000.0;
+            assert!(
+                (ex - p.build_volume_mm[0]).abs() < 0.1 && (ey - p.build_volume_mm[1]).abs() < 0.1,
+                "{id}: build {:?} != resolution*pitch ({ex:.3} x {ey:.3})",
+                p.build_volume_mm
+            );
+            assert!(p.build_volume_mm[2] > 0.0, "{id}: zero Z build height");
+        }
+    }
+
+    #[test]
+    fn bundled_covers_all_four_resin_brands() {
+        let reg = ProfileRegistry::with_bundled();
+        for vendor in ["Elegoo", "Anycubic", "SUNLU", "Siraya Tech"] {
+            assert!(
+                reg.resins().any(|r| r.vendor == vendor),
+                "expected bundled resins for {vendor}"
+            );
+        }
+        // Phrozen printers were added alongside the Elegoo set.
+        assert!(
+            reg.printers().any(|p| p.meta.id.0.starts_with("phrozen/")),
+            "expected bundled Phrozen printers"
+        );
+        // Both 50 µm and 35 µm variants exist for a representative resin.
+        assert!(reg.resin("elegoo/standard-grey").is_some());
+        assert!(reg.resin("elegoo/standard-grey-35").is_some());
+    }
+
+    #[test]
     fn user_overrides_bundled() {
         let mut reg = ProfileRegistry::with_bundled();
         let first = reg.printers().next().unwrap().meta.id.0.clone();

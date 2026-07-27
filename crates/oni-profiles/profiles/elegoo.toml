@@ -1,14 +1,28 @@
 # Bundled Elegoo printer / resin / matched-print profiles for OniSlicer.
 #
-# NOTE: specs are best-effort and MUST be validated against the printer + UVtools before
-# relying on them for a real print. `pixel_size_um = build_mm / resolution * 1000`, so scaling
-# is self-consistent with the stated build volume even if absolute numbers need a tweak.
-# `mirror` defaults to "none"; confirm orientation on first print.
+# ACCURACY NOTES — read before trusting a value for a real print:
+#  * Printers: `resolution` and `pixel_size_um` are the authoritative pair; `build_volume_mm` is
+#    kept self-consistent as `resolution * pixel_size_um / 1000` (pixel-accurate mapping). Where a
+#    vendor advertises a slightly larger rounded build volume, we keep the derived (smaller) one —
+#    under-stating the edge is the safe direction. Specs cross-checked against >=2 sources.
+#  * Resins: exposures are **manufacturer-range baselines**, NOT a guaranteed value — every vendor
+#    publishes a range and says "test on your printer". Treat them as a starting point and dial in
+#    with an exposure test. `mirror` defaults to "none"; confirm orientation on the first print.
+#  * **35 µm** profiles are the same resin at a finer layer: the 50 µm baseline with exposure scaled
+#    down for the thinner layer. Validate them the same way.
 
 # ----------------------------------------------------------------------------- printers
 
 [[printers]]
 meta = { id = "elegoo/mars-3", schema_version = 1, name = "Elegoo Mars 3", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [143.43, 89.60, 175.0]
+resolution = { x = 4098, y = 2560 }
+pixel_size_um = [35.0, 35.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/mars-3-pro", schema_version = 1, name = "Elegoo Mars 3 Pro", source = "bundled", license = "CC0-1.0" }
 build_volume_mm = [143.43, 89.60, 175.0]
 resolution = { x = 4098, y = 2560 }
 pixel_size_um = [35.0, 35.0]
@@ -24,10 +38,46 @@ mirror = "none"
 default_format = "goo"
 
 [[printers]]
+meta = { id = "elegoo/mars-4-max", schema_version = 1, name = "Elegoo Mars 4 Max", source = "bundled", license = "CC0-1.0" }
+# 9.1" 6K mono. 5760x3600 @ 34 µm -> 195.84 x 122.4.
+build_volume_mm = [195.84, 122.4, 150.0]
+resolution = { x = 5760, y = 3600 }
+pixel_size_um = [34.0, 34.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/mars-5", schema_version = 1, name = "Elegoo Mars 5", source = "bundled", license = "CC0-1.0" }
+# 6.6" 4K mono. Same panel pitch as Mars 3 (35 µm), shorter Z.
+build_volume_mm = [143.43, 89.6, 150.0]
+resolution = { x = 4098, y = 2560 }
+pixel_size_um = [35.0, 35.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/mars-5-ultra", schema_version = 1, name = "Elegoo Mars 5 Ultra", source = "bundled", license = "CC0-1.0" }
+# 7" 9K mono. 8520x4320 @ 18 µm -> 153.36 x 77.76 (same panel as Mars 4 Ultra).
+build_volume_mm = [153.36, 77.76, 165.0]
+resolution = { x = 8520, y = 4320 }
+pixel_size_um = [18.0, 18.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
 meta = { id = "elegoo/saturn-2", schema_version = 1, name = "Elegoo Saturn 2", source = "bundled", license = "CC0-1.0" }
 build_volume_mm = [218.88, 123.12, 250.0]
 resolution = { x = 7680, y = 4320 }
 pixel_size_um = [28.5, 28.5]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/saturn-3", schema_version = 1, name = "Elegoo Saturn 3 12K", source = "bundled", license = "CC0-1.0" }
+# 10" 12K. 11520x5120 @ 19x24 µm -> 218.88 x 122.88, taller 250 mm Z (vs the Ultra's 220).
+build_volume_mm = [218.88, 122.88, 250.0]
+resolution = { x = 11520, y = 5120 }
+pixel_size_um = [19.0, 24.0]
 mirror = "none"
 default_format = "goo"
 
@@ -40,6 +90,31 @@ mirror = "none"
 default_format = "goo"
 
 [[printers]]
+meta = { id = "elegoo/saturn-4", schema_version = 1, name = "Elegoo Saturn 4 12K", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [218.88, 122.88, 220.0]
+resolution = { x = 11520, y = 5120 }
+pixel_size_um = [19.0, 24.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/saturn-4-ultra", schema_version = 1, name = "Elegoo Saturn 4 Ultra 12K", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [218.88, 122.88, 220.0]
+resolution = { x = 11520, y = 5120 }
+pixel_size_um = [19.0, 24.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/saturn-4-ultra-16k", schema_version = 1, name = "Elegoo Saturn 4 Ultra 16K", source = "bundled", license = "CC0-1.0" }
+# 10" 16K. 15120x6230 @ 14x19 µm -> 211.68 x 118.37.
+build_volume_mm = [211.68, 118.37, 220.0]
+resolution = { x = 15120, y = 6230 }
+pixel_size_um = [14.0, 19.0]
+mirror = "none"
+default_format = "goo"
+
+[[printers]]
 meta = { id = "elegoo/jupiter", schema_version = 1, name = "Elegoo Jupiter", source = "bundled", license = "CC0-1.0" }
 build_volume_mm = [277.848, 156.264, 300.0]
 resolution = { x = 5448, y = 3064 }
@@ -47,361 +122,103 @@ pixel_size_um = [51.0, 51.0]
 mirror = "none"
 default_format = "goo"
 
-[[printers]]
-meta = { id = "elegoo/mars-3-pro", schema_version = 1, name = "Elegoo Mars 3 Pro", source = "bundled", license = "CC0-1.0" }
-build_volume_mm = [143.43, 89.60, 175.0]
-resolution = { x = 4098, y = 2560 }
-pixel_size_um = [35.0, 35.0]
-mirror = "none"
-default_format = "goo"
-
-[[printers]]
-meta = { id = "elegoo/saturn-4-ultra", schema_version = 1, name = "Elegoo Saturn 4 Ultra", source = "bundled", license = "CC0-1.0" }
-build_volume_mm = [218.88, 122.88, 220.0]
-resolution = { x = 11520, y = 5120 }
-pixel_size_um = [19.0, 24.0]
-mirror = "none"
-default_format = "goo"
-
-# ----------------------------------------------------------------------------- resins
+# ----------------------------------------------------------------------------- Elegoo resins
 #
-# Material catalog: each resin is a (vendor, material, color) facet triple. Exposure here is only a
-# baseline; the per-printer + per-layer-height exposures live in the matched [[prints]] below.
+# Generic (any Elegoo/mono printer). Exposure = manufacturer-range baseline for an 8K/mono panel.
 
 [[resins]]
-meta = { id = "elegoo/standard-grey", schema_version = 1, name = "Elegoo Standard Grey", source = "bundled", license = "CC0-1.0" }
+meta = { id = "elegoo/standard-grey", schema_version = 1, name = "Elegoo Standard Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
 vendor = "Elegoo"
 material = "Standard"
 color = "Grey"
-[resins.base]
-layer_height_um = 50
-bottom_layers = 5
-[resins.base.exposure]
-normal_s = 2.5
-bottom_s = 30.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[resins.base.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_before_lift_s = 0.0
-rest_after_lift_s = 0.5
+density_g_ml = 1.10
+base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.5, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "elegoo/standard-white", schema_version = 1, name = "Elegoo Standard White", source = "bundled", license = "CC0-1.0" }
+meta = { id = "elegoo/standard-grey-35", schema_version = 1, name = "Elegoo Standard Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Elegoo"
+material = "Standard"
+color = "Grey"
+density_g_ml = 1.10
+base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 2.0, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "elegoo/standard-white", schema_version = 1, name = "Elegoo Standard White — 50 µm", source = "bundled", license = "CC0-1.0" }
 vendor = "Elegoo"
 material = "Standard"
 color = "White"
-[resins.base]
-layer_height_um = 50
-bottom_layers = 5
-[resins.base.exposure]
-normal_s = 2.3
-bottom_s = 28.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[resins.base.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
+density_g_ml = 1.10
+base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.3, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "elegoo/abs-like-grey", schema_version = 1, name = "Elegoo ABS-Like Grey", source = "bundled", license = "CC0-1.0" }
+meta = { id = "elegoo/standard-white-35", schema_version = 1, name = "Elegoo Standard White — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Elegoo"
+material = "Standard"
+color = "White"
+density_g_ml = 1.10
+base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 1.9, bottom_s = 25.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "elegoo/abs-like-grey", schema_version = 1, name = "Elegoo ABS-Like Grey — 50 µm", source = "bundled", license = "CC0-1.0" }
 vendor = "Elegoo"
 material = "ABS-Like"
 color = "Grey"
-[resins.base]
-layer_height_um = 50
-bottom_layers = 6
-[resins.base.exposure]
-normal_s = 2.8
-bottom_s = 35.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[resins.base.lift]
-lift_height_mm = 7.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
-rest_before_lift_s = 0.0
-rest_after_lift_s = 0.5
+density_g_ml = 1.13
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 35.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "elegoo/abs-like-black", schema_version = 1, name = "Elegoo ABS-Like Black", source = "bundled", license = "CC0-1.0" }
+meta = { id = "elegoo/abs-like-grey-35", schema_version = 1, name = "Elegoo ABS-Like Grey — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Elegoo"
+material = "ABS-Like"
+color = "Grey"
+density_g_ml = 1.13
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.2, bottom_s = 32.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "elegoo/abs-like-black", schema_version = 1, name = "Elegoo ABS-Like Black — 50 µm", source = "bundled", license = "CC0-1.0" }
 vendor = "Elegoo"
 material = "ABS-Like"
 color = "Black"
-[resins.base]
-layer_height_um = 50
-bottom_layers = 6
-[resins.base.exposure]
-normal_s = 3.0
-bottom_s = 38.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[resins.base.lift]
-lift_height_mm = 7.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
+density_g_ml = 1.13
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 3.0, bottom_s = 38.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "elegoo/water-washable-clear", schema_version = 1, name = "Elegoo Water-Washable Clear", source = "bundled", license = "CC0-1.0" }
+meta = { id = "elegoo/abs-like-black-35", schema_version = 1, name = "Elegoo ABS-Like Black — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Elegoo"
+material = "ABS-Like"
+color = "Black"
+density_g_ml = 1.13
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.4, bottom_s = 34.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "elegoo/water-washable-clear", schema_version = 1, name = "Elegoo Water-Washable Clear — 50 µm", source = "bundled", license = "CC0-1.0" }
 vendor = "Elegoo"
 material = "Water-Washable"
 color = "Clear"
-[resins.base]
-layer_height_um = 50
-bottom_layers = 6
-[resins.base.exposure]
-normal_s = 2.2
-bottom_s = 30.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[resins.base.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
+density_g_ml = 1.15
+base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.2, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "sunlu/standard-grey", schema_version = 1, name = "SUNLU Standard Grey", source = "bundled", license = "CC0-1.0" }
-vendor = "SUNLU"
-material = "Standard"
-color = "Grey"
-[resins.base]
-layer_height_um = 50
-bottom_layers = 5
-[resins.base.exposure]
-normal_s = 2.4
-bottom_s = 28.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[resins.base.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[resins]]
-meta = { id = "sunlu/abs-like-black", schema_version = 1, name = "SUNLU ABS-Like Black", source = "bundled", license = "CC0-1.0" }
-vendor = "SUNLU"
-material = "ABS-Like"
-color = "Black"
-[resins.base]
-layer_height_um = 50
-bottom_layers = 6
-[resins.base.exposure]
-normal_s = 2.9
-bottom_s = 36.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[resins.base.lift]
-lift_height_mm = 7.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
+meta = { id = "elegoo/water-washable-clear-35", schema_version = 1, name = "Elegoo Water-Washable Clear — 35 µm", source = "bundled", license = "CC0-1.0" }
+vendor = "Elegoo"
+material = "Water-Washable"
+color = "Clear"
+density_g_ml = 1.15
+base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 1.8, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 # --------------------------------------------------------------------- matched print profiles
 #
-# The unit a user actually selects: a (printer, resin, layer-height) combo with tuned exposure.
-# Different layer heights need different exposure, so they're separate profiles.
+# Legacy convenience combos (printer + resin + layer height). Currently referenced by the CLI +
+# tests; kept so their references resolve. The app slices from the selected resin's own settings.
 
 [[prints]]
 meta = { id = "elegoo/saturn-3-ultra+standard-grey-50", schema_version = 1, name = "Saturn 3 Ultra — Standard Grey 50µm", source = "bundled", license = "CC0-1.0" }
 printer = "elegoo/saturn-3-ultra"
 resin = "elegoo/standard-grey"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 5
-[prints.settings.exposure]
-normal_s = 2.6
-bottom_s = 28.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/saturn-3-ultra+standard-grey-35", schema_version = 1, name = "Saturn 3 Ultra — Standard Grey 35µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/saturn-3-ultra"
-resin = "elegoo/standard-grey"
-[prints.settings]
-layer_height_um = 35
-bottom_layers = 6
-[prints.settings.exposure]
-normal_s = 2.0
-bottom_s = 26.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/saturn-3-ultra+abs-like-black-50", schema_version = 1, name = "Saturn 3 Ultra — ABS-Like Black 50µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/saturn-3-ultra"
-resin = "elegoo/abs-like-black"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 6
-[prints.settings.exposure]
-normal_s = 3.1
-bottom_s = 38.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 7.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/saturn-3-ultra+water-washable-clear-50", schema_version = 1, name = "Saturn 3 Ultra — Water-Washable Clear 50µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/saturn-3-ultra"
-resin = "elegoo/water-washable-clear"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 6
-[prints.settings.exposure]
-normal_s = 2.3
-bottom_s = 30.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/saturn-3-ultra+sunlu-abs-like-black-50", schema_version = 1, name = "Saturn 3 Ultra — SUNLU ABS-Like Black 50µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/saturn-3-ultra"
-resin = "sunlu/abs-like-black"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 6
-[prints.settings.exposure]
-normal_s = 3.0
-bottom_s = 37.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 7.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
+settings = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.6, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[prints]]
 meta = { id = "elegoo/mars-4-ultra+standard-grey-50", schema_version = 1, name = "Mars 4 Ultra — Standard Grey 50µm", source = "bundled", license = "CC0-1.0" }
 printer = "elegoo/mars-4-ultra"
 resin = "elegoo/standard-grey"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 5
-[prints.settings.exposure]
-normal_s = 2.4
-bottom_s = 26.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/mars-4-ultra+standard-grey-20", schema_version = 1, name = "Mars 4 Ultra — Standard Grey 20µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/mars-4-ultra"
-resin = "elegoo/standard-grey"
-[prints.settings]
-layer_height_um = 20
-bottom_layers = 8
-[prints.settings.exposure]
-normal_s = 1.6
-bottom_s = 22.0
-transition_layers = 5
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/mars-4-ultra+abs-like-grey-50", schema_version = 1, name = "Mars 4 Ultra — ABS-Like Grey 50µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/mars-4-ultra"
-resin = "elegoo/abs-like-grey"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 6
-[prints.settings.exposure]
-normal_s = 2.7
-bottom_s = 34.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 7.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/saturn-2+standard-white-50", schema_version = 1, name = "Saturn 2 — Standard White 50µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/saturn-2"
-resin = "elegoo/standard-white"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 5
-[prints.settings.exposure]
-normal_s = 2.5
-bottom_s = 28.0
-transition_layers = 3
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/mars-3-pro+sunlu-abs-like-black-50", schema_version = 1, name = "Mars 3 Pro — SUNLU ABS-Like Black 50µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/mars-3-pro"
-resin = "sunlu/abs-like-black"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 5
-[prints.settings.exposure]
-normal_s = 2.5
-bottom_s = 30.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 60.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
-
-[[prints]]
-meta = { id = "elegoo/saturn-4-ultra+sunlu-abs-like-black-50", schema_version = 1, name = "Saturn 4 Ultra — SUNLU ABS-Like Black 50µm", source = "bundled", license = "CC0-1.0" }
-printer = "elegoo/saturn-4-ultra"
-resin = "sunlu/abs-like-black"
-[prints.settings]
-layer_height_um = 50
-bottom_layers = 5
-[prints.settings.exposure]
-normal_s = 2.8
-bottom_s = 28.0
-transition_layers = 4
-light_off_delay_s = 0.5
-[prints.settings.lift]
-lift_height_mm = 6.0
-lift_speed_mm_min = 65.0
-retract_speed_mm_min = 150.0
-rest_after_lift_s = 0.5
+settings = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.4, bottom_s = 26.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }

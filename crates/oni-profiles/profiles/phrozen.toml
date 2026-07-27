@@ -1,0 +1,40 @@
+# Bundled Phrozen printer profiles for OniSlicer.
+#
+# Phrozen Sonic 8K printers read Chitubox `.ctb` (verified: Mini 8K / Mighty 8K / Mega 8K). The
+# newer "S" variants (Mini 8K S, Mega 8K S) use Phrozen's own `.PRZ` format and are NOT included.
+#
+# ACCURACY NOTES:
+#  * `resolution` x `pixel_size_um` = `build_volume_mm` (self-consistent). Vendor build volumes are
+#    rounded up a touch (e.g. Mighty 8K advertised 218x123, derived 215.04x120.96 at square 28 µm).
+#  * `default_format = "ctb"` writes the unencrypted (v2) container. If a unit's firmware rejects it
+#    and wants the encrypted v4 container, switch the export format to encrypted CTB.
+#  * `mirror = "none"` — Phrozen's LCD orientation is not verified here; **confirm on the first
+#    print** (a wrong mirror flips the model left-right) and set the mirror in the printer editor if
+#    your prints come out mirrored.
+
+[[printers]]
+meta = { id = "phrozen/sonic-mini-8k", schema_version = 1, name = "Phrozen Sonic Mini 8K", source = "bundled", license = "CC0-1.0" }
+# 7.1" 8K. 7500x3240 @ 22 µm -> 165.0 x 71.28 (advertised 165x72).
+build_volume_mm = [165.0, 71.28, 180.0]
+resolution = { x = 7500, y = 3240 }
+pixel_size_um = [22.0, 22.0]
+mirror = "none"
+default_format = "ctb"
+
+[[printers]]
+meta = { id = "phrozen/sonic-mighty-8k", schema_version = 1, name = "Phrozen Sonic Mighty 8K", source = "bundled", license = "CC0-1.0" }
+# 10.1" 8K. 7680x4320 @ 28 µm -> 215.04 x 120.96 (advertised 218x123x235).
+build_volume_mm = [215.04, 120.96, 235.0]
+resolution = { x = 7680, y = 4320 }
+pixel_size_um = [28.0, 28.0]
+mirror = "none"
+default_format = "ctb"
+
+[[printers]]
+meta = { id = "phrozen/sonic-mega-8k", schema_version = 1, name = "Phrozen Sonic Mega 8K", source = "bundled", license = "CC0-1.0" }
+# 15" 8K. 7680x4320 @ 43 µm -> 330.24 x 185.76 (advertised 330x185x400).
+build_volume_mm = [330.24, 185.76, 400.0]
+resolution = { x = 7680, y = 4320 }
+pixel_size_um = [43.0, 43.0]
+mirror = "none"
+default_format = "ctb"

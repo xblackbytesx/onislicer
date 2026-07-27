@@ -107,8 +107,9 @@ const VIEW_OVERLAY_MARGIN: f32 = 12.0;
 mod icons {
     pub use egui_phosphor::regular::{
         ARROW_CLOCKWISE as RESUME, ARROW_COUNTER_CLOCKWISE as RESET, COMPASS_TOOL as ORIENT,
-        CUBE as BRAND, GEAR_SIX as SETTINGS, PAUSE, PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD,
-        TRASH as DELETE, WARNING as WARN, X as REMOVE,
+        CUBE as BRAND, GEAR_SIX as SETTINGS, LOCK_SIMPLE as LOCK, LOCK_SIMPLE_OPEN as UNLOCK,
+        PAUSE, PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD, TRASH as DELETE, WARNING as WARN,
+        X as REMOVE,
     };
 }
 
@@ -231,11 +232,11 @@ enum DragMode {
     },
 }
 
-/// Which transform gizmo is active (mutually exclusive). `None` locks transforms off — the arms are
-/// hidden and a drag on the object orbits instead (handy for inspecting without nudging the model).
+/// Which transform gizmo is active (mutually exclusive). There's always one — to inspect without
+/// nudging the model, leave the Layout stage (no gizmos elsewhere) or **lock** the object
+/// (`SceneObject::locked`), which hides the arms and makes a drag orbit instead.
 #[derive(Clone, Copy, PartialEq)]
 enum GizmoMode {
-    None,
     Translate,
     Rotate,
     Scale,
@@ -534,6 +535,9 @@ struct SceneObject {
     /// Stable id (monotonic), so background jobs can map results back across list edits.
     id: u64,
     name: String,
+    /// Locked against transforms — hides the gizmo, makes drags orbit, and disables the numeric
+    /// Transform controls / Auto-orient / Arrange for this object, so it can't be nudged by accident.
+    locked: bool,
     mesh: Mesh,
     rot: [f32; 3],  // degrees
     scale_pct: f32, // percent
@@ -600,6 +604,7 @@ impl SceneObject {
         Self {
             id: NEXT_OBJ_ID.fetch_add(1, Ordering::Relaxed),
             name,
+            locked: false,
             mesh,
             rot,
             scale_pct,
@@ -894,6 +899,10 @@ struct App {
     /// Browsed attention point: a flat index into `attention_points()` (islands + unplaceable
     /// supports). Drives the highlighted marker + camera focus; cleared/clamped when the set changes.
     selected_attention: Option<usize>,
+    /// In-progress object rename: `(object index, edit buffer)`. `Some` swaps that row's label for a
+    /// text field; committed on Enter/click-away, dropped on Esc. `rename_focus` grabs the caret once.
+    rename: Option<(usize, String)>,
+    rename_focus: bool,
     /// Active Prepare-stage tool (Hollow = neutral; Drain/Supports-Edit capture viewport clicks).
     /// Mutate via `set_prepare_tool` so marker/selection invariants hold.
     prepare_tool: PrepareTool,
@@ -1034,6 +1043,8 @@ impl App {
             show_preflight_gate: false,
             preflight_issues: Vec::new(),
             selected_attention: None,
+            rename: None,
+            rename_focus: false,
             prepare_tool: PrepareTool::default(),
             supports_mode: SupportsMode::default(),
             drain_diameter_mm: 3.0,
@@ -2966,7 +2977,15 @@ impl App {
 
     /// Lay all objects out in a grid on the plate so they don't stack.
     fn arrange(&mut self) {
-        let n = self.objects.len();
+        // Only lay out unlocked objects; locked ones stay exactly where the user pinned them.
+        let movable: Vec<usize> = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| !o.locked)
+            .map(|(i, _)| i)
+            .collect();
+        let n = movable.len();
         if n == 0 {
             return;
         }
@@ -2981,9 +3000,9 @@ impl App {
         let rows = n.div_ceil(cols);
         let cw = bx / cols as f32;
         let ch = by / rows as f32;
-        for (i, o) in self.objects.iter_mut().enumerate() {
-            o.pos[0] = cw * ((i % cols) as f32 + 0.5);
-            o.pos[1] = ch * ((i / cols) as f32 + 0.5);
+        for (slot, &i) in movable.iter().enumerate() {
+            self.objects[i].pos[0] = cw * ((slot % cols) as f32 + 0.5);
+            self.objects[i].pos[1] = ch * ((slot / cols) as f32 + 0.5);
         }
         self.needs_rebuild = true;
     }
@@ -3167,8 +3186,9 @@ impl App {
                 add_support_edit_markers(&mut scene, self.objects.get(s), self.selected_support);
             }
         }
-        // Transform gizmos live only in the Layout stage (so Prepare/Export can't move the model).
-        if self.tab == Tab::Layout {
+        // Transform gizmos live only in the Layout stage (so Prepare/Export can't move the model),
+        // and never on a locked object (its whole point is that it can't be transformed).
+        if self.tab == Tab::Layout && !self.selected_locked() {
             if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
                 scene.grid.extend(gizmo_lines(self.gizmo_mode, aabb));
             }
@@ -3296,6 +3316,7 @@ impl App {
         let sim_model = self.sim_model_matrix();
         let drain_tool = self.drain_tool_active();
         let support_edit = self.support_edit_active();
+        let selected_locked = self.selected_locked();
         let Some(vp) = self.viewport.as_mut() else {
             ui.centered_and_justified(|ui| {
                 ui.weak("3D viewport unavailable (wgpu backend not active).");
@@ -3367,13 +3388,13 @@ impl App {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                     // A click on the (Layout-only) gizmo shouldn't change the selection.
                     let on_gizmo = self.tab == Tab::Layout
+                        && !selected_locked
                         && self
                             .selected
                             .and_then(|s| self.object_aabbs.get(s))
                             .is_some_and(|aabb| {
                                 let (origin, len) = gizmo_geom(aabb);
                                 match self.gizmo_mode {
-                                    GizmoMode::None => false,
                                     GizmoMode::Rotate => {
                                         pick_gizmo_ring(origin, len, o, d).is_some()
                                     }
@@ -3441,13 +3462,12 @@ impl App {
                         pp.y,
                         rect,
                     );
-                } else if self.tab == Tab::Layout {
+                } else if self.tab == Tab::Layout && !selected_locked {
                     let (o, d) = pointer_ray(&self.cam, rect, pp, aspect);
                     if let Some(s) = self.selected {
                         if let Some(aabb) = self.object_aabbs.get(s) {
                             let (origin, len) = gizmo_geom(aabb);
                             let gizmo = match self.gizmo_mode {
-                                GizmoMode::None => None,
                                 GizmoMode::Translate => {
                                     pick_gizmo_axis(origin, len, o, d).map(|(axis, sp)| {
                                         DragMode::GizmoTranslate {
@@ -3793,7 +3813,16 @@ impl App {
                     })
                     .unwrap_or((50.0, 50.0));
                 let added = meshes.len();
-                for (name, mesh) in meshes {
+                // Name after the file (the importer only hands back placeholder "object N" names),
+                // so the list reads e.g. `cali-dragon` — with a `stem 2/3/…` suffix when one file
+                // carries several meshes, to keep them distinct.
+                let stem = file_stem(path);
+                for (idx, (_name, mesh)) in meshes.into_iter().enumerate() {
+                    let obj_name = if added == 1 {
+                        stem.clone()
+                    } else {
+                        format!("{stem} {}", idx + 1)
+                    };
                     // 3MF meshes carry their source placement (transform baked in): keep that XY
                     // layout and just drop to the plate. STL meshes have no placement → plate center.
                     let pos = if is_3mf {
@@ -3803,7 +3832,7 @@ impl App {
                         [cx, cy, 0.0]
                     };
                     self.objects
-                        .push(SceneObject::new(name, mesh, [0.0; 3], 100.0, pos));
+                        .push(SceneObject::new(obj_name, mesh, [0.0; 3], 100.0, pos));
                 }
                 self.selected = Some(self.objects.len() - 1);
                 self.status = format!("Added {} ({added} object(s)).", file_name(path));
@@ -3956,6 +3985,7 @@ impl App {
                     // distinct from the as-built `SupportData.config` above.
                     support_cfg: Some(o.support_cfg),
                     support_edits: o.support_edits.clone(),
+                    locked: o.locked,
                 })
                 .collect(),
             resin_id,
@@ -4013,7 +4043,12 @@ impl App {
         self.objects = project
             .objects
             .into_iter()
-            .map(|o| SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm))
+            .map(|o| {
+                let mut so =
+                    SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm);
+                so.locked = o.locked;
+                so
+            })
             .collect();
         // Restore each object's live support settings (per-object property). Older files predate
         // the field — fall back to the as-built config so Generate reproduces what was loaded,
@@ -4498,6 +4533,14 @@ impl App {
             && self.supports_mode == SupportsMode::Edit
     }
 
+    /// Whether the currently selected object is locked against transforms (gizmo hidden, drags orbit,
+    /// numeric transform controls disabled). `false` when nothing is selected.
+    fn selected_locked(&self) -> bool {
+        self.selected
+            .and_then(|s| self.objects.get(s))
+            .is_some_and(|o| o.locked)
+    }
+
     /// Single mutation chokepoint for the Prepare tool: clears the marker selection and rebuilds
     /// the scene only when the edit mode actually flips (its tip markers appear/disappear).
     fn set_prepare_tool(&mut self, t: PrepareTool) {
@@ -4792,11 +4835,19 @@ impl App {
                     self.repair_all();
                 }
             });
-            // Snapshot name + mesh health so the row body can mutate `self.objects` without a borrow clash.
-            let rows: Vec<(String, bool, String)> = self
+            // Snapshot name + lock + mesh health so the row body can mutate `self.objects` without a
+            // borrow clash.
+            let rows: Vec<(String, bool, bool, String)> = self
                 .objects
                 .iter()
-                .map(|o| (o.name.clone(), o.health.is_clean(), o.health.summary()))
+                .map(|o| {
+                    (
+                        o.name.clone(),
+                        o.locked,
+                        o.health.is_clean(),
+                        o.health.summary(),
+                    )
+                })
                 .collect();
             if rows.is_empty() {
                 ui.weak("No models yet — Add a model to begin.");
@@ -4805,15 +4856,72 @@ impl App {
             let mut new_selected = None;
             let mut to_remove = None;
             let mut to_repair = None;
-            for (i, (name, clean, summary)) in rows.iter().enumerate() {
-                let clean = *clean;
+            let mut to_toggle_lock = None;
+            let mut to_start_rename = None;
+            let mut to_commit_rename: Option<(usize, String)> = None;
+            for (i, (name, locked, clean, summary)) in rows.iter().enumerate() {
+                let (locked, clean) = (*locked, *clean);
                 ui.horizontal(|ui| {
                     if !clean {
                         ui.colored_label(WARN, icons::WARN)
                             .on_hover_text(format!("Mesh issues: {summary}"));
                     }
-                    if ui.selectable_label(Some(i) == sel, name.clone()).clicked() {
-                        new_selected = Some(i);
+                    if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
+                        // Inline rename: take the buffer so the TextEdit doesn't hold a `self` borrow.
+                        let mut buf = self.rename.take().map(|(_, b)| b).unwrap_or_default();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut buf)
+                                .desired_width(150.0)
+                                .id(egui::Id::new(("rename-edit", i))),
+                        );
+                        if self.rename_focus {
+                            resp.request_focus();
+                            self.rename_focus = false;
+                        }
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if esc {
+                            // Cancel: drop the buffer, keep the old name.
+                        } else if enter || resp.lost_focus() {
+                            to_commit_rename = Some((i, buf)); // Enter or click-away commits.
+                        } else {
+                            self.rename = Some((i, buf)); // Still editing.
+                        }
+                    } else {
+                        let resp = ui
+                            .selectable_label(Some(i) == sel, truncate_name(name, 22))
+                            .on_hover_text(name);
+                        if resp.clicked() {
+                            new_selected = Some(i);
+                        }
+                        if resp.double_clicked() {
+                            to_start_rename = Some(i);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button(format!("{} Rename", icons::EDIT)).clicked() {
+                                to_start_rename = Some(i);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    // Lock toggle: closed accent lock when locked, dim open lock when free.
+                    let lock_btn = if locked {
+                        egui::Button::new(egui::RichText::new(icons::LOCK).color(ACCENT))
+                            .frame(false)
+                    } else {
+                        egui::Button::new(egui::RichText::new(icons::UNLOCK).weak()).frame(false)
+                    };
+                    if ui
+                        .add(lock_btn)
+                        .on_hover_text(if locked {
+                            "Locked against moving/rotating/scaling — click to unlock"
+                        } else {
+                            "Lock this object so it can't be transformed by accident"
+                        })
+                        .clicked()
+                    {
+                        to_toggle_lock = Some(i);
                     }
                     if ui.small_button(icons::REMOVE).clicked() {
                         to_remove = Some(i);
@@ -4835,10 +4943,32 @@ impl App {
                 self.selected = Some(i);
                 changed = true;
             }
+            if let Some((i, new_name)) = to_commit_rename {
+                let trimmed = new_name.trim();
+                if !trimmed.is_empty() {
+                    if let Some(o) = self.objects.get_mut(i) {
+                        o.name = trimmed.to_string();
+                    }
+                    changed = true;
+                }
+            }
+            if let Some(i) = to_start_rename {
+                if let Some(o) = self.objects.get(i) {
+                    self.rename = Some((i, o.name.clone()));
+                    self.rename_focus = true;
+                }
+            }
+            if let Some(i) = to_toggle_lock {
+                if let Some(o) = self.objects.get_mut(i) {
+                    o.locked = !o.locked;
+                }
+                changed = true;
+            }
             if let Some(i) = to_repair {
                 self.repair_object(i);
             }
             if let Some(i) = to_remove {
+                self.rename = None; // list indices shift — abandon any in-flight rename
                 self.objects.remove(i);
                 self.selected = match self.selected {
                     _ if self.objects.is_empty() => None,
@@ -4852,84 +4982,103 @@ impl App {
 
         if let Some(s) = self.selected {
             let mut do_orient = false;
+            let mut do_unlock = false;
+            let locked = self.objects.get(s).is_some_and(|o| o.locked);
             section(ui, "Transform", |ui| {
-                if ui
-                    .button(format!("{} Auto-orient", icons::ORIENT))
-                    .on_hover_text(
-                        "Rotate the model to minimize the area needing support (fewer, shorter \
-                         pillars). Precision is set in Settings.",
-                    )
-                    .clicked()
-                {
-                    do_orient = true;
-                }
-                ui.add_space(4.0);
-                form(ui, "transform", |ui| {
-                    ui.label("Gizmo").on_hover_text(
-                        "Which drag handle shows on the model. Only a drag on a gizmo arm \
-                         transforms; a drag on the body or empty space orbits the camera.",
-                    );
+                if locked {
                     ui.horizontal(|ui| {
-                        changed |= ui
-                            .selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move")
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate")
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale")
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut self.gizmo_mode, GizmoMode::None, "None")
-                            .on_hover_text("Hide the gizmo and lock transforms (drag just orbits).")
-                            .changed();
+                        ui.colored_label(ACCENT, format!("{} Locked", icons::LOCK));
+                        if ui
+                            .button("Unlock")
+                            .on_hover_text("Allow moving, rotating and scaling this object again")
+                            .clicked()
+                        {
+                            do_unlock = true;
+                        }
                     });
-                    ui.end_row();
-                    if let Some(o) = self.objects.get_mut(s) {
-                        ui.label("Rotate °")
-                            .on_hover_text("Orientation about each axis (degrees). Tilting X/Y regenerates supports.");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X "))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y "))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z "))
-                                .changed();
-                        });
-                        ui.end_row();
-                        ui.label("Scale %").on_hover_text(
-                            "Uniform scale of the model (percent of its imported size).",
-                        );
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut o.scale_pct)
-                                    .speed(0.5)
-                                    .suffix(" %"),
-                            )
-                            .changed();
-                        ui.end_row();
-                        o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
-                        ui.label("Position mm").on_hover_text(
-                            "Placement on the plate: X/Y across the bed, Z lifts off the plate.",
-                        );
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X "))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y "))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z "))
-                                .changed();
-                        });
-                        ui.end_row();
+                    ui.add_space(2.0);
+                }
+                ui.add_enabled_ui(!locked, |ui| {
+                    if ui
+                        .button(format!("{} Auto-orient", icons::ORIENT))
+                        .on_hover_text(
+                            "Rotate the model to minimize the area needing support (fewer, shorter \
+                             pillars). Precision is set in Settings.",
+                        )
+                        .clicked()
+                    {
+                        do_orient = true;
                     }
+                    ui.add_space(4.0);
+                    form(ui, "transform", |ui| {
+                        ui.label("Gizmo").on_hover_text(
+                            "Which drag handle shows on the model. Only a drag on a gizmo arm \
+                             transforms; a drag on the body or empty space orbits the camera.",
+                        );
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .selectable_value(&mut self.gizmo_mode, GizmoMode::Translate, "Move")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.gizmo_mode, GizmoMode::Scale, "Scale")
+                                .changed();
+                        });
+                        ui.end_row();
+                        if let Some(o) = self.objects.get_mut(s) {
+                            ui.label("Rotate °")
+                                .on_hover_text("Orientation about each axis (degrees). Tilting X/Y regenerates supports.");
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut o.rot[0]).speed(1.0).prefix("X "))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut o.rot[1]).speed(1.0).prefix("Y "))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut o.rot[2]).speed(1.0).prefix("Z "))
+                                    .changed();
+                            });
+                            ui.end_row();
+                            ui.label("Scale %").on_hover_text(
+                                "Uniform scale of the model (percent of its imported size).",
+                            );
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut o.scale_pct)
+                                        .speed(0.5)
+                                        .suffix(" %"),
+                                )
+                                .changed();
+                            ui.end_row();
+                            o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
+                            ui.label("Position mm").on_hover_text(
+                                "Placement on the plate: X/Y across the bed, Z lifts off the plate.",
+                            );
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut o.pos[0]).speed(0.5).prefix("X "))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut o.pos[1]).speed(0.5).prefix("Y "))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut o.pos[2]).speed(0.5).prefix("Z "))
+                                    .changed();
+                            });
+                            ui.end_row();
+                        }
+                    });
                 });
             });
+            if do_unlock {
+                if let Some(o) = self.objects.get_mut(s) {
+                    o.locked = false;
+                }
+                changed = true;
+            }
             if do_orient {
                 self.auto_orient(s);
             }
@@ -8315,7 +8464,6 @@ fn gizmo_lines(mode: GizmoMode, aabb: &Aabb) -> Vec<LineVertex> {
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut v = Vec::new();
     match mode {
-        GizmoMode::None => {}
         GizmoMode::Translate => {
             for axis in 0..3 {
                 let tip = origin + axes[axis] * len;
@@ -8472,6 +8620,18 @@ fn file_stem(path: &std::path::Path) -> String {
     path.file_stem()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| file_name(path))
+}
+
+/// Truncate a name to `max` characters (ellipsised), so a long file name doesn't stretch the object
+/// list — the row shows this while the full name stays on hover.
+fn truncate_name(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max {
+        name.to_string()
+    } else {
+        let head: String = chars[..max.saturating_sub(1)].iter().collect();
+        format!("{head}…")
+    }
 }
 
 #[cfg(test)]
