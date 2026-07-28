@@ -29,6 +29,19 @@ to be performant and welcoming to contributions.
 > (e.g. GNOME's default) you'll get a "forbidden" cursor; either use the **+ Add model** button
 > (always works) or launch under XWayland with `env -u WAYLAND_DISPLAY ./dist/oni-app`.
 
+> **Desktop integration:** the app uses your **native window decorations** on every platform — it never
+> draws its own title bar. Each OS takes its icon from a different place, so there's one step per
+> platform:
+>
+> | Platform | Icon comes from | What to run |
+> |---|---|---|
+> | **Linux** | an installed `.desktop` entry matched to the window's `app_id` (`onislicer`) — the windowing library has no Wayland icon protocol, so the binary alone can't supply one | `make install-desktop` (required on Wayland; on X11 the embedded icon already works) |
+> | **Windows** | an icon resource compiled into `oni-app.exe` | nothing — `build.rs` embeds it (needs `windres`/`llvm-rc`/`rc.exe`; it warns and continues if absent) |
+> | **macOS** | `Contents/Resources/icon.icns` inside the `.app` bundle | `make bundle-macos` (run on a Mac) |
+>
+> All three come from one source drawing; `make icons` regenerates `icon.png`/`.ico`/`.icns` if you
+> replace the artwork.
+
 ## Output formats
 
 | Format | Status |

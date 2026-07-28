@@ -721,7 +721,43 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   **no** file DnD on native Wayland (egui#1563 / winit#1881) — `dropped_files` stays empty and the cursor
   shows "forbidden"; works under **X11/XWayland** only (`env -u WAYLAND_DISPLAY …`). Both eframe
   `x11`+`wayland` features are on so the XWayland fallback exists; **+ Add model** is the always-works
-  path. **Encrypted `.ctb` (`0x12FD0107` "CBT", v4) done** (`ctb_encrypted.rs`; see Format notes) —
+  path. **Window chrome (decided 2026-07, user "the title bar looks foreign"):** decorations stay
+  **native** — we never draw an in-app title bar (`decorations` is left at eframe's `true`; a custom
+  bar was explicitly rejected). Two real gaps were fixed instead. (1) **Desktop identity**: `main()`
+  now sets `ViewportBuilder::with_app_id(APP_ID)` + `with_icon` (embedded `assets/icon.png` via
+  `eframe::icon_data::from_png_bytes`) + explicit title/min-size. `APP_ID` (`"onislicer"`) **must**
+  stay equal to `packaging/onislicer.desktop`'s file name + `StartupWMClass` — on **Wayland** that
+  pairing is the *only* way to get a title-bar icon/name (winit 0.30 has no Wayland icon protocol, so
+  `with_icon` is X11/Windows-only), hence `make install-desktop` (installs the entry +
+  hicolor 256×256 icon). Missing identity = generic compositor fallback = the "foreign" look.
+  (2) **Wayland CSD**: `default-features = false` on eframe dropped `winit/default`, and eframe's own
+  `wayland` feature does *not* include `winit/wayland-csd-adwaita` → `sctk-adwaita` was absent, so
+  **CSD-only compositors (GNOME/Mutter) got a completely undecorated window**. A dependency line can
+  only name features that crate defines, so `"winit/default"` can't go on the eframe line: fixed with a
+  Linux-only direct `winit = { features = ["wayland-csd-adwaita"] }` dep in `oni-app` (unused by our
+  code — it exists purely for Cargo feature-unification). Verify with
+  `grep '^name = "sctk-adwaita"' Cargo.lock`. **`app_id` ⇄ persistence coupling (gotcha):** eframe picks
+  the state folder from `viewport.app_id`, *falling back* to the `run_native` app name — so adding an
+  app_id can silently relocate `app.ron` and orphan saved profiles/library/settings. Impact is per-OS
+  (`eframe::storage_dir`): Linux **lowercases** (`OniSlicer`≡`onislicer` → harmless), Windows is
+  case-preserving but case-insensitive on disk (harmless), **macOS preserves case → genuinely different
+  folder**. `main()` therefore pins `persistence_path: storage_path()` = `storage_dir(APP_NAME)/app.ron`,
+  keeping storage on `APP_NAME` ("OniSlicer") while the window keeps the lowercase `APP_ID`. Guarded by
+  `storage_path_is_keyed_on_app_name_not_app_id`. (Note `persistence_path` is a **RON file path**, not a
+  folder, despite its doc.) **Cross-platform icon parity (2026-07):** each OS sources the icon
+  differently, so all three are covered — **Linux** `.desktop`+hicolor PNG (`make install-desktop`),
+  **Windows** an icon resource compiled into the `.exe` by `crates/oni-app/build.rs` (uses
+  `winresource`; gated on `CARGO_CFG_TARGET_OS` — **not** `cfg!(windows)`, since a build script runs on
+  the *host* and we cross-compile from Linux — and **non-fatal** if no resource compiler exists),
+  **macOS** `Contents/Resources/icon.icns` in the bundle from `make bundle-macos` +
+  `packaging/Info.plist` (must run on a Mac; macOS ignores the window-level `with_icon`). All artwork
+  comes from **one resolution-independent drawing** in `packaging/icongen/` (workspace-`exclude`d dev
+  tool, `make icons`) which emits png/ico/icns at every size — no resampling; `--preview` renders a
+  magnified 16/24/32/48 sheet to check small-size legibility. `oni-app` verified to `cargo check`
+  cleanly for linux-gnu, windows-gnu **and** aarch64-apple-darwin. **`accesskit` was also restored** to the eframe feature
+  list (another `default-features = false` casualty) — it bridges egui to the platform accessibility
+  APIs (AT-SPI / UIA / macOS a11y), pulling in `accesskit_unix`/`_windows`/`_macos`. **Lesson:** when
+  eframe's defaults are off, audit its `default = [...]` list on upgrade — losing an entry is silent. **Encrypted `.ctb` (`0x12FD0107` "CBT", v4) done** (`ctb_encrypted.rs`; see Format notes) —
   unblocks the newest ChiTu boards (Saturn 4 / Mars 5). Next: golden-file format tests, expanded
   (Chitubox/Anycubic/Phrozen) profiles with `default_format=ctb`.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.

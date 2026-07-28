@@ -1,0 +1,10 @@
+[package]
+name = "icongen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Regenerates the OniSlicer app icons (png/ico/icns) from one resolution-independent source."
+
+[dependencies]
+image = "0.25"
+ico = "0.5"

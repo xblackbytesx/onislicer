@@ -763,14 +763,68 @@ impl SceneObject {
     }
 }
 
+/// Display name + **persistence identity**. Used for the window title, the `run_native` app name, and
+/// (via [`storage_path`]) the on-disk state folder — keep those three on this one constant so they can
+/// never drift apart. Changing it orphans every user's saved profiles/library/settings.
+const APP_NAME: &str = "OniSlicer";
+
+/// Wayland `app_id` / X11 `WM_CLASS` for the window. **Must** match `StartupWMClass` (and the file
+/// name) of `packaging/onislicer.desktop` — that pairing is how a desktop matches the running
+/// window to its launcher for the **title-bar icon**, the displayed name, task grouping and per-app
+/// window rules. Without it the compositor shows a generic identity, which is what makes an otherwise
+/// perfectly native title bar look foreign next to other apps.
+///
+/// Deliberately **not** the same string as [`APP_NAME`] (desktop-entry ids are conventionally
+/// lowercase) — which is exactly why [`storage_path`] exists; see there.
+const APP_ID: &str = "onislicer";
+
+/// Where app state (settings, recents, user profiles, the owned-profiles library) lives.
+///
+/// **The gotcha this exists for:** eframe derives the persistence folder from the viewport's `app_id`,
+/// *falling back* to the `run_native` app name — so adding an `app_id` for the window can silently
+/// relocate storage and orphan everything the user saved. How bad depends on the OS, because
+/// `eframe::storage_dir` normalizes differently per platform:
+/// - **Linux:** lowercases (`…/.local/share/<id-lowercased>`) → `OniSlicer` and `onislicer`
+///   land in the *same* folder, so the id change is harmless here.
+/// - **macOS:** preserves case (`~/Library/Application Support/<id>`) → the two **differ**, which
+///   would strand the old state. This is the case the pin actually protects.
+/// - **Windows:** preserves case (`%APPDATA%\<id>\data`), but the filesystem is case-insensitive, so
+///   in practice it resolves to the same place.
+///
+/// Pinning decouples the two regardless: the window gets its lowercase desktop identity, storage stays
+/// keyed on [`APP_NAME`] on every platform.
+///
+/// Note the field wants a **RON file path**, not a folder, despite its docs saying "folder" — it feeds
+/// `FileStorage::from_ron_filepath`.
+fn storage_path() -> Option<std::path::PathBuf> {
+    eframe::storage_dir(APP_NAME).map(|dir| dir.join("app.ron"))
+}
+
+/// The window/taskbar icon. On **X11 and Windows** this is the real icon (`_NET_WM_ICON`); on
+/// **Wayland** there is no icon protocol in winit 0.30, so the icon comes from the installed
+/// `.desktop` entry matched via [`APP_ID`] — hence both mechanisms, not one.
+fn app_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png").as_slice()).ok()
+}
+
 fn main() -> eframe::Result<()> {
     env_logger::init();
+    // Native OS decorations are deliberately left ON (eframe's default) — no custom in-app title bar.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_app_id(APP_ID)
+        .with_min_inner_size([900.0, 600.0]);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        viewport,
+        persistence_path: storage_path(),
         ..Default::default()
     };
     eframe::run_native(
-        "OniSlicer",
+        APP_NAME,
         native_options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
@@ -8712,6 +8766,33 @@ mod tests {
     #[test]
     fn empty_soup_snaps_to_nothing() {
         assert!(closest_point_on_tris(Vec3::ZERO, &[]).is_none());
+    }
+
+    /// Storage must stay keyed on `APP_NAME`, **not** the window's `APP_ID`. eframe otherwise derives
+    /// the persistence folder from `app_id`, which on **macOS** (case-preserving `storage_dir`) is a
+    /// *different* folder and would orphan the user's saved profiles/library/settings. On Linux
+    /// `storage_dir` lowercases, so the two coincide there — hence comparing against
+    /// `storage_dir(APP_NAME)` rather than a literal folder name. If this fails, someone re-pointed
+    /// `persistence_path` at the app id — don't "fix" the test, keep the path stable.
+    #[test]
+    fn storage_path_is_keyed_on_app_name_not_app_id() {
+        assert_ne!(
+            APP_NAME, APP_ID,
+            "the two identities are intentionally different — that's why the pin exists"
+        );
+        let Some(path) = storage_path() else {
+            return; // no home dir in this environment; nothing to assert
+        };
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("app.ron"),
+            "persistence_path must be the RON *file*, not its folder"
+        );
+        assert_eq!(
+            path.parent(),
+            eframe::storage_dir(APP_NAME).as_deref(),
+            "storage must resolve from APP_NAME, not APP_ID"
+        );
     }
 
     #[test]

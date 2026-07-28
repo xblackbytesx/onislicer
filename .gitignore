@@ -1,5 +1,8 @@
 # ---- Rust ----
-/target/
+# Unanchored (no leading slash) so it matches build dirs at ANY depth, not just the workspace root.
+# A root-anchored `/target/` misses nested crates outside the workspace — e.g. packaging/icongen/,
+# which is how ~500 MB of build artifacts once slipped into a commit.
+target/
 **/*.rs.bk
 *.pdb
 # NOTE: Cargo.lock is intentionally committed — this workspace ships binaries

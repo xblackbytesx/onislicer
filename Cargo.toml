@@ -15,6 +15,10 @@ members = [
 ]
 # Phase 3 (web / remote) crates will join here:
 #   "crates/oni-proto", "crates/oni-client", "crates/oni-server", "crates/oni-web"
+# Not a member: a tiny offline tool that regenerates the app icons (png/ico/icns) from one source of
+# truth. Excluded so it never touches normal builds, lints or the test suite — run it by hand
+# (`make icons`) when the artwork changes.
+exclude = ["packaging/icongen"]
 
 [workspace.package]
 version = "0.1.0"
@@ -39,8 +43,18 @@ env_logger = "0.11"
 # `x11` + `wayland` both on so the binary runs on either Linux session, and so the X11 backend exists
 # for the XWayland fallback — winit has NO file drag-and-drop on native Wayland (egui#1563/winit#1881),
 # so drops only work under X11/XWayland.
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wgpu", "persistence", "wayland", "x11"] }
+# `accesskit` is an eframe default we'd lost to `default-features = false` — it wires egui into the
+# platform accessibility APIs (screen readers / AT-SPI, UIA), so re-listed explicitly.
+eframe = { version = "0.29", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu", "persistence", "wayland", "x11"] }
 egui = "0.29"
+# Direct (Linux-only) winit dep purely to switch **one feature** on for the winit eframe already uses:
+# `wayland-csd-adwaita`, winit's client-side-decoration renderer. eframe's own `wayland` feature doesn't
+# include it (it rides along with `winit/default`, which `default-features = false` above drops), and a
+# dependency's feature list can only name features that crate itself defines — so `"winit/default"` can't
+# go in the eframe line. Without this, compositors that do **not** provide server-side decorations
+# (GNOME/Mutter) leave the window completely undecorated. Named explicitly rather than leaning on
+# winit's defaults, so the intent survives a future default change. Tracks eframe 0.29's winit (0.30).
+winit = { version = "0.30", features = ["wayland-csd-adwaita"] }
 rfd = "0.15"
 
 # Internal crates

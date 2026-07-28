@@ -6,6 +6,9 @@
 #   make image     build the builder image (run once / when Dockerfile changes)
 #   make build     cross-compile the CLI (linux x86_64+arm64, windows x86_64) + wasm gate
 #   make app       build the native desktop GUI for THIS host (needs a local toolchain or the image)
+#   make install-desktop  install the launcher entry + icon (gives the window its title-bar icon)
+#   make bundle-macos     assemble dist/OniSlicer.app (run on macOS)
+#   make icons     regenerate the app icons (png/ico/icns) after changing the artwork
 #   make test      run the test suite inside the builder
 #   make clippy    lint
 #   make fmt       format
@@ -29,7 +32,7 @@ RUN = $(DOCKER) run --rm -t \
 
 WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-support -p oni-profiles -p oni-formats -p oni-core
 
-.PHONY: image build build-linux build-windows build-wasm app test test-goo clippy fmt fmt-check clean clean-cache dist-dirs
+.PHONY: image build build-linux build-windows build-wasm app install-desktop uninstall-desktop bundle-macos icons test test-goo clippy fmt fmt-check clean clean-cache dist-dirs
 
 image:
 	$(DOCKER) build -t $(IMAGE) -f docker/builder.Dockerfile .
@@ -57,10 +60,54 @@ build-wasm:
 	$(RUN) cargo build --release --target wasm32-unknown-unknown $(WASM_CRATES)
 
 # Native GUI for the current host (Linux build inside the container; runs on a Linux desktop).
+# Also stages the desktop entry + icon next to the binary (see `install-desktop` to activate them).
 app: dist-dirs
 	$(RUN) sh -c 'cargo build --release -p oni-app && \
 		cp target/release/oni-app dist/oni-app && \
 		chown -R $$HOST_UID:$$HOST_GID dist Cargo.lock'
+	@cp packaging/onislicer.desktop dist/
+	@cp crates/oni-app/assets/icon.png dist/onislicer.png
+	@echo "==> dist/oni-app  (run 'make install-desktop' for the title-bar icon + launcher entry)"
+
+# Install the desktop entry + icon into the user's XDG dirs. This is what gives the window its
+# **title-bar icon and proper name on Wayland**: compositors resolve those by matching the window's
+# app_id (`onislicer`) to <app_id>.desktop — running the binary alone can't supply them, because
+# winit 0.30 has no Wayland icon protocol. Harmless on X11 (where the embedded icon already works).
+install-desktop:
+	@install -Dm644 packaging/onislicer.desktop \
+		$(HOME)/.local/share/applications/onislicer.desktop
+	@install -Dm644 crates/oni-app/assets/icon.png \
+		$(HOME)/.local/share/icons/hicolor/256x256/apps/onislicer.png
+	@update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
+	@gtk-update-icon-cache -f -t $(HOME)/.local/share/icons/hicolor 2>/dev/null || true
+	@echo "==> Installed launcher + icon. If OniSlicer is running, restart it to pick them up."
+	@echo "    (Exec=oni-app expects the binary on PATH — e.g. symlink dist/oni-app into ~/.local/bin)"
+
+uninstall-desktop:
+	@rm -f $(HOME)/.local/share/applications/onislicer.desktop
+	@rm -f $(HOME)/.local/share/icons/hicolor/256x256/apps/onislicer.png
+	@update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
+	@echo "==> Removed launcher + icon."
+
+# macOS .app bundle — the Dock/Finder counterpart of the Linux .desktop entry (macOS reads the icon
+# from the bundle, never from the window). Must run **on a Mac**: it builds natively rather than in
+# the Linux builder image, since we don't cross-compile Darwin.
+bundle-macos: dist-dirs
+	@cargo build --release -p oni-app
+	@rm -rf dist/OniSlicer.app
+	@mkdir -p dist/OniSlicer.app/Contents/MacOS
+	@mkdir -p dist/OniSlicer.app/Contents/Resources
+	@cp packaging/Info.plist dist/OniSlicer.app/Contents/Info.plist
+	@cp crates/oni-app/assets/icon.icns dist/OniSlicer.app/Contents/Resources/icon.icns
+	@cp target/release/oni-app dist/OniSlicer.app/Contents/MacOS/oni-app
+	@touch dist/OniSlicer.app
+	@echo "==> dist/OniSlicer.app (unsigned — Gatekeeper needs right-click > Open on first launch)"
+
+# Regenerate the app icons (png/ico/icns) from the single source drawing. Only needed when the artwork
+# changes; the outputs are committed. `--preview` writes a magnified sheet of the small sizes.
+icons:
+	@cargo run --release --manifest-path packaging/icongen/Cargo.toml -- crates/oni-app/assets
+	@echo "==> Regenerated crates/oni-app/assets/icon.{png,ico,icns}"
 
 test:
 	$(RUN) cargo test --workspace --features oni-core/parallel
