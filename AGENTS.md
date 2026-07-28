@@ -166,6 +166,30 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   mesh interop-clean. Hollowing runs on a **background thread** (`HollowActive`/`hollow_queue`, polled in
   `update`; results map back via a stable `SceneObject.id` so list edits mid-compute are safe), so the
   Hollow action *and* the multi-object re-hollow on load never freeze the UI.
+- **X/Y size compensation** (`PrintSettings.xy_compensation_mm: [f32; 2]`, 2026-07) — cancels **UV
+  light bleed**: cured resin spreads past the lit pixel, so parts print oversized and (the complaint
+  users actually hit) **holes print undersized**. Negative shrinks the exposed area, positive grows it;
+  **`[0.0, 0.0]` is the default and a true no-op** (returns before any work, byte-identical output).
+  **Taken in millimetres, not pixels** (Chitubox makes you enter pixels) and converted per axis via
+  `multi::compensation_radii` using that axis's real pitch — several bundled panels are **non-square**
+  (Saturn 4 Ultra 19 × 24 µm), so the same physical offset is a different pixel count per axis; the UI
+  shows the effective `±N px (±x.xxx mm)` since whole pixels are all the panel can express.
+  **Lives on the resin** (bleed tracks resin/pigment/exposure), matching the "resin owns print
+  settings" split; per-printer values come from `tuned_for` resins. Implemented as **grayscale**
+  morphology (`LayerBitmap::compensate`: erode = local min, dilate = local max) — grayscale, not
+  binary, so `AntiAlias::Grayscale` coverage shrinks smoothly instead of snapping to 0/255.
+  **Applied to the composited layer** in `MultiSlicer::slice_layer`, *after* drain holes and never per
+  object: `erode(A) ∪ erode(B) ⊊ erode(A ∪ B)`, so per-object erosion would carve a false seam where
+  two parts touch (regression-tested); running it after the holes is deliberate, since shrinking solid
+  correctly *enlarges* holes. Analysis paths deliberately pass `[0.0, 0.0]` — pre-flight (`trap.rs`),
+  hollowing (`oni-hollow/voxel.rs`) and support collision (`oni-support/solid.rs`) must see true
+  geometry, not an exposure correction. **Perf (measured, 94 Mpx 16K layer):** the naive per-pixel
+  window cost **503 ms/layer** (≈16 min on a 2000-layer print). Fixed by exploiting the fact that
+  morphology only changes pixels within `r` of a **value transition** — a part's interior is uniform —
+  turning O(area·r) into ~O(perimeter·r), plus word-at-a-time blank-row rejection in `lit_bounds` and a
+  contiguous row-band vertical pass instead of strided column access: **67 ms** big part / **25 ms**
+  small / **0 ms disabled**. **Caveat (inherent, shared with every slicer offering this):** erosion
+  deletes features thinner than 2× the radius — keep values to a few pixels.
 - **Drain holes** — break resin traps/suction by cutting a channel through the wall. **Raster
   subtraction, not mesh CSG**: `PositionedModel.drain_holes: Vec<DrainHole>` (world capsule a→b + radius)
   are erased from the composited bitmap in `MultiSlicer::slice_layer` (after the OR loop, via
@@ -808,6 +832,7 @@ the standing "what's missing" list — pull from Tier 1 first.
   (lowest-point detection — noted follow-up), **hollow infill lattice**.
 - **Plane-cut tool** to split oversized models into printable parts with capped cut faces (we only
   have the render-only clip today).
+- ~~X/Y size compensation~~ — **DONE** (2026-07, see the slicing-contract note above).
 - **Wall-thickness / overhang heatmap** view modes (the analysis machinery — SolidGrid, health —
   exists; only the visualization is missing).
 - **Calibration-print generator** (exposure test matrices) — cheap, high community goodwill.

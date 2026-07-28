@@ -63,6 +63,7 @@ pub fn build_params(printer: &PrinterProfile, settings: &PrintSettings) -> Slice
         plate_origin_mm: Vec2::ZERO,
         mirror: printer.mirror,
         antialias: settings.anti_alias,
+        xy_compensation_mm: settings.xy_compensation_mm,
     }
 }
 
@@ -155,6 +156,8 @@ pub fn default_settings() -> PrintSettings {
         layer_height_um: 50,
         bottom_layers: 5,
         anti_alias: oni_types::AntiAlias::None,
+        // Off by default — compensation is only correct once measured against a real print.
+        xy_compensation_mm: [0.0, 0.0],
         exposure: ExposureSettings {
             normal_s: 2.5,
             bottom_s: 30.0,

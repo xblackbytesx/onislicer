@@ -59,6 +59,9 @@ impl SolidGrid {
             plate_origin_mm: Vec2::new(ox, oy),
             mirror: Mirror::None,
             antialias: AntiAlias::None,
+            // Geometry analysis, not an exposure: collision/overhang detection must see the true
+            // surface, so the print-time light-bleed correction never applies here.
+            xy_compensation_mm: [0.0, 0.0],
         };
         let slicer = CpuSlicer::new(model);
         let mut occ = vec![false; nx * ny * nz];

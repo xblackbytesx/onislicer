@@ -106,6 +106,18 @@ pub struct PrintSettings {
     pub bottom_layers: u32,
     #[serde(default)]
     pub anti_alias: oni_types::AntiAlias,
+    /// **X/Y size compensation** in millimetres, per axis `[x, y]` — corrects UV light bleed, where
+    /// resin cures slightly past the lit pixel so parts print oversized and holes undersized.
+    /// **Negative shrinks** the exposed area (the usual direction: it opens up tight holes),
+    /// positive grows it. `[0.0, 0.0]` (the default, and what every older profile loads as) is a
+    /// no-op producing byte-identical output.
+    ///
+    /// Lives on the **resin** because bleed depends mostly on resin/pigment/exposure — matching the
+    /// "resin owns all print settings" split. (Chitubox instead puts it on the printer, since the
+    /// optics are hardware; it genuinely depends on both. Printer-tuned resins via `tuned_for` give
+    /// per-printer values either way.)
+    #[serde(default)]
+    pub xy_compensation_mm: [f32; 2],
 }
 
 /// HARDWARE profile.

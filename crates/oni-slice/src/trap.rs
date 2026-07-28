@@ -128,6 +128,10 @@ fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Oc
         // the degeneracy, so the cell is marked solid: walls stay watertight (the safe direction —
         // it can only over-seal edge cells, never open a false channel through solid material).
         antialias: AntiAlias::Grayscale { samples: 4 },
+        // Never compensate here: this voxelization is a **geometry analysis** (traps + islands), so
+        // it must see the model as modelled. Applying the exposure correction would shrink walls and
+        // could open a false drain channel or detach a feature that prints fine.
+        xy_compensation_mm: [0.0, 0.0],
     };
     let slicer = MultiSlicer::new(&shifted);
     let mut occ = vec![false; nx * ny * nz];

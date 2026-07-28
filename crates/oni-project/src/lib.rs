@@ -533,6 +533,7 @@ mod tests {
             layer_height_um: 50,
             bottom_layers: 5,
             anti_alias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
             exposure: ExposureSettings {
                 normal_s: 2.5,
                 bottom_s: 30.0,

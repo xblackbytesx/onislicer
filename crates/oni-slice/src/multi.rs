@@ -103,6 +103,13 @@ impl Slicer for MultiSlicer {
         if !self.drain_holes.is_empty() {
             erase_drain_holes(&mut layer.bitmap, plane_z, params, &self.drain_holes);
         }
+        // X/Y size compensation, last and on the **composited** layer — same reasoning as the drain
+        // holes above. Compensating each object separately and then unioning would pull both back
+        // from a shared boundary and carve a false seam where two parts touch
+        // (`erode(A) ∪ erode(B) ⊊ erode(A ∪ B)`). Running it after the holes is deliberate too: a
+        // shrink of the solid correctly *enlarges* every hole, which is the fix users are after.
+        let (rx, ry) = compensation_radii(params);
+        layer.bitmap.compensate(rx, ry);
         Ok(layer)
     }
 
@@ -120,6 +127,24 @@ fn or_into(dst: &mut LayerBitmap, src: &LayerBitmap) {
     for (d, s) in dst.pixels.iter_mut().zip(src.pixels.iter()) {
         *d = (*d).max(*s);
     }
+}
+
+/// Convert `SliceParams::xy_compensation_mm` into signed **pixel** radii, one per axis, using that
+/// axis's real pixel pitch — so a non-square panel (e.g. the Saturn 4 Ultra's 19 × 24 µm) gets the
+/// correct count on each axis for the same physical offset. Rounds to the nearest whole pixel, which
+/// is the finest the hardware can express; a value under half a pixel rounds to 0 (no-op).
+pub(crate) fn compensation_radii(params: &SliceParams) -> (i32, i32) {
+    let px = |mm: f32, pitch_um: f32| -> i32 {
+        if pitch_um <= 0.0 || mm == 0.0 {
+            return 0;
+        }
+        let pixels = mm * 1000.0 / pitch_um;
+        pixels.round() as i32
+    };
+    (
+        px(params.xy_compensation_mm[0], params.pixel_size_um.0),
+        px(params.xy_compensation_mm[1], params.pixel_size_um.1),
+    )
 }
 
 /// Erase (set to 0) every pixel of `bm` whose world point at height `plane_z` lies within a drain
@@ -228,6 +253,7 @@ mod tests {
             plate_origin_mm: Vec2::ZERO,
             mirror: Mirror::None,
             antialias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
         };
         let lit_one = one.slice_layer(5, &params).unwrap().bitmap.lit_pixels();
         let lit_two = two.slice_layer(5, &params).unwrap().bitmap.lit_pixels();
@@ -235,6 +261,59 @@ mod tests {
         assert!(
             lit_two > lit_one + 100,
             "two boxes should light far more than one ({lit_two} vs {lit_one})"
+        );
+    }
+
+    #[test]
+    fn compensation_radii_respect_non_square_pixels() {
+        // A Saturn 4 Ultra panel: 19 µm in X, 24 µm in Y. The SAME physical shrink must become a
+        // different pixel count per axis — the reason we take mm and convert, unlike Chitubox's
+        // raw-pixel input.
+        let p = |mm: [f32; 2]| SliceParams {
+            resolution: Resolution::new(64, 64),
+            pixel_size_um: (19.0, 24.0),
+            layer_height_um: 50,
+            plate_origin_mm: Vec2::ZERO,
+            mirror: Mirror::None,
+            antialias: AntiAlias::None,
+            xy_compensation_mm: mm,
+        };
+        assert_eq!(compensation_radii(&p([-0.05, -0.05])), (-3, -2));
+        assert_eq!(compensation_radii(&p([0.05, 0.05])), (3, 2));
+        assert_eq!(compensation_radii(&p([0.0, 0.0])), (0, 0));
+        // Under half a pixel rounds away to a no-op rather than silently doing a whole pixel.
+        assert_eq!(compensation_radii(&p([0.008, 0.008])), (0, 0));
+    }
+
+    #[test]
+    fn compensation_does_not_carve_a_seam_between_touching_objects() {
+        // THE regression this feature's placement exists to prevent. Two boxes sharing a face must
+        // compensate as one union; per-object erosion would pull each back from the shared boundary
+        // and split them with a false gap.
+        let a = PositionedModel::new(unit_box());
+        let mut b = PositionedModel::new(unit_box());
+        b.translate(Vec3::new(2.0, 0.0, 0.0)); // unit_box is 2mm wide -> flush against `a`
+
+        let params = SliceParams {
+            resolution: Resolution::new(100, 40),
+            pixel_size_um: (100.0, 100.0), // 0.1 mm pixels
+            layer_height_um: 100,
+            plate_origin_mm: Vec2::ZERO,
+            mirror: Mirror::None,
+            antialias: AntiAlias::None,
+            xy_compensation_mm: [-0.1, 0.0], // shrink 1 px in X
+        };
+        let bmp = MultiSlicer::new(&[a, b])
+            .slice_layer(5, &params)
+            .unwrap()
+            .bitmap;
+
+        // Walk the row through both boxes: the lit region must be one unbroken run.
+        let (x0, y0, x1, _) = bmp.lit_bounds().expect("something must be lit");
+        let gaps = (x0..=x1).filter(|&x| bmp.get(x, y0) == 0).count();
+        assert_eq!(
+            gaps, 0,
+            "compensating the composited layer must leave no seam where the boxes touch"
         );
     }
 
@@ -247,6 +326,7 @@ mod tests {
             plate_origin_mm: Vec2::ZERO,
             mirror: Mirror::None,
             antialias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
         };
         // A 2mm box at the origin; layer 9 (plane_z = 0.95) cuts through it.
         let solid = MultiSlicer::new(&[PositionedModel::new(unit_box())]);

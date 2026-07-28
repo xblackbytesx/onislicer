@@ -20,6 +20,16 @@ pub struct SliceParams {
     pub mirror: Mirror,
     /// Anti-aliasing mode.
     pub antialias: AntiAlias,
+    /// **X/Y size compensation** in millimetres, per axis `[x, y]`: how much to grow (positive) or
+    /// shrink (negative) the exposed area, to cancel UV light bleed. Converted to whole pixels per
+    /// axis using [`Self::pixel_size_um`], so non-square pixels get the right count on each axis.
+    /// `[0.0, 0.0]` = disabled (no work done at all).
+    ///
+    /// Applied to the **composited** layer (see `MultiSlicer::slice_layer`), never per object —
+    /// eroding objects separately and then unioning them would carve a false seam where two parts
+    /// touch. Analysis paths that build their own params (pre-flight voxelization) leave this at
+    /// zero on purpose: they must see true geometry, not the exposure correction.
+    pub xy_compensation_mm: [f32; 2],
 }
 
 impl SliceParams {

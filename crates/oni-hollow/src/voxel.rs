@@ -52,6 +52,9 @@ impl VoxelGrid {
             plate_origin_mm: Vec2::ZERO,
             mirror: Mirror::None,
             antialias: AntiAlias::None,
+            // Geometry analysis, not an exposure: the shell must be carved from the model as
+            // modelled, so the print-time light-bleed correction never applies here.
+            xy_compensation_mm: [0.0, 0.0],
         };
         let slicer = CpuSlicer::new(&pm);
         let mut occ = vec![false; nx * ny * nz];

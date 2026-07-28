@@ -6999,6 +6999,9 @@ impl App {
                     (Some(ProfileId(id.clone())), name)
                 }))
                 .collect();
+        // The selected printer's pixel pitch (µm), precomputed for the same borrow reason — it turns
+        // the compensation the user types in mm into the whole pixels the panel can actually express.
+        let pitch_um: Option<(f32, f32)> = self.current_printer().map(|p| p.pixel_size());
         let mut tuned_idx = printer_choices
             .iter()
             .position(|(pid, _)| pid == &r.tuned_for)
@@ -7098,6 +7101,45 @@ impl App {
                     .add(egui::DragValue::new(&mut aa).speed(1.0).range(1..=8))
                     .changed();
             });
+        });
+        section(ui, "Dimensional accuracy", |ui| {
+            ui.weak("X/Y compensation — cancels UV light bleed.");
+            for (axis, label) in [(0usize, "X"), (1usize, "Y")] {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{label} (mm)"));
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut r.base.xy_compensation_mm[axis])
+                                .speed(0.005)
+                                .range(-0.2..=0.2)
+                                .fixed_decimals(3),
+                        )
+                        .on_hover_text(
+                            "Negative shrinks the exposed area — the usual direction, because cured \
+                             resin spreads past the lit pixel, so parts print oversized and holes \
+                             undersized. 0 = off (no change to output). Measure it: print a part \
+                             with a known hole, and if a 5.00 mm hole measures 4.90, enter -0.05.",
+                        )
+                        .changed();
+                    // Whole pixels are all the panel can express, so show what will actually be
+                    // applied — typing -0.05 on a 19 µm pitch really means -3 px (-0.057 mm).
+                    if let Some((px, py)) = pitch_um {
+                        let pitch = if axis == 0 { px } else { py };
+                        let mm = r.base.xy_compensation_mm[axis];
+                        if pitch > 0.0 {
+                            let n = (mm * 1000.0 / pitch).round();
+                            if n == 0.0 && mm != 0.0 {
+                                ui.weak("→ 0 px (below half a pixel — no effect)");
+                            } else if n != 0.0 {
+                                ui.weak(format!("→ {n:+.0} px ({:+.3} mm)", n * pitch / 1000.0));
+                            }
+                        }
+                    }
+                });
+            }
+            if r.base.xy_compensation_mm != [0.0, 0.0] {
+                ui.weak("Erosion removes features thinner than twice the radius — keep it small.");
+            }
         });
         section(ui, "Exposure (s)", |ui| {
             ui.horizontal(|ui| {

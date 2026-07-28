@@ -276,6 +276,7 @@ mod tests {
             plate_origin_mm: glam::Vec2::ZERO,
             mirror: Mirror::None,
             antialias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
         };
         let layer = slicer.slice_layer(9, &params).unwrap();
         assert!(

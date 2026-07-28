@@ -320,6 +320,7 @@ mod tests {
 
     fn params(res: u32, pitch_um: f32) -> SliceParams {
         SliceParams {
+            xy_compensation_mm: [0.0, 0.0],
             resolution: Resolution::new(res, res),
             pixel_size_um: (pitch_um, pitch_um),
             layer_height_um: 100,

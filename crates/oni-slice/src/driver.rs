@@ -233,6 +233,7 @@ mod tests {
             plate_origin_mm: Vec2::ZERO,
             mirror: Mirror::None,
             antialias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
         };
         let mut sink = CountingSink {
             begun: 0,
