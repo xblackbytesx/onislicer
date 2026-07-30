@@ -67,23 +67,30 @@ impl PositionedModel {
         self.transform = Mat4::from_scale(s) * self.transform;
     }
 
-    /// World-space bounding box (accounts for rotation/scale), or `None` if the mesh is empty.
+    /// World-space bounding box of the **base mesh** (accounts for rotation/scale), or `None` if the
+    /// mesh is empty. Supports/raft are excluded — [`full_world_aabb`](crate::full_world_aabb)-style
+    /// callers that need them go through `world_triangles`.
+    ///
+    /// Measured over the transformed **vertices**, not the eight corners of the local box. Those
+    /// agree only for a mesh that fills its own corners; rotate anything else and the corner box is
+    /// strictly larger — a 45°-rotated octahedron reported **twice** its real height. That error was
+    /// not cosmetic: it inflated the print height (so the layer count and time estimate with it) and,
+    /// because [`drop_to_plate`](Self::drop_to_plate) zeroes the reported minimum, left rotated models
+    /// hovering millimetres above the plate. Both are regression-tested below.
+    ///
+    /// The cost is one pass over the triangles. `place_on_plate` calls this once, after the rotation;
+    /// its earlier centring step reads the local `Mesh::aabb` directly, since the transform is still
+    /// identity there and the two are identical.
     pub fn world_aabb(&self) -> Option<Aabb> {
-        let bb = self.mesh.aabb()?;
-        let (mn, mx) = (bb.min, bb.max);
-        let corners = [
-            Vec3::new(mn.x, mn.y, mn.z),
-            Vec3::new(mx.x, mn.y, mn.z),
-            Vec3::new(mn.x, mx.y, mn.z),
-            Vec3::new(mx.x, mx.y, mn.z),
-            Vec3::new(mn.x, mn.y, mx.z),
-            Vec3::new(mx.x, mn.y, mx.z),
-            Vec3::new(mn.x, mx.y, mx.z),
-            Vec3::new(mx.x, mx.y, mx.z),
-        ];
-        let mut out = Aabb::from_point(self.transform.transform_point3(corners[0]));
-        for c in corners {
-            out.expand(self.transform.transform_point3(c));
+        let mut verts = self
+            .mesh
+            .triangles
+            .iter()
+            .flat_map(|t| t.vertices)
+            .map(|v| self.transform.transform_point3(v));
+        let mut out = Aabb::from_point(verts.next()?);
+        for v in verts {
+            out.expand(v);
         }
         Some(out)
     }
@@ -161,7 +168,9 @@ impl PositionedModel {
 /// scaled model turns the stretched shape rather than re-mapping which axis is stretched.
 pub fn place_on_plate(mesh: Mesh, scale: Vec3, rot_rad: [f32; 3], offset: Vec3) -> PositionedModel {
     let mut m = PositionedModel::new(mesh);
-    if let Some(bb) = m.world_aabb() {
+    // The transform is still identity here, so the local box *is* the world box — read it directly
+    // rather than paying `world_aabb`'s full vertex pass for the same answer.
+    if let Some(bb) = m.mesh.aabb() {
         // Center the bounding-box center at the origin so scale/rotate pivot about the object's
         // center; `drop_to_plate` below re-seats it on the plate afterward.
         m.translate(-bb.center());
@@ -226,6 +235,83 @@ mod tests {
         let size = bb.max - bb.min;
         assert!((size.x - 2.0).abs() < 1e-3, "x: {}", size.x);
         assert!((size.y - 6.0).abs() < 1e-3, "y: {}", size.y);
+    }
+
+    /// An octahedron inscribed in a `size` box: its geometry touches only the six face centres, so
+    /// the box's **corners** are far outside the solid. Rotating it is what separates a true
+    /// world-space AABB from the AABB of the transformed local box.
+    fn octahedron(size: Vec3) -> Mesh {
+        let h = size * 0.5;
+        let (px, nx) = (Vec3::new(h.x, 0.0, 0.0), Vec3::new(-h.x, 0.0, 0.0));
+        let (py, ny) = (Vec3::new(0.0, h.y, 0.0), Vec3::new(0.0, -h.y, 0.0));
+        let (pz, nz) = (Vec3::new(0.0, 0.0, h.z), Vec3::new(0.0, 0.0, -h.z));
+        Mesh::new(vec![
+            Triangle::new(px, py, pz),
+            Triangle::new(py, nx, pz),
+            Triangle::new(nx, ny, pz),
+            Triangle::new(ny, px, pz),
+            Triangle::new(py, px, nz),
+            Triangle::new(nx, py, nz),
+            Triangle::new(ny, nx, nz),
+            Triangle::new(px, ny, nz),
+        ])
+    }
+
+    /// `world_aabb` must bound the **geometry**, not the transformed local box.
+    ///
+    /// Transforming the eight corners of the local AABB is only exact for a mesh that fills those
+    /// corners. Rotate anything else — an organic model, or this octahedron — and the corner box is
+    /// strictly larger, which inflates the print height (and so the layer count and the time
+    /// estimate) and drops the model onto the plate too high.
+    #[test]
+    fn world_aabb_bounds_the_geometry_not_the_transformed_box() {
+        let mut m = PositionedModel::new(octahedron(Vec3::splat(10.0)));
+        m.rotate_euler(std::f32::consts::FRAC_PI_4, 0.0, 0.0);
+        let bb = m.world_aabb().unwrap();
+
+        // Rotating an octahedron 45° about X: its ±Y and ±Z tips swing to z = ±5·cos45 ≈ ±3.536,
+        // so the true height is ~7.07 mm, not the 14.14 mm the rotated corner box spans.
+        let height = bb.max.z - bb.min.z;
+        assert!(
+            (height - 7.071).abs() < 0.01,
+            "expected the geometry's ~7.07 mm height, got {height}"
+        );
+
+        // Every vertex must actually be inside the reported box.
+        for t in &m.mesh.triangles {
+            for v in t.vertices {
+                let w = m.transform.transform_point3(v);
+                assert!(
+                    w.z >= bb.min.z - 1e-4 && w.z <= bb.max.z + 1e-4,
+                    "vertex {w:?} outside reported z range {}..{}",
+                    bb.min.z,
+                    bb.max.z
+                );
+            }
+        }
+    }
+
+    /// The same error seats a rotated model too high: `drop_to_plate` zeroes the *reported* minimum,
+    /// so an inflated box leaves the real geometry hovering above z = 0.
+    #[test]
+    fn drop_to_plate_seats_rotated_geometry_on_the_plate() {
+        let m = place_on_plate(
+            octahedron(Vec3::splat(10.0)),
+            Vec3::ONE,
+            [std::f32::consts::FRAC_PI_4, 0.0, 0.0],
+            Vec3::ZERO,
+        );
+        let lowest = m
+            .mesh
+            .triangles
+            .iter()
+            .flat_map(|t| t.vertices)
+            .map(|v| m.transform.transform_point3(v).z)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            lowest.abs() < 1e-3,
+            "rotated model floats {lowest} mm above the plate"
+        );
     }
 
     /// Axis-aligned box of the given size, centered on the origin (12 triangles).
