@@ -20,7 +20,7 @@ use oni_geo::{
 use oni_hollow::hollow as hollow_mesh;
 use oni_profiles::{
     PrintSettings, PrinterProfile, ProfileFile, ProfileId, ProfileRegistry, ProfileSource,
-    ResinProfile,
+    Provenance, ResinProfile,
 };
 use oni_slice::{
     detect_preflight, Island, IslandParams, IslandScan, MultiSlicer, ResinTrap, SliceParams,
@@ -4998,6 +4998,10 @@ impl App {
             .as_ref()
             .map(|p| p.meta.name.clone())
             .unwrap_or_else(|| "this printer".to_string());
+        // How trustworthy the selected resin's exposure actually is. Shown beside the picker because
+        // a manufacturer's figure and our own extrapolation otherwise look identically authoritative
+        // — and most of the catalog is the latter.
+        let resin_provenance = self.current_resin().map(|r| r.provenance);
         let build = cur_printer.as_ref().map(|p| p.build_size());
         let over_height = self.over_height;
         let top_z = self
@@ -5077,6 +5081,17 @@ impl App {
                         .on_hover_text("Print resin — sets exposure times, bottom layers and lift/retract motion. Resins tuned for the selected printer are grouped at the top.");
                     if ui.button(icons::EDIT).on_hover_text("Edit resin").clicked() {
                         open_resin_editor = true;
+                    }
+                    if let Some(p) = resin_provenance {
+                        let text = egui::RichText::new(p.label()).small();
+                        // Anything unmeasured is worth a second look before a long print; a figure
+                        // you calibrated yourself isn't.
+                        ui.label(if p.needs_test() {
+                            text.color(WARN)
+                        } else {
+                            text.weak()
+                        })
+                        .on_hover_text(p.hint());
                     }
 
                     // Build-volume readout + over-height warning, pinned to the right edge.
@@ -7386,6 +7401,36 @@ impl App {
                     })
                     .response
                     .on_hover_text("Which printer this resin was tuned for (filters the resin list). Generic = any printer.");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Settings from");
+                let cur = r.provenance;
+                egui::ComboBox::from_id_salt("resin-provenance")
+                    .selected_text(cur.label())
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            Provenance::Published,
+                            Provenance::VendorRange,
+                            Provenance::Derived,
+                            Provenance::Measured,
+                            Provenance::Unknown,
+                        ] {
+                            if ui
+                                .selectable_label(cur == p, p.label())
+                                .on_hover_text(p.hint())
+                                .clicked()
+                            {
+                                r.provenance = p;
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Where these exposure numbers came from. Set this to \"measured by you\" \
+                         once you've run an exposure test — it's the only value that's ground truth \
+                         for your printer, and the picker stops flagging it.",
+                    );
             });
         });
         section(ui, "Material (for the estimate)", |ui| {

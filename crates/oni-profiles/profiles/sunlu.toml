@@ -10,6 +10,7 @@ vendor = "SUNLU"
 material = "Standard"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.4, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -18,6 +19,7 @@ vendor = "SUNLU"
 material = "Standard"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 1.9, bottom_s = 25.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -26,6 +28,7 @@ vendor = "SUNLU"
 material = "ABS-Like"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.7, bottom_s = 34.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -34,6 +37,7 @@ vendor = "SUNLU"
 material = "ABS-Like"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.2, bottom_s = 31.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -42,6 +46,7 @@ vendor = "SUNLU"
 material = "ABS-Like"
 color = "Black"
 density_g_ml = 1.10
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.9, bottom_s = 36.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -50,6 +55,7 @@ vendor = "SUNLU"
 material = "ABS-Like"
 color = "Black"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, bottom_s = 33.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 # Printer-tuned (cross-brand): SUNLU ABS-Like Black on the Elegoo Saturn 4 Ultra 12K. Not first-party
@@ -63,6 +69,7 @@ material = "ABS-Like"
 color = "Black"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 34.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -72,6 +79,7 @@ material = "ABS-Like"
 color = "Black"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, bottom_s = 31.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -80,6 +88,7 @@ vendor = "SUNLU"
 material = "Water-Washable"
 color = "Grey"
 density_g_ml = 1.15
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.3, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -88,6 +97,7 @@ vendor = "SUNLU"
 material = "Water-Washable"
 color = "Grey"
 density_g_ml = 1.15
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 1.9, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -96,6 +106,7 @@ vendor = "SUNLU"
 material = "Plant-Based"
 color = "Grey"
 density_g_ml = 1.08
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.5, bottom_s = 32.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -104,4 +115,5 @@ vendor = "SUNLU"
 material = "Plant-Based"
 color = "Grey"
 density_g_ml = 1.08
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.0, bottom_s = 29.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }

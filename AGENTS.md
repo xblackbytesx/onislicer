@@ -601,6 +601,33 @@ manufacturer-**range** baselines (vendors publish ranges + "test on your printer
 file header; printer specs were cross-checked ≥2 sources. Phrozen `mirror`/CTB-encryption version are
 "confirm on first print" (kept `mirror = none`, `ctb` unencrypted v2).
 
+**`ResinProfile.provenance` (2026-07, user).** A **second axis** beside `ProfileMeta.source`: that one
+records *who shipped* a profile (bundled/community/user, for registry precedence), this records **how
+good the numbers are**. They're independent, and conflating them hid a real problem — a manufacturer's
+setting and our own extrapolation looked *identically authoritative* in the picker. `Published` (the
+vendor's own figure for this resin+printer+height) · `VendorRange` (the baseline of a published range)
+· `Derived` (extrapolated by us) · `Measured` (you ran an exposure test — the only ground truth for
+your setup) · `Unknown` (`#[serde(default)]`, the honest answer for a third-party file).
+The bundled split is **5 published / 19 vendor-range / 26 derived**: only Elegoo's per-printer
+**50 µm** figures are published, because even inside that tuned set the 35 µm entries are the 50 µm
+baseline scaled, and the cross-brand tuned entries say outright they are "not first-party". So **the
+entire fine-layer tier is `Derived`** — pinned by `extrapolated_fine_layer_profiles_are_never_marked_published`,
+which a future genuinely-published 35 µm profile would have to change deliberately.
+**Why extrapolation is the honest label, not laziness:** exposure follows the Jacobs relation
+`Cd = Dp·ln(E/Ec)` — **logarithmic in layer thickness, not proportional**. Elegoo's own published
+pairs show 50→35 µm needs ×0.80 on normal exposure and ×0.90 on bottom, where the thickness ratio is
+0.70; our derived profiles follow that observed curve (×0.82/×0.91) rather than dividing by thickness.
+That also means **no layer height makes the arithmetic "cleaner"** — a proposal to re-base the fine
+tier to 30 µm was rejected on those grounds, and because it would abandon the only vendor-published
+anchor we have (Elegoo publishes 50 and 35, not 30). Relatedly, UVtools' "layer height … up to 2
+decimal digits" warning is a **generic default in its Suggestions system**, not a machine limit —
+Elegoo themselves publish 35 µm settings for these printers, and our layer Z is exact integer
+micrometres (`z_um = (i+1)·layer_height_um`, `cpu.rs`) so nothing rounds on our side.
+UI: the label sits beside the resin picker, tinted `WARN` when `needs_test()`, with `hint()` on hover;
+the resin editor has a "Settings from" combo so a calibrated profile can be marked `Measured`. The
+real follow-up is the **calibration-print generator** (Tier 2) — provenance labels the problem,
+an exposure test solves it.
+
 **Printer-tuned resins (`tuned_for`, 2026-07, user).** A curated set of **first-party** profiles —
 Elegoo Standard Grey on the current-gen Elegoo printers (Saturn 4 Ultra 12K/16K, Mars 5 Ultra, Saturn 3
 Ultra, Mars 4 Ultra), 50 + 35 µm — from Elegoo's own per-printer setting sheet. These set

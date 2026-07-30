@@ -118,6 +118,86 @@ fn default_license() -> String {
     "CC0-1.0".to_string()
 }
 
+/// Where a resin's print settings actually came from — how far they can be trusted before you run an
+/// exposure test.
+///
+/// A separate axis from [`ProfileSource`], which records *who shipped* the profile (bundled /
+/// community / user) for registry precedence. This records *how good the numbers are*, and the two
+/// are independent: a bundled profile can hold a manufacturer's own figures or our extrapolation,
+/// and they look identical in the UI unless we say otherwise.
+///
+/// It exists because they were, in fact, identical: every bundled resin ships a 50 µm and a 35 µm
+/// variant, and the 35 µm exposure is the 50 µm one scaled — an extrapolation, presented in the
+/// picker with exactly the same authority as a figure off a manufacturer's setting sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    /// Not recorded — third-party or older profiles written before this field existed.
+    #[default]
+    Unknown,
+    /// The manufacturer's own recommended settings for this exact resin, printer and layer height.
+    Published,
+    /// The baseline of a published **range**. Every vendor publishes a range and says "test on your
+    /// printer"; this is the middle of one, not a guaranteed value.
+    VendorRange,
+    /// Extrapolated by us — a different layer height, or another printer's numbers carried across.
+    /// Reasoned, but nobody measured it.
+    Derived,
+    /// Measured with an exposure test. The only value that is ground truth for *your* setup.
+    Measured,
+}
+
+impl Provenance {
+    /// Short label for the picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Provenance::Unknown => "unverified",
+            Provenance::Published => "manufacturer setting",
+            Provenance::VendorRange => "vendor range baseline",
+            Provenance::Derived => "estimated",
+            Provenance::Measured => "measured by you",
+        }
+    }
+
+    /// The longer explanation, for a hover.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Provenance::Unknown => {
+                "No record of where these settings came from. Treat them as a starting point and \
+                 confirm with an exposure test."
+            }
+            Provenance::Published => {
+                "The manufacturer's own recommended settings for this resin, printer and layer \
+                 height. The best starting point available — still worth an exposure test, since \
+                 vats, temperature and LCD age all shift the answer."
+            }
+            Provenance::VendorRange => {
+                "The baseline of a range the manufacturer publishes for this resin. Vendors quote a \
+                 range and say 'test on your printer', so this is the middle of one rather than a \
+                 figure anyone guaranteed."
+            }
+            Provenance::Derived => {
+                "Extrapolated — from the same resin at a different layer height, or from another \
+                 printer's numbers. Exposure is logarithmic in layer thickness, not proportional, so \
+                 this is a reasoned estimate rather than measured data. Run an exposure test before \
+                 trusting it for a long print."
+            }
+            Provenance::Measured => {
+                "You calibrated these on your own printer. The only settings here that are ground \
+                 truth for your setup."
+            }
+        }
+    }
+
+    /// Whether the UI should nudge toward an exposure test.
+    pub fn needs_test(self) -> bool {
+        matches!(
+            self,
+            Provenance::Unknown | Provenance::VendorRange | Provenance::Derived
+        )
+    }
+}
+
 /// Exposure parameters (seconds).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExposureSettings {
@@ -279,6 +359,10 @@ pub struct ResinProfile {
     /// hides the cost line rather than showing a misleading zero.
     #[serde(default)]
     pub price_per_liter: f32,
+    /// Where `base`'s numbers came from — see [`Provenance`]. `#[serde(default)]` → `Unknown` for
+    /// profiles written before this existed, which is the honest answer for them.
+    #[serde(default)]
+    pub provenance: Provenance,
     pub base: PrintSettings,
 }
 
@@ -674,6 +758,48 @@ mod tests {
         let ids: Vec<&str> = reg.resins().map(|r| r.meta.id.0.as_str()).collect();
         let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
         assert_eq!(ids.len(), unique.len(), "resin ids must stay unique");
+    }
+
+    /// Every bundled resin must say where its numbers came from. `Unknown` is the honest default for
+    /// a third-party file, but shipping it ourselves would just be the old problem with a new field.
+    #[test]
+    fn every_bundled_resin_records_its_provenance() {
+        let reg = ProfileRegistry::with_bundled();
+        for r in reg.resins() {
+            assert_ne!(
+                r.provenance,
+                Provenance::Unknown,
+                "{}: bundled resins must record provenance",
+                r.meta.id
+            );
+        }
+    }
+
+    /// The distinction that makes the field worth having: a 35 µm variant is the 50 µm baseline
+    /// scaled, so it can never claim to be a manufacturer setting. If someone later adds a genuinely
+    /// published fine-layer profile they'll have to change this test deliberately, which is the point.
+    #[test]
+    fn extrapolated_fine_layer_profiles_are_never_marked_published() {
+        let reg = ProfileRegistry::with_bundled();
+        let derived = reg
+            .resins()
+            .filter(|r| r.base.layer_height_um == 35)
+            .inspect(|r| {
+                assert_eq!(
+                    r.provenance,
+                    Provenance::Derived,
+                    "{}: 35 µm profiles are scaled from the 50 µm baseline",
+                    r.meta.id
+                );
+            })
+            .count();
+        assert!(derived >= 20, "expected the whole fine-layer tier");
+        // And the manufacturer's own per-printer figures are recorded as such.
+        assert!(
+            reg.resins()
+                .any(|r| r.provenance == Provenance::Published && r.tuned_for.is_some()),
+            "the Elegoo per-printer set should be marked published"
+        );
     }
 
     #[test]

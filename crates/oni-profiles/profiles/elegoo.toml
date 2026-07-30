@@ -132,6 +132,7 @@ vendor = "Elegoo"
 material = "Standard"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.5, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -140,6 +141,7 @@ vendor = "Elegoo"
 material = "Standard"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 2.0, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -148,6 +150,7 @@ vendor = "Elegoo"
 material = "Standard"
 color = "White"
 density_g_ml = 1.10
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.3, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -156,6 +159,7 @@ vendor = "Elegoo"
 material = "Standard"
 color = "White"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 1.9, bottom_s = 25.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -164,6 +168,7 @@ vendor = "Elegoo"
 material = "ABS-Like"
 color = "Grey"
 density_g_ml = 1.13
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 35.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -172,6 +177,7 @@ vendor = "Elegoo"
 material = "ABS-Like"
 color = "Grey"
 density_g_ml = 1.13
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.2, bottom_s = 32.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -180,6 +186,7 @@ vendor = "Elegoo"
 material = "ABS-Like"
 color = "Black"
 density_g_ml = 1.13
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 3.0, bottom_s = 38.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -188,6 +195,7 @@ vendor = "Elegoo"
 material = "ABS-Like"
 color = "Black"
 density_g_ml = 1.13
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.4, bottom_s = 34.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -196,6 +204,7 @@ vendor = "Elegoo"
 material = "Water-Washable"
 color = "Clear"
 density_g_ml = 1.15
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.2, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -204,6 +213,7 @@ vendor = "Elegoo"
 material = "Water-Washable"
 color = "Clear"
 density_g_ml = 1.15
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 1.8, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 # --------------------------------------------------------------- printer-tuned Elegoo resins
@@ -222,6 +232,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/saturn-4-ultra-16k"
 density_g_ml = 1.10
+provenance = "published"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.4, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -231,6 +242,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/saturn-4-ultra-16k"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 1.9, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -240,6 +252,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
+provenance = "published"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.6, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -249,6 +262,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 2.1, bottom_s = 25.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -258,6 +272,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/mars-5-ultra"
 density_g_ml = 1.10
+provenance = "published"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.7, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -267,6 +282,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/mars-5-ultra"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 2.2, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -276,6 +292,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/saturn-3-ultra"
 density_g_ml = 1.10
+provenance = "published"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.6, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -285,6 +302,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/saturn-3-ultra"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 2.1, bottom_s = 25.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -294,6 +312,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/mars-4-ultra"
 density_g_ml = 1.10
+provenance = "published"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.6, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -303,6 +322,7 @@ material = "Standard"
 color = "Grey"
 tuned_for = "elegoo/mars-4-ultra"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 2.1, bottom_s = 25.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 # --------------------------------------------------------------------- matched print profiles

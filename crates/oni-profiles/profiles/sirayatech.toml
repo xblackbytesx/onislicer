@@ -11,6 +11,7 @@ vendor = "Siraya Tech"
 material = "ABS-Like"
 color = "Grey"
 density_g_ml = 1.08
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.2, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -19,6 +20,7 @@ vendor = "Siraya Tech"
 material = "ABS-Like"
 color = "Grey"
 density_g_ml = 1.08
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 1.8, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -27,6 +29,7 @@ vendor = "Siraya Tech"
 material = "Tough"
 color = "Blue"
 density_g_ml = 1.19
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.6, bottom_s = 34.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -35,6 +38,7 @@ vendor = "Siraya Tech"
 material = "Tough"
 color = "Blue"
 density_g_ml = 1.19
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.1, bottom_s = 31.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -43,6 +47,7 @@ vendor = "Siraya Tech"
 material = "Standard"
 color = "Grey"
 density_g_ml = 1.18
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 36.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -51,6 +56,7 @@ vendor = "Siraya Tech"
 material = "Standard"
 color = "Grey"
 density_g_ml = 1.18
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.2, bottom_s = 33.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -59,6 +65,7 @@ vendor = "Siraya Tech"
 material = "Tough"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.5, bottom_s = 33.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
@@ -67,4 +74,5 @@ vendor = "Siraya Tech"
 material = "Tough"
 color = "Grey"
 density_g_ml = 1.10
+provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.0, bottom_s = 30.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
