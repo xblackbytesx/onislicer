@@ -107,9 +107,9 @@ const VIEW_OVERLAY_MARGIN: f32 = 12.0;
 mod icons {
     pub use egui_phosphor::regular::{
         ARROW_CLOCKWISE as RESUME, ARROW_COUNTER_CLOCKWISE as RESET, COMPASS_TOOL as ORIENT,
-        CUBE as BRAND, GEAR_SIX as SETTINGS, LOCK_SIMPLE as LOCK, LOCK_SIMPLE_OPEN as UNLOCK,
-        PAUSE, PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD, TRASH as DELETE, WARNING as WARN,
-        X as REMOVE,
+        CUBE as BRAND, GEAR_SIX as SETTINGS, LINK, LINK_BREAK as UNLINK, LOCK_SIMPLE as LOCK,
+        LOCK_SIMPLE_OPEN as UNLOCK, PAUSE, PENCIL_SIMPLE as EDIT, PLAY, PLUS as ADD,
+        TRASH as DELETE, WARNING as WARN, X as REMOVE,
     };
 }
 
@@ -158,7 +158,8 @@ struct PrintEstimate {
 struct HollowReq {
     id: u64,
     wall: f32,
-    scale: f32,
+    /// Per-axis scale at request time; the local wall is derived from its **smallest** component.
+    scale: [f32; 3],
     report: bool,
 }
 
@@ -191,7 +192,7 @@ struct SupportGenDone {
     req: SupportGenReq,
     /// Placement the job generated for; if the object moved mid-compute the world-space result is
     /// for the wrong spot and the apply step regenerates instead of landing it.
-    key: ([f32; 3], f32, [f32; 3]),
+    key: XformKey,
     xform_mat: Mat4,
     result: Result<(Arc<SupportSession>, SupportStructure), String>,
 }
@@ -218,7 +219,7 @@ enum DragMode {
     GizmoScale {
         axis: usize,
         s_grab: f32,
-        scale_grab: f32,
+        scale_grab: [f32; 3],
         origin: Vec3,
     },
     GizmoRotate {
@@ -517,6 +518,15 @@ enum ManageTab {
     Resins,
 }
 
+/// Scale bounds (percent), shared by the gizmo drag and the numeric fields so neither can reach a
+/// value the other rejects.
+const SCALE_MIN: f32 = 1.0;
+const SCALE_MAX: f32 = 2000.0;
+
+/// An object's placement as a comparable key: `(rotation °, scale % per axis, position mm)`.
+/// Supports/sessions generated for a different key are stale.
+type XformKey = ([f32; 3], [f32; 3], [f32; 3]);
+
 /// One mesh placed on the build plate with its own transform.
 /// A drain hole stored in the object's **local** frame (so it follows move/rotate/scale/lift). The
 /// slicer-facing world `DrainHole` is derived in `positioned_for_slice`.
@@ -539,13 +549,23 @@ struct SceneObject {
     /// Transform controls / Auto-orient / Arrange for this object, so it can't be nudged by accident.
     locked: bool,
     mesh: Mesh,
-    rot: [f32; 3],  // degrees
-    scale_pct: f32, // percent
-    pos: [f32; 3],  // plate mm: (x, y) center, z lift
+    rot: [f32; 3], // degrees
+    /// Per-axis scale (percent of imported size) in the model's **own** frame — applied before the
+    /// rotation, so the factors always act on the model's X/Y/Z. Equal components = uniform.
+    scale_pct: [f32; 3],
+    /// Keeps the three scale axes linked while editing: a change to one drives the others by the
+    /// same ratio, so the shape can only grow/shrink, never distort. Per object (not global) so it
+    /// follows the selection, and persisted with the project.
+    scale_locked: bool,
+    /// Local bounding-box size of `mesh` at 100 % — the basis for the Size mm fields. Cached
+    /// because it's needed every frame by the transform panel and only changes when the mesh does
+    /// (import / repair).
+    base_size: Vec3,
+    pos: [f32; 3], // plate mm: (x, y) center, z lift
     /// Auto-generated supports (world space) + the transform they were built for. Cleared when the
     /// object moves so stale supports never get sliced.
     supports: Option<SupportStructure>,
-    support_xform: Option<([f32; 3], f32, [f32; 3])>,
+    support_xform: Option<XformKey>,
     /// The world placement transform the supports were built at, so a plain move / Z-spin can rigidly
     /// transform them to follow the model instead of dropping them.
     support_xform_mat: Option<Mat4>,
@@ -561,7 +581,7 @@ struct SceneObject {
     /// Set when supports were dropped by a tilt/scale change and an auto-regeneration is pending.
     support_regen: bool,
     /// Last-seen `xform_key`, to debounce auto-regen while a tilt/scale is still changing.
-    prev_xform: ([f32; 3], f32, [f32; 3]),
+    prev_xform: XformKey,
     /// Extra Z lift applied while supported, so the model floats off the plate and the pillars (+ a
     /// raft) have room underneath. Set on Generate from `support_cfg.lift_mm`; reset to 0 when supports
     /// are cleared or dropped.
@@ -574,12 +594,12 @@ struct SceneObject {
     /// `support_session_key` and the session's own config — makes edit-tool clicks re-route in
     /// milliseconds instead of re-voxelizing. `Arc` so undo snapshots clone cheaply.
     support_session: Option<Arc<SupportSession>>,
-    support_session_key: Option<([f32; 3], f32, [f32; 3])>,
+    support_session_key: Option<XformKey>,
     /// Hollow inner shell in **local** mesh coordinates (transforms with the object). `None` = solid.
     hollow_shell: Option<Mesh>,
     /// `(scale_pct, wall_mm)` the shell was built at — survives move/rotate/lift, invalidated on scale
     /// change (which would distort the wall thickness).
-    hollow_key: Option<(f32, f32)>,
+    hollow_key: Option<([f32; 3], f32)>,
     /// Drain holes (local frame); subtracted from the slice to drain the cavity.
     drain_holes: Vec<DrainHoleLocal>,
     /// Mesh printability check (holes, non-manifold edges, …), computed on construction and refreshed
@@ -599,8 +619,9 @@ struct SceneObject {
 }
 
 impl SceneObject {
-    fn new(name: String, mesh: Mesh, rot: [f32; 3], scale_pct: f32, pos: [f32; 3]) -> Self {
+    fn new(name: String, mesh: Mesh, rot: [f32; 3], scale_pct: [f32; 3], pos: [f32; 3]) -> Self {
         let (health, defects) = oni_geo::analyze_with_defects(&mesh);
+        let base_size = local_size(&mesh);
         Self {
             id: NEXT_OBJ_ID.fetch_add(1, Ordering::Relaxed),
             name,
@@ -608,6 +629,8 @@ impl SceneObject {
             mesh,
             rot,
             scale_pct,
+            scale_locked: true,
+            base_size,
             pos,
             supports: None,
             support_xform: None,
@@ -636,7 +659,7 @@ impl SceneObject {
     fn positioned(&self) -> PositionedModel {
         oni_geo::place_on_plate(
             self.mesh.clone(),
-            self.scale_pct / 100.0,
+            self.scale_vec(),
             [
                 self.rot[0].to_radians(),
                 self.rot[1].to_radians(),
@@ -644,6 +667,24 @@ impl SceneObject {
             ],
             Vec3::new(self.pos[0], self.pos[1], self.pos[2] + self.support_lift_mm),
         )
+    }
+
+    /// Scale as a factor per axis (the `place_on_plate` form of `scale_pct`).
+    fn scale_vec(&self) -> Vec3 {
+        Vec3::from(self.scale_pct) / 100.0
+    }
+
+    /// True when the axes differ enough to matter (the model is genuinely distorted, not just
+    /// carrying float noise from a linked drag).
+    fn non_uniform_scale(&self) -> bool {
+        let s = self.scale_pct;
+        (s[0] - s[1]).abs() > 1e-3 || (s[0] - s[2]).abs() > 1e-3
+    }
+
+    /// The model's size in mm along its **own** axes (before rotation) at the current scale — what
+    /// the Size fields show and edit.
+    fn size_mm(&self) -> Vec3 {
+        self.base_size * self.scale_vec()
     }
 
     /// Positioned model with its supports + hollow shell + drain holes attached, so the slicer/preview
@@ -662,18 +703,15 @@ impl SceneObject {
     fn preflight_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for v in self.rot {
-            v.to_bits().hash(&mut h);
-        }
-        self.scale_pct.to_bits().hash(&mut h);
-        for v in self.pos {
+        for v in self.rot.iter().chain(&self.scale_pct).chain(&self.pos) {
             v.to_bits().hash(&mut h);
         }
         self.support_lift_mm.to_bits().hash(&mut h);
         self.hollow_shell.is_some().hash(&mut h);
         if let Some((s, w)) = self.hollow_key {
-            s.to_bits().hash(&mut h);
-            w.to_bits().hash(&mut h);
+            for v in s.iter().chain(std::iter::once(&w)) {
+                v.to_bits().hash(&mut h);
+            }
         }
         self.drain_holes.len().hash(&mut h);
         for d in &self.drain_holes {
@@ -722,7 +760,7 @@ impl SceneObject {
     }
 
     /// Key identifying the current placement; supports generated for a different key are stale.
-    fn xform_key(&self) -> ([f32; 3], f32, [f32; 3]) {
+    fn xform_key(&self) -> XformKey {
         (self.rot, self.scale_pct, self.pos)
     }
 
@@ -1233,13 +1271,12 @@ impl App {
         self.objects.len().hash(&mut h);
         for o in &self.objects {
             o.id.hash(&mut h);
-            for v in o.rot {
+            for v in o.rot.iter().chain(&o.scale_pct).chain(&o.pos) {
                 v.to_bits().hash(&mut h);
             }
-            o.scale_pct.to_bits().hash(&mut h);
-            for v in o.pos {
-                v.to_bits().hash(&mut h);
-            }
+            // The aspect-ratio link changes no geometry, but undo should still restore the editing
+            // mode the user was in when they made the change.
+            o.scale_locked.hash(&mut h);
             o.support_lift_mm.to_bits().hash(&mut h);
             o.supports.is_some().hash(&mut h);
             // Braces change the structure without changing `supports.is_some()` (e.g. a regenerate
@@ -1254,8 +1291,9 @@ impl App {
             }
             o.hollow_shell.is_some().hash(&mut h);
             if let Some((s, w)) = o.hollow_key {
-                s.to_bits().hash(&mut h);
-                w.to_bits().hash(&mut h);
+                for v in s.iter().chain(std::iter::once(&w)) {
+                    v.to_bits().hash(&mut h);
+                }
             }
             o.mesh.triangle_count().hash(&mut h);
             // Health proxies geometry changes from a repair (holes filled, faces dropped, etc.).
@@ -1485,7 +1523,7 @@ impl App {
     fn cached_support_session(
         &self,
         idx: usize,
-        key: ([f32; 3], f32, [f32; 3]),
+        key: XformKey,
         cfg: &SupportConfig,
     ) -> Option<Arc<SupportSession>> {
         self.objects[idx]
@@ -1544,7 +1582,7 @@ impl App {
     fn store_support_result(
         &mut self,
         idx: usize,
-        key: ([f32; 3], f32, [f32; 3]),
+        key: XformKey,
         xform_mat: Mat4,
         cfg: SupportConfig,
         session: Arc<SupportSession>,
@@ -2323,6 +2361,9 @@ impl App {
         // One re-analysis serves both health and the defect overlay (equals `report.after`).
         let (health, defects) = oni_geo::analyze_with_defects(&mesh);
         let o = &mut self.objects[idx];
+        // Repair can drop debris shells / fill holes, so the model's own extent — and with it the
+        // Size mm fields — has to be re-measured against the mesh that's actually there now.
+        o.base_size = local_size(&mesh);
         o.mesh = mesh;
         o.health = health;
         o.defects = defects;
@@ -2408,11 +2449,20 @@ impl App {
             scale: obj.scale_pct,
             report,
         };
+        let distorted = obj.non_uniform_scale();
         // Supersede any older queued request for the same object (latest wall wins).
         self.hollow_queue.retain(|r| r.id != req.id);
         self.hollow_queue.push_back(req);
         if report {
-            self.status = "Hollowing…".to_string();
+            // The shell is carved in the model's own frame, so a non-uniform scale stretches the
+            // wall along with everything else. We size it off the smallest axis (see
+            // `pump_hollow_queue`) — never thinner than asked — and say so, since the user picked a
+            // number and will otherwise wonder why the walls measure thicker in one direction.
+            self.status = if distorted {
+                "Hollowing… (scale differs per axis — the wall is at least the requested thickness, thicker along the stretched axes)".to_string()
+            } else {
+                "Hollowing…".to_string()
+            };
         }
         self.pump_hollow_queue();
     }
@@ -2427,7 +2477,11 @@ impl App {
                 continue; // object gone — skip
             };
             let mesh = obj.mesh.clone();
-            let local_wall = (req.wall / (req.scale / 100.0).max(1e-3)).max(0.05);
+            // World wall ≈ local wall × the scale along that direction, so dividing by the
+            // *smallest* factor keeps the thinnest direction at (or above) the requested figure.
+            // Erring thick is the safe side: a wall thinner than asked is what blows out in the vat.
+            let min_scale = (Vec3::from(req.scale) / 100.0).min_element();
+            let local_wall = (req.wall / min_scale.max(1e-3)).max(0.05);
             let (tx, rx) = mpsc::channel();
             let ctx = self.egui_ctx.clone();
             std::thread::spawn(move || {
@@ -2617,15 +2671,16 @@ impl App {
 
     /// Pre-slice estimate of resin volume / weight / cost / time from the current scene + resin.
     /// **Volume comes from mesh geometry**, not a slice: each object's wall = |model signed volume|
-    /// − |hollow cavity signed volume|, uniformly scaled (`× scale³`), plus its support + raft
+    /// − |hollow cavity signed volume|, scaled by `× sx·sy·sz`, plus its support + raft
     /// solids (already world-scaled) — so it updates live and instantly. Time reuses the exposure +
     /// motion model over the layer count derived from the tallest object; cost/weight use the
     /// resin's price/density.
     fn print_estimate(&self) -> PrintEstimate {
         let mut vol_mm3 = 0.0f64;
         for o in &self.objects {
-            let scale = (o.scale_pct / 100.0) as f64;
-            let s3 = scale * scale * scale;
+            // Volume scales by the product of the three factors (the uniform s³, generalized).
+            let s = o.scale_vec();
+            let s3 = (s.x * s.y * s.z) as f64;
             let model = o.mesh.signed_volume().abs() as f64 * s3;
             let cavity = o
                 .hollow_shell
@@ -2978,7 +3033,9 @@ impl App {
             .iter()
             .map(|h| (t.transform_point3(h.point), h.radius_mm))
             .collect();
-        let wall = obj.hollow_key.map(|k| k.1).unwrap_or(0.0);
+        // Depth is auto-derived so the channel always breaks into the cavity — which means sizing it
+        // for the *thickest* the wall can be, not the number the user typed (see `wall_spread`).
+        let wall = obj.hollow_key.map(|k| k.1).unwrap_or(0.0) * wall_spread(obj.scale_pct);
         let tris: Vec<[Vec3; 3]> = pm
             .mesh
             .triangles
@@ -3077,7 +3134,18 @@ impl App {
         let overhang = o.support_cfg.overhang_angle_deg;
         let cur = o.rot;
         let quality = self.settings.orient_quality;
-        match oni_geo::best_orientation(&o.mesh, overhang, cur, quality) {
+        // Orient the mesh **as scaled**: scale is applied before rotation, so under a non-uniform
+        // scale the face normals (and therefore which faces overhang) differ from the raw mesh's —
+        // orienting the unscaled model would optimize a shape that isn't on the plate. It also
+        // makes the reported areas true mm² instead of local units.
+        let scaled;
+        let mesh = if o.non_uniform_scale() {
+            scaled = o.mesh.transformed(&Mat4::from_scale(o.scale_vec()));
+            &scaled
+        } else {
+            &o.mesh
+        };
+        match oni_geo::best_orientation(mesh, overhang, cur, quality) {
             Some(res) => {
                 self.objects[idx].rot = res.euler_deg;
                 self.needs_rebuild = true;
@@ -3125,7 +3193,11 @@ impl App {
                 if built != cur {
                     let tilt_or_scale = built.0[0] != cur.0[0]
                         || built.0[1] != cur.0[1]
-                        || (built.1 - cur.1).abs() > 1e-4;
+                        || built
+                            .1
+                            .iter()
+                            .zip(&cur.1)
+                            .any(|(a, b)| (a - b).abs() > 1e-4);
                     if tilt_or_scale {
                         // Overhangs/spacing changed → invalidate now, regenerate once it settles.
                         o.supports = None;
@@ -3153,6 +3225,14 @@ impl App {
             // re-hollow at the same wall (backgrounded) instead of just going solid.
             if o.hollow_shell.is_some() && o.hollow_key.map(|k| k.0) != Some(o.scale_pct) {
                 let wall = o.hollow_key.map(|k| k.1).unwrap_or(1.9);
+                // Channel depth is derived from the wall, not chosen by the user, so it has to
+                // track a scale change too: stretching an axis thickens the wall there (see
+                // `wall_spread`) and a channel cut for the old figure would now stop inside it —
+                // a hole that no longer drains, which is the failure drilling it was meant to fix.
+                let depth = wall * wall_spread(o.scale_pct) + DRAIN_PENETRATION_MM;
+                for h in o.drain_holes.iter_mut() {
+                    h.length_mm = depth;
+                }
                 rehollow.push((o.id, wall));
                 o.hollow_shell = None;
                 o.hollow_key = None;
@@ -3604,7 +3684,16 @@ impl App {
                                 if let Some(obj) =
                                     self.selected.and_then(|i| self.objects.get_mut(i))
                                 {
-                                    obj.scale_pct = (scale_grab * (s / s_grab)).clamp(1.0, 2000.0);
+                                    // Locked: the dragged arm scales all three axes together (the
+                                    // old behaviour). Unlocked: only the arm you grabbed moves, so
+                                    // the gizmo stretches one dimension.
+                                    let ratio = s / s_grab;
+                                    for (i, v) in obj.scale_pct.iter_mut().enumerate() {
+                                        if obj.scale_locked || i == axis {
+                                            *v =
+                                                (scale_grab[i] * ratio).clamp(SCALE_MIN, SCALE_MAX);
+                                        }
+                                    }
                                     self.needs_rebuild = true;
                                 }
                             }
@@ -3886,7 +3975,7 @@ impl App {
                         [cx, cy, 0.0]
                     };
                     self.objects
-                        .push(SceneObject::new(obj_name, mesh, [0.0; 3], 100.0, pos));
+                        .push(SceneObject::new(obj_name, mesh, [0.0; 3], [100.0; 3], pos));
                 }
                 self.selected = Some(self.objects.len() - 1);
                 self.status = format!("Added {} ({added} object(s)).", file_name(path));
@@ -4013,6 +4102,7 @@ impl App {
                     mesh: o.mesh.clone(),
                     rotation_deg: o.rot,
                     scale_pct: o.scale_pct,
+                    scale_locked: o.scale_locked,
                     position_mm: o.pos,
                     // Persist the wall (deterministic re-hollow on load); None when solid.
                     hollow_wall_mm: o.hollow_key.map(|k| k.1),
@@ -4101,6 +4191,7 @@ impl App {
                 let mut so =
                     SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm);
                 so.locked = o.locked;
+                so.scale_locked = o.scale_locked;
                 so
             })
             .collect();
@@ -5136,18 +5227,85 @@ impl App {
                                     .changed();
                             });
                             ui.end_row();
-                            ui.label("Scale %").on_hover_text(
-                                "Uniform scale of the model (percent of its imported size).",
+                            ui.label("Size mm").on_hover_text(
+                                "The model's own X/Y/Z size at the current scale (measured before \
+                                 rotation). Type a dimension to scale the model to it.",
                             );
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut o.scale_pct)
-                                        .speed(0.5)
-                                        .suffix(" %"),
-                                )
-                                .changed();
+                            let base = o.base_size;
+                            ui.horizontal(|ui| {
+                                for (axis, prefix) in ["X ", "Y ", "Z "].iter().enumerate() {
+                                    // Re-read per axis rather than snapshotting the row: with the
+                                    // link on, editing X moves Y and Z too, and they should show it
+                                    // in the same frame.
+                                    let mut mm = o.size_mm()[axis];
+                                    let r = ui.add(
+                                        egui::DragValue::new(&mut mm)
+                                            .speed(0.1)
+                                            .range(0.01..=f32::INFINITY)
+                                            .max_decimals(3)
+                                            .prefix(*prefix)
+                                            .suffix(" mm"),
+                                    );
+                                    // Size is scale in disguise: convert back through the model's
+                                    // own extent. A degenerate axis (flat model) has no scale that
+                                    // produces a size, so it's left alone rather than divided by 0.
+                                    if r.changed() && base[axis] > 1e-6 {
+                                        apply_scale_edit(
+                                            o,
+                                            axis,
+                                            mm / base[axis] * 100.0,
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            });
                             ui.end_row();
-                            o.scale_pct = o.scale_pct.clamp(1.0, 2000.0);
+                            ui.label("Scale %").on_hover_text(
+                                "Scale per axis (percent of imported size). With the link on, all \
+                                 three follow the one you edit; turn it off to stretch a single axis.",
+                            );
+                            ui.horizontal(|ui| {
+                                for (axis, prefix) in ["X ", "Y ", "Z "].iter().enumerate() {
+                                    let mut pct = o.scale_pct[axis];
+                                    let r = ui.add(
+                                        egui::DragValue::new(&mut pct)
+                                            .speed(0.5)
+                                            .range(SCALE_MIN..=SCALE_MAX)
+                                            .prefix(*prefix)
+                                            .suffix(" %"),
+                                    );
+                                    if r.changed() {
+                                        apply_scale_edit(o, axis, pct);
+                                        changed = true;
+                                    }
+                                }
+                                let (icon, hint) = if o.scale_locked {
+                                    (
+                                        icons::LINK,
+                                        "Axes are linked — editing one scales the model uniformly. \
+                                         Click to unlink and scale each axis on its own.",
+                                    )
+                                } else {
+                                    (
+                                        icons::UNLINK,
+                                        "Axes are independent — each scales on its own (the model \
+                                         can be stretched). Click to re-link; the current \
+                                         proportions are kept.",
+                                    )
+                                };
+                                if ui
+                                    .selectable_label(o.scale_locked, icon)
+                                    .on_hover_text(hint)
+                                    .clicked()
+                                {
+                                    // Re-linking keeps the shape it has now: the ratios are frozen
+                                    // as-is and subsequent edits move all three together. (Snapping
+                                    // back to uniform here would silently undo deliberate work.)
+                                    o.scale_locked = !o.scale_locked;
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
                             ui.label("Position mm").on_hover_text(
                                 "Placement on the plate: X/Y across the bed, Z lifts off the plate.",
                             );
@@ -5267,6 +5425,14 @@ impl App {
             .objects
             .get(s)
             .is_some_and(|o| self.hollow_pending(o.id));
+        // A distorted model can't have one wall figure: the shell is carved in the model's own frame,
+        // so each axis's scale stretches it. We guarantee the *minimum* (see `pump_hollow_queue`) and
+        // say so here, on the field that sets the number, as well as on the status line.
+        let spread = self
+            .objects
+            .get(s)
+            .filter(|o| o.non_uniform_scale())
+            .map(|o| wall_spread(o.scale_pct));
         section(ui, "Hollow", |ui| {
             let has = self
                 .objects
@@ -5274,8 +5440,15 @@ impl App {
                 .map(|o| o.hollow_shell.is_some())
                 .unwrap_or(false);
             form(ui, "hollow", |ui| {
-                ui.label("Wall thickness")
-                    .on_hover_text("Thickness of the shell left behind (mm). Thinner saves resin but risks weak/warped walls; hollowing carves an inner shell this far inside the surface.");
+                let mut hint = "Thickness of the shell left behind (mm). Thinner saves resin but risks weak/warped walls; hollowing carves an inner shell this far inside the surface.".to_string();
+                if let Some(spread) = spread {
+                    hint.push_str(&format!(
+                        "\n\nThis model is scaled differently per axis, so one wall figure can't \
+                         hold everywhere: the shell is at least this thick, up to ×{spread:.2} \
+                         along the most-stretched axis."
+                    ));
+                }
+                ui.label("Wall thickness").on_hover_text(hint);
                 ui.add(
                     egui::DragValue::new(&mut self.hollow_wall_mm)
                         .speed(0.1)
@@ -8479,6 +8652,50 @@ fn pointer_ray(cam: &Camera, rect: egui::Rect, pp: egui::Pos2, aspect: f32) -> (
         1.0 - 2.0 * local.y / rect.height(),
     );
     cam.ray(aspect, ndc)
+}
+
+/// Apply a scale edit to one axis of `o`, honouring its aspect-ratio link. Shared by the Scale %
+/// and Size mm fields so the two rows can't disagree about what the link means.
+///
+/// Linked, the edit becomes a **ratio** applied to all three axes — and the *ratio* is what gets
+/// clamped, not each axis afterwards: hitting a bound then holds the model's proportions instead of
+/// quietly reshaping it. Unlinked, only `axis` moves.
+fn apply_scale_edit(o: &mut SceneObject, axis: usize, new_pct: f32) {
+    let old = o.scale_pct[axis];
+    if !o.scale_locked || old.abs() < 1e-6 {
+        o.scale_pct[axis] = new_pct.clamp(SCALE_MIN, SCALE_MAX);
+        return;
+    }
+    let lo = o
+        .scale_pct
+        .iter()
+        .fold(f32::NEG_INFINITY, |a, &v| a.max(SCALE_MIN / v));
+    let hi = o
+        .scale_pct
+        .iter()
+        .fold(f32::INFINITY, |a, &v| a.min(SCALE_MAX / v));
+    let ratio = (new_pct / old).clamp(lo, hi.max(lo));
+    for v in o.scale_pct.iter_mut() {
+        *v = (*v * ratio).clamp(SCALE_MIN, SCALE_MAX);
+    }
+}
+
+/// How much thicker than requested a hollow wall can come out at `scale`.
+///
+/// The shell is carved in the model's own frame at `wall / min(scale)` (see `pump_hollow_queue`), so
+/// in the world it measures exactly the requested figure along the least-scaled axis and up to
+/// `wall × spread` along the most-scaled one. `1.0` for a uniform scale — the whole notion only
+/// exists because the axes can differ. Anything that has to get *through* a wall (drain channels)
+/// sizes itself against this, not against the nominal wall.
+fn wall_spread(scale: [f32; 3]) -> f32 {
+    let s = Vec3::from(scale);
+    s.max_element() / s.min_element().max(1e-3)
+}
+
+/// A mesh's own bounding-box size (local frame, no placement transform). `Vec3::ZERO` for an empty
+/// mesh — callers guard against dividing by it.
+fn local_size(mesh: &Mesh) -> Vec3 {
+    mesh.aabb().map(|bb| bb.max - bb.min).unwrap_or(Vec3::ZERO)
 }
 
 /// Gizmo origin (object center) and axis-arm length, sized to the object.

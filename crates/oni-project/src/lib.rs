@@ -55,7 +55,14 @@ pub struct ProjectObject {
     pub name: String,
     pub mesh: Mesh,
     pub rotation_deg: [f32; 3],
-    pub scale_pct: f32,
+    /// Per-axis scale (percent of imported size), in the model's own frame. Equal components = a
+    /// uniform scale. See [`MetaObject::scale_pct_xyz`] for how this stays compatible with files
+    /// written before per-axis scaling.
+    pub scale_pct: [f32; 3],
+    /// Whether the UI keeps the three scale axes linked. Purely an editing affordance, but
+    /// persisted so a model saved with its aspect ratio locked can't be distorted by an
+    /// unsuspecting drag after reload.
+    pub scale_locked: bool,
     pub position_mm: [f32; 3],
     /// World wall thickness (mm) the object was hollowed at, or `None` if solid. The inner shell is
     /// re-generated deterministically on load (it's not stored — the model mesh stays interop-clean).
@@ -141,7 +148,19 @@ struct Meta {
 struct MetaObject {
     name: String,
     rotation_deg: [f32; 3],
+    /// **Legacy uniform scale.** Superseded by `scale_pct_xyz` but still written (as the X factor)
+    /// and still read as the fallback, so files move both ways across the per-axis-scale change:
+    /// an older build opening a new file applies the X factor uniformly — a wrong shape it can at
+    /// least render and re-save, rather than a parse failure.
     scale_pct: f32,
+    /// Per-axis scale. `None` in files written before per-axis scaling → `[scale_pct; 3]`.
+    #[serde(default)]
+    scale_pct_xyz: Option<[f32; 3]>,
+    /// Aspect-ratio lock. Defaults to **locked** (not `bool::default()`), since every pre-per-axis
+    /// file was uniform by construction and loading one unlocked would invite an accidental
+    /// distorting drag.
+    #[serde(default = "locked_by_default")]
+    scale_locked: bool,
     position_mm: [f32; 3],
     #[serde(default)]
     hollow_wall_mm: Option<f32>,
@@ -155,6 +174,10 @@ struct MetaObject {
     support_edits: SupportEdits,
     #[serde(default)]
     locked: bool,
+}
+
+fn locked_by_default() -> bool {
+    true
 }
 
 impl Meta {
@@ -172,7 +195,9 @@ impl Meta {
                 .map(|o| MetaObject {
                     name: o.name.clone(),
                     rotation_deg: o.rotation_deg,
-                    scale_pct: o.scale_pct,
+                    scale_pct: o.scale_pct[0],
+                    scale_pct_xyz: Some(o.scale_pct),
+                    scale_locked: o.scale_locked,
                     position_mm: o.position_mm,
                     hollow_wall_mm: o.hollow_wall_mm,
                     drain_holes: o.drain_holes.clone(),
@@ -265,7 +290,7 @@ fn model_xml(project: &Project) -> String {
     for (i, obj) in project.objects.iter().enumerate() {
         let m = place_on_plate(
             obj.mesh.clone(),
-            obj.scale_pct / 100.0,
+            Vec3::from(obj.scale_pct) / 100.0,
             rot_rad(obj),
             Vec3::new(obj.position_mm[0], obj.position_mm[1], obj.position_mm[2]),
         )
@@ -318,7 +343,8 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             name: m.name,
             mesh,
             rotation_deg: m.rotation_deg,
-            scale_pct: m.scale_pct,
+            scale_pct: m.scale_pct_xyz.unwrap_or([m.scale_pct; 3]),
+            scale_locked: m.scale_locked,
             position_mm: m.position_mm,
             hollow_wall_mm: m.hollow_wall_mm,
             drain_holes: m.drain_holes,
@@ -570,7 +596,8 @@ mod tests {
                     ),
                 ]),
                 rotation_deg: [10.0, 0.0, 45.0],
-                scale_pct: 120.0,
+                scale_pct: [120.0, 80.0, 150.0],
+                scale_locked: false,
                 position_mm: [50.0, 30.0, 0.0],
                 hollow_wall_mm: Some(1.9),
                 drain_holes: vec![DrainHoleData {
@@ -652,7 +679,10 @@ mod tests {
         let o = &loaded.objects[0];
         assert_eq!(o.name, "part");
         assert_eq!(o.mesh.triangle_count(), 2);
-        assert!((o.scale_pct - 120.0).abs() < 1e-3);
+        assert!((o.scale_pct[0] - 120.0).abs() < 1e-3);
+        assert!((o.scale_pct[1] - 80.0).abs() < 1e-3);
+        assert!((o.scale_pct[2] - 150.0).abs() < 1e-3);
+        assert!(!o.scale_locked, "the aspect-ratio lock round-trips");
         assert!((o.position_mm[0] - 50.0).abs() < 1e-3);
         assert!((o.rotation_deg[2] - 45.0).abs() < 1e-3);
         assert_eq!(o.hollow_wall_mm, Some(1.9));
@@ -703,6 +733,38 @@ mod tests {
             loaded.print_profile_id.as_deref(),
             Some("elegoo/saturn-3-ultra+standard-grey-50")
         );
+    }
+
+    /// A file written before per-axis scaling has no `scale_pct_xyz` and no `scale_locked`: the
+    /// single legacy factor must expand to all three axes, and the object must come back **locked**
+    /// (it was uniform by construction, so an unlocked default would invite a distorting drag).
+    #[test]
+    fn legacy_uniform_scale_loads_as_locked_per_axis() {
+        let legacy = r#"{
+            "name": "part",
+            "rotation_deg": [0.0, 0.0, 0.0],
+            "scale_pct": 140.0,
+            "position_mm": [10.0, 20.0, 0.0]
+        }"#;
+        let m: MetaObject = serde_json::from_str(legacy).expect("legacy object parses");
+        assert_eq!(m.scale_pct_xyz, None);
+        let scale = m.scale_pct_xyz.unwrap_or([m.scale_pct; 3]);
+        assert_eq!(scale, [140.0, 140.0, 140.0]);
+        assert!(m.scale_locked, "legacy objects default to a locked ratio");
+    }
+
+    /// The legacy `scale_pct` field keeps being written, so an older build can still open a project
+    /// saved by this one (it applies the X factor uniformly rather than failing to parse).
+    #[test]
+    fn per_axis_scale_still_writes_the_legacy_field() {
+        let project = sample_project();
+        let mut cursor = Cursor::new(Vec::new());
+        save(&project, &mut cursor).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(cursor.into_inner())).unwrap();
+        let json = read_part(&mut archive, "Metadata/onislicer.json").unwrap();
+        let meta: Meta = serde_json::from_str(&json).unwrap();
+        assert!((meta.objects[0].scale_pct - 120.0).abs() < 1e-3);
+        assert_eq!(meta.objects[0].scale_pct_xyz, Some([120.0, 80.0, 150.0]));
     }
 
     #[test]

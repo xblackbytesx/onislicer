@@ -60,9 +60,11 @@ impl PositionedModel {
             Mat4::from_quat(Quat::from_euler(glam::EulerRot::XYZ, x, y, z)) * self.transform;
     }
 
-    /// Uniform scale.
-    pub fn scale(&mut self, s: f32) {
-        self.transform = Mat4::from_scale(Vec3::splat(s)) * self.transform;
+    /// Scale, per axis. Pass `Vec3::splat(s)` for a uniform scale; independent components stretch
+    /// the model along the plate axes (applied **before** rotation by [`place_on_plate`], so the
+    /// factors act on the model's own X/Y/Z, not the world's).
+    pub fn scale(&mut self, s: Vec3) {
+        self.transform = Mat4::from_scale(s) * self.transform;
     }
 
     /// World-space bounding box (accounts for rotation/scale), or `None` if the mesh is empty.
@@ -153,14 +155,18 @@ impl PositionedModel {
 
 /// Place a mesh on the plate: scale + rotate about its centroid, drop onto z = 0, then offset (mm).
 /// Shared by the GUI and the project format so they agree on the final transform.
-pub fn place_on_plate(mesh: Mesh, scale: f32, rot_rad: [f32; 3], offset: Vec3) -> PositionedModel {
+///
+/// `scale` is **per axis** (`Vec3::splat(s)` = the old uniform behaviour) and is applied **before**
+/// the rotation, so its components always stretch the model's own axes — rotating a non-uniformly
+/// scaled model turns the stretched shape rather than re-mapping which axis is stretched.
+pub fn place_on_plate(mesh: Mesh, scale: Vec3, rot_rad: [f32; 3], offset: Vec3) -> PositionedModel {
     let mut m = PositionedModel::new(mesh);
     if let Some(bb) = m.world_aabb() {
         // Center the bounding-box center at the origin so scale/rotate pivot about the object's
         // center; `drop_to_plate` below re-seats it on the plate afterward.
         m.translate(-bb.center());
     }
-    m.scale(scale.max(0.0001));
+    m.scale(scale.max(Vec3::splat(0.0001)));
     m.rotate_euler(rot_rad[0], rot_rad[1], rot_rad[2]);
     m.drop_to_plate();
     m.translate(offset);
@@ -186,5 +192,86 @@ mod tests {
         m.drop_to_plate();
         let bb = m.world_aabb().unwrap();
         assert!(bb.min.z.abs() < 1e-5);
+    }
+
+    /// A box scaled per axis takes each factor on its own dimension, and the result still lands on
+    /// the plate. Guards the non-uniform-scale contract `place_on_plate` promises.
+    #[test]
+    fn place_on_plate_scales_each_axis_independently() {
+        let m = place_on_plate(
+            box_mesh(Vec3::new(2.0, 4.0, 6.0)),
+            Vec3::new(2.0, 0.5, 1.0),
+            [0.0; 3],
+            Vec3::ZERO,
+        );
+        let bb = m.world_aabb().unwrap();
+        let size = bb.max - bb.min;
+        assert!((size.x - 4.0).abs() < 1e-4, "x: {}", size.x);
+        assert!((size.y - 2.0).abs() < 1e-4, "y: {}", size.y);
+        assert!((size.z - 6.0).abs() < 1e-4, "z: {}", size.z);
+        assert!(bb.min.z.abs() < 1e-4, "still seated on the plate");
+    }
+
+    /// Scale is applied *before* rotation, so a 90° Z-spin of an X-stretched model turns the
+    /// stretched shape (the long side ends up along Y) rather than stretching the world X again.
+    #[test]
+    fn scale_applies_in_the_models_own_frame() {
+        let m = place_on_plate(
+            box_mesh(Vec3::new(2.0, 2.0, 2.0)),
+            Vec3::new(3.0, 1.0, 1.0),
+            [0.0, 0.0, std::f32::consts::FRAC_PI_2],
+            Vec3::ZERO,
+        );
+        let bb = m.world_aabb().unwrap();
+        let size = bb.max - bb.min;
+        assert!((size.x - 2.0).abs() < 1e-3, "x: {}", size.x);
+        assert!((size.y - 6.0).abs() < 1e-3, "y: {}", size.y);
+    }
+
+    /// Axis-aligned box of the given size, centered on the origin (12 triangles).
+    fn box_mesh(size: Vec3) -> Mesh {
+        let h = size * 0.5;
+        let c = |x: f32, y: f32, z: f32| Vec3::new(x * h.x, y * h.y, z * h.z);
+        let quad =
+            |a: Vec3, b: Vec3, d: Vec3, e: Vec3| [Triangle::new(a, b, d), Triangle::new(a, d, e)];
+        let mut tris = Vec::new();
+        // Six faces, each two triangles (winding is irrelevant to the AABB assertions here).
+        tris.extend(quad(
+            c(-1.0, -1.0, -1.0),
+            c(1.0, -1.0, -1.0),
+            c(1.0, 1.0, -1.0),
+            c(-1.0, 1.0, -1.0),
+        ));
+        tris.extend(quad(
+            c(-1.0, -1.0, 1.0),
+            c(1.0, -1.0, 1.0),
+            c(1.0, 1.0, 1.0),
+            c(-1.0, 1.0, 1.0),
+        ));
+        tris.extend(quad(
+            c(-1.0, -1.0, -1.0),
+            c(1.0, -1.0, -1.0),
+            c(1.0, -1.0, 1.0),
+            c(-1.0, -1.0, 1.0),
+        ));
+        tris.extend(quad(
+            c(-1.0, 1.0, -1.0),
+            c(1.0, 1.0, -1.0),
+            c(1.0, 1.0, 1.0),
+            c(-1.0, 1.0, 1.0),
+        ));
+        tris.extend(quad(
+            c(-1.0, -1.0, -1.0),
+            c(-1.0, 1.0, -1.0),
+            c(-1.0, 1.0, 1.0),
+            c(-1.0, -1.0, 1.0),
+        ));
+        tris.extend(quad(
+            c(1.0, -1.0, -1.0),
+            c(1.0, 1.0, -1.0),
+            c(1.0, 1.0, 1.0),
+            c(1.0, -1.0, 1.0),
+        ));
+        Mesh::new(tris)
     }
 }
