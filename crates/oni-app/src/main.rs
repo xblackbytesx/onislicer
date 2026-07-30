@@ -24,7 +24,7 @@ use oni_profiles::{
 };
 use oni_slice::{
     detect_preflight, Island, IslandParams, IslandScan, MultiSlicer, ResinTrap, SliceParams,
-    Slicer, TrapParams,
+    Slicer, SuctionCup, TrapParams,
 };
 use oni_support::SupportSession;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
@@ -74,6 +74,10 @@ const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
 /// Resin-trap markers — an alarming hot magenta-red wireframe box around each enclosed void, read
 /// as a "fix this before printing" warning (distinct from the orange drain markers you fix it with).
 const COLOR_TRAP: [f32; 3] = [1.0, 0.15, 0.45];
+/// **Suction cups** — cyan wire boxes, deliberately distinct from the magenta traps. Both are
+/// enclosed pockets, but a trap is a hard "must drain" while a cup is a peel-force judgement call,
+/// so they must be tellable apart at a glance in the viewport.
+const COLOR_CUP: [f32; 3] = [0.25, 0.85, 1.0];
 /// **Attention-point** markers — a small, half-embedded (depth-tested), tip-sized ball at every spot
 /// that needs a support, in two **bright, saturated** severities so they never dissolve into the
 /// shaded model: **Critical** (an *island* = geometry that WILL print detached) is vivid red;
@@ -139,10 +143,18 @@ struct SliceJob {
 /// right object even if the object list changed while it computed.
 static NEXT_OBJ_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A finished whole-plate pre-flight check: `(object id, geometry key at job start, traps, islands)`
-/// per object. The key lets `poll_preflight` discard a result whose object was moved/reshaped
+/// A finished whole-plate pre-flight check for one object: its id, the geometry key at job start,
+/// and the findings. The key lets `poll_preflight` discard a result whose object was moved/reshaped
 /// mid-compute (its world-space regions would otherwise pin to the new position).
-type PreflightResult = Vec<(u64, u64, Vec<ResinTrap>, Vec<Island>)>;
+struct PreflightFindings {
+    id: u64,
+    key: u64,
+    traps: Vec<ResinTrap>,
+    cups: Vec<SuctionCup>,
+    islands: Vec<Island>,
+}
+
+type PreflightResult = Vec<PreflightFindings>;
 
 /// Pre-slice estimate of a print's resin use and time (see `App::print_estimate`).
 struct PrintEstimate {
@@ -619,6 +631,9 @@ struct SceneObject {
     /// when the object's geometry moves/reshapes/re-supports (see `preflight_key`), so stale markers
     /// never linger.
     traps: Vec<ResinTrap>,
+    /// Suction cups — pockets sealed above and open only downward. Distinct from `traps`: a trap has
+    /// no way out and shows as a magenta box; a cup drains, but only downward, so it fights the peel.
+    cups: Vec<SuctionCup>,
     islands: Vec<Island>,
     /// The geometry key the pre-flight results were computed for; a mismatch means they're stale.
     preflight_key: Option<u64>,
@@ -655,6 +670,7 @@ impl SceneObject {
             health,
             defects,
             traps: Vec::new(),
+            cups: Vec::new(),
             islands: Vec::new(),
             preflight_key: None,
         }
@@ -1768,7 +1784,13 @@ impl App {
                             isl.pos = q;
                         }
                     }
-                    (id, key, r.traps, r.islands)
+                    PreflightFindings {
+                        id,
+                        key,
+                        traps: r.traps,
+                        cups: r.cups,
+                        islands: r.islands,
+                    }
                 })
                 .collect();
             let _ = tx.send(out);
@@ -1789,28 +1811,34 @@ impl App {
         match result {
             Ok(results) => {
                 self.preflight_job = None;
-                let (mut traps, mut islands, mut stale) = (0usize, 0usize, 0usize);
-                for (id, key, t, isl) in results {
-                    if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+                let (mut traps, mut cups, mut islands, mut stale) =
+                    (0usize, 0usize, 0usize, 0usize);
+                for f in results {
+                    if let Some(o) = self.objects.iter_mut().find(|o| o.id == f.id) {
                         // Discard a result whose object moved/reshaped since the job started — its
                         // world-space regions are for the old placement.
-                        if o.preflight_key() != key {
+                        if o.preflight_key() != f.key {
                             stale += 1;
                             continue;
                         }
-                        traps += t.len();
-                        islands += isl.len();
-                        o.traps = t;
-                        o.islands = isl;
-                        o.preflight_key = Some(key);
+                        traps += f.traps.len();
+                        cups += f.cups.len();
+                        islands += f.islands.len();
+                        o.traps = f.traps;
+                        o.cups = f.cups;
+                        o.islands = f.islands;
+                        o.preflight_key = Some(f.key);
                     }
                 }
-                self.status = if traps == 0 && islands == 0 && stale == 0 {
-                    "Pre-flight clear — no traps or islands.".to_string()
+                self.status = if traps == 0 && cups == 0 && islands == 0 && stale == 0 {
+                    "Pre-flight clear — no traps, suction cups or islands.".to_string()
                 } else {
                     let mut parts = Vec::new();
                     if traps > 0 {
                         parts.push(format!("{traps} resin trap(s)"));
+                    }
+                    if cups > 0 {
+                        parts.push(format!("{cups} suction cup(s)"));
                     }
                     if islands > 0 {
                         parts.push(format!("{islands} island(s)"));
@@ -1974,6 +2002,13 @@ impl App {
         if traps > 0 {
             issues.push(format!(
                 "{traps} resin trap(s) — enclosed cavities that won't drain (magenta boxes)."
+            ));
+        }
+        let cups: usize = self.objects.iter().map(|o| o.cups.len()).sum();
+        if cups > 0 {
+            issues.push(format!(
+                "{cups} suction cup(s) — pockets sealed above that drain only downward; they fight \
+                 the peel and can delaminate or blow out (cyan boxes)."
             ));
         }
         // Count the same unified set the panels and the browser show, so the gate can't quote a
@@ -3239,10 +3274,11 @@ impl App {
 
             // Drop trap markers the moment the geometry they were found on changes (move, re-hollow,
             // drain edit) — a magenta box floating off its void would mislead. A re-check re-runs them.
-            if (!o.traps.is_empty() || !o.islands.is_empty())
+            if (!o.traps.is_empty() || !o.cups.is_empty() || !o.islands.is_empty())
                 && o.preflight_key != Some(o.preflight_key())
             {
                 o.traps.clear();
+                o.cups.clear();
                 o.islands.clear();
                 o.preflight_key = None;
             }
@@ -5597,6 +5633,7 @@ impl App {
         let mut do_focus: Option<usize> = None;
         let running = self.preflight_job.is_some();
         let traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
+        let cups: usize = self.objects.iter().map(|o| o.cups.len()).sum();
         let attn = self.attention_points();
         let sel = self.selected_attention;
         section(ui, "Pre-flight checks", |ui| {
@@ -5626,6 +5663,22 @@ impl App {
                             "{} {traps} resin trap(s) — drain each magenta box.",
                             icons::WARN
                         ),
+                    );
+                }
+                if cups > 0 {
+                    ui.colored_label(
+                        WARN,
+                        format!(
+                            "{} {cups} suction cup(s) — drain each cyan box.",
+                            icons::WARN
+                        ),
+                    )
+                    .on_hover_text(
+                        "A pocket sealed above that can only drain downward. Unlike a resin trap it \
+                         does empty eventually, but the plate has to pull it open against a vacuum \
+                         on every layer — the usual cause of a hollow model delaminating off its \
+                         supports or blowing out a wall. A drain hole near the top of the pocket \
+                         vents it.",
                     );
                 }
                 if !attn.is_empty() {
@@ -8425,6 +8478,11 @@ fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     for obj in objects {
         for trap in &obj.traps {
             wire_box(&mut scene.overlay, trap.aabb.min, trap.aabb.max, COLOR_TRAP);
+        }
+        // Cups get their own colour: the two failures look identical in a wireframe but call for
+        // different judgement — a trap must be drained, a cup is a severity call about peel force.
+        for cup in &obj.cups {
+            wire_box(&mut scene.overlay, cup.aabb.min, cup.aabb.max, COLOR_CUP);
         }
     }
 }

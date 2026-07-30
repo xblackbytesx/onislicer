@@ -354,8 +354,31 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   anyway" / "Cancel". Printing is **never hard-blocked** (your call), but you always see the warning
   first; a clean plate slices with no modal. Verified end-to-end: one grid finds a trap + an island
   together; a floating box is flagged, the same box on the plate is grounded, a pillar clears it.
-  Follow-ups: suction-cup detection (open-bottom cups that seal enough to suck — the trap flood only
-  catches fully-enclosed voids), click-a-region-to-fix.
+  Suction cups are **done** (see the bullet below). Follow-up: click-a-region-to-fix.
+- **Suction cups** (`trap.rs`, `SuctionCup` + `TrapParams.min_cup_volume_mm3`, default 2.0 mm³,
+  2026-07). The mirror image of a resin trap, and the reason both must exist: **a trap has no way
+  out; a cup has only a *downward* way out.** The cup drains eventually, but every peel has to pull
+  it open against a vacuum — the usual cause of a hollow model delaminating off its supports or
+  blowing out a wall. The flood can't see it *precisely because* it's connected to the outside.
+  **Detected per layer in 2D, then stacked** — a 3D flood can't isolate a cup (it never separates
+  into its own component). Each layer's empty cells are labelled; a component touching the layer
+  border is the outside air, anything else is a **hole**. Holes are stitched into columns by overlap
+  and judged by **why the column ends**: footprint above is **solid** ⇒ sealed above, open below ⇒
+  **cup**; opens into outside air ⇒ a through-channel that drains, ignored (this is what stops every
+  vertical bore being flagged); never exterior-reachable ⇒ a fully enclosed void the trap pass
+  already owns. So the two detectors **partition** the failure modes instead of overlapping —
+  regression-tested in all three directions. The layer-span + area shape of the answer also matches
+  what UVtools reports, so the two can be cross-checked.
+  **Model-only mask, like traps**, for the identical actionability reason: on the real plate UVtools
+  found **34** cups of which **31 were the Voronoi raft's lattice cells** — textbook cup geometry
+  that you cannot drill a drain hole into. Ours reports the 3 that are actually in the model.
+  (`exterior_mask` was factored out so traps and cups can never disagree about what "outside" is.)
+  **Not** filtered by `min_thickness_mm`: a thin wide pocket is the *worst* case for suction, not the
+  most negligible — slot flow resistance goes as ~1/h³ — so volume and cross-section rank severity
+  and thinness is never a reason to dismiss one. `area_mm2` is the largest single-layer
+  cross-section, since peel force scales with that rather than volume. UI: cyan wire boxes
+  (`COLOR_CUP`) beside the magenta traps — both are enclosed pockets, but a trap is a hard "must
+  drain" and a cup is a peel-force judgement call, so they must be tellable apart at a glance.
 - **Two-tier island detection** (2026-07, after the first real `.goo` was cross-checked in UVtools).
   Islands are found **twice, at different resolutions, on purpose**:
   1. **Voxel pass** (`trap.rs`, ≥0.3 mm grid) — the fast *interactive* check, run on demand while
@@ -1012,9 +1035,10 @@ the standing "what's missing" list — pull from Tier 1 first.
 - **Pre-flight failure detection.** **Traps + islands are DONE** (`trap.rs`, 2026-07 — one
   voxelization flags enclosed voids (magenta) and ungrounded solid (cyan); runs on demand and on
   Slice behind an acknowledgment gate; covers pre-supported/supportless models since it checks the
-  final geometry, not the generator's output — see the Prepare contract note). Remaining:
-  **suction-cup detection** (open-bottom cavities that seal enough to suck on peel — the trap flood
-  only catches fully-enclosed voids); a per-layer **failure browser** in the simulator.
+  final geometry, not the generator's output — see the Prepare contract note). **Suction cups —
+  DONE** (`trap.rs`, 2026-07; cyan boxes, per-layer hole columns sealed above, model-only). Islands
+  are additionally checked at **print resolution** during export (`island_scan.rs`). Remaining: a
+  per-layer **failure browser** in the simulator.
 - **Auto-orient — DONE** (`orient.rs`, 2026-07; Layout ▸ Transform button + `Settings.orient_quality`
   Fast/Balanced/Thorough — see the key-contracts note). Follow-up: background the Thorough tier on
   huge meshes (~2 s today); optional secondary objectives (minimize footprint/cross-section, keep

@@ -59,10 +59,32 @@ pub struct Island {
     pub pos: Vec3,
 }
 
-/// Both pre-flight findings from a single voxelization of the final printable geometry.
+/// One detected **suction cup**: a pocket enclosed laterally and sealed **above**, whose only path
+/// out is **downward**.
+///
+/// The mirror image of a [`ResinTrap`], and the reason both exist. A trap has no path out at all, so
+/// the flood finds it. A cup *does* drain — eventually — but only downward, so when the plate lifts,
+/// resin has to be pulled in against the vacuum the rising pocket creates. That's what delaminates a
+/// print off its supports or blows a hole in a hollow wall, and it is invisible to the trap flood
+/// precisely because the cup is connected to the outside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SuctionCup {
+    /// World-space bounding box of the pocket.
+    pub aabb: Aabb,
+    /// World centroid — a reasonable spot to aim a drain hole.
+    pub centroid: Vec3,
+    /// Approximate pocket volume (voxel count × cell³), mm³.
+    pub volume_mm3: f32,
+    /// Largest single-layer cross-section (mm²). Peel force scales with this, so it ranks severity
+    /// better than volume: a wide shallow cup sucks harder than a narrow deep one.
+    pub area_mm2: f32,
+}
+
+/// All pre-flight findings from a single voxelization of the final printable geometry.
 #[derive(Debug, Clone, Default)]
 pub struct PreflightReport {
     pub traps: Vec<ResinTrap>,
+    pub cups: Vec<SuctionCup>,
     pub islands: Vec<Island>,
 }
 
@@ -84,6 +106,13 @@ pub struct TrapParams {
     /// Expressed in mm the rule means the same thing at every size — and at coarse resolution, where
     /// a single cell already exceeds it, it correctly becomes a no-op.
     pub min_thickness_mm: f32,
+    /// Ignore suction cups smaller than this (mm³).
+    ///
+    /// Deliberately **not** filtered by `min_thickness_mm`: a thin wide pocket is the *worst* case
+    /// for suction, not the most negligible — slot flow resistance goes as ~1/h³, so the shallower
+    /// the cup the harder resin struggles to refill it. Volume and cross-section are the right
+    /// measures here; thinness is not a reason to dismiss one.
+    pub min_cup_volume_mm3: f32,
     /// Per-axis cell cap (bounds memory: 256³ ≈ 16 M cells × a few masks ≈ tens of MB).
     pub max_cells_per_axis: usize,
     /// Floor on the voxel edge (mm); the grid never gets finer than this even for tiny models.
@@ -97,6 +126,7 @@ impl Default for TrapParams {
             // Well under the 1.9 mm default hollow wall (so real cavities are never at risk) and
             // above the 0.3 mm cell floor (so it can actually filter at fine resolutions).
             min_thickness_mm: 0.5,
+            min_cup_volume_mm3: 2.0,
             max_cells_per_axis: 256,
             min_cell_mm: 0.3,
         }
@@ -274,6 +304,7 @@ pub fn detect_preflight(models: &[PositionedModel], params: &TrapParams) -> Pref
     match build_occupancy(models, params, true) {
         Some(g) => PreflightReport {
             traps: traps_in_occupancy(&g, params),
+            cups: cups_in_occupancy(&g, params),
             islands: islands_in_occupancy(&g),
         },
         None => PreflightReport::default(),
@@ -300,32 +331,8 @@ fn detect_in_occupancy(
     let n = nx * ny * nz;
 
     // 1) Flood the exterior: empty cells reachable from the boundary.
-    let mut exterior = vec![false; n];
+    let exterior = exterior_mask(occ, nx, ny, nz);
     let mut stack: Vec<(usize, usize, usize)> = Vec::new();
-    let seed = |i: usize, j: usize, k: usize, ext: &mut [bool], st: &mut Vec<_>| {
-        let c = idx(i, j, k);
-        if !occ[c] && !ext[c] {
-            ext[c] = true;
-            st.push((i, j, k));
-        }
-    };
-    for j in 0..ny {
-        for i in 0..nx {
-            seed(i, j, 0, &mut exterior, &mut stack);
-            seed(i, j, nz - 1, &mut exterior, &mut stack);
-        }
-    }
-    for k in 0..nz {
-        for i in 0..nx {
-            seed(i, 0, k, &mut exterior, &mut stack);
-            seed(i, ny - 1, k, &mut exterior, &mut stack);
-        }
-        for j in 0..ny {
-            seed(0, j, k, &mut exterior, &mut stack);
-            seed(nx - 1, j, k, &mut exterior, &mut stack);
-        }
-    }
-    flood(occ, &mut exterior, &mut stack, nx, ny, nz);
 
     // 2) Every empty cell the exterior flood missed is trapped; group into connected components.
     let mut trapped = vec![false; n]; // scratch: cells already assigned to a component
@@ -464,6 +471,260 @@ fn thickness_cells(comp: &[(usize, usize, usize)], nx: usize, ny: usize, nz: usi
     (2 * d_max).saturating_sub(1)
 }
 
+/// Detect **suction cups**: pockets open only downward.
+///
+/// Works per layer in 2D, then stacks the results — the same shape of answer UVtools gives (a layer
+/// span plus an area), which makes the two cross-checkable. A 3D flood can't do this directly: a cup
+/// is *connected* to the outside air by definition, so it never separates into its own component the
+/// way a trap does.
+///
+/// Per layer, empty cells are labelled; a component touching the layer's border is the outside air,
+/// and anything else is a **hole** — empty space walled in on that layer. Holes are stitched into
+/// columns across layers by overlap, and a column is judged by **why it ends**:
+///
+/// - the footprint above it is **solid** → sealed above, open below ⇒ a **suction cup**;
+/// - it opens into the outside air instead ⇒ a through-channel that drains, ignored;
+/// - it was never exterior-reachable ⇒ a fully enclosed void, already reported as a [`ResinTrap`].
+///
+/// That taxonomy is why cups and traps are complementary rather than overlapping: the flood finds
+/// what has *no* way out, this finds what has only a *downward* way out, and neither double-reports.
+#[allow(clippy::too_many_arguments)]
+fn cups_in_grid(
+    occ: &[bool],
+    exterior: &[bool],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cell: f32,
+    ox: f32,
+    oy: f32,
+    shift_z: f32,
+    params: &TrapParams,
+) -> Vec<SuctionCup> {
+    let n2 = nx * ny;
+    let idx3 = |c2: usize, k: usize| k * n2 + c2;
+
+    /// A hole tracked upward through the layers.
+    struct Column {
+        cells: u64,
+        max_area: usize,
+        sum: (f64, f64, f64),
+        lo: (usize, usize, usize),
+        hi: (usize, usize, usize),
+        /// The footprint on the most recent layer — what the "sealed above?" test reads.
+        last: Vec<usize>,
+        /// Cleared when a column is merged into another, so it is never emitted twice.
+        live: bool,
+    }
+
+    let mut cols: Vec<Column> = Vec::new();
+    let mut prev_owner: Vec<i32> = vec![-1; n2];
+    let mut cur_owner: Vec<i32> = vec![-1; n2];
+    let mut visited = vec![false; n2];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut comp: Vec<usize> = Vec::new();
+    let mut out: Vec<SuctionCup> = Vec::new();
+    let cell3 = cell * cell * cell;
+
+    // Emit a finished column if it was sealed off from above and is big enough to matter.
+    let close = |col: &mut Column, k_above: usize, out: &mut Vec<SuctionCup>| {
+        if !col.live {
+            return;
+        }
+        col.live = false;
+        // Sealed above only if *every* cell of the last footprint has material over it; anything
+        // else means the pocket opened up, and an open pocket drains.
+        let sealed = k_above < nz && col.last.iter().all(|&c2| occ[idx3(c2, k_above)]);
+        let volume = col.cells as f32 * cell3;
+        if !sealed || volume < params.min_cup_volume_mm3 {
+            return;
+        }
+        let m = col.cells as f64;
+        out.push(SuctionCup {
+            aabb: Aabb {
+                min: Vec3::new(
+                    ox + col.lo.0 as f32 * cell,
+                    oy + col.lo.1 as f32 * cell,
+                    col.lo.2 as f32 * cell - shift_z,
+                ),
+                max: Vec3::new(
+                    ox + (col.hi.0 + 1) as f32 * cell,
+                    oy + (col.hi.1 + 1) as f32 * cell,
+                    (col.hi.2 + 1) as f32 * cell - shift_z,
+                ),
+            },
+            centroid: Vec3::new(
+                (col.sum.0 / m) as f32,
+                (col.sum.1 / m) as f32,
+                (col.sum.2 / m) as f32,
+            ),
+            volume_mm3: volume,
+            area_mm2: col.max_area as f32 * cell * cell,
+        });
+    };
+
+    for k in 0..nz {
+        cur_owner.iter_mut().for_each(|v| *v = -1);
+        visited.iter_mut().for_each(|v| *v = false);
+
+        for start in 0..n2 {
+            if visited[start] || occ[idx3(start, k)] {
+                continue;
+            }
+            comp.clear();
+            stack.clear();
+            stack.push(start);
+            visited[start] = true;
+            let mut on_border = false;
+            let mut reachable = false;
+            while let Some(c) = stack.pop() {
+                comp.push(c);
+                let (x, y) = (c % nx, c / nx);
+                if x == 0 || y == 0 || x + 1 == nx || y + 1 == ny {
+                    on_border = true;
+                }
+                if exterior[idx3(c, k)] {
+                    reachable = true;
+                }
+                let mut visit = |nc: usize, st: &mut Vec<usize>| {
+                    if !visited[nc] && !occ[idx3(nc, k)] {
+                        visited[nc] = true;
+                        st.push(nc);
+                    }
+                };
+                if x > 0 {
+                    visit(c - 1, &mut stack);
+                }
+                if x + 1 < nx {
+                    visit(c + 1, &mut stack);
+                }
+                if y > 0 {
+                    visit(c - nx, &mut stack);
+                }
+                if y + 1 < ny {
+                    visit(c + nx, &mut stack);
+                }
+            }
+            // The outside air on this layer, or a fully enclosed void the trap pass owns.
+            if on_border || !reachable {
+                continue;
+            }
+
+            // Stitch onto whatever columns this hole sits on top of, merging if it spans several.
+            let mut owner: Option<usize> = None;
+            for &c2 in &comp {
+                let id = prev_owner[c2];
+                if id < 0 {
+                    continue;
+                }
+                let id = id as usize;
+                match owner {
+                    None => owner = Some(id),
+                    Some(o) if o != id => {
+                        // Two pockets merged into one this layer: fold the later into the earlier.
+                        let (a, b) = (o.min(id), o.max(id));
+                        if cols[b].live {
+                            let (cells, max_area, sum, lo, hi) = (
+                                cols[b].cells,
+                                cols[b].max_area,
+                                cols[b].sum,
+                                cols[b].lo,
+                                cols[b].hi,
+                            );
+                            cols[b].live = false;
+                            let ca = &mut cols[a];
+                            ca.cells += cells;
+                            ca.max_area = ca.max_area.max(max_area);
+                            ca.sum = (ca.sum.0 + sum.0, ca.sum.1 + sum.1, ca.sum.2 + sum.2);
+                            ca.lo = (ca.lo.0.min(lo.0), ca.lo.1.min(lo.1), ca.lo.2.min(lo.2));
+                            ca.hi = (ca.hi.0.max(hi.0), ca.hi.1.max(hi.1), ca.hi.2.max(hi.2));
+                        }
+                        owner = Some(a);
+                    }
+                    _ => {}
+                }
+            }
+            let id = owner.unwrap_or_else(|| {
+                cols.push(Column {
+                    cells: 0,
+                    max_area: 0,
+                    sum: (0.0, 0.0, 0.0),
+                    lo: (usize::MAX, usize::MAX, usize::MAX),
+                    hi: (0, 0, 0),
+                    last: Vec::new(),
+                    live: true,
+                });
+                cols.len() - 1
+            });
+
+            let col = &mut cols[id];
+            col.cells += comp.len() as u64;
+            col.max_area = col.max_area.max(comp.len());
+            for &c2 in &comp {
+                let (x, y) = (c2 % nx, c2 / nx);
+                col.sum.0 += ox as f64 + (x as f64 + 0.5) * cell as f64;
+                col.sum.1 += oy as f64 + (y as f64 + 0.5) * cell as f64;
+                col.sum.2 += (k as f64 + 0.5) * cell as f64 - shift_z as f64;
+                col.lo = (col.lo.0.min(x), col.lo.1.min(y), col.lo.2.min(k));
+                col.hi = (col.hi.0.max(x), col.hi.1.max(y), col.hi.2.max(k));
+                cur_owner[c2] = id as i32;
+            }
+            col.last.clear();
+            col.last.extend_from_slice(&comp);
+        }
+
+        // Any column that gained nothing on this layer has ended here.
+        for col in cols.iter_mut() {
+            if col.live && !col.last.iter().any(|&c2| cur_owner[c2] >= 0) {
+                close(col, k, &mut out);
+            }
+        }
+        std::mem::swap(&mut prev_owner, &mut cur_owner);
+    }
+    // Columns still open at the top of the grid ran out of geometry, not into a ceiling.
+    for col in cols.iter_mut() {
+        close(col, nz, &mut out);
+    }
+    out.sort_by(|a, b| b.area_mm2.total_cmp(&a.area_mm2));
+    out
+}
+
+/// Empty cells reachable from the grid boundary — everything "outside" the geometry.
+///
+/// Shared by the trap pass (unreachable empty = enclosed = a trap) and the cup pass (a cup *is*
+/// reachable, which is exactly what distinguishes it from a trap), so the two can never disagree
+/// about what counts as outside.
+fn exterior_mask(occ: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<bool> {
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+    let mut exterior = vec![false; nx * ny * nz];
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    let seed = |i: usize, j: usize, k: usize, ext: &mut [bool], st: &mut Vec<_>| {
+        let c = idx(i, j, k);
+        if !occ[c] && !ext[c] {
+            ext[c] = true;
+            st.push((i, j, k));
+        }
+    };
+    for j in 0..ny {
+        for i in 0..nx {
+            seed(i, j, 0, &mut exterior, &mut stack);
+            seed(i, j, nz - 1, &mut exterior, &mut stack);
+        }
+    }
+    for k in 0..nz {
+        for i in 0..nx {
+            seed(i, 0, k, &mut exterior, &mut stack);
+            seed(i, ny - 1, k, &mut exterior, &mut stack);
+        }
+        for j in 0..ny {
+            seed(0, j, k, &mut exterior, &mut stack);
+            seed(nx - 1, j, k, &mut exterior, &mut stack);
+        }
+    }
+    flood(occ, &mut exterior, &mut stack, nx, ny, nz);
+    exterior
+}
+
 /// 6-connected flood over empty cells, marking `reached`.
 fn flood(
     occ: &[bool],
@@ -518,6 +779,26 @@ fn traps_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<ResinTrap> {
         params,
     )
 }
+/// Cups read the **model-only** mask, exactly like traps and for the same reason: the remedy is a
+/// drain hole, and you cannot drill one into the gap between support pillars or a raft's lattice
+/// cells. On the real plate that distinction is the difference between reporting three actionable
+/// cavities and thirty-four entries you can do nothing about.
+fn cups_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<SuctionCup> {
+    let exterior = exterior_mask(&g.occ_model, g.nx, g.ny, g.nz);
+    cups_in_grid(
+        &g.occ_model,
+        &exterior,
+        g.nx,
+        g.ny,
+        g.nz,
+        g.cell,
+        g.ox,
+        g.oy,
+        g.shift_z,
+        params,
+    )
+}
+
 /// Islands need the supports attached; a caller that built a trap-only grid has no island answer to
 /// give, so it reports none rather than reading the model-only mask (which would flag every
 /// supported model as one giant floating island).
@@ -943,6 +1224,113 @@ mod tests {
             at_cell(1.0).len(),
             1,
             "a 1 mm-thick void is above the threshold and must survive"
+        );
+    }
+
+    // --- Suction cups (pockets open only downward) ---
+
+    fn detect_cups(occ: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<SuctionCup> {
+        let exterior = exterior_mask(occ, nx, ny, nz);
+        cups_in_grid(
+            occ,
+            &exterior,
+            nx,
+            ny,
+            nz,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            &TrapParams {
+                min_cup_volume_mm3: 0.0,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The defining case: a dome open at the bottom. Not a trap — resin *can* get out — but only
+    /// downward, so the plate lifting has to pull it in against a vacuum.
+    #[test]
+    fn a_pocket_sealed_above_and_open_below_is_a_cup() {
+        // Walls on layers 1..=6 around a 3×3 core, then a solid lid at layer 7. The core is open to
+        // the empty layer below it, so it is exterior-reachable and never a trap.
+        let (nx, ny, nz) = (11, 11, 11);
+        let ring = |i: usize, j: usize| (3..=7).contains(&i) && (3..=7).contains(&j);
+        let core = |i: usize, j: usize| (4..=6).contains(&i) && (4..=6).contains(&j);
+        let occ = grid(nx, ny, nz, |i, j, k| match k {
+            1..=6 => ring(i, j) && !core(i, j),
+            7 => ring(i, j),
+            _ => false,
+        });
+
+        assert!(
+            detect(&occ, nx, ny, nz).is_empty(),
+            "open at the bottom, so it is not a trap"
+        );
+        let cups = detect_cups(&occ, nx, ny, nz);
+        assert_eq!(cups.len(), 1, "the pocket is a suction cup");
+        // 3×3 over layers 1..=6 = 54 cells at 1 mm.
+        assert!((cups[0].volume_mm3 - 54.0).abs() < 1e-3);
+        assert!((cups[0].area_mm2 - 9.0).abs() < 1e-3, "3×3 cross-section");
+    }
+
+    /// The same pocket with the lid removed is a through-channel: it drains upward, so it must not
+    /// be reported. This is the check that keeps every vertical bore in a model from being flagged.
+    #[test]
+    fn an_open_topped_channel_is_not_a_cup() {
+        let (nx, ny, nz) = (11, 11, 11);
+        let ring = |i: usize, j: usize| (3..=7).contains(&i) && (3..=7).contains(&j);
+        let core = |i: usize, j: usize| (4..=6).contains(&i) && (4..=6).contains(&j);
+        let occ = grid(nx, ny, nz, |i, j, k| {
+            (1..=7).contains(&k) && ring(i, j) && !core(i, j)
+        });
+        assert!(
+            detect_cups(&occ, nx, ny, nz).is_empty(),
+            "a channel open at both ends drains"
+        );
+    }
+
+    /// A fully enclosed void belongs to the trap pass and must not also be counted as a cup —
+    /// the two detectors partition the failure modes rather than overlapping.
+    #[test]
+    fn a_sealed_void_is_a_trap_and_not_a_cup() {
+        let (nx, ny, nz) = (11, 11, 11);
+        let solid = |i: usize, j: usize, k: usize| {
+            (1..=9).contains(&i) && (1..=9).contains(&j) && (1..=9).contains(&k)
+        };
+        let core = |i: usize, j: usize, k: usize| {
+            (4..=6).contains(&i) && (4..=6).contains(&j) && (4..=6).contains(&k)
+        };
+        let occ = grid(nx, ny, nz, |i, j, k| solid(i, j, k) && !core(i, j, k));
+        assert_eq!(detect(&occ, nx, ny, nz).len(), 1, "still a trap");
+        assert!(
+            detect_cups(&occ, nx, ny, nz).is_empty(),
+            "and not double-reported as a cup"
+        );
+    }
+
+    /// Supports and raft are excluded from the cup mask for the same reason as traps: a lattice
+    /// raft's cells are textbook cup geometry, but there is no drain hole you can drill into one.
+    #[test]
+    fn a_support_cage_pocket_is_not_reported_as_a_cup() {
+        // A lidded box built entirely from support solids — cup-shaped, but not the model's problem.
+        let walls = vec![
+            box_mesh(Vec3::new(0.4, 0.4, 0.0), Vec3::new(2.7, 0.6, 12.0)),
+            box_mesh(Vec3::new(0.4, 2.5, 0.0), Vec3::new(2.7, 0.6, 12.0)),
+            box_mesh(Vec3::new(0.4, 1.0, 0.0), Vec3::new(0.6, 1.5, 12.0)),
+            box_mesh(Vec3::new(2.5, 1.0, 0.0), Vec3::new(0.6, 1.5, 12.0)),
+            box_mesh(Vec3::new(0.4, 0.4, 11.4), Vec3::new(2.7, 2.7, 0.6)),
+        ];
+        let mut pm = PositionedModel::new(box_mesh(Vec3::new(10.0, 0.0, 0.0), Vec3::splat(10.0)));
+        pm.supports = Some(oni_geo::support::SupportStructure {
+            solids: walls,
+            ..Default::default()
+        });
+        let report = detect_preflight(std::slice::from_ref(&pm), &TrapParams::default());
+        assert!(
+            report.cups.is_empty(),
+            "support geometry must not raise cups: {:?}",
+            report.cups
         );
     }
 
