@@ -5687,9 +5687,10 @@ impl App {
                     (do_focus, _) = attention_browser_ui(ui, &attn, sel, false);
                     ui.weak("Centres the camera on each ball — add a tip (Supports ▸ Edit) or reorient.");
                 }
-                if traps == 0 && attn.is_empty() {
+                if traps == 0 && cups == 0 && attn.is_empty() {
                     ui.weak("Flags undrainable cavities + floating geometry. Also runs on Slice.");
                 }
+                last_scan_line(ui, self.last_scan.as_ref());
             }
         });
         if do_check {
@@ -6564,30 +6565,7 @@ impl App {
                     ),
                 );
             }
-            // The last export's print-resolution scan. It stays on screen because it is the
-            // authoritative result and a status line is too easy to miss — the number that matters
-            // must not be the one that scrolls away while the coarse proxy sits in a panel.
-            if let Some(scan) = self.last_scan.as_ref() {
-                let specks = if scan.specks > 0 {
-                    format!(
-                        " · {} speck(s) under {:.2} mm²",
-                        scan.specks,
-                        IslandParams::default().min_area_mm2
-                    )
-                } else {
-                    String::new()
-                };
-                ui.weak(format!(
-                    "Last slice, measured on the exported layers: {} island(s){specks}.",
-                    scan.islands.len()
-                ))
-                .on_hover_text(
-                    "Counted on the exact layers written to the file, so this is the authoritative \
-                     figure — the check above voxelizes at ≥0.3 mm and can only see gross \
-                     detachment. Specks are single-pixel flecks, real but far too small to mark \
-                     individually; they're counted so the total reconciles with tools like UVtools.",
-                );
-            }
+            last_scan_line(ui, self.last_scan.as_ref());
             let clean = !self.over_height && unhealthy == 0 && trap_total == 0 && island_total == 0;
             if clean && fresh {
                 ui.weak("✓ Pre-flight clear.");
@@ -8485,6 +8463,38 @@ fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
             wire_box(&mut scene.overlay, cup.aabb.min, cup.aabb.max, COLOR_CUP);
         }
     }
+}
+
+/// The last export's **print-resolution** island scan, shown in **both** pre-flight panels.
+///
+/// It lives next to the coarse check rather than only in a status line for a reason learned the hard
+/// way: a user who pressed "Check traps + islands" and read the voxel numbers off the panel never
+/// saw the authoritative figure at all, and went looking for the specks it mentions in the one place
+/// they can't appear. The precise result has to sit beside the proxy it supersedes.
+fn last_scan_line(ui: &mut egui::Ui, scan: Option<&IslandScan>) {
+    let Some(scan) = scan else {
+        return;
+    };
+    let specks = if scan.specks > 0 {
+        format!(
+            " · {} fleck(s) too small to mark (under {:.2} mm²)",
+            scan.specks,
+            IslandParams::default().min_area_mm2
+        )
+    } else {
+        String::new()
+    };
+    ui.weak(format!(
+        "Last slice, measured on the exported layers: {} island(s){specks}.",
+        scan.islands.len()
+    ))
+    .on_hover_text(
+        "Counted on the exact layers written to the file, so this is the authoritative figure — the \
+         check above voxelizes at ≥0.3 mm and can only see gross detachment. It appears after a \
+         Slice, since the layers have to exist to be measured. The flecks are single-pixel \
+         detections, real but far too small to be worth a marker each; they're counted so the total \
+         reconciles with tools like UVtools that list every one.",
+    );
 }
 
 /// Radius (mm) of the attention-point spheres. Small because the marker sits half-in the surface
