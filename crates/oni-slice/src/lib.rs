@@ -11,6 +11,7 @@
 pub mod bitmap;
 pub mod cpu;
 pub mod driver;
+pub mod island_scan;
 pub mod multi;
 pub mod rle;
 pub mod slicer;
@@ -20,6 +21,7 @@ pub mod trap;
 pub use bitmap::LayerBitmap;
 pub use cpu::CpuSlicer;
 pub use driver::{CancelToken, LayerSink, SliceDriver, SliceSummary};
+pub use island_scan::{IslandParams, IslandScan, IslandScanner, PrintIsland};
 pub use multi::MultiSlicer;
 pub use rle::{runs, Run, Runs};
 pub use slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};

@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! **Print-resolution island detection** — the authoritative "will a piece print detached?" check.
+//!
+//! [`crate::trap::detect_preflight`] also finds islands, but on a ≥0.3 mm voxel grid. At a 35 µm
+//! layer height with 19 µm pixels that grid is ~250× coarser than the print, so it can only see
+//! *gross* detachment — a whole floating object, not the 0.2 mm fleck that actually drops into the
+//! vat. Confirmed empirically against UVtools on a real plate: the coarse pass reported 1 island
+//! where the exported file contained 122. The two are a deliberate pair, not duplicates:
+//!
+//! - the **voxel pass** is the fast interactive check, run on demand while you edit;
+//! - **this** pass runs on the exact layers being exported, so what it reports is what will print.
+//!
+//! **Run-based, not pixel-based.** A 12K layer is 59 M pixels and a print is thousands of layers, so
+//! per-pixel connected-component labelling is out of the question. Each row is first reduced to its
+//! runs of lit pixels (background skipped 8 bytes at a time, as the RLE encoder does); the in-layer
+//! labelling and the grounding test then both work on *runs*, making the cost proportional to the
+//! model's perimeter rather than the plate's area.
+//!
+//! Grounding follows the voxel pass's semantics exactly: a component is grounded if it touches the
+//! plate (layer 0) or overlaps **any** lit pixel of the layer below, and then *every* component —
+//! grounded or not — grounds the next layer. So a floating column is reported once, at its base,
+//! where a support tip belongs, rather than on every layer it spans.
+
+use crate::bitmap::LayerBitmap;
+use crate::slicer::{SliceParams, SlicedLayer};
+use glam::Vec2;
+use oni_types::Mirror;
+
+/// Cap on the number of islands kept in detail. The count keeps rising past this; only the stored
+/// positions stop, so a pathological model can't grow an unbounded list (or an unusable browser).
+const MAX_REPORTED: usize = 1024;
+
+/// Tuning for [`IslandScanner`].
+#[derive(Debug, Clone, Copy)]
+pub struct IslandParams {
+    /// Ungrounded components smaller than this (mm²) are counted as **specks** rather than reported
+    /// individually.
+    ///
+    /// A **physical** threshold, for the same reason the resin-trap thickness guard is one: pixel
+    /// pitch varies from 19 µm to 50 µm across machines, so a pixel count would mean something
+    /// different on every printer. A single lit pixel at 19 × 24 µm is 0.00046 mm² — invariably the
+    /// leading edge of an overhang, which fuses to the material beside and above it. Those are real
+    /// detections, not false ones, which is why they are still **counted**; they just aren't worth
+    /// a marker each.
+    pub min_area_mm2: f32,
+}
+
+impl Default for IslandParams {
+    fn default() -> Self {
+        Self { min_area_mm2: 0.05 }
+    }
+}
+
+/// One island found at print resolution: cured material with nothing beneath it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrintIsland {
+    /// Layer index it first appears on.
+    pub layer: u32,
+    /// That layer's Z (µm).
+    pub z_um: u32,
+    /// World XY of the component's centroid (mm) — where a support tip belongs.
+    pub pos_mm: Vec2,
+    pub area_mm2: f32,
+}
+
+/// What a whole-print scan found.
+#[derive(Debug, Clone, Default)]
+pub struct IslandScan {
+    /// Islands at or above `min_area_mm2`, in layer order (capped at [`MAX_REPORTED`] entries).
+    pub islands: Vec<PrintIsland>,
+    /// Ungrounded components below the area threshold — reported as a count so the number can be
+    /// reconciled against tools like UVtools, which list every one.
+    pub specks: u32,
+}
+
+impl IslandScan {
+    /// Total ungrounded components found, specks included.
+    pub fn total(&self) -> u32 {
+        self.islands.len() as u32 + self.specks
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
+/// A maximal run of lit pixels on one row: `[x0, x1)`.
+#[derive(Clone, Copy)]
+struct Run {
+    y: u32,
+    x0: u32,
+    x1: u32,
+}
+
+impl Run {
+    #[inline]
+    fn len(&self) -> u32 {
+        self.x1 - self.x0
+    }
+}
+
+/// One layer's runs, grouped by row: `row_start[y]..row_start[y + 1]` indexes `runs`.
+#[derive(Default)]
+struct Runs2d {
+    runs: Vec<Run>,
+    row_start: Vec<u32>,
+}
+
+impl Runs2d {
+    #[inline]
+    fn row(&self, y: usize) -> (usize, usize) {
+        (self.row_start[y] as usize, self.row_start[y + 1] as usize)
+    }
+}
+
+/// Streaming island detector. Push every layer in order; the layers themselves are never retained
+/// (only the previous layer's runs), so memory stays flat regardless of print height.
+pub struct IslandScanner {
+    cfg: IslandParams,
+    width: u32,
+    height: u32,
+    pixel_mm: (f32, f32),
+    origin_mm: Vec2,
+    mirror: Mirror,
+    px_area_mm2: f32,
+    cur: Runs2d,
+    prev: Runs2d,
+    started: bool,
+    scan: IslandScan,
+}
+
+impl IslandScanner {
+    pub fn new(params: &SliceParams, cfg: IslandParams) -> Self {
+        let pixel_mm = params.pixel_mm();
+        Self {
+            cfg,
+            width: params.resolution.x,
+            height: params.resolution.y,
+            pixel_mm,
+            origin_mm: params.plate_origin_mm,
+            mirror: params.mirror,
+            px_area_mm2: pixel_mm.0 * pixel_mm.1,
+            cur: Runs2d::default(),
+            prev: Runs2d::default(),
+            started: false,
+            scan: IslandScan::default(),
+        }
+    }
+
+    /// Feed one sliced layer. Must be called in ascending layer order.
+    pub fn push(&mut self, layer: &SlicedLayer) {
+        extract_runs(&layer.bitmap, &mut self.cur);
+        let n = self.cur.runs.len();
+        if n == 0 {
+            // A blank layer grounds nothing; swap it in so the next layer sees an empty base.
+            std::mem::swap(&mut self.cur, &mut self.prev);
+            self.started = true;
+            return;
+        }
+
+        // 1) Label the layer: union runs that overlap one another between adjacent rows.
+        let mut uf: Vec<u32> = (0..n as u32).collect();
+        for y in 1..self.height as usize {
+            let (a0, a1) = self.cur.row(y - 1);
+            let (b0, b1) = self.cur.row(y);
+            overlaps(&self.cur.runs[a0..a1], &self.cur.runs[b0..b1], |i, j| {
+                union(&mut uf, (a0 + i) as u32, (b0 + j) as u32);
+            });
+        }
+
+        // 2) Ground the runs that sit on lit material from the layer below (everything on layer 0
+        //    rests on the plate).
+        let mut grounded = vec![false; n];
+        if layer.index == 0 || !self.started {
+            grounded.fill(true);
+        } else {
+            for y in 0..self.height as usize {
+                let (a0, a1) = self.cur.row(y);
+                let (b0, b1) = self.prev.row(y);
+                overlaps(&self.cur.runs[a0..a1], &self.prev.runs[b0..b1], |i, _| {
+                    grounded[a0 + i] = true;
+                });
+            }
+        }
+
+        // 3) Fold each component together and report the ungrounded ones.
+        let mut acc: Vec<Option<Component>> = vec![None; n];
+        for (i, &is_grounded) in grounded.iter().enumerate() {
+            let root = find(&mut uf, i as u32) as usize;
+            let run = self.cur.runs[i];
+            let len = run.len() as f64;
+            let slot = acc[root].get_or_insert(Component::default());
+            slot.area_px += run.len() as u64;
+            // Sum of pixel-centre coordinates, weighted by the run's length.
+            slot.sum_x += (run.x0 as f64 + len * 0.5) * len;
+            slot.sum_y += (run.y as f64 + 0.5) * len;
+            slot.grounded |= is_grounded;
+        }
+        for comp in acc.into_iter().flatten() {
+            if comp.grounded {
+                continue;
+            }
+            let area_mm2 = comp.area_px as f32 * self.px_area_mm2;
+            if area_mm2 < self.cfg.min_area_mm2 {
+                self.scan.specks += 1;
+                continue;
+            }
+            if self.scan.islands.len() < MAX_REPORTED {
+                let a = comp.area_px as f64;
+                let pos = self.pixel_to_world((comp.sum_x / a) as f32, (comp.sum_y / a) as f32);
+                self.scan.islands.push(PrintIsland {
+                    layer: layer.index,
+                    z_um: layer.z_um,
+                    pos_mm: pos,
+                    area_mm2,
+                });
+            } else {
+                self.scan.specks += 1;
+            }
+        }
+
+        // 4) Every component grounds the next layer, so a floating stack is flagged once at its base.
+        std::mem::swap(&mut self.cur, &mut self.prev);
+        self.started = true;
+    }
+
+    pub fn finish(self) -> IslandScan {
+        self.scan
+    }
+
+    /// Pixel centre → world XY (mm). The rasterizer applies `mirror` to the bitmap in place, so the
+    /// stored coordinates are display coordinates and have to be flipped back first.
+    fn pixel_to_world(&self, px: f32, py: f32) -> Vec2 {
+        let x = if self.mirror.flip_x() {
+            self.width as f32 - px
+        } else {
+            px
+        };
+        let y = if self.mirror.flip_y() {
+            self.height as f32 - py
+        } else {
+            py
+        };
+        Vec2::new(
+            self.origin_mm.x + x * self.pixel_mm.0,
+            self.origin_mm.y + y * self.pixel_mm.1,
+        )
+    }
+}
+
+#[derive(Default, Clone)]
+struct Component {
+    area_px: u64,
+    sum_x: f64,
+    sum_y: f64,
+    grounded: bool,
+}
+
+/// Reduce a layer to per-row runs of lit (nonzero) pixels.
+///
+/// Background is skipped a word at a time — on a typical plate well over 95 % of every layer is
+/// empty, and this is the only part of the scan that touches all 59 M pixels.
+fn extract_runs(bm: &LayerBitmap, out: &mut Runs2d) {
+    out.runs.clear();
+    out.row_start.clear();
+    let w = bm.width as usize;
+    for y in 0..bm.height as usize {
+        out.row_start.push(out.runs.len() as u32);
+        let row = &bm.pixels[y * w..(y + 1) * w];
+        let mut x = 0usize;
+        loop {
+            // Skip background: whole words first, then the odd bytes.
+            while x + 8 <= w {
+                let word = u64::from_ne_bytes(row[x..x + 8].try_into().unwrap());
+                if word != 0 {
+                    break;
+                }
+                x += 8;
+            }
+            while x < w && row[x] == 0 {
+                x += 1;
+            }
+            if x >= w {
+                break;
+            }
+            let x0 = x;
+            while x < w && row[x] != 0 {
+                x += 1;
+            }
+            out.runs.push(Run {
+                y: y as u32,
+                x0: x0 as u32,
+                x1: x as u32,
+            });
+        }
+    }
+    out.row_start.push(out.runs.len() as u32);
+}
+
+/// Call `f(i, j)` for every pair of overlapping runs between two sorted, non-overlapping run lists
+/// (indices are relative to each slice). Advancing whichever run ends first finds every pair,
+/// including one run spanning several of the other's.
+fn overlaps(a: &[Run], b: &[Run], mut f: impl FnMut(usize, usize)) {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i].x0 < b[j].x1 && b[j].x0 < a[i].x1 {
+            f(i, j);
+        }
+        if a[i].x1 <= b[j].x1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+}
+
+fn find(uf: &mut [u32], mut i: u32) -> u32 {
+    while uf[i as usize] != i {
+        // Path halving — keeps the trees flat without a second pass.
+        uf[i as usize] = uf[uf[i as usize] as usize];
+        i = uf[i as usize];
+    }
+    i
+}
+
+fn union(uf: &mut [u32], a: u32, b: u32) {
+    let (ra, rb) = (find(uf, a), find(uf, b));
+    if ra != rb {
+        uf[ra.max(rb) as usize] = ra.min(rb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oni_types::{AntiAlias, Resolution};
+
+    fn params(w: u32, h: u32) -> SliceParams {
+        SliceParams {
+            resolution: Resolution::new(w, h),
+            pixel_size_um: (100.0, 100.0), // 0.1 mm pixels → 0.01 mm² each
+            layer_height_um: 50,
+            plate_origin_mm: Vec2::ZERO,
+            mirror: Mirror::None,
+            antialias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
+        }
+    }
+
+    /// Build a layer from a closure over (x, y).
+    fn layer(index: u32, w: u32, h: u32, f: impl Fn(u32, u32) -> bool) -> SlicedLayer {
+        let mut bm = LayerBitmap::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                if f(x, y) {
+                    let i = bm.idx(x, y);
+                    bm.pixels[i] = 255;
+                }
+            }
+        }
+        SlicedLayer {
+            index,
+            z_um: (index + 1) * 50,
+            bitmap: bm,
+        }
+    }
+
+    /// A column resting on the plate is never an island, however tall.
+    #[test]
+    fn grounded_column_is_not_an_island() {
+        let p = params(32, 32);
+        let mut s = IslandScanner::new(&p, IslandParams::default());
+        for k in 0..10 {
+            s.push(&layer(k, 32, 32, |x, y| {
+                (10..20).contains(&x) && (10..20).contains(&y)
+            }));
+        }
+        assert!(s.finish().is_empty());
+    }
+
+    /// A block that starts in mid-air is flagged **once**, at its base layer — the spot a support
+    /// tip belongs — not on every layer it spans.
+    #[test]
+    fn floating_block_is_flagged_once_at_its_base() {
+        let p = params(32, 32);
+        let mut s = IslandScanner::new(&p, IslandParams::default());
+        for k in 0..10 {
+            s.push(&layer(k, 32, 32, |x, y| {
+                k >= 5 && (10..20).contains(&x) && (10..20).contains(&y)
+            }));
+        }
+        let out = s.finish();
+        assert_eq!(out.islands.len(), 1, "one island, at the base layer");
+        assert_eq!(out.islands[0].layer, 5);
+        // 10×10 pixels at 0.1 mm = 1 mm², centred at pixel (15, 15) = 1.5 mm.
+        assert!((out.islands[0].area_mm2 - 1.0).abs() < 1e-3);
+        assert!((out.islands[0].pos_mm.x - 1.5).abs() < 0.05);
+        assert!((out.islands[0].pos_mm.y - 1.5).abs() < 0.05);
+    }
+
+    /// Two separate floating blocks on one layer are two islands — the run labelling must not merge
+    /// components that never touch.
+    #[test]
+    fn disjoint_floating_blocks_are_separate_islands() {
+        let p = params(64, 32);
+        let mut s = IslandScanner::new(&p, IslandParams::default());
+        s.push(&layer(0, 64, 32, |_, _| false));
+        s.push(&layer(1, 64, 32, |x, y| {
+            (5..15).contains(&y) && ((5..15).contains(&x) || (40..50).contains(&x))
+        }));
+        assert_eq!(s.finish().islands.len(), 2);
+    }
+
+    /// A U shape is one component even though its two arms only meet through the row below them —
+    /// the vertical run merging has to connect them.
+    #[test]
+    fn u_shape_is_one_component() {
+        let p = params(32, 32);
+        let mut s = IslandScanner::new(&p, IslandParams::default());
+        s.push(&layer(0, 32, 32, |_, _| false));
+        s.push(&layer(1, 32, 32, |x, y| {
+            let arms = (5..8).contains(&x) || (14..17).contains(&x);
+            (arms && (5..15).contains(&y)) || ((5..17).contains(&x) && (15..18).contains(&y))
+        }));
+        assert_eq!(s.finish().islands.len(), 1, "the U is a single island");
+    }
+
+    /// Sub-threshold flecks are counted, not listed: they're real detections (the leading pixel of
+    /// an overhang) but not worth a marker each. The count is what makes our number reconcilable
+    /// with tools that list every one.
+    #[test]
+    fn tiny_flecks_are_counted_as_specks() {
+        let p = params(32, 32);
+        let mut s = IslandScanner::new(&p, IslandParams::default());
+        s.push(&layer(0, 32, 32, |_, _| false));
+        // A single 0.01 mm² pixel, far under the 0.05 mm² threshold.
+        s.push(&layer(1, 32, 32, |x, y| x == 20 && y == 20));
+        let out = s.finish();
+        assert!(out.islands.is_empty(), "not listed individually");
+        assert_eq!(out.specks, 1, "but still counted");
+        assert_eq!(out.total(), 1);
+    }
+
+    /// An overhang growing sideways off a grounded wall stays grounded as long as it overlaps the
+    /// layer below — only the part with nothing beneath it counts.
+    #[test]
+    fn overlapping_overhang_stays_grounded() {
+        let p = params(64, 32);
+        let mut s = IslandScanner::new(&p, IslandParams::default());
+        for k in 0..8 {
+            // Each layer extends 2 px further right, but always overlaps the previous one.
+            let right = 20 + k * 2;
+            s.push(&layer(k, 64, 32, move |x, y| {
+                (10..=right).contains(&x) && (10..20).contains(&y)
+            }));
+        }
+        assert!(
+            s.finish().is_empty(),
+            "a connected overhang is not an island"
+        );
+    }
+}

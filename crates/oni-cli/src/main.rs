@@ -192,13 +192,38 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         let _ = std::io::stdout().flush();
     };
 
-    let summary = slice_to_path(&models, &cfg, &a.output, &cancel, &progress)
+    let outcome = slice_to_path(&models, &cfg, &a.output, &cancel, &progress)
         .with_context(|| "slicing failed")?;
     println!(
         "\nDone: {} layers written to {}",
-        summary.layer_count,
+        outcome.summary.layer_count,
         a.output.display()
     );
+    // Print-resolution islands: material with nothing beneath it, found on the layers just written.
+    // Worth a loud line — each one prints detached and drops into the vat.
+    let islands = &outcome.islands;
+    if !islands.is_empty() {
+        eprintln!(
+            "warning: {} island(s) — material that will print detached. First few:",
+            islands.total()
+        );
+        for i in islands.islands.iter().take(5) {
+            eprintln!(
+                "  layer {} (z {:.2} mm) at ({:.1}, {:.1}) mm — {:.3} mm²",
+                i.layer,
+                i.z_um as f32 / 1000.0,
+                i.pos_mm.x,
+                i.pos_mm.y,
+                i.area_mm2
+            );
+        }
+        if islands.specks > 0 {
+            eprintln!(
+                "  + {} speck(s) under the reporting threshold",
+                islands.specks
+            );
+        }
+    }
     if format == FormatId::Goo {
         eprintln!(
             "note: .goo is a spec-faithful encoder but not yet hardware-validated — open it in UVtools before printing."

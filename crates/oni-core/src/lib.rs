@@ -8,12 +8,28 @@ use glam::Vec2;
 use oni_formats::{writer_for, FormatError, FormatWriter, PrintArtifactMeta};
 use oni_geo::PositionedModel;
 use oni_profiles::{PrintSettings, PrinterProfile};
-use oni_slice::{LayerSink, MultiSlicer, SliceDriver, SliceError, SliceParams, SlicedLayer};
+use oni_slice::{
+    IslandParams, IslandScan, IslandScanner, LayerSink, MultiSlicer, SliceDriver, SliceError,
+    SliceParams, SlicedLayer,
+};
 use oni_types::FormatId;
 use std::io::Write;
 
 // Re-export the bits shells need so they can depend on `oni-core` alone.
-pub use oni_slice::{CancelToken, SliceSummary};
+pub use oni_slice::{CancelToken, PrintIsland, SliceSummary};
+
+/// Everything a finished slice reports back.
+///
+/// `summary` is the timing/geometry tally; `islands` is the **print-resolution** island scan taken
+/// while the layers streamed past (see `oni_slice::island_scan`). The scan rides along with the
+/// export rather than running separately because the layers only exist once, at full resolution,
+/// right here — re-rasterizing them for a second opinion would double the most expensive part of
+/// the job to learn the same thing.
+#[derive(Debug, Clone, Default)]
+pub struct SliceOutcome {
+    pub summary: SliceSummary,
+    pub islands: IslandScan,
+}
 
 /// Everything needed to slice a prepared model to a chosen format.
 #[derive(Debug, Clone)]
@@ -75,7 +91,7 @@ pub fn slice_to_writer(
     out: &mut dyn Write,
     cancel: &CancelToken,
     progress: &(dyn Fn(u32, u32) + Sync),
-) -> Result<SliceSummary, CoreError> {
+) -> Result<SliceOutcome, CoreError> {
     let t_total = std::time::Instant::now();
     let params = build_params(&cfg.printer, &cfg.settings);
     let t_build = std::time::Instant::now();
@@ -94,7 +110,12 @@ pub fn slice_to_writer(
         previews: Vec::new(),
     };
 
-    let mut sink = FormatSink { writer, out, meta };
+    let mut sink = FormatSink {
+        writer,
+        out,
+        meta,
+        islands: IslandScanner::new(&params, IslandParams::default()),
+    };
     let mut summary = SliceDriver::run(&slicer, &params, &mut sink, cancel, progress)?;
     let (tri_scan_ns, raster_ns) = slicer.timings().snapshot();
     summary.triangles = triangles;
@@ -102,7 +123,10 @@ pub fn slice_to_writer(
     summary.tri_scan_ns = tri_scan_ns;
     summary.raster_ns = raster_ns;
     summary.total_ns = t_total.elapsed().as_nanos() as u64;
-    Ok(summary)
+    Ok(SliceOutcome {
+        summary,
+        islands: sink.islands.finish(),
+    })
 }
 
 /// Convenience: slice straight to a file path (native targets only).
@@ -113,12 +137,12 @@ pub fn slice_to_path<P: AsRef<std::path::Path>>(
     path: P,
     cancel: &CancelToken,
     progress: &(dyn Fn(u32, u32) + Sync),
-) -> Result<SliceSummary, CoreError> {
+) -> Result<SliceOutcome, CoreError> {
     let file = std::fs::File::create(path).map_err(|e| CoreError::Io(e.to_string()))?;
     let mut buf = std::io::BufWriter::new(file);
-    let summary = slice_to_writer(models, cfg, &mut buf, cancel, progress)?;
+    let outcome = slice_to_writer(models, cfg, &mut buf, cancel, progress)?;
     buf.flush().map_err(|e| CoreError::Io(e.to_string()))?;
-    Ok(summary)
+    Ok(outcome)
 }
 
 /// Bridges the slice driver's [`LayerSink`] to a streaming [`FormatWriter`].
@@ -126,6 +150,9 @@ struct FormatSink<'a> {
     writer: Box<dyn FormatWriter>,
     out: &'a mut dyn Write,
     meta: PrintArtifactMeta,
+    /// Watches the same layers on their way to the encoder — the one place they exist at print
+    /// resolution.
+    islands: IslandScanner,
 }
 
 impl LayerSink for FormatSink<'_> {
@@ -136,6 +163,7 @@ impl LayerSink for FormatSink<'_> {
             .map_err(to_sink_err)
     }
     fn push(&mut self, layer: SlicedLayer) -> Result<(), SliceError> {
+        self.islands.push(&layer);
         self.writer
             .write_layer(&layer, &mut *self.out)
             .map_err(to_sink_err)

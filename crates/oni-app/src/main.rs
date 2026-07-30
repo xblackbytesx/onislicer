@@ -8,7 +8,9 @@
 mod viewport;
 
 use eframe::egui;
-use oni_core::{build_params, default_settings, slice_to_path, CancelToken, JobConfig};
+use oni_core::{
+    build_params, default_settings, slice_to_path, CancelToken, JobConfig, SliceOutcome,
+};
 use oni_geo::support::{ManualSupport, SupportEdits, SupportPointKind, SupportStrength};
 use oni_geo::{
     stl::load_stl_path, Aabb, DefectEdges, DrainHole, Mat4, Mesh, MeshHealth, OrientQuality,
@@ -21,7 +23,8 @@ use oni_profiles::{
     ResinProfile,
 };
 use oni_slice::{
-    detect_preflight, Island, MultiSlicer, ResinTrap, SliceParams, SliceSummary, Slicer, TrapParams,
+    detect_preflight, Island, IslandParams, IslandScan, MultiSlicer, ResinTrap, SliceParams,
+    Slicer, TrapParams,
 };
 use oni_support::SupportSession;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
@@ -118,7 +121,7 @@ mod icons {
 
 /// The final outcome of a background slice job, sent back to the UI thread once.
 enum SliceDone {
-    Ok(SliceSummary, PathBuf),
+    Ok(Box<SliceOutcome>, PathBuf),
     Err(String),
 }
 
@@ -990,6 +993,14 @@ struct App {
     /// object). One at a time; the receiver yields `(object id, traps)` per object. `Some` = running
     /// (the "Check" button is disabled and shows a spinner).
     preflight_job: Option<mpsc::Receiver<PreflightResult>>,
+    /// The last export's **print-resolution** island scan (`oni_slice::island_scan`). Distinct
+    /// from `SceneObject.islands`, the ≥0.3 mm voxel proxy: this is measured on the exact layers
+    /// written to the file, so it's the authoritative set — and it keeps the speck count, which is
+    /// what lets our total be reconciled against tools that list every one. Advisory and not
+    /// persisted; cleared as soon as the scene changes, since a moved model invalidates it.
+    last_scan: Option<IslandScan>,
+    /// The `scene_signature` the scan above was measured at; any change makes it stale.
+    last_scan_sig: u64,
     /// Set when the user pressed Slice and we're waiting on a pre-flight check before deciding
     /// whether to gate (see `request_slice`).
     pending_slice: bool,
@@ -1141,6 +1152,8 @@ impl App {
             support_gen_active: None,
             support_gen_queue: VecDeque::new(),
             preflight_job: None,
+            last_scan: None,
+            last_scan_sig: 0,
             pending_slice: false,
             show_preflight_gate: false,
             preflight_issues: Vec::new(),
@@ -1832,15 +1845,49 @@ impl App {
                 .all(|o| o.preflight_key == Some(o.preflight_key()))
     }
 
-    /// Every "needs a support" spot across all objects, unified + de-duplicated: pre-flight
-    /// **islands** (Critical — will detach) first, then the generator's **unplaceable** points
-    /// (Warning — may sag), dropping any Warning within [`ATTN_DEDUP_MM`] of a Critical (the common
-    /// case where a failed island anchor is flagged by both). This is the flat list
-    /// `selected_attention` indexes and the browser steps through.
+    /// Every "needs a support" spot across all objects, unified + de-duplicated, in precision order:
+    /// **print-resolution islands** from the last export first (Critical — measured on the exported
+    /// layers), then the **voxel** pre-flight's islands where the print scan didn't already cover
+    /// them (Critical), then the generator's **unplaceable** points (Warning — may sag), dropping
+    /// any Warning within [`ATTN_DEDUP_MM`] of a Critical (the common case where a failed island
+    /// anchor is flagged by both). This is the flat list `selected_attention` indexes and the browser
+    /// steps through — and the single count every island readout in the UI derives from, so the
+    /// panels, the browser and the Slice gate can't quote different numbers.
     fn attention_points(&self) -> Vec<AttentionPoint> {
         let mut pts: Vec<AttentionPoint> = Vec::new();
+        // Islands found at **print** resolution by the last export go in **first**, because they are
+        // the authoritative set: measured on the exact layers written to the file, where the voxel
+        // pass below is a ≥0.3 mm proxy of the same thing. Ordering matters — a coarse island near a
+        // precise one is the *same* finding described worse, so the precise one must win.
+        //
+        // They are never de-duplicated against **each other**: two islands a layer apart at similar
+        // XY are two distinct detached features on two distinct layers, and each needs its own tip.
+        // (Collapsing them is exactly the bug that made this browser disagree with the scan.)
+        //
+        // They carry no object index of their own, so they attribute to the selected object for
+        // "Add support here"; with one object on the plate — the common case — that is right.
+        let obj = self.selected.unwrap_or(0);
+        for island in self.last_scan.iter().flat_map(|s| &s.islands) {
+            pts.push(AttentionPoint {
+                pos: Vec3::new(
+                    island.pos_mm.x,
+                    island.pos_mm.y,
+                    island.z_um as f32 / 1000.0,
+                ),
+                severity: Severity::Critical,
+                object: obj,
+            });
+        }
+        let n_print = pts.len();
         for (oi, o) in self.objects.iter().enumerate() {
             for island in &o.islands {
+                // Drop the coarse marker when the print scan already found this spot precisely.
+                if pts[..n_print]
+                    .iter()
+                    .any(|c| (c.pos - island.pos).length() < ATTN_DEDUP_MM)
+                {
+                    continue;
+                }
                 pts.push(AttentionPoint {
                     pos: island.pos,
                     severity: Severity::Critical,
@@ -1929,10 +1976,23 @@ impl App {
                 "{traps} resin trap(s) — enclosed cavities that won't drain (magenta boxes)."
             ));
         }
-        let islands: usize = self.objects.iter().map(|o| o.islands.len()).sum();
+        // Count the same unified set the panels and the browser show, so the gate can't quote a
+        // different number from the readout the user just looked at. When a previous slice's
+        // print-resolution scan is still valid (it clears on any scene change) those precise islands
+        // are included — strictly better information than the voxel proxy alone.
+        let islands = self
+            .attention_points()
+            .iter()
+            .filter(|p| p.severity == Severity::Critical)
+            .count();
         if islands > 0 {
+            let precise = if self.last_scan.is_some() {
+                " (measured on the last slice's layers)"
+            } else {
+                ""
+            };
             issues.push(format!(
-                "{islands} island(s) — material not connected to the plate; prints detached (red balls)."
+                "{islands} island(s){precise} — material not connected to the plate; prints detached (red balls)."
             ));
         }
         if issues.is_empty() {
@@ -2688,17 +2748,11 @@ impl App {
             (r.price_per_liter > 0.0).then_some(volume_ml / 1000.0 * r.price_per_liter)
         });
 
-        let top_z = self
-            .object_aabbs
-            .iter()
-            .map(|bb| bb.max.z)
-            .fold(0.0f32, f32::max);
-        let lh = (self.layer_height_um as f32 / 1000.0).max(1e-4);
-        let layers = if top_z > 0.0 {
-            (top_z / lh).ceil() as usize
-        } else {
-            0
-        };
+        // The layer count is the slicer's, not a second measurement taken here. `rebuild` derives
+        // `layer_count` from `MultiSlicer::z_extent_mm` — the true extent of the triangles that will
+        // be sliced, supports and raft included — so the number quoted in the UI, baked into the
+        // filename and stamped into the file are the same number by construction.
+        let layers = self.layer_count as usize;
         PrintEstimate {
             volume_ml,
             weight_g: volume_ml * density,
@@ -3171,6 +3225,12 @@ impl App {
         // React to placement changes: a plain move or Z-spin keeps supports/rafts (rigidly transformed
         // to follow the model); a tilt (X/Y rotation) or scale invalidates them → debounced auto-regen.
         let now = self.egui_ctx.input(|i| i.time);
+        // Print-resolution islands describe the file that was written; any edit to the scene makes
+        // them stale, so they clear the moment the signature moves. (The per-object voxel markers
+        // below have their own `preflight_key`; this is the whole-plate equivalent.)
+        if self.last_scan.is_some() && self.scene_signature() != self.last_scan_sig {
+            self.last_scan = None;
+        }
         let mut rehollow: Vec<(u64, f32)> = Vec::new();
         for o in self.objects.iter_mut() {
             let cur = o.xform_key();
@@ -4406,7 +4466,7 @@ impl App {
                 ctx_p.request_repaint();
             };
             let msg = match slice_to_path(&models, &cfg, &out, &cancel_t, &progress) {
-                Ok(summary) => SliceDone::Ok(summary, out),
+                Ok(outcome) => SliceDone::Ok(Box::new(outcome), out),
                 Err(e) => SliceDone::Err(e.to_string()),
             };
             let _ = tx.send(msg);
@@ -4447,7 +4507,8 @@ impl App {
             return;
         };
         match result {
-            Ok(SliceDone::Ok(summary, path)) => {
+            Ok(SliceDone::Ok(outcome, path)) => {
+                let summary = outcome.summary;
                 if self.settings.show_slice_timing {
                     self.status = format!("Done: {} → {}", summary.status_line(), path.display());
                     // Full per-phase breakdown to the launch terminal (independent of RUST_LOG).
@@ -4456,6 +4517,30 @@ impl App {
                     self.status =
                         format!("Done: {} layers → {}", summary.layer_count, path.display());
                 }
+                // The print-resolution island scan rode along with the export. This is the
+                // authoritative answer — the coarse voxel pre-flight can only see gross detachment —
+                // so it leads the status line when it finds anything, and the points land in the
+                // attention browser so each one can be flown to and supported.
+                let scan = outcome.islands;
+                self.last_scan_sig = self.scene_signature();
+                if !scan.is_empty() {
+                    let n = scan.islands.len();
+                    let specks = scan.specks;
+                    let extra = if specks > 0 {
+                        format!(
+                            " (+{specks} speck(s) under {:.2} mm²)",
+                            IslandParams::default().min_area_mm2
+                        )
+                    } else {
+                        String::new()
+                    };
+                    self.status = format!(
+                        "{} Sliced, but {n} island(s){extra} will print detached — browse them in Prepare ▸ Supports ▸ Edit. File: {}",
+                        icons::WARN,
+                        path.display()
+                    );
+                }
+                self.last_scan = Some(scan);
                 self.slice_job = None;
                 self.end_climb();
             }
@@ -6384,7 +6469,13 @@ impl App {
     fn export_preflight(&mut self, ui: &mut egui::Ui) {
         let unhealthy = self.objects.iter().filter(|o| !o.health.is_clean()).count();
         let trap_total: usize = self.objects.iter().map(|o| o.traps.len()).sum();
-        let island_total: usize = self.objects.iter().map(|o| o.islands.len()).sum();
+        // One island number for the whole UI (see `attention_points`), so this readout, the browser
+        // and the Slice gate agree.
+        let island_total = self
+            .attention_points()
+            .iter()
+            .filter(|p| p.severity == Severity::Critical)
+            .count();
         let fresh = self.preflight_fresh();
         section(ui, "Pre-flight", |ui| {
             if self.over_height {
@@ -6418,6 +6509,30 @@ impl App {
                         "{} {island_total} island(s) — support or reorient (Prepare / Layout).",
                         icons::WARN
                     ),
+                );
+            }
+            // The last export's print-resolution scan. It stays on screen because it is the
+            // authoritative result and a status line is too easy to miss — the number that matters
+            // must not be the one that scrolls away while the coarse proxy sits in a panel.
+            if let Some(scan) = self.last_scan.as_ref() {
+                let specks = if scan.specks > 0 {
+                    format!(
+                        " · {} speck(s) under {:.2} mm²",
+                        scan.specks,
+                        IslandParams::default().min_area_mm2
+                    )
+                } else {
+                    String::new()
+                };
+                ui.weak(format!(
+                    "Last slice, measured on the exported layers: {} island(s){specks}.",
+                    scan.islands.len()
+                ))
+                .on_hover_text(
+                    "Counted on the exact layers written to the file, so this is the authoritative \
+                     figure — the check above voxelizes at ≥0.3 mm and can only see gross \
+                     detachment. Specks are single-pixel flecks, real but far too small to mark \
+                     individually; they're counted so the total reconciles with tools like UVtools.",
                 );
             }
             let clean = !self.over_height && unhealthy == 0 && trap_total == 0 && island_total == 0;
