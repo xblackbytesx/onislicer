@@ -94,6 +94,10 @@ pub struct Project {
     /// load. `settings` above stays authoritative for slicing; these are `None` for custom settings.
     pub resin_id: Option<String>,
     pub print_profile_id: Option<String>,
+    /// Leading segment of the suggested output filename (`plate-1`, `alien-skull`).
+    /// Saved so a reopened project suggests the same name it was last exported
+    /// under — `None` for projects written before this existed.
+    pub slice_name_prefix: Option<String>,
 }
 
 /// A mesh imported from a generic `.3mf`, with its `<build>` transform baked in (world coords).
@@ -142,6 +146,8 @@ struct Meta {
     resin_id: Option<String>,
     #[serde(default)]
     print_profile_id: Option<String>,
+    #[serde(default)]
+    slice_name_prefix: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,6 +195,7 @@ impl Meta {
             format: p.format,
             resin_id: p.resin_id.clone(),
             print_profile_id: p.print_profile_id.clone(),
+            slice_name_prefix: p.slice_name_prefix.clone(),
             objects: p
                 .objects
                 .iter()
@@ -362,6 +369,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
         objects,
         resin_id: meta.resin_id,
         print_profile_id: meta.print_profile_id,
+        slice_name_prefix: meta.slice_name_prefix,
     })
 }
 
@@ -661,6 +669,7 @@ mod tests {
             }],
             resin_id: Some("elegoo/standard-grey".into()),
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
+            slice_name_prefix: Some("alien-skull-plate-1".into()),
         }
     }
 
@@ -733,6 +742,23 @@ mod tests {
             loaded.print_profile_id.as_deref(),
             Some("elegoo/saturn-3-ultra+standard-grey-50")
         );
+        assert_eq!(
+            loaded.slice_name_prefix.as_deref(),
+            Some("alien-skull-plate-1"),
+            "the export filename prefix round-trips",
+        );
+    }
+
+    /// Projects written before the filename prefix existed must still load, with
+    /// the field simply absent — the app then falls back to its default.
+    #[test]
+    fn slice_name_prefix_is_optional_in_older_projects() {
+        let mut p = sample_project();
+        p.slice_name_prefix = None;
+        let mut buf = Vec::new();
+        save(&p, std::io::Cursor::new(&mut buf)).expect("save");
+        let loaded = load(std::io::Cursor::new(&buf)).expect("load");
+        assert_eq!(loaded.slice_name_prefix, None);
     }
 
     /// A file written before per-axis scaling has no `scale_pct_xyz` and no `scale_locked`: the

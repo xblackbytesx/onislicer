@@ -13,7 +13,7 @@
 #    your prints come out mirrored.
 
 [[printers]]
-meta = { id = "phrozen/sonic-mini-8k", schema_version = 1, name = "Phrozen Sonic Mini 8K", source = "bundled", license = "CC0-1.0" }
+meta = { id = "phrozen/sonic-mini-8k", schema_version = 1, name = "Phrozen Sonic Mini 8K", short_name = "sonicmini8k", source = "bundled", license = "CC0-1.0" }
 # 7.1" 8K. 7500x3240 @ 22 µm -> 165.0 x 71.28 (advertised 165x72).
 build_volume_mm = [165.0, 71.28, 180.0]
 resolution = { x = 7500, y = 3240 }
@@ -22,7 +22,7 @@ mirror = "none"
 default_format = "ctb"
 
 [[printers]]
-meta = { id = "phrozen/sonic-mighty-8k", schema_version = 1, name = "Phrozen Sonic Mighty 8K", source = "bundled", license = "CC0-1.0" }
+meta = { id = "phrozen/sonic-mighty-8k", schema_version = 1, name = "Phrozen Sonic Mighty 8K", short_name = "sonicmighty8k", source = "bundled", license = "CC0-1.0" }
 # 10.1" 8K. 7680x4320 @ 28 µm -> 215.04 x 120.96 (advertised 218x123x235).
 build_volume_mm = [215.04, 120.96, 235.0]
 resolution = { x = 7680, y = 4320 }
@@ -31,7 +31,7 @@ mirror = "none"
 default_format = "ctb"
 
 [[printers]]
-meta = { id = "phrozen/sonic-mega-8k", schema_version = 1, name = "Phrozen Sonic Mega 8K", source = "bundled", license = "CC0-1.0" }
+meta = { id = "phrozen/sonic-mega-8k", schema_version = 1, name = "Phrozen Sonic Mega 8K", short_name = "sonicmega8k", source = "bundled", license = "CC0-1.0" }
 # 15" 8K. 7680x4320 @ 43 µm -> 330.24 x 185.76 (advertised 330x185x400).
 build_volume_mm = [330.24, 185.76, 400.0]
 resolution = { x = 7680, y = 4320 }

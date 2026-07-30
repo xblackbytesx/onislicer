@@ -35,6 +35,9 @@ use viewport::{
 
 /// How many entries the recent-projects list / resume offer keeps.
 const MAX_RECENT: usize = 8;
+/// Leading segment of a generated output filename when the user hasn't picked one.
+/// `-1` anticipates multiple plates per project; today there is only ever one.
+const DEFAULT_SLICE_PREFIX: &str = "plate-1";
 const COLOR_SELECTED: [f32; 3] = [0.95, 0.62, 0.25];
 const COLOR_NORMAL: [f32; 3] = [0.55, 0.60, 0.72];
 /// Models whose mesh isn't clean (open holes, non-manifold edges, or flipped normals) — tinted dark
@@ -891,6 +894,12 @@ struct App {
     /// Cached active layer height (µm), synced from the selected resin in `rebuild`; the 3D clip/cap
     /// render math reads it directly.
     layer_height_um: u32,
+    /// Leading segment of the default output filename — the one part a human picks.
+    /// Everything after it (printer, resin, layer height, time) is derived, so this
+    /// is the only thing to type when a plate deserves a real name
+    /// (`alien-skull-plate-1`). Defaults to `plate-1`; the number becomes
+    /// meaningful when multiple plates per project land.
+    slice_name_prefix: String,
     format: FormatId,
     // The user's curated library: which catalog printers/resins they own. The dropdowns show only these
     // (the registry stays the full catalog you add from). Persisted under the `"library"` storage key.
@@ -1083,6 +1092,7 @@ impl App {
             resin_ids,
             resin_idx: 0,
             layer_height_um: s.layer_height_um,
+            slice_name_prefix: DEFAULT_SLICE_PREFIX.to_string(),
             format: FormatId::Goo,
             library,
             show_manage: first_run,
@@ -2736,6 +2746,33 @@ impl App {
         }
     }
 
+    /// Default filename for the slice save dialog:
+    /// `plate-1_saturn4ultra12k_sunlu-abs-black_50um_12h03m.goo`.
+    ///
+    /// The point is a file that still explains itself in six months: which
+    /// machine, which bottle, which layer height, and roughly how long it ties the
+    /// printer up. Only the prefix is human-chosen.
+    ///
+    /// Segments that cannot be resolved are **dropped**, never emitted empty — no
+    /// resin selected or an empty plate must not produce `plate-1__50um_.goo`.
+    ///
+    /// `est_seconds` is passed in rather than computed here because
+    /// [`Self::print_estimate`] folds over every mesh's triangles: the Export tab
+    /// already computes it once per frame for the estimate readout, and this
+    /// preview must not make that twice.
+    fn default_output_name(&self, est_seconds: Option<f32>) -> String {
+        compose_output_name(
+            &self.slice_name_prefix,
+            self.current_printer()
+                .map(|p| p.meta.short_name())
+                .as_deref(),
+            self.current_resin().map(|r| r.meta.short_name()).as_deref(),
+            self.layer_height_um,
+            est_seconds,
+            self.format.extension(),
+        )
+    }
+
     /// Number of layers printed by `sim_elapsed_s` (drives the clip reveal).
     fn sim_layer_for_elapsed(&self) -> u32 {
         self.sim_layer_cum
@@ -4134,6 +4171,10 @@ impl App {
                 .collect(),
             resin_id,
             print_profile_id: None,
+            // Only worth storing when it differs from the default — a project
+            // that never touched it should not pin `plate-1` forever.
+            slice_name_prefix: Some(self.slice_name_prefix.clone())
+                .filter(|p| p != DEFAULT_SLICE_PREFIX),
         };
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
@@ -4168,6 +4209,10 @@ impl App {
                 return;
             }
         };
+        self.slice_name_prefix = project
+            .slice_name_prefix
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SLICE_PREFIX.to_string());
         let hollow_walls: Vec<Option<f32>> =
             project.objects.iter().map(|o| o.hollow_wall_mm).collect();
         let drains: Vec<Vec<oni_project::DrainHoleData>> = project
@@ -4368,7 +4413,7 @@ impl App {
             return;
         }
         let format = self.format;
-        let default_name = format!("plate.{}", format.extension());
+        let default_name = self.default_output_name(Some(self.print_estimate().seconds));
         let Some(out) = rfd::FileDialog::new()
             .set_file_name(&default_name)
             .save_file()
@@ -6239,11 +6284,16 @@ impl App {
             ui.weak("Change the printer or resin in the bar at the top.");
         });
 
+        // Computed once per frame and shared with the filename preview below —
+        // `print_estimate` folds over every mesh's triangles.
+        let estimate = (!self.objects.is_empty()).then(|| self.print_estimate());
+
         section(ui, "Estimate", |ui| {
-            if self.objects.is_empty() {
+            let Some(est) = &estimate else {
                 ui.weak("Add a model to estimate resin + time.");
-            } else {
-                let est = self.print_estimate();
+                return;
+            };
+            {
                 form(ui, "export-estimate", |ui| {
                     ui.label("Resin volume").on_hover_text(
                         "Cured resin: model walls (minus any hollow cavity) plus supports and raft.",
@@ -6303,7 +6353,25 @@ impl App {
                     "Watch layers build in the 2D view while exporting — no effect on slice speed.",
                 );
                 ui.end_row();
+
+                // The save dialog preselects the whole filename, so without this
+                // field renaming a plate means retyping the generated half too.
+                ui.label("Name prefix");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.slice_name_prefix)
+                        .hint_text(DEFAULT_SLICE_PREFIX)
+                        .desired_width(f32::INFINITY),
+                )
+                .on_hover_text(
+                    "Start of the suggested filename. The printer, resin, layer height \
+                     and print time are appended automatically.",
+                );
+                ui.end_row();
             });
+            ui.weak(format!(
+                "Saves as  {}",
+                self.default_output_name(estimate.as_ref().map(|e| e.seconds)),
+            ));
         });
 
         self.export_preflight(ui);
@@ -8030,6 +8098,65 @@ fn push_box(min: Vec3, max: Vec3, color: [f32; 3], out: &mut Vec<Vertex>) {
 }
 
 /// Format a duration in seconds as `Hh MMm` (≥1 h) or `Mm SSs`, for the simulator's print-time readout.
+/// Builds the suggested output filename from already-resolved pieces.
+///
+/// Free function rather than an `App` method so it is testable without standing
+/// up the whole application state — the same reason the pipeline crates keep
+/// their logic free of framework types.
+///
+/// Missing pieces are **dropped**, never emitted as empty segments: no printer,
+/// no resin or an empty plate must not yield `plate-1___.goo`.
+fn compose_output_name(
+    prefix: &str,
+    printer_short: Option<&str>,
+    resin_short: Option<&str>,
+    layer_height_um: u32,
+    est_seconds: Option<f32>,
+    ext: &str,
+) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+
+    // The prefix is hand-typed, so it gets the same slug treatment as the
+    // bundled short names — spaces or a stray slash must not reach the path.
+    let prefix = oni_profiles::slugify(prefix);
+    parts.push(if prefix.is_empty() {
+        DEFAULT_SLICE_PREFIX.to_string()
+    } else {
+        prefix
+    });
+
+    parts.extend(printer_short.map(str::to_owned));
+    parts.extend(resin_short.map(str::to_owned));
+    if layer_height_um > 0 {
+        // The one *setting* that belongs here: a resin's 35 µm and 50 µm
+        // profiles are the same bottle and share a short_name, so without this
+        // the two files would be indistinguishable.
+        parts.push(format!("{layer_height_um}um"));
+    }
+    if let Some(secs) = est_seconds.filter(|s| *s >= 1.0) {
+        parts.push(fmt_duration_compact(secs));
+    }
+
+    format!("{}.{}", parts.join("_"), ext)
+}
+
+/// Duration for a **filename** — no spaces, minutes zero-padded so names of
+/// similar prints line up: `12h03m`, `45m`, `1m` at the floor.
+///
+/// Separate from [`fmt_duration`] on purpose: that one is tuned for reading in
+/// the UI (spaced, seconds under an hour) and neither format should be bent to
+/// serve the other.
+fn fmt_duration_compact(secs: f32) -> String {
+    let s = secs.max(0.0).round() as u64;
+    let (h, m) = (s / 3600, (s % 3600) / 60);
+    if h > 0 {
+        format!("{h}h{m:02}m")
+    } else {
+        // A sub-minute print is still a print; never render it as "0m".
+        format!("{}m", m.max(1))
+    }
+}
+
 fn fmt_duration(secs: f32) -> String {
     let s = secs.max(0.0).round() as u64;
     let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
@@ -8998,6 +9125,108 @@ mod tests {
         let c = Vec3::new(1.0, 1.0, 0.0);
         let d = Vec3::new(-1.0, 1.0, 0.0);
         [[a, b, c], [a, c, d]]
+    }
+
+    /// The whole point of the feature: a file that still explains itself later.
+    #[test]
+    fn output_name_carries_printer_resin_layer_and_time() {
+        assert_eq!(
+            compose_output_name(
+                "plate-1",
+                Some("saturn4ultra12k"),
+                Some("sunlu-abs-black"),
+                50,
+                Some(12.0 * 3600.0 + 3.0 * 60.0),
+                "goo",
+            ),
+            "plate-1_saturn4ultra12k_sunlu-abs-black_50um_12h03m.goo",
+        );
+    }
+
+    /// A resin's 35 µm and 50 µm profiles are the same bottle and share a
+    /// short_name — the layer-height segment is the only thing telling the two
+    /// exports apart, so it must be the *only* difference.
+    #[test]
+    fn only_the_layer_height_segment_distinguishes_the_same_bottle() {
+        let at = |um| {
+            compose_output_name(
+                "plate-1",
+                Some("saturn4ultra12k"),
+                Some("sunlu-abs-black"),
+                um,
+                Some(3600.0),
+                "goo",
+            )
+        };
+        assert_eq!(
+            at(50),
+            "plate-1_saturn4ultra12k_sunlu-abs-black_50um_1h00m.goo"
+        );
+        assert_eq!(
+            at(35),
+            "plate-1_saturn4ultra12k_sunlu-abs-black_35um_1h00m.goo"
+        );
+    }
+
+    /// Unresolved pieces vanish rather than leaving `__` holes.
+    #[test]
+    fn missing_pieces_are_dropped_not_left_empty() {
+        assert_eq!(
+            compose_output_name("plate-1", None, None, 0, None, "goo"),
+            "plate-1.goo",
+        );
+        // No model on the plate → no time, but everything else still stands.
+        assert_eq!(
+            compose_output_name(
+                "plate-1",
+                Some("mars4ultra"),
+                Some("siraya-blu"),
+                50,
+                None,
+                "goo"
+            ),
+            "plate-1_mars4ultra_siraya-blu_50um.goo",
+        );
+        // A sub-second estimate is not a print; it must not read as a segment.
+        assert_eq!(
+            compose_output_name("plate-1", None, None, 0, Some(0.4), "goo"),
+            "plate-1.goo",
+        );
+    }
+
+    #[test]
+    fn a_hand_typed_prefix_cannot_break_the_path() {
+        assert_eq!(
+            compose_output_name("Alien Skull / v2", None, None, 0, None, "ctb"),
+            "alien-skull-v2.ctb",
+        );
+        // Nothing usable left after slugging → fall back, never emit ".goo".
+        assert_eq!(
+            compose_output_name("///", None, None, 0, None, "goo"),
+            "plate-1.goo"
+        );
+        assert_eq!(
+            compose_output_name("", None, None, 0, None, "goo"),
+            "plate-1.goo"
+        );
+    }
+
+    #[test]
+    fn compact_duration_is_filename_safe_and_sorts() {
+        assert_eq!(fmt_duration_compact(12.0 * 3600.0 + 3.0 * 60.0), "12h03m");
+        assert_eq!(fmt_duration_compact(3600.0), "1h00m");
+        assert_eq!(fmt_duration_compact(45.0 * 60.0), "45m");
+        // Never "0m": a print that rounds below a minute is still a print.
+        assert_eq!(fmt_duration_compact(20.0), "1m");
+        assert_eq!(fmt_duration_compact(0.0), "1m");
+        assert_eq!(fmt_duration_compact(-5.0), "1m");
+        for s in [0.0, 59.0, 3599.0, 86_400.0] {
+            let out = fmt_duration_compact(s);
+            assert!(
+                out.chars().all(|c| c.is_ascii_alphanumeric()),
+                "{s}s produced {out:?}, which is not filename-safe",
+            );
+        }
     }
 
     #[test]

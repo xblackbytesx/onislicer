@@ -353,6 +353,31 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   zero) — both new `#[serde(default)]` `ResinProfile` fields, edited in the Manage resin form. Time
   reuses the exposure + lift/retract motion model (`estimate_total_seconds`, factored from the
   simulator's `estimate_layer_times`) over the layer count = tallest object ÷ layer height.
+- **Self-describing output filenames** (2026-07, user). The slice save dialog prefills
+  `plate-1_saturn4ultra12k_sunlu-abs-black_50um_12h03m.goo` — prefix, printer, resin, layer height,
+  estimated time — so a `.goo` found months later still says which machine, which bottle and roughly
+  how long it ties the printer up, instead of the old literal `plate.goo`. Built by the free function
+  `compose_output_name` (free, so it is unit-testable without standing up `App`); any unresolvable
+  segment is **dropped**, never emitted empty. The prefix is the only human part
+  (`App::slice_name_prefix`, default `plate-1`, an Export ▸ Output field with a live "Saves as …"
+  preview, persisted as `Project.slice_name_prefix`) — a native save dialog preselects the whole
+  stem, so without an in-app field renaming a plate would mean retyping the generated half. Time
+  comes from the existing `print_estimate().seconds` via `fmt_duration_compact` (`12h03m`, no space,
+  never `0m`); the estimate is passed **in** rather than recomputed, since `print_estimate` folds
+  over every mesh's triangles and the Export tab already computes it once per frame.
+  **`ProfileMeta.short_name`** (`#[serde(default)]`, `Option`) supplies the printer/resin tokens, with
+  `ProfileMeta::short_name()` falling back to `slugify(name)` for third-party profiles. Two
+  conventions, deliberately: printers are model-only and squashed (`saturn4ultra12k` — you own one or
+  two, so the model is unambiguous), resins are vendor-prefixed and hyphenated (`sunlu-abs-black` —
+  "ABS-Like Black" exists from Elegoo, SUNLU *and* Anycubic). **`short_name` is NOT an identifier**
+  (`id` stays the only key) and sharing is the *point*: a resin's 35 µm and every `tuned_for` variant
+  are the same bottle, so they carry the same name — 12 bundled profiles share
+  `elegoo-standard-grey`. `short_names_are_shared_across_variants_of_one_bottle` pins that so nobody
+  later "fixes" it into a uniqueness constraint. Layer height rides in the **filename only**, never in
+  `short_name` (which describes products/hardware, not settings) — and it has to, or the 35 and 50 µm
+  exports of one bottle would be indistinguishable. **Known gap:** `.goo` still writes
+  `printing_time = 0` (`goo.rs`), so the printer's own display shows no estimate; feeding the same
+  seconds through `PrintArtifactMeta` is the natural follow-up.
 - **Mesh health + repair** (`oni-geo/src/repair.rs`). STL is triangle soup with no shared vertices, so
   both steps first **weld** coincident vertices, then build an **edge→face adjacency** map. Welding uses a
   spatial hash with a **3×3×3 neighbour search** (`tol = max_dim·1e-5`) so copies of a point that straddle a

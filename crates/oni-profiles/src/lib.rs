@@ -67,6 +67,51 @@ pub struct ProfileMeta {
     pub source: ProfileSource,
     #[serde(default = "default_license")]
     pub license: String,
+    /// Compact token for filenames and dense UI — `saturn4ultra12k`,
+    /// `sunlu-abs-black`.
+    ///
+    /// **Not an identifier.** [`ProfileMeta::id`] is, and remains the only thing
+    /// `tuned_for`, matched-print references and every registry lookup key on.
+    /// Profiles sharing a `short_name` is the *intended* behaviour, not a
+    /// collision to resolve: a resin's 35 µm variant and its printer-tuned
+    /// variants all describe the **same bottle of resin**, so they carry the same
+    /// name (12 bundled profiles share `elegoo-standard-grey`). Never key a map
+    /// on this, and never add a uniqueness check.
+    ///
+    /// `None` for third-party profiles written before this existed — read it
+    /// through [`ProfileMeta::short_name`], which falls back to a slug of `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
+}
+
+impl ProfileMeta {
+    /// The filename/UI token: the explicit [`Self::short_name`], else a slug of
+    /// [`Self::name`] so an imported profile still produces a usable filename.
+    pub fn short_name(&self) -> String {
+        self.short_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(slugify)
+            .unwrap_or_else(|| slugify(&self.name))
+    }
+}
+
+/// Lowercase ASCII `[a-z0-9-]`, every other run collapsed to a single `-`.
+///
+/// Shared by profile short names and the app's filename builder so a hand-typed
+/// prefix and a bundled short name can never disagree about what is legal in a
+/// filename. Non-ASCII is dropped rather than transliterated — `µ` and `·` show
+/// up in bundled profile names and have no sensible ASCII spelling here.
+pub fn slugify(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
 }
 
 fn default_license() -> String {
@@ -443,6 +488,111 @@ mod tests {
             reg.resolve_print(&id)
                 .expect("matched profile must resolve");
         }
+    }
+
+    #[test]
+    fn every_bundled_printer_and_resin_has_an_explicit_short_name() {
+        let reg = ProfileRegistry::with_bundled();
+        let named: Vec<(&str, Option<&String>)> = reg
+            .printers()
+            .map(|p| (p.meta.id.0.as_str(), p.meta.short_name.as_ref()))
+            .chain(
+                reg.resins()
+                    .map(|r| (r.meta.id.0.as_str(), r.meta.short_name.as_ref())),
+            )
+            .collect();
+        assert!(named.len() >= 60, "expected the full bundled set");
+        for (id, short) in named {
+            let short = short.unwrap_or_else(|| panic!("{id}: bundled profiles set short_name"));
+            assert!(!short.is_empty(), "{id}: empty short_name");
+            assert!(
+                short
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "{id}: short_name {short:?} must be filename-safe [a-z0-9-]",
+            );
+            assert_eq!(
+                short,
+                &slugify(short),
+                "{id}: short_name must be its own slug"
+            );
+        }
+    }
+
+    /// **`short_name` is not an identifier and must never become one.** A resin's
+    /// 35 µm and printer-tuned variants are the same bottle, so they share a
+    /// name; `id` is what stays unique. This pins the sharing so a future
+    /// "duplicate short_name" cleanup fails loudly here first.
+    #[test]
+    fn short_names_are_shared_across_variants_of_one_bottle() {
+        let reg = ProfileRegistry::with_bundled();
+        let count = |want: &str| {
+            reg.resins()
+                .filter(|r| r.meta.short_name.as_deref() == Some(want))
+                .count()
+        };
+        // 50 µm + 35 µm, plus five printer-tuned pairs (Saturn 4 Ultra 12K/16K,
+        // Saturn 3 Ultra, Mars 4 Ultra, Mars 5 Ultra) at both layer heights.
+        assert_eq!(count("elegoo-standard-grey"), 12);
+        // 50 µm + 35 µm + two Saturn 4 Ultra-tuned variants.
+        assert_eq!(count("sunlu-abs-black"), 4);
+        // Ids stay unique even though names are shared.
+        let ids: Vec<&str> = reg.resins().map(|r| r.meta.id.0.as_str()).collect();
+        let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len(), "resin ids must stay unique");
+    }
+
+    #[test]
+    fn short_name_falls_back_to_a_slug_of_the_name() {
+        let mut meta = ProfileRegistry::with_bundled()
+            .printers()
+            .next()
+            .expect("bundled printers")
+            .meta
+            .clone();
+
+        meta.short_name = None;
+        meta.name = "Elegoo Saturn 4 Ultra 12K".into();
+        assert_eq!(meta.short_name(), "elegoo-saturn-4-ultra-12k");
+
+        // Blank is treated as absent, not as a legitimate empty name.
+        meta.short_name = Some("   ".into());
+        assert_eq!(meta.short_name(), "elegoo-saturn-4-ultra-12k");
+
+        meta.short_name = Some("saturn4ultra12k".into());
+        assert_eq!(meta.short_name(), "saturn4ultra12k");
+    }
+
+    #[test]
+    fn slugify_keeps_filenames_safe() {
+        assert_eq!(
+            slugify("SUNLU ABS-Like Black — 50 µm"),
+            "sunlu-abs-like-black-50-m"
+        );
+        assert_eq!(slugify("  spaced  out  "), "spaced-out");
+        assert_eq!(slugify("a/b\\c:d"), "a-b-c-d");
+        assert_eq!(slugify("---"), "");
+        assert_eq!(slugify("Mars 4 Ultra"), "mars-4-ultra");
+    }
+
+    /// Older profiles predate the field and must still load and round-trip.
+    #[test]
+    fn short_name_is_optional_on_disk() {
+        let toml = r#"
+            [[printers]]
+            meta = { id = "x/y", schema_version = 1, name = "X Y", source = "user" }
+            build_volume_mm = [100.0, 60.0, 150.0]
+            resolution = { x = 2000, y = 1200 }
+            pixel_size_um = [50.0, 50.0]
+            default_format = "goo"
+        "#;
+        let f: ProfileFile = toml::from_str(toml).expect("legacy profile must load");
+        let meta = &f.printers[0].meta;
+        assert_eq!(meta.short_name, None);
+        assert_eq!(meta.short_name(), "x-y");
+        // Absent stays absent on write — no churn in exported profiles.
+        let out = toml::to_string(&f).expect("serialize");
+        assert!(!out.contains("short_name"), "None must not serialize");
     }
 
     #[test]
