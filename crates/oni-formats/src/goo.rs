@@ -125,6 +125,12 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     let (bx, by, bz) = p.build_size();
     let aa = s.anti_alias.factor() as u16;
     let grayscale = matches!(s.anti_alias, oni_types::AntiAlias::Grayscale { .. });
+    // `printing_time`, whole seconds — what the machine shows on its own display. Derived from the
+    // settings + layer count already in `meta` rather than passed in, so the GUI and the CLI can't
+    // quote different numbers and the figure always describes the file actually being written.
+    // `as u32` saturates and maps NaN to 0, so a pathological profile writes the old "unknown" 0
+    // rather than wrapping to a nonsense duration.
+    let print_time_s = s.estimated_print_seconds(meta.layer_count).round() as u32;
 
     // 1. version + magic
     out.write_all(VERSION)?;
@@ -188,7 +194,7 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     u16be(out, 255)?;
     u16be(out, 255)?;
     boolb(out, false)?; // advance_mode
-    u32be(out, 0)?; // printing_time
+    u32be(out, print_time_s)?; // printing_time
     f32be(out, 0.0)?; // total_volume
     f32be(out, 0.0)?; // total_weight
     f32be(out, 0.0)?; // total_price
@@ -383,6 +389,58 @@ mod tests {
             "GOO header must be exactly {HEADER_SIZE} bytes, got {}",
             buf.len()
         );
+    }
+
+    /// `printing_time` must carry the real estimate — it's what the printer shows on its own
+    /// display, and it sat hardcoded at 0 until 2026-07.
+    ///
+    /// The field is located from the **end** of the fixed-size header, and the `header_size` field
+    /// is asserted first as an anchor: if the layout ever shifts, this fails on the anchor rather
+    /// than silently reading (and "passing" on) some neighbouring float.
+    #[test]
+    fn header_carries_the_print_time_estimate() {
+        const LAYERS: u32 = 500;
+        // Tail after printing_time: total_volume, total_weight, total_price, price_unit[8],
+        // header_size, grayscale flag, transition_layers.
+        const TAIL: usize = 4 + 4 + 4 + 8 + 4 + 1 + 2;
+
+        let meta = sample_meta(LAYERS);
+        let mut buf = Vec::new();
+        write_header(&meta, &mut buf).unwrap();
+        let be32 = |at: usize| u32::from_be_bytes(buf[at..at + 4].try_into().unwrap());
+
+        assert_eq!(
+            be32(HEADER_SIZE - 7),
+            HEADER_SIZE as u32,
+            "offset anchor: the header_size field moved, so the read below is aimed wrong"
+        );
+
+        let written = be32(HEADER_SIZE - TAIL - 4);
+        assert_eq!(
+            written,
+            meta.settings.estimated_print_seconds(LAYERS).round() as u32,
+        );
+        assert!(written > 0, "must not regress to the old hardcoded 0");
+        // Sanity on the magnitude: 500 layers at ~2.5 s plus motion is hours — not seconds, not days.
+        assert!(
+            (3_000..100_000).contains(&written),
+            "implausible print time: {written}s"
+        );
+    }
+
+    /// The estimate has to describe *this* job: twice the layers, and the stamped time follows.
+    #[test]
+    fn print_time_tracks_the_layer_count() {
+        let read = |layers: u32| {
+            let mut buf = Vec::new();
+            write_header(&sample_meta(layers), &mut buf).unwrap();
+            u32::from_be_bytes(buf[HEADER_SIZE - 31..HEADER_SIZE - 27].try_into().unwrap())
+        };
+        let (short, long) = (read(200), read(400));
+        assert!(long > short, "{long} should exceed {short}");
+        // Bottom + transition layers are a one-off, so doubling the layers is a shade under 2×.
+        let ratio = long as f32 / short as f32;
+        assert!((1.8..2.0).contains(&ratio), "ratio {ratio}");
     }
 
     fn roundtrip(pixels: &[u8]) {

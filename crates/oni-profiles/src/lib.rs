@@ -165,6 +165,68 @@ pub struct PrintSettings {
     pub xy_compensation_mm: [f32; 2],
 }
 
+/// **The print-time model** — one implementation, three consumers: the app's pre-slice estimate, the
+/// simulator's per-layer clock, and the `printing_time` written into the output file. It lives here,
+/// on the settings it reads, because a machine's own display disagreeing with the number the app
+/// quoted is exactly the kind of small lie that erodes trust in every other estimate.
+///
+/// A layer costs its **exposure** plus a fixed **motion** overhead; only the exposure varies by
+/// index. Everything is derived from `PrintSettings` alone, so it needs no scene and no geometry.
+impl PrintSettings {
+    /// Fixed per-layer overhead in seconds: lift up + retract down at the configured speeds, plus
+    /// the two rests and the light-off delay. Speeds are mm/**min**, hence the 60.
+    ///
+    /// A zero or negative speed means "not configured" and contributes no time rather than an
+    /// infinity — a bad profile should skew an estimate, never poison it with `inf`/`NaN`.
+    pub fn layer_motion_seconds(&self) -> f32 {
+        let per_mm = |speed_mm_min: f32| {
+            if speed_mm_min > 0.0 {
+                60.0 / speed_mm_min
+            } else {
+                0.0
+            }
+        };
+        self.lift.lift_height_mm * per_mm(self.lift.lift_speed_mm_min)
+            + self.lift.lift_height_mm * per_mm(self.lift.retract_speed_mm_min)
+            + self.lift.rest_before_lift_s
+            + self.lift.rest_after_lift_s
+            + self.exposure.light_off_delay_s
+    }
+
+    /// Exposure (seconds) for layer `index`: the first `bottom_layers` get `bottom_s`, the next
+    /// `transition_layers` ramp linearly toward `normal_s`, and the rest get `normal_s`.
+    ///
+    /// The ramp never reaches `normal_s` — with `t` transition layers the k-th steps
+    /// `k/(t+1)` of the way — so the first true normal layer is the first one exposed at `normal_s`.
+    pub fn layer_exposure_seconds(&self, index: u32) -> f32 {
+        let bottom = self.bottom_layers;
+        let trans = self.exposure.transition_layers;
+        if index < bottom {
+            return self.exposure.bottom_s;
+        }
+        if trans > 0 && index < bottom + trans {
+            let k = (index - bottom + 1) as f32 / (trans + 1) as f32;
+            return self.exposure.bottom_s + (self.exposure.normal_s - self.exposure.bottom_s) * k;
+        }
+        self.exposure.normal_s
+    }
+
+    /// Wall-clock duration of layer `index` — its exposure plus the motion overhead.
+    pub fn layer_seconds(&self, index: u32) -> f32 {
+        self.layer_exposure_seconds(index) + self.layer_motion_seconds()
+    }
+
+    /// Estimated total print time (seconds) for a job of `layers` layers.
+    pub fn estimated_print_seconds(&self, layers: u32) -> f32 {
+        // The motion term is constant, so only the exposures need summing.
+        let motion = self.layer_motion_seconds() * layers as f32;
+        (0..layers)
+            .map(|i| self.layer_exposure_seconds(i))
+            .sum::<f32>()
+            + motion
+    }
+}
+
 /// HARDWARE profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrinterProfile {
@@ -474,6 +536,78 @@ fn should_replace(existing: Option<ProfileSource>, incoming: ProfileSource) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2 s normal / 20 s bottom exposure, 3 bottom layers, 2 transition layers, and 15 s of motion
+    /// per layer (6 mm lifted and retracted at 60 mm/min = 6 s each, plus 3 s of rests + light-off).
+    fn timing_settings() -> PrintSettings {
+        PrintSettings {
+            layer_height_um: 50,
+            bottom_layers: 3,
+            anti_alias: oni_types::AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
+            exposure: ExposureSettings {
+                normal_s: 2.0,
+                bottom_s: 20.0,
+                transition_layers: 2,
+                light_off_delay_s: 0.5,
+            },
+            lift: LiftSettings {
+                lift_height_mm: 6.0,
+                lift_speed_mm_min: 60.0,    // 6 mm at 1 mm/s = 6 s up
+                retract_speed_mm_min: 60.0, // and 6 s back down
+                rest_before_lift_s: 1.0,
+                rest_after_lift_s: 1.5,
+            },
+        }
+    }
+
+    #[test]
+    fn layer_motion_is_lift_plus_retract_plus_rests() {
+        let s = timing_settings();
+        // 6 s up + 6 s down + 1.0 before + 1.5 after + 0.5 light-off.
+        assert!((s.layer_motion_seconds() - 15.0).abs() < 1e-4);
+    }
+
+    /// Bottom layers, then a ramp that approaches but never reaches `normal_s`, then normal.
+    #[test]
+    fn exposure_ramps_through_the_transition_layers() {
+        let s = timing_settings();
+        for i in 0..3 {
+            assert!(
+                (s.layer_exposure_seconds(i) - 20.0).abs() < 1e-4,
+                "layer {i}"
+            );
+        }
+        // 2 transition layers step 1/3 and 2/3 of the way from 20 s to 2 s.
+        assert!((s.layer_exposure_seconds(3) - 14.0).abs() < 1e-4);
+        assert!((s.layer_exposure_seconds(4) - 8.0).abs() < 1e-4);
+        assert!((s.layer_exposure_seconds(5) - 2.0).abs() < 1e-4);
+        assert!((s.layer_exposure_seconds(9_999) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn total_print_time_sums_exposure_and_motion() {
+        let s = timing_settings();
+        assert_eq!(s.estimated_print_seconds(0), 0.0, "no layers, no time");
+        // 3×20 + 14 + 8 + 2 = 84 s of exposure over 6 layers, plus 6×15 s of motion.
+        assert!((s.estimated_print_seconds(6) - (84.0 + 90.0)).abs() < 1e-3);
+        // The whole-job number must equal summing the per-layer durations, since the simulator
+        // clocks layers one at a time while the estimate quotes the total.
+        let summed: f32 = (0..250).map(|i| s.layer_seconds(i)).sum();
+        assert!((s.estimated_print_seconds(250) - summed).abs() < 0.05);
+    }
+
+    /// A profile with an unset (zero) speed must skew the estimate, never poison it with infinity.
+    #[test]
+    fn zero_speeds_do_not_produce_infinite_time() {
+        let mut s = timing_settings();
+        s.lift.lift_speed_mm_min = 0.0;
+        s.lift.retract_speed_mm_min = 0.0;
+        let t = s.estimated_print_seconds(100);
+        assert!(t.is_finite(), "got {t}");
+        // Only the rests + light-off (3 s) remain of the motion term.
+        assert!((s.layer_motion_seconds() - 3.0).abs() < 1e-4);
+    }
 
     #[test]
     fn bundled_loads_and_resolves() {

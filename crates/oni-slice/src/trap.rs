@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Pre-flight geometry checks: **resin traps** and **islands** — mirror-image failures found from
-//! one voxelization of the final printable geometry.
+//! Pre-flight geometry checks: **resin traps** and **islands** — mirror-image failures read off one
+//! voxelization of the printable geometry.
 //!
 //! A **resin trap** is empty space fully enclosed by cured material (a hollow with no drain): resin
 //! can't escape it, causing suction delamination on peel or a blowout. An **island** is the opposite
 //! — cured material with no path down to the build plate: it prints detached and falls into the vat.
 //!
-//! Both come from a single occupancy grid built through [`MultiSlicer`] (the same compositor the
-//! exporter uses, so the hollow shell, drain holes **and** any supports/raft are all reflected).
-//! [`detect_resin_traps`] flood-fills the *empty* cells from the grid boundary — any empty cell it
-//! can't reach is enclosed = a **trap** (so adding a drain hole opens a channel and clears it).
-//! [`detect_preflight`] additionally floods the *solid* cells (26-connected) up from the plate — any
-//! solid cell it can't reach is floating = an **island** (so a support pillar to the plate grounds
-//! it and clears it). Because islands need the supports attached to see what anchors the model but
-//! traps are unaffected by thin exterior geometry, one grid serves both.
+//! Both come from one grid frame built through [`MultiSlicer`] (the same compositor the exporter
+//! uses), but from **two different masks of it**:
+//!
+//! - [`detect_resin_traps`] floods the *empty* cells from the grid boundary over the **model-only**
+//!   mask — base mesh + hollow shell + drain holes, **supports and raft excluded**. Any empty cell
+//!   it can't reach is enclosed = a trap (so adding a drain hole opens a channel and clears it).
+//! - [`detect_preflight`] additionally finds islands per layer over the **full** mask, supports
+//!   included: grounding has to see what actually anchors the model.
+//!
+//! **Why traps exclude the supports** (2026-07, from a real heavily-supported plate): they used to
+//! share one mask, on the assumption that "thin exterior geometry can't seal a cavity". It can. At
+//! the 0.3 mm cell floor a braced support forest rasterizes into closed walls — every surface is
+//! fattened by the over-sealing rule below — and the channel between two pillars becomes an
+//! unreachable empty region, reported as a tall razor-thin trap standing in open air beside the
+//! model. It is not one in any useful sense: resin drains freely between real pillars, and the only
+//! remedy the UI offers is a drain hole, which you cannot drill into the gap between two supports.
+//! A trap is a property of the **model's** geometry — the thing a drain hole can actually fix.
+//!
+//! The second mask costs a second rasterizing pass, but the cheaper one: the model-only pass skips
+//! the tessellated support soup, which typically outweighs the model itself.
 //!
 //! The grid is padded one empty cell on all six faces (the exterior is a single connected shell to
 //! seed the trap flood from), shifted up so the plate sits at grid layer ~1. Results are in the
@@ -59,6 +71,19 @@ pub struct PreflightReport {
 pub struct TrapParams {
     /// Ignore regions smaller than this (mm³) — voxel-scale specks aren't print failures.
     pub min_volume_mm3: f32,
+    /// Ignore voids thinner than this (mm) in **every** direction — a void that is nowhere thicker
+    /// than this is a rasterization artifact, not a cup.
+    ///
+    /// The voxelizer deliberately over-seals (any nonzero coverage = solid, see `build_occupancy`),
+    /// so two model surfaces passing within about a cell get bridged: a crevice that is wide open in
+    /// reality — a tail resting against a body — can read as sealed at both ends.
+    ///
+    /// Deliberately a **physical** threshold rather than a voxel count. Cells range from the 0.3 mm
+    /// floor on a miniature to ~0.8 mm on a full-plate print, so a fixed "erode once" rule would
+    /// silently get 3× more aggressive as models grow and start discarding millimetre-scale voids.
+    /// Expressed in mm the rule means the same thing at every size — and at coarse resolution, where
+    /// a single cell already exceeds it, it correctly becomes a no-op.
+    pub min_thickness_mm: f32,
     /// Per-axis cell cap (bounds memory: 256³ ≈ 16 M cells × a few masks ≈ tens of MB).
     pub max_cells_per_axis: usize,
     /// Floor on the voxel edge (mm); the grid never gets finer than this even for tiny models.
@@ -69,6 +94,9 @@ impl Default for TrapParams {
     fn default() -> Self {
         Self {
             min_volume_mm3: 1.0,
+            // Well under the 1.9 mm default hollow wall (so real cavities are never at risk) and
+            // above the 0.3 mm cell floor (so it can actually filter at fine resolutions).
+            min_thickness_mm: 0.5,
             max_cells_per_axis: 256,
             min_cell_mm: 0.3,
         }
@@ -80,7 +108,13 @@ impl Default for TrapParams {
 /// cell (0,0)'s min corner; the whole grid is shifted up by `shift_z` (subtract it to un-shift Z),
 /// with a one-cell empty margin on every face.
 struct Occupancy {
-    occ: Vec<bool>,
+    /// **Model only** — base mesh + hollow shell + drain holes, with supports/raft deliberately
+    /// left out. What the trap flood reads (see the module doc for why).
+    occ_model: Vec<bool>,
+    /// **Everything that prints**, supports and raft included — what island grounding reads.
+    /// `None` when the caller only asked for traps, since rasterizing the support soup is the
+    /// expensive half of the job.
+    occ_full: Option<Vec<bool>>,
     nx: usize,
     ny: usize,
     nz: usize,
@@ -90,9 +124,19 @@ struct Occupancy {
     shift_z: f32,
 }
 
-/// Voxelize `models` (each positioned, with hollow shell + drain holes + any supports attached)
-/// through the export compositor, so the grid reflects exactly what prints. `None` for no geometry.
-fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Occupancy> {
+/// Voxelize `models` through the export compositor into **one frame, two masks**: the model-only
+/// mask that traps read, and — when `want_full` — the everything-that-prints mask that islands read.
+/// `None` for no geometry.
+///
+/// One frame for both: sizing always comes from the full geometry, so cell size, origin, `shift_z`
+/// and dimensions are identical between the masks and the index math stays single-sourced. The
+/// model-only mask just carries extra empty margin where the supports were, which is harmless — it
+/// is exterior, and the trap flood reaches it from the boundary.
+fn build_occupancy(
+    models: &[PositionedModel],
+    params: &TrapParams,
+    want_full: bool,
+) -> Option<Occupancy> {
     // Size the grid to the **full printable geometry** (base mesh + hollow shell + supports/raft),
     // not just the base mesh — `world_aabb` alone drops the supports/raft, so island grounding
     // would never see what actually anchors the model (and the whole model would read as floating).
@@ -113,7 +157,21 @@ fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Oc
         return None;
     }
 
-    let shifted: Vec<PositionedModel> = models.iter().map(|m| shifted_up(m, shift_z)).collect();
+    // The trap grid sees the model as modelled — hollow shell and drain holes in, supports and raft
+    // out. A trap is a property of the *model's* geometry: it's what a drain hole can fix. Supports
+    // are dropped *before* the shift, since `shifted_up` transforms every support solid and this
+    // mask has no use for them.
+    let model_only: Vec<PositionedModel> = models
+        .iter()
+        .map(|m| {
+            let mut bare = m.clone();
+            bare.supports = None;
+            shifted_up(&bare, shift_z)
+        })
+        .collect();
+    // Only a caller that wants islands pays to shift and rasterize the support soup.
+    let shifted: Option<Vec<PositionedModel>> =
+        want_full.then(|| models.iter().map(|m| shifted_up(m, shift_z)).collect());
 
     let sp = SliceParams {
         resolution: Resolution::new(nx as u32, ny as u32),
@@ -133,9 +191,7 @@ fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Oc
         // could open a false drain channel or detach a feature that prints fine.
         xy_compensation_mm: [0.0, 0.0],
     };
-    let slicer = MultiSlicer::new(&shifted);
-    let mut occ = vec![false; nx * ny * nz];
-    for k in 0..nz {
+    let fill = |slicer: &MultiSlicer, k: usize, occ: &mut [bool]| {
         if let Ok(layer) = slicer.slice_layer(k as u32, &sp) {
             let base = k * ny * nx;
             for (idx, &px) in layer.bitmap.pixels.iter().enumerate() {
@@ -144,9 +200,21 @@ fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Oc
                 }
             }
         }
+    };
+
+    let model_slicer = MultiSlicer::new(&model_only);
+    let full_slicer = shifted.as_ref().map(|s| MultiSlicer::new(s));
+    let mut occ_model = vec![false; nx * ny * nz];
+    let mut occ_full = want_full.then(|| vec![false; nx * ny * nz]);
+    for k in 0..nz {
+        fill(&model_slicer, k, &mut occ_model);
+        if let (Some(s), Some(o)) = (full_slicer.as_ref(), occ_full.as_mut()) {
+            fill(s, k, o);
+        }
     }
     Some(Occupancy {
-        occ,
+        occ_model,
+        occ_full,
         nx,
         ny,
         nz,
@@ -192,7 +260,7 @@ fn shifted_up(m: &PositionedModel, dz: f32) -> PositionedModel {
 
 /// Detect resin traps in the union of `models`. Empty when there's no geometry.
 pub fn detect_resin_traps(models: &[PositionedModel], params: &TrapParams) -> Vec<ResinTrap> {
-    match build_occupancy(models, params) {
+    match build_occupancy(models, params, false) {
         Some(g) => traps_in_occupancy(&g, params),
         None => Vec::new(),
     }
@@ -203,7 +271,7 @@ pub fn detect_resin_traps(models: &[PositionedModel], params: &TrapParams) -> Ve
 /// Supports must be attached for the island grounding to see what actually anchors the model; they
 /// don't affect traps (thin exterior geometry can't seal a cavity), so one grid serves both.
 pub fn detect_preflight(models: &[PositionedModel], params: &TrapParams) -> PreflightReport {
-    match build_occupancy(models, params) {
+    match build_occupancy(models, params, true) {
         Some(g) => PreflightReport {
             traps: traps_in_occupancy(&g, params),
             islands: islands_in_occupancy(&g),
@@ -308,6 +376,13 @@ fn detect_in_occupancy(
                 if comp.len() < min_cells {
                     continue;
                 }
+                // Thin-void guard: a void that is nowhere thicker than `min_thickness_mm` is an
+                // artifact of the over-sealing voxelizer bridging two near-touching surfaces, not a
+                // cup. Volume alone can't tell them apart — a one-cell-thick sheet spanning a whole
+                // model has plenty of volume.
+                if thickness_cells(&comp, nx, ny, nz) as f32 * cell < params.min_thickness_mm {
+                    continue;
+                }
                 let (aabb, centroid, volume_mm3) = region_from_cells(&comp, cell, ox, oy, shift_z);
                 traps.push(ResinTrap {
                     aabb,
@@ -320,6 +395,73 @@ fn detect_in_occupancy(
     // Biggest first — the most important one to drain.
     traps.sort_by(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));
     traps
+}
+
+/// The up-to-six 6-connected neighbours of a cell, clipped to the grid.
+fn neighbours6(
+    i: usize,
+    j: usize,
+    k: usize,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    [
+        (i > 0).then(|| (i - 1, j, k)),
+        (i + 1 < nx).then_some((i + 1, j, k)),
+        (j > 0).then(|| (i, j - 1, k)),
+        (j + 1 < ny).then_some((i, j + 1, k)),
+        (k > 0).then(|| (i, j, k - 1)),
+        (k + 1 < nz).then_some((i, j, k + 1)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Approximate thickness of a component, in cells — how deep its fattest part is.
+///
+/// A multi-source 6-connected BFS inward from the component's own surface gives every cell its
+/// city-block distance to the outside (surface cells are 1). The deepest cell sits at `d_max`, so
+/// the component is about `2·d_max − 1` cells thick. Even thicknesses read one cell low (a 2-thick
+/// slab has no interior, so it reports 1) — that errs toward *dropping*, the safe direction for a
+/// filter whose job is removing artifacts.
+///
+/// Membership is a set over the component's own cells rather than a grid-sized scratch buffer:
+/// components are small next to the grid (which can be 16 M cells), so this keeps the pre-flight's
+/// memory budget where the doc says it is.
+fn thickness_cells(comp: &[(usize, usize, usize)], nx: usize, ny: usize, nz: usize) -> usize {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+    let inside: HashSet<usize> = comp.iter().map(|&(i, j, k)| idx(i, j, k)).collect();
+
+    // Seed every cell that touches the outside — fewer than six in-component neighbours means either
+    // a neighbouring solid cell or the grid edge.
+    let mut dist: HashMap<usize, usize> = HashMap::new();
+    let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
+    for &(i, j, k) in comp {
+        let inner = neighbours6(i, j, k, nx, ny, nz)
+            .filter(|&(a, b, c)| inside.contains(&idx(a, b, c)))
+            .count();
+        if inner < 6 {
+            dist.insert(idx(i, j, k), 1);
+            queue.push_back((i, j, k));
+        }
+    }
+
+    let mut d_max = 0;
+    while let Some((i, j, k)) = queue.pop_front() {
+        let d = dist[&idx(i, j, k)];
+        d_max = d_max.max(d);
+        for (a, b, c) in neighbours6(i, j, k, nx, ny, nz) {
+            let nc = idx(a, b, c);
+            if inside.contains(&nc) && !dist.contains_key(&nc) {
+                dist.insert(nc, d + 1);
+                queue.push_back((a, b, c));
+            }
+        }
+    }
+    // A component with no surface cells is impossible (the grid is padded), but don't underflow.
+    (2 * d_max).saturating_sub(1)
 }
 
 /// 6-connected flood over empty cells, marking `reached`.
@@ -365,11 +507,25 @@ fn flood(
 /// cores below (which the unit tests drive directly on hand-built grids).
 fn traps_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<ResinTrap> {
     detect_in_occupancy(
-        &g.occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z, params,
+        &g.occ_model,
+        g.nx,
+        g.ny,
+        g.nz,
+        g.cell,
+        g.ox,
+        g.oy,
+        g.shift_z,
+        params,
     )
 }
+/// Islands need the supports attached; a caller that built a trap-only grid has no island answer to
+/// give, so it reports none rather than reading the model-only mask (which would flag every
+/// supported model as one giant floating island).
 fn islands_in_occupancy(g: &Occupancy) -> Vec<Island> {
-    islands_in_grid(&g.occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z)
+    match g.occ_full.as_ref() {
+        Some(occ) => islands_in_grid(occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z),
+        None => Vec::new(),
+    }
 }
 
 /// Drop island components smaller than this many cells — a stray edge voxel (the AA "any coverage =
@@ -690,6 +846,103 @@ mod tests {
         assert!(
             detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default()).is_empty(),
             "a drained cavity must no longer trap"
+        );
+    }
+
+    /// **The support-forest false positive** (2026-07, from a real cali-dragon plate): a cage of
+    /// support pillars enclosing open air must NOT read as a resin trap, while a genuinely sealed
+    /// model cavity in the same scene still must.
+    ///
+    /// At the 0.3 mm cell floor, pillars fattened by the "any coverage = solid" rule close the gaps
+    /// between them into walls, and the channel between them becomes an unreachable empty region.
+    /// It is not a trap in any useful sense: resin drains freely between real pillars, and you
+    /// cannot drill a drain hole into the gap — the only remedy the UI offers.
+    #[test]
+    fn a_support_cage_around_open_air_is_not_a_trap() {
+        // A support cage enclosing a 1.5 mm column of open air: four braced walls around it, the
+        // raft below and the model above. Each piece is its own solid, as `realize` emits them.
+        // Deliberately sealed by construction rather than by relying on voxel over-seal, so the
+        // test states the invariant directly: **supports enclosing air are never a trap**, however
+        // tightly they close. The void is 1.5 mm across, far above `min_thickness_mm`, so only
+        // excluding supports can clear it — the thickness guard must not be what saves this.
+        let solids = vec![
+            box_mesh(Vec3::new(0.4, 0.4, 0.0), Vec3::new(2.7, 0.6, 12.0)), // wall -Y
+            box_mesh(Vec3::new(0.4, 2.5, 0.0), Vec3::new(2.7, 0.6, 12.0)), // wall +Y
+            box_mesh(Vec3::new(0.4, 1.0, 0.0), Vec3::new(0.6, 1.5, 12.0)), // wall -X
+            box_mesh(Vec3::new(2.5, 1.0, 0.0), Vec3::new(0.6, 1.5, 12.0)), // wall +X
+            box_mesh(Vec3::new(0.4, 0.4, 0.0), Vec3::new(2.7, 2.7, 0.6)),  // raft slab below
+            box_mesh(Vec3::new(0.4, 0.4, 11.4), Vec3::new(2.7, 2.7, 0.6)), // model above
+        ];
+
+        // A hollowed box elsewhere on the plate, sealed → exactly one *real* trap to find.
+        let outer = box_mesh(Vec3::new(10.0, 0.0, 0.0), Vec3::splat(10.0));
+        let inner = box_mesh(Vec3::new(12.0, 2.0, 2.0), Vec3::splat(6.0));
+        let mut pm = PositionedModel::new(outer);
+        pm.hollow_shell = Some(inner);
+        pm.supports = Some(oni_geo::support::SupportStructure {
+            solids,
+            ..Default::default()
+        });
+
+        let traps = detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default());
+        assert_eq!(
+            traps.len(),
+            1,
+            "the model's cavity is a trap; the support cage is not — got {} traps at {:?}",
+            traps.len(),
+            traps.iter().map(|t| t.centroid).collect::<Vec<_>>(),
+        );
+        // And it's the model's cavity, not the cage (which sits down at x < 2).
+        assert!(
+            traps[0].centroid.x > 10.0,
+            "trap should be the model cavity, got centroid {:?}",
+            traps[0].centroid
+        );
+    }
+
+    /// The thickness guard is **physical**, not a voxel count: the same one-cell-thick void is
+    /// dropped when a cell is finer than `min_thickness_mm` and kept when a cell already exceeds it.
+    /// A bare one-step erosion would drop both, silently discarding millimetre-scale voids on large
+    /// prints where cells are coarse.
+    #[test]
+    fn thin_void_filter_is_a_physical_threshold_not_a_cell_count() {
+        // A 1-cell-thick sealed slot: 6 wide × 6 deep × 1 tall, inside a solid block.
+        let (nx, ny, nz) = (11, 11, 11);
+        let solid = |i: usize, j: usize, k: usize| {
+            (1..=9).contains(&i) && (1..=9).contains(&j) && (1..=9).contains(&k)
+        };
+        let slot =
+            |i: usize, j: usize, k: usize| (2..=7).contains(&i) && (2..=7).contains(&j) && k == 5;
+        let occ = grid(nx, ny, nz, |i, j, k| solid(i, j, k) && !slot(i, j, k));
+
+        let at_cell = |cell: f32| {
+            detect_in_occupancy(
+                &occ,
+                nx,
+                ny,
+                nz,
+                cell,
+                0.0,
+                0.0,
+                0.0,
+                &TrapParams {
+                    min_volume_mm3: 0.0,
+                    min_thickness_mm: 0.5,
+                    ..Default::default()
+                },
+            )
+        };
+        // Fine cells: the slot is 0.2 mm thick — under the threshold, so it's a rasterization
+        // artifact and gets dropped.
+        assert!(
+            at_cell(0.2).is_empty(),
+            "a 0.2 mm-thick void is below the 0.5 mm threshold"
+        );
+        // Coarse cells: the very same slot is now 1 mm thick — a real void, and kept.
+        assert_eq!(
+            at_cell(1.0).len(),
+            1,
+            "a 1 mm-thick void is above the threshold and must survive"
         );
     }
 

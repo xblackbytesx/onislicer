@@ -263,8 +263,37 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   makes each finding a discrete "missing support here" spot the camera can jump to (see the browser
   below), instead of one giant AABB that (before) engulfed the whole model. The carried-up dilation
   lets steep-but-attached features stay grounded on the coarse grid (matching the support detector's
-  3×3-dilation tolerance). One grid serves both: **supports are attached** (islands need them to see
-  what anchors the model) and thin exterior geometry can't seal a cavity, so traps are unaffected.
+  3×3-dilation tolerance).
+  **One grid frame, two masks (2026-07 — corrects an assumption that was simply wrong).** The two
+  checks used to share a single mask, justified as "islands need the supports attached, and thin
+  exterior geometry can't seal a cavity, so traps are unaffected." **It can seal a cavity.** A
+  heavily-supported dragon reported a resin trap standing in open air *beside* the model, drawn as a
+  tall razor-thin box parallel to the pillars, its magenta marker nowhere near the mesh:
+  at the 0.3 mm cell floor (a 57 mm print → 57/256 = 0.22, so the floor wins) a braced support
+  forest — 1.2 mm pillars on 3 mm spacing, cross-braced every 3 mm, every surface fattened a cell by
+  the over-seal rule below — rasterizes into closed walls, and the channel between two pillars becomes
+  an unreachable empty region. So now: **traps flood the model-only mask** (base + hollow + drains,
+  **supports/raft excluded**), **islands read the full mask** (supports attached — grounding must see
+  what anchors the model). The deciding argument is *actionability*: the UI's remedy is "drain each
+  magenta box" and traps gate Slice behind a modal, but you cannot drill a drain hole into the gap
+  between two pillars — a trap must be a property of the **model's** geometry. Both masks share one
+  frame (sizing still from `full_world_aabb`), so cell/origin/`shift_z` stay single-sourced; the extra
+  pass is the *cheap* one (model triangles only, no tessellated support soup). `build_occupancy` skips
+  the full mask entirely for trap-only callers.
+  **Thin-void guard (`TrapParams.min_thickness_mm`, default 0.5 mm).** Second layer, since the
+  over-seal rule also bridges two *model* surfaces passing within a cell (a tail resting on a body),
+  sealing a crevice that's wide open in reality. A component is dropped when it is nowhere thicker
+  than the threshold — thickness from a multi-source BFS inward from the component's own surface
+  (`thickness_cells`: deepest cell at `d_max` ⇒ ≈ `2·d_max−1` cells; even thicknesses read one low,
+  erring toward dropping). Deliberately **physical, not a voxel count**: cells run 0.3 mm on a
+  miniature to ~0.8 mm on a full plate, so a fixed "erode once" rule (≥3 cells) would silently get 3×
+  more aggressive as models grow and start discarding millimetre-scale voids; in mm it means the same
+  thing at every size and correctly becomes a **no-op** where one cell already exceeds it. Honest
+  framing: this one is a **heuristic**, not a correctness fix — a genuinely sealed thin gap is the
+  classic suction geometry (slot flow resistance goes as ~1/h³), so the threshold stays well under the
+  1.9 mm default hollow wall. Regression-tested both ways (a support cage around open air yields no
+  trap while a real cavity in the same scene still does; the same one-cell void is dropped at a fine
+  cell and kept at a coarse one).
   Traps report world AABB + centroid + volume; capped at 256³ cells (min 0.3 mm), min-volume +
   4-cell floors (and `MIN_ISLAND_CELLS`) drop specks. **THE GOTCHA
   (learned the hard way for traps):** the scanline rasterizer drops a whole row when a triangle
@@ -323,10 +352,10 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   it **auto-runs** first (`pending_slice`), then `gate_or_slice` collects issues (over-height, mesh,
   traps, islands) and, if any, raises the **`preflight_gate_window` acknowledgment modal** — "Slice
   anyway" / "Cancel". Printing is **never hard-blocked** (your call), but you always see the warning
-  first; a clean plate slices with no modal. Verified end-to-end: one voxelization finds a trap +
-  an island together; a floating box is flagged, the same box on the plate is grounded, a pillar
-  clears it. Follow-ups: suction-cup detection (open-bottom cups that seal enough to suck — the trap
-  flood only catches fully-enclosed voids), click-a-region-to-fix.
+  first; a clean plate slices with no modal. Verified end-to-end: one grid finds a trap + an island
+  together; a floating box is flagged, the same box on the plate is grounded, a pillar clears it.
+  Follow-ups: suction-cup detection (open-bottom cups that seal enough to suck — the trap flood only
+  catches fully-enclosed voids), click-a-region-to-fix.
 - **Auto-orient** (`oni-geo/src/orient.rs`, `best_orientation`). Rotates a model to minimize the
   area needing support. **Objective = supported overhang area** — the exact criterion the generator
   uses (`normal·down > cos(overhang_angle)`), so minimizing it minimizes the support points (and
@@ -375,9 +404,36 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   `elegoo-standard-grey`. `short_names_are_shared_across_variants_of_one_bottle` pins that so nobody
   later "fixes" it into a uniqueness constraint. Layer height rides in the **filename only**, never in
   `short_name` (which describes products/hardware, not settings) — and it has to, or the 35 and 50 µm
-  exports of one bottle would be indistinguishable. **Known gap:** `.goo` still writes
-  `printing_time = 0` (`goo.rs`), so the printer's own display shows no estimate; feeding the same
-  seconds through `PrintArtifactMeta` is the natural follow-up.
+  exports of one bottle would be indistinguishable. (The former known gap — `.goo` writing
+  `printing_time = 0` — is **closed**; see the print-time-model bullet below.)
+- **The print-time model** (`impl PrintSettings` in `oni-profiles`, 2026-07). One implementation,
+  three consumers: the app's pre-slice **estimate**, the simulator's per-layer **clock**, and the
+  **`printing_time`** stamped into the `.goo` header. A layer costs its exposure plus a fixed
+  `layer_motion_seconds()` overhead (lift + retract at mm/**min** speeds, both rests, light-off
+  delay); only `layer_exposure_seconds(i)` varies — bottom layers, then `transition_layers` ramping
+  `k/(t+1)` of the way toward normal (so the ramp approaches but never *reaches* `normal_s`), then
+  normal. `estimated_print_seconds(layers)` is the total.
+  **It lives on `PrintSettings`, not in the app**, for a specific reason: the number the machine
+  displays disagreeing with the number the app quoted is the kind of small lie that erodes trust in
+  every other estimate — so there is one model and the app's two copies were deleted in favour of it.
+  It also means the writer needs **no new plumbing**: `PrintArtifactMeta` already carries `settings`
+  + `layer_count`, so `goo.rs` derives the figure itself and the **CLI gets a correct print time for
+  free** (the field-on-meta approach originally sketched would have left CLI exports at 0). Guards:
+  zero/unset speeds contribute 0 rather than `inf` (a bad profile skews an estimate, never poisons
+  it), `as u32` saturates and maps NaN to 0, and `header_carries_the_print_time_estimate` locates the
+  field from the end of the fixed header with the `header_size` field asserted first as an anchor, so
+  a layout shift fails loudly instead of silently reading a neighbouring float.
+  **Two neighbours still zero, deliberately:** `.goo`'s `total_volume`/`total_weight`/`total_price`
+  can't be derived from `PrintArtifactMeta` (they need scene geometry — the app has them in
+  `print_estimate`, so they *would* need the field-plumbing), and **`.ctb`'s `print_time_s` is still
+  0** — the identical one-liner, left for a deliberate call rather than taken silently.
+  **Known discrepancy (unfixed, needs hardware):** `write_layer_content` writes bottom-or-normal
+  exposure per layer with **no transition ramp**, while the header declares `transition_layers` and
+  the model above ramps. Whether the machine ramps from the header field or executes the per-layer
+  table is untested on real hardware, and writing the ramp into the table would *double-apply* it if
+  the former is true. Metadata is safe to be wrong; cure times are not — so this stays as-is until
+  someone confirms on a printer. Cost of the mismatch is a few seconds of over-estimate on a
+  multi-hour print.
 - **Mesh health + repair** (`oni-geo/src/repair.rs`). STL is triangle soup with no shared vertices, so
   both steps first **weld** coincident vertices, then build an **edge→face adjacency** map. Welding uses a
   spatial hash with a **3×3×3 neighbour search** (`tol = max_dim·1e-5`) so copies of a point that straddle a
@@ -567,8 +623,11 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   black/white/grey chunks only — **not** the optional diff-from-previous chunk (tag 0b10) the
   reference uses to compress grey *gradients*; our output stays valid (round-trip proves it) but is
   larger for anti-aliased layers. Adding diff-compression (smaller AA files + full byte-identity) is
-  a planned optimization. **Still confirm on hardware / in UVtools**: the per-layer `data_len`
-  convention (currently marker+data+checksum) and lift-speed units (mm/min vs mm/s) are the likely tweaks.
+  a planned optimization. `printing_time` carries a real estimate as of 2026-07 (see the
+  print-time-model bullet); `total_volume`/`weight`/`price` are still 0. **Still confirm on hardware
+  / in UVtools**: the per-layer `data_len` convention (currently marker+data+checksum), lift-speed
+  units (mm/min vs mm/s), and whether the machine ramps transition exposures from the header field
+  or from the per-layer table (we write no ramp per layer) are the likely tweaks.
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
 - **`.ctb`**: `oni-formats/src/ctb.rs` writes **unencrypted** CTB (magic `0x12FD0086` v2,

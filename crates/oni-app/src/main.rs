@@ -2617,66 +2617,28 @@ impl App {
             * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
     }
 
-    /// Cumulative print time (seconds) at the end of each layer, from the active resin's exposure +
-    /// lift/retract + rest settings; `last()` is the total estimated print time.
+    /// Cumulative print time (seconds) at the end of each layer; `last()` is the total estimated
+    /// print time. Drives the simulator's clock.
+    ///
+    /// The model itself lives on `PrintSettings` (`oni-profiles`) — shared with the estimate
+    /// below *and* with the `printing_time` the format writers stamp into the file, so the machine's
+    /// own display can't contradict the number the app quoted.
     fn estimate_layer_times(&self) -> Vec<f32> {
         let s = self.settings_from_ui();
-        let n = self.layer_count as usize;
-        let bottom = s.bottom_layers as usize;
-        let trans = s.exposure.transition_layers as usize;
-        let per_min = |v: f32| if v > 0.0 { 60.0 / v } else { 0.0 }; // mm-per-min speed → s-per-mm
-        let lift_up = s.lift.lift_height_mm * per_min(s.lift.lift_speed_mm_min);
-        let lift_down = s.lift.lift_height_mm * per_min(s.lift.retract_speed_mm_min);
-        let motion = lift_up
-            + lift_down
-            + s.lift.rest_before_lift_s
-            + s.lift.rest_after_lift_s
-            + s.exposure.light_off_delay_s;
-        let mut cum = Vec::with_capacity(n);
+        let mut cum = Vec::with_capacity(self.layer_count as usize);
         let mut t = 0.0f32;
-        for i in 0..n {
-            let exposure = if i < bottom {
-                s.exposure.bottom_s
-            } else if trans > 0 && i < bottom + trans {
-                let k = (i - bottom + 1) as f32 / (trans + 1) as f32;
-                s.exposure.bottom_s + (s.exposure.normal_s - s.exposure.bottom_s) * k
-            } else {
-                s.exposure.normal_s
-            };
-            t += exposure + motion;
+        for i in 0..self.layer_count {
+            t += s.layer_seconds(i);
             cum.push(t);
         }
         cum
     }
 
-    /// Total print time (seconds) for `layers` layers, from the resin's exposure + the lift/retract
-    /// motion per layer — the same model `estimate_layer_times` accumulates, as a closed total.
+    /// Total print time (seconds) for `layers` layers — the closed form of the same model
+    /// `estimate_layer_times` accumulates.
     fn estimate_total_seconds(&self, layers: usize) -> f32 {
-        if layers == 0 {
-            return 0.0;
-        }
-        let s = self.settings_from_ui();
-        let bottom = s.bottom_layers as usize;
-        let trans = s.exposure.transition_layers as usize;
-        let per_min = |v: f32| if v > 0.0 { 60.0 / v } else { 0.0 };
-        let motion = s.lift.lift_height_mm * per_min(s.lift.lift_speed_mm_min)
-            + s.lift.lift_height_mm * per_min(s.lift.retract_speed_mm_min)
-            + s.lift.rest_before_lift_s
-            + s.lift.rest_after_lift_s
-            + s.exposure.light_off_delay_s;
-        let mut t = 0.0f32;
-        for i in 0..layers {
-            let exposure = if i < bottom {
-                s.exposure.bottom_s
-            } else if trans > 0 && i < bottom + trans {
-                let k = (i - bottom + 1) as f32 / (trans + 1) as f32;
-                s.exposure.bottom_s + (s.exposure.normal_s - s.exposure.bottom_s) * k
-            } else {
-                s.exposure.normal_s
-            };
-            t += exposure + motion;
-        }
-        t
+        self.settings_from_ui()
+            .estimated_print_seconds(layers as u32)
     }
 
     /// Pre-slice estimate of resin volume / weight / cost / time from the current scene + resin.
