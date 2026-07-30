@@ -778,10 +778,18 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   comes from **one resolution-independent drawing** in `packaging/icongen/` (workspace-`exclude`d dev
   tool, `make icons`) which emits png/ico/icns at every size — no resampling; `--preview` renders a
   magnified 16/24/32/48 sheet to check small-size legibility. `oni-app` verified to `cargo check`
-  cleanly for linux-gnu, windows-gnu **and** aarch64-apple-darwin. **`accesskit` was also restored** to the eframe feature
-  list (another `default-features = false` casualty) — it bridges egui to the platform accessibility
-  APIs (AT-SPI / UIA / macOS a11y), pulling in `accesskit_unix`/`_windows`/`_macos`. **Lesson:** when
-  eframe's defaults are off, audit its `default = [...]` list on upgrade — losing an entry is silent. **Encrypted `.ctb` (`0x12FD0107` "CBT", v4) done** (`ctb_encrypted.rs`; see Format notes) —
+  cleanly for linux-gnu, windows-gnu **and** aarch64-apple-darwin. **`accesskit` is deliberately OFF**
+  (2026-07): it was briefly restored as a lost `default-features = false` casualty (it bridges egui to
+  AT-SPI / UIA / macOS a11y via `accesskit_unix`/`_windows`/`_macos`), then **reverted the same month
+  for performance** — with an assistive-tech client attached (the default on a KDE/GNOME session with
+  AT-SPI running) egui allocates an accessibility node for **every widget on every frame**
+  (`egui/context.rs:1170`) and ships a full `TreeUpdate` per frame (`context.rs:2309`), and
+  `accesskit_unix` spawns a thread that blocks on a D-Bus connection to the a11y bus at window
+  creation; on this widget-dense UI that made startup and general interaction visibly sluggish.
+  Re-enable only behind an opt-in build flag, measured with an AT client actually connected (full
+  rationale in the workspace `Cargo.toml` comment). **Lesson stands:** when eframe's defaults are off,
+  audit its `default = [...]` list on upgrade — losing an entry is silent; this one is the documented
+  exception, dropped on purpose. **Encrypted `.ctb` (`0x12FD0107` "CBT", v4) done** (`ctb_encrypted.rs`; see Format notes) —
   unblocks the newest ChiTu boards (Saturn 4 / Mars 5). Next: golden-file format tests, expanded
   (Chitubox/Anycubic/Phrozen) profiles with `default_format=ctb`.
 - Phase 3: web/remote (`oni-proto`/`-client`/`-server` + TS/three.js frontend), community profile library.

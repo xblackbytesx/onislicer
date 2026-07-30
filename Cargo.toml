@@ -43,9 +43,15 @@ env_logger = "0.11"
 # `x11` + `wayland` both on so the binary runs on either Linux session, and so the X11 backend exists
 # for the XWayland fallback — winit has NO file drag-and-drop on native Wayland (egui#1563/winit#1881),
 # so drops only work under X11/XWayland.
-# `accesskit` is an eframe default we'd lost to `default-features = false` — it wires egui into the
-# platform accessibility APIs (screen readers / AT-SPI, UIA), so re-listed explicitly.
-eframe = { version = "0.29", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu", "persistence", "wayland", "x11"] }
+# `accesskit` (screen-reader / AT-SPI / UIA support) is deliberately **OFF**. It was briefly enabled
+# 2026-07 and reverted the same day: whenever an assistive-tech client is attached — which is the
+# default on a KDE/GNOME session with AT-SPI running — egui allocates an accessibility node for
+# **every widget on every frame** (`egui/context.rs:1170`) and ships a full `TreeUpdate`
+# (`context.rs:2309`), and `accesskit_unix` additionally spawns a thread that blocks on a D-Bus
+# connection to the a11y bus at window creation. On this widget-dense UI that turned startup and
+# general interaction sluggish, which is exactly what this project exists not to be. Re-enable only
+# behind an opt-in build flag, and measure with an AT client actually connected.
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wgpu", "persistence", "wayland", "x11"] }
 egui = "0.29"
 # Direct (Linux-only) winit dep purely to switch **one feature** on for the winit eframe already uses:
 # `wayland-csd-adwaita`, winit's client-side-decoration renderer. eframe's own `wayland` feature doesn't
