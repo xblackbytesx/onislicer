@@ -195,9 +195,10 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     u16be(out, 255)?;
     boolb(out, false)?; // advance_mode
     u32be(out, print_time_s)?; // printing_time
-    f32be(out, 0.0)?; // total_volume
-    f32be(out, 0.0)?; // total_weight
-    f32be(out, 0.0)?; // total_price
+                               // Resin usage, straight from `meta` — 0 stays 0, which is this field's own "unknown".
+    f32be(out, meta.volume_ml)?; // total_volume
+    f32be(out, meta.weight_g)?; // total_weight
+    f32be(out, meta.cost)?; // total_price
     sstr(out, "$", 8)?; // price_unit
                         // header size, grey-scale flag, transition layers
     u32be(out, HEADER_SIZE as u32)?;
@@ -372,6 +373,9 @@ mod tests {
             pixel_size_um: printer.pixel_size(),
             layer_height_um: settings.layer_height_um,
             layer_count,
+            volume_ml: 12.5,
+            weight_g: 13.75,
+            cost: 0.62,
             previews: Vec::new(),
             printer,
             settings,
@@ -426,6 +430,30 @@ mod tests {
             (3_000..100_000).contains(&written),
             "implausible print time: {written}s"
         );
+    }
+
+    /// Resin usage has to reach the header — the printer shows these on its display before you start
+    /// the job, and they sat hardcoded at 0 until 2026-07. Located from the end of the fixed header
+    /// like the print time, with the same `header_size` anchor.
+    #[test]
+    fn header_carries_the_resin_usage() {
+        const TAIL: usize = 4 + 4 + 4 + 8 + 4 + 1 + 2;
+        let meta = sample_meta(100);
+        let mut buf = Vec::new();
+        write_header(&meta, &mut buf).unwrap();
+        let be32 = |at: usize| u32::from_be_bytes(buf[at..at + 4].try_into().unwrap());
+        let bef32 = |at: usize| f32::from_be_bytes(buf[at..at + 4].try_into().unwrap());
+
+        assert_eq!(
+            be32(HEADER_SIZE - 7),
+            HEADER_SIZE as u32,
+            "offset anchor: the header_size field moved"
+        );
+        // volume / weight / price sit immediately after printing_time.
+        let at = HEADER_SIZE - TAIL;
+        assert!((bef32(at) - 12.5).abs() < 1e-4, "total_volume");
+        assert!((bef32(at + 4) - 13.75).abs() < 1e-4, "total_weight");
+        assert!((bef32(at + 8) - 0.62).abs() < 1e-4, "total_price");
     }
 
     /// The estimate has to describe *this* job: twice the layers, and the stamped time follows.

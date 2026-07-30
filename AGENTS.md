@@ -508,10 +508,17 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   it), `as u32` saturates and maps NaN to 0, and `header_carries_the_print_time_estimate` locates the
   field from the end of the fixed header with the `header_size` field asserted first as an anchor, so
   a layout shift fails loudly instead of silently reading a neighbouring float.
-  **Two neighbours still zero, deliberately:** `.goo`'s `total_volume`/`total_weight`/`total_price`
-  can't be derived from `PrintArtifactMeta` (they need scene geometry — the app has them in
-  `print_estimate`, so they *would* need the field-plumbing), and **`.ctb`'s `print_time_s` is still
-  0** — the identical one-liner, left for a deliberate call rather than taken silently.
+  **Resin usage followed the same principle, one step later** (`meta.volume_ml`/`weight_g`/`cost` →
+  `.goo`'s `total_volume`/`total_weight`/`total_price`, 2026-07). Unlike the time these genuinely
+  *can't* be derived from settings — volume needs the scene's geometry, weight and cost need the
+  resin — so they are carried on `PrintArtifactMeta`, with **0 meaning "unknown"** (the fields' own
+  convention; better a zero than an invented number). The volume itself comes from
+  **`PositionedModel::cured_volume_mm3`** in `oni-geo` — solid − hollow cavity + support solids,
+  the local mesh's `signed_volume` scaled by **`|det(transform)|`** (the exact volume factor of any
+  affine map, so per-axis scale needs no special case). `App::print_estimate` was rewritten onto that
+  same function, so the figure on screen and the figure the printer displays are **one calculation**,
+  not two that agree. Density/price ride on `JobConfig`, so the **CLI fills them too**.
+  Still zero: **`.ctb`'s `print_time_s`** — the identical one-liner, left for a deliberate call.
   **Known discrepancy (unfixed, needs hardware):** `write_layer_content` writes bottom-or-normal
   exposure per layer with **no transition ramp**, while the header declares `transition_layers` and
   the model above ramps. Whether the machine ramps from the header field or executes the per-layer

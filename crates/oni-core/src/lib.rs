@@ -37,16 +37,25 @@ pub struct JobConfig {
     pub printer: PrinterProfile,
     pub settings: PrintSettings,
     pub format: FormatId,
+    /// Resin density (g/ml) and price per litre, used only to turn the geometric volume into the
+    /// weight and cost the output file advertises. **`0` = unknown**, and the corresponding header
+    /// field is then written as 0 rather than guessed — the same convention the app uses to hide its
+    /// cost line. The volume itself needs neither, so it's always written.
+    pub density_g_ml: f32,
+    pub price_per_liter: f32,
 }
 
 impl JobConfig {
-    /// Use the printer's default output format.
+    /// Use the printer's default output format, with no resin density/price (so the file reports
+    /// volume but leaves weight and cost unknown).
     pub fn new(printer: PrinterProfile, settings: PrintSettings) -> Self {
         let format = printer.default_format;
         Self {
             printer,
             settings,
             format,
+            density_g_ml: 0.0,
+            price_per_liter: 0.0,
         }
     }
 }
@@ -100,6 +109,9 @@ pub fn slice_to_writer(
     let triangles = slicer.triangle_count() as u64;
     let writer = writer_for(cfg.format)?;
 
+    // Resin usage from the geometry itself (`PositionedModel::cured_volume_mm3` — the same function
+    // the app's estimate reads, so the figure on screen and the one in the file are one calculation).
+    let volume_ml = models.iter().map(|m| m.cured_volume_mm3()).sum::<f32>() / 1000.0;
     let meta = PrintArtifactMeta {
         printer: cfg.printer.clone(),
         settings: cfg.settings,
@@ -107,6 +119,9 @@ pub fn slice_to_writer(
         pixel_size_um: cfg.printer.pixel_size(),
         layer_height_um: cfg.settings.layer_height_um,
         layer_count: 0, // filled in by the sink once the driver knows it
+        volume_ml,
+        weight_g: volume_ml * cfg.density_g_ml,
+        cost: volume_ml / 1000.0 * cfg.price_per_liter,
         previews: Vec::new(),
     };
 

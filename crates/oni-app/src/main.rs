@@ -2737,37 +2737,18 @@ impl App {
     }
 
     /// Pre-slice estimate of resin volume / weight / cost / time from the current scene + resin.
-    /// **Volume comes from mesh geometry**, not a slice: each object's wall = |model signed volume|
-    /// − |hollow cavity signed volume|, scaled by `× sx·sy·sz`, plus its support + raft
-    /// solids (already world-scaled) — so it updates live and instantly. Time reuses the exposure +
-    /// motion model over the layer count derived from the tallest object; cost/weight use the
-    /// resin's price/density.
+    /// **Volume comes from mesh geometry**, not a slice, via `PositionedModel::cured_volume_mm3` —
+    /// the same function `slice_to_writer` uses for the figure it stamps into the output file, so the
+    /// number on screen and the one the printer displays are one calculation. Time reuses the
+    /// exposure + motion model over the slicer's layer count; cost/weight use the resin's
+    /// price/density.
     fn print_estimate(&self) -> PrintEstimate {
-        let mut vol_mm3 = 0.0f64;
-        for o in &self.objects {
-            // Volume scales by the product of the three factors (the uniform s³, generalized).
-            let s = o.scale_vec();
-            let s3 = (s.x * s.y * s.z) as f64;
-            let model = o.mesh.signed_volume().abs() as f64 * s3;
-            let cavity = o
-                .hollow_shell
-                .as_ref()
-                .map(|m| m.signed_volume().abs() as f64 * s3)
-                .unwrap_or(0.0);
-            let wall = (model - cavity).max(0.0);
-            let supports = o
-                .supports
-                .as_ref()
-                .map(|sup| {
-                    sup.solids
-                        .iter()
-                        .map(|m| m.signed_volume().abs() as f64)
-                        .sum::<f64>()
-                })
-                .unwrap_or(0.0);
-            vol_mm3 += wall + supports;
-        }
-        let volume_ml = (vol_mm3 / 1000.0) as f32; // 1 ml = 1000 mm³
+        let vol_mm3: f32 = self
+            .objects
+            .iter()
+            .map(|o| o.positioned_for_slice().cured_volume_mm3())
+            .sum();
+        let volume_ml = vol_mm3 / 1000.0; // 1 ml = 1000 mm³
         let resin = self.current_resin();
         let density = resin
             .as_ref()
@@ -4479,10 +4460,15 @@ impl App {
             return;
         };
 
+        // The resin's density/price ride along so the file can advertise weight and cost, not just
+        // volume. Absent values stay 0, which is these fields' own "unknown".
+        let resin = self.current_resin();
         let cfg = JobConfig {
             printer,
             settings: self.settings_from_ui(),
             format,
+            density_g_ml: resin.as_ref().map(|r| r.density_g_ml).unwrap_or(0.0),
+            price_per_liter: resin.as_ref().map(|r| r.price_per_liter).unwrap_or(0.0),
         };
 
         // Slice on a background thread so the UI loop stays responsive (otherwise GNOME flags the

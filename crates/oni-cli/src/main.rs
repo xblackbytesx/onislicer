@@ -89,13 +89,17 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         .ok_or_else(|| anyhow!("unknown printer '{}'. Try `oni profiles list`.", a.printer))?;
 
     // Settings precedence: matched print profile > resin baseline > built-in default.
+    // The resin's density/price come along for the usage figures written into the file; with no
+    // resin selected they stay 0, which is those header fields' own "unknown".
+    let mut usage = (0.0f32, 0.0f32);
     let mut settings = if let Some(pp) = &a.print_profile {
-        let (print, _, _) = reg.resolve_print(pp)?;
+        let (print, _, res) = reg.resolve_print(pp)?;
+        usage = (res.density_g_ml, res.price_per_liter);
         print.settings
     } else if let Some(r) = &a.resin {
-        reg.resin(r)
-            .map(|res| res.base)
-            .ok_or_else(|| anyhow!("unknown resin '{r}'"))?
+        let res = reg.resin(r).ok_or_else(|| anyhow!("unknown resin '{r}'"))?;
+        usage = (res.density_g_ml, res.price_per_liter);
+        res.base
     } else {
         default_settings()
     };
@@ -176,6 +180,8 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         printer,
         settings,
         format,
+        density_g_ml: usage.0,
+        price_per_liter: usage.1,
     };
 
     println!(

@@ -144,6 +144,32 @@ impl PositionedModel {
         groups
     }
 
+    /// Cured-resin volume in mm³: the model's solid volume **minus** any hollow cavity, **plus**
+    /// every realized support solid. What actually gets exposed, so it's what the resin estimate and
+    /// the figure written into the output file both need.
+    ///
+    /// The local mesh's signed volume is scaled by `|det(transform)|` — the exact volume factor of
+    /// any affine transform, which handles per-axis scale without needing to know the factors. The
+    /// support solids are already world-space, so they're summed as-is.
+    ///
+    /// Absolute values throughout: an imported STL's winding can't be trusted, and the slicer fills
+    /// even-odd regardless, so the sign carries no meaning here.
+    pub fn cured_volume_mm3(&self) -> f32 {
+        let scale = self.transform.determinant().abs();
+        let solid = self.mesh.signed_volume().abs() * scale;
+        let cavity = self
+            .hollow_shell
+            .as_ref()
+            .map(|m| m.signed_volume().abs() * scale)
+            .unwrap_or(0.0);
+        let supports = self
+            .supports
+            .as_ref()
+            .map(|s| s.solids.iter().map(|m| m.signed_volume().abs()).sum())
+            .unwrap_or(0.0);
+        (solid - cavity).max(0.0) + supports
+    }
+
     /// Translate so the model's lowest point rests on the plate (world z = 0).
     pub fn drop_to_plate(&mut self) {
         if let Some(bb) = self.world_aabb() {
@@ -237,6 +263,43 @@ mod tests {
         assert!((size.y - 6.0).abs() < 1e-3, "y: {}", size.y);
     }
 
+    /// Volume must follow the transform's determinant, so a non-uniformly scaled model reports the
+    /// volume it will actually cure — and a hollow cavity comes back off it.
+    #[test]
+    fn cured_volume_tracks_scale_and_hollowing() {
+        let outer = box_mesh(Vec3::splat(10.0)); // 1000 mm³
+        let mut m = place_on_plate(outer, Vec3::ONE, [0.0; 3], Vec3::ZERO);
+        assert!((m.cured_volume_mm3() - 1000.0).abs() < 1e-2);
+
+        // 2 × 1 × 3 per-axis scale ⇒ 6× the volume.
+        let scaled = place_on_plate(
+            box_mesh(Vec3::splat(10.0)),
+            Vec3::new(2.0, 1.0, 3.0),
+            [0.0; 3],
+            Vec3::ZERO,
+        );
+        assert!(
+            (scaled.cured_volume_mm3() - 6000.0).abs() < 1.0,
+            "got {}",
+            scaled.cured_volume_mm3()
+        );
+
+        // A nested shell is a cavity, not more material: 1000 − 216 = 784 mm³ of wall.
+        m.hollow_shell = Some(box_mesh(Vec3::splat(6.0)));
+        assert!(
+            (m.cured_volume_mm3() - 784.0).abs() < 1e-2,
+            "got {}",
+            m.cured_volume_mm3()
+        );
+
+        // Supports are world-space and add on top.
+        m.supports = Some(crate::support::SupportStructure {
+            solids: vec![box_mesh(Vec3::splat(2.0))], // 8 mm³
+            ..Default::default()
+        });
+        assert!((m.cured_volume_mm3() - 792.0).abs() < 1e-2);
+    }
+
     /// An octahedron inscribed in a `size` box: its geometry touches only the six face centres, so
     /// the box's **corners** are far outside the solid. Rotating it is what separates a true
     /// world-space AABB from the AABB of the transformed local box.
@@ -315,49 +378,60 @@ mod tests {
     }
 
     /// Axis-aligned box of the given size, centered on the origin (12 triangles).
+    ///
+    /// Wound **consistently outward**, so `signed_volume` on it is meaningful — the volume tests
+    /// depend on that, and a mesh with arbitrary winding would silently give a wrong magnitude
+    /// rather than fail loudly.
     fn box_mesh(size: Vec3) -> Mesh {
         let h = size * 0.5;
         let c = |x: f32, y: f32, z: f32| Vec3::new(x * h.x, y * h.y, z * h.z);
-        let quad =
-            |a: Vec3, b: Vec3, d: Vec3, e: Vec3| [Triangle::new(a, b, d), Triangle::new(a, d, e)];
+        // Each face listed counter-clockwise as seen from **outside** the box.
+        let faces = [
+            // -Z (seen from below) and +Z
+            [
+                c(-1.0, -1.0, -1.0),
+                c(-1.0, 1.0, -1.0),
+                c(1.0, 1.0, -1.0),
+                c(1.0, -1.0, -1.0),
+            ],
+            [
+                c(-1.0, -1.0, 1.0),
+                c(1.0, -1.0, 1.0),
+                c(1.0, 1.0, 1.0),
+                c(-1.0, 1.0, 1.0),
+            ],
+            // -Y and +Y
+            [
+                c(-1.0, -1.0, -1.0),
+                c(1.0, -1.0, -1.0),
+                c(1.0, -1.0, 1.0),
+                c(-1.0, -1.0, 1.0),
+            ],
+            [
+                c(-1.0, 1.0, -1.0),
+                c(-1.0, 1.0, 1.0),
+                c(1.0, 1.0, 1.0),
+                c(1.0, 1.0, -1.0),
+            ],
+            // -X and +X
+            [
+                c(-1.0, -1.0, -1.0),
+                c(-1.0, -1.0, 1.0),
+                c(-1.0, 1.0, 1.0),
+                c(-1.0, 1.0, -1.0),
+            ],
+            [
+                c(1.0, -1.0, -1.0),
+                c(1.0, 1.0, -1.0),
+                c(1.0, 1.0, 1.0),
+                c(1.0, -1.0, 1.0),
+            ],
+        ];
         let mut tris = Vec::new();
-        // Six faces, each two triangles (winding is irrelevant to the AABB assertions here).
-        tris.extend(quad(
-            c(-1.0, -1.0, -1.0),
-            c(1.0, -1.0, -1.0),
-            c(1.0, 1.0, -1.0),
-            c(-1.0, 1.0, -1.0),
-        ));
-        tris.extend(quad(
-            c(-1.0, -1.0, 1.0),
-            c(1.0, -1.0, 1.0),
-            c(1.0, 1.0, 1.0),
-            c(-1.0, 1.0, 1.0),
-        ));
-        tris.extend(quad(
-            c(-1.0, -1.0, -1.0),
-            c(1.0, -1.0, -1.0),
-            c(1.0, -1.0, 1.0),
-            c(-1.0, -1.0, 1.0),
-        ));
-        tris.extend(quad(
-            c(-1.0, 1.0, -1.0),
-            c(1.0, 1.0, -1.0),
-            c(1.0, 1.0, 1.0),
-            c(-1.0, 1.0, 1.0),
-        ));
-        tris.extend(quad(
-            c(-1.0, -1.0, -1.0),
-            c(-1.0, 1.0, -1.0),
-            c(-1.0, 1.0, 1.0),
-            c(-1.0, -1.0, 1.0),
-        ));
-        tris.extend(quad(
-            c(1.0, -1.0, -1.0),
-            c(1.0, 1.0, -1.0),
-            c(1.0, 1.0, 1.0),
-            c(1.0, -1.0, 1.0),
-        ));
+        for [a, b, c2, d] in faces {
+            tris.push(Triangle::new(a, b, c2));
+            tris.push(Triangle::new(a, c2, d));
+        }
         Mesh::new(tris)
     }
 }

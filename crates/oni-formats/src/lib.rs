@@ -37,6 +37,16 @@ pub struct PrintArtifactMeta {
     pub pixel_size_um: (f32, f32),
     pub layer_height_um: u32,
     pub layer_count: u32,
+    /// Cured-resin usage for the file's own header fields — what the printer shows on its display
+    /// before you start the job.
+    ///
+    /// Unlike the print time, these **cannot** be derived from the settings: they need the scene's
+    /// geometry (and, for weight and cost, the resin's density and price). So they're carried here
+    /// rather than computed in the writer. **`0` means "unknown"**, which is what these fields mean
+    /// in the formats themselves — it's better to write a zero than to invent a number.
+    pub volume_ml: f32,
+    pub weight_g: f32,
+    pub cost: f32,
     pub previews: Vec<PreviewImage>,
 }
 
