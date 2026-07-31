@@ -261,15 +261,22 @@ impl Default for Raft {
         Self {
             style: RaftStyle::Solid,
             footprint: RaftFootprint::Hull,
-            thickness_mm: 1.5,
-            // 3.0 = the 2.0 bevel + plateau with room to spare (commercial rafts carry a similar
+            // ~16 layers at 35 µm, ~11 at 50 µm — matched to what the commercial slicers actually
+            // print (measured off a Lychee raft at 35 µm: about 15 layers). The old 1.5 mm was
+            // nearly three times that: a raft only has to survive the scrape and hold the bottom
+            // layers down, and every extra layer is resin, print time and peel force.
+            thickness_mm: 0.55,
+            // 3.0 = the bevel + plateau with room to spare (commercial rafts carry a similar
             // border), and it keeps pillar feet clear of the sloped rim region.
             margin_mm: 3.0,
             cell_mm: 3.0,
             wall_mm: 0.8,
-            lip_height_mm: 1.5,
-            edge_height_mm: 0.4,
-            bevel_width_mm: 2.0,
+            lip_height_mm: 0.6,
+            // The rim geometry is proportional to the slab, not absolute: 0.15 rising to 0.55 over
+            // 0.8 mm is a ~27° ramp, holding the ~30° scoop-under edge the thicker default had.
+            // Left at the old 0.4/2.0 these would have flattened it to about 4°.
+            edge_height_mm: 0.15,
+            bevel_width_mm: 0.8,
         }
     }
 }

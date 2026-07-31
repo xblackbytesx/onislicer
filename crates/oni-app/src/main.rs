@@ -6665,12 +6665,15 @@ impl App {
                             );
                         });
                     ui.end_row();
-                    ui.label("Thickness")
-                        .on_hover_text("Height of the raft slab (mm).");
+                    ui.label("Thickness").on_hover_text(
+                        "Height of the raft slab (mm). The default is about 15 layers at 35 µm — \
+                         enough to survive the scrape and hold the bottom layers down. Every extra \
+                         layer is resin, print time and peel force on a part you throw away.",
+                    );
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut r.thickness_mm)
-                                .speed(0.1)
+                                .speed(0.05)
                                 .range(0.2..=10.0)
                                 .suffix(" mm"),
                         );
@@ -6709,7 +6712,7 @@ impl App {
                     });
                     ui.end_row();
                     ui.label("Bevel")
-                        .on_hover_text("The rim thins to the edge height over this width so a scraper slides under (≈29° at defaults). 0 = square edge; wider than the margin allows halves to fit.");
+                        .on_hover_text("The rim thins to the edge height over this width so a scraper slides under (≈27° at defaults). 0 = square edge; wider than the margin allows halves to fit.");
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut r.bevel_width_mm)
@@ -6728,7 +6731,7 @@ impl App {
                     match r.style {
                         RaftStyle::Grid | RaftStyle::Voronoi => {
                             ui.label("Cell")
-                                .on_hover_text("Grid spacing / Voronoi seed spacing (mm) — larger cells save resin.");
+                                .on_hover_text("Grid spacing (mm). For the web style the bars run between pillar feet, so this only sets the rim sampling and how big a gap gets a filler node — larger cells save resin.");
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::DragValue::new(&mut r.cell_mm)

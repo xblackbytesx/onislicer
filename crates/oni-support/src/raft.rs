@@ -27,7 +27,7 @@
 use glam::{Vec2, Vec3};
 use oni_geo::support::{Pillar, Raft, RaftFootprint, RaftStyle};
 use oni_geo::{Mesh, Triangle};
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 /// Points per pillar-base ring in the Hull footprint. 32 keeps the outline's chord error under
 /// ~0.015 mm at the default 3 mm margin (the old 8 printed visibly faceted 45° arcs) — the same
@@ -105,8 +105,8 @@ pub fn build(pillars: &[Pillar], cfg: &Raft) -> Vec<Mesh> {
                 .map(|b| b.bar_clip.as_slice())
                 .unwrap_or(&poly);
             let before = out.len();
-            voronoi(clip, cfg.cell_mm.max(0.5), wall, 0.0, t, &mut out);
-            // Defensive: a degenerate seed set can yield no interior walls — fall back to a grid so the
+            web(clip, &bases, cfg.cell_mm.max(0.5), wall, 0.0, t, &mut out);
+            // Defensive: a degenerate node set can yield no interior bars — fall back to a grid so the
             // raft is never just a bare rim.
             if out.len() == before {
                 grid(clip, cfg.cell_mm.max(0.5), wall, 0.0, t, &mut out);
@@ -512,32 +512,107 @@ fn grid(poly: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Mes
 
 // ---------------------------------------------------------------------------- voronoi
 
-/// A Voronoi "web" of cell walls: jittered-grid seeds → Delaunay → walls between adjacent
-/// circumcenters, clipped to the footprint (one solid per wall).
-fn voronoi(poly: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Mesh>) {
-    let seeds = jittered_seeds(poly, cell);
-    if seeds.len() < 3 {
-        return;
+/// The web: a Delaunay truss whose **nodes are the pillar feet themselves**, so every support lands
+/// on an intersection where several bars meet rather than somewhere along a wall.
+///
+/// This is the *dual* of what it used to build. The old version scattered jittered seeds, took the
+/// Delaunay of those, and drew the **Voronoi cell walls** between circumcenters — an organic web,
+/// but one with no relationship to where the pillars actually stood, so a foot landed wherever it
+/// happened to fall. Drawing the **Delaunay edges of the bases** instead makes each bar a direct
+/// strut between two feet: shortest load path, and the neat intersections that motivated the change.
+///
+/// Three node sources, in priority order:
+/// 1. **Pillar bases** — never moved or filtered, they are the point of the exercise.
+/// 2. **Boundary samples** along `poly` at `cell` spacing. Without these the triangulation spans
+///    only the hull of the feet, leaving the margin ring bare between the outermost bars and the rim.
+/// 3. **Gap fill** — jittered seeds kept only where nothing is already near, so a sparsely supported
+///    plate still gets a braced web while dense clusters are left alone.
+fn web(poly: &[Vec2], bases: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, out: &mut Vec<Mesh>) {
+    for (a, b) in web_segments(poly, bases, cell) {
+        wall_bar(a, b, wall, z0, z1, out);
     }
-    let tris = delaunay(&seeds);
-    // Map each Delaunay edge to the circumcenters of the triangles sharing it. Interior edges have two
-    // → a Voronoi wall segment between them.
-    let mut edges: HashMap<(usize, usize), Vec<Vec2>> = HashMap::new();
-    for t in &tris {
-        let cc = circumcenter(seeds[t[0]], seeds[t[1]], seeds[t[2]]);
-        let Some(cc) = cc else { continue };
-        for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            let key = if a < b { (a, b) } else { (b, a) };
-            edges.entry(key).or_default().push(cc);
+}
+
+/// The web's bar centrelines. Split out from [`web`] so the property that actually matters — a bar
+/// end lands on every pillar foot — can be asserted on segments instead of reverse-engineered from
+/// tessellated meshes.
+fn web_segments(poly: &[Vec2], bases: &[Vec2], cell: f32) -> Vec<(Vec2, Vec2)> {
+    let mut segs = Vec::new();
+    let mut nodes: Vec<Vec2> = bases
+        .iter()
+        .copied()
+        .filter(|&p| point_in_convex(poly, p))
+        .collect();
+
+    // Coincident nodes give the triangulation degenerate circumcircles, so everything after the
+    // bases is admitted only if it is clear of what's already there.
+    let ring_start = nodes.len();
+    for p in resample_ring(poly, cell) {
+        if nodes.iter().all(|&n| n.distance_squared(p) > 0.01) {
+            nodes.push(p);
         }
     }
-    for ccs in edges.values() {
-        if ccs.len() == 2 {
-            if let Some((a, b)) = clip_segment_to_convex(poly, ccs[0], ccs[1]) {
-                wall_bar(a, b, wall, z0, z1, out);
+    let ring_end = nodes.len();
+
+    let min_d2 = (cell * 0.75) * (cell * 0.75);
+    for s in jittered_seeds(poly, cell) {
+        if nodes.iter().all(|&n| n.distance_squared(s) > min_d2) {
+            nodes.push(s);
+        }
+    }
+    if nodes.len() < 3 {
+        return segs;
+    }
+
+    let tris = delaunay(&nodes);
+    let on_ring = |i: usize| i >= ring_start && i < ring_end;
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    for t in &tris {
+        for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if !seen.insert(key) {
+                continue;
+            }
+            // An edge joining two boundary samples runs along the outline, which is exactly where
+            // the rim band already stands — drawing it again is pure duplicate geometry.
+            if on_ring(a) && on_ring(b) {
+                continue;
+            }
+            let (p, q) = (nodes[a], nodes[b]);
+            if p.distance_squared(q) < 1e-6 {
+                continue;
+            }
+            if let Some((p, q)) = clip_segment_to_convex(poly, p, q) {
+                segs.push((p, q));
             }
         }
     }
+    segs
+}
+
+/// Points spaced `step` apart along a closed polygon's perimeter, carrying the leftover distance
+/// across vertices so spacing stays even through corners.
+fn resample_ring(poly: &[Vec2], step: f32) -> Vec<Vec2> {
+    let step = step.max(0.5);
+    let mut out = Vec::new();
+    let mut acc = 0.0f32; // distance walked since the last emitted point
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let seg = a.distance(b);
+        if seg <= 1e-9 {
+            continue;
+        }
+        let dir = (b - a) / seg;
+        let mut t = step - acc;
+        while t < seg {
+            out.push(a + dir * t);
+            t += step;
+        }
+        // `t` now overshoots the segment end; back off one step to find the last point emitted.
+        acc = seg - (t - step);
+    }
+    out
 }
 
 /// Deterministically jittered grid seeds that fall inside the footprint (organic, reproducible).
@@ -687,20 +762,6 @@ fn tri_has_edge(t: [usize; 3], a: usize, b: usize) -> bool {
         .any(|&(x, y)| x == a && y == b)
 }
 
-/// Circumcenter of a triangle, or `None` if (near-)degenerate.
-fn circumcenter(a: Vec2, b: Vec2, c: Vec2) -> Option<Vec2> {
-    let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
-    if d.abs() < 1e-9 {
-        return None;
-    }
-    let a2 = a.length_squared();
-    let b2 = b.length_squared();
-    let c2 = c.length_squared();
-    let ux = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
-    let uy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
-    Some(Vec2::new(ux, uy))
-}
-
 /// True if `d` lies strictly inside the circumcircle of triangle `a,b,c` (the in-circle determinant,
 /// sign-corrected for orientation).
 fn in_circumcircle(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
@@ -829,9 +890,13 @@ mod tests {
                 "{style:?} raft must start at z=0, got {}",
                 mn.z
             );
+            // Derived from the config, not a literal: a hard-coded height silently pins the test to
+            // whatever the default happened to be when it was written, and fails as a "regression"
+            // the moment the default is deliberately retuned.
+            let t = cfg(style).thickness_mm;
             assert!(
-                mx.z >= 1.4,
-                "{style:?} raft must reach ~thickness, got {}",
+                mx.z >= t - 1e-3,
+                "{style:?} raft must reach its {t} mm thickness, got {}",
                 mx.z
             );
             // With the default bevel on, everything at the outline is the thin scoop-under edge.
@@ -1086,6 +1151,83 @@ mod tests {
         assert!(
             rect.at(8.0).is_none(),
             "shrinking past the bbox is rejected"
+        );
+    }
+
+    /// The whole point of the web style: **a bar end lands on every pillar foot**, so each support
+    /// stands on an intersection rather than partway along a wall. The old Voronoi cell-wall build
+    /// could not satisfy this even in principle — its walls ran between circumcenters, which are
+    /// equidistant from the seeds and so never coincide with them.
+    #[test]
+    fn web_bars_meet_at_every_pillar_foot() {
+        let coords = [
+            (0.0, 0.0),
+            (12.0, 0.0),
+            (12.0, 9.0),
+            (0.0, 9.0),
+            (6.0, 4.5),
+            (3.0, 2.0),
+            (9.0, 7.0),
+        ];
+        let pillars: Vec<Pillar> = coords.iter().map(|&(x, y)| plate_pillar(x, y)).collect();
+        let bases: Vec<Vec2> = coords.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+        let c = cfg(RaftStyle::Voronoi);
+
+        let fam = footprint_family(&bases, &c);
+        let poly = fam.outline();
+        let bevel = resolve_bevel(&fam, &c, c.thickness_mm);
+        let clip = bevel
+            .as_ref()
+            .map(|b| b.bar_clip.as_slice())
+            .unwrap_or(&poly);
+        let segs = web_segments(clip, &bases, c.cell_mm);
+        assert!(!segs.is_empty(), "the web produced no bars at all");
+
+        for b in &bases {
+            let touching = segs
+                .iter()
+                .filter(|(p, q)| p.distance(*b) < 1e-3 || q.distance(*b) < 1e-3)
+                .count();
+            assert!(
+                touching >= 3,
+                "pillar foot at {b:?} sits on only {touching} bar(s) — feet must land on \
+                 intersections, which is what a Delaunay node of the bases guarantees"
+            );
+        }
+
+        // And the raft still builds as clean solids with the feet as nodes.
+        for (i, m) in build(&pillars, &c).iter().enumerate() {
+            let h = oni_geo::analyze(m);
+            assert!(
+                h.is_clean(),
+                "web raft piece {i} is not a clean solid: {h:?}"
+            );
+        }
+    }
+
+    /// A raft is scraped off and thrown away, so its default height is a real cost, not a detail.
+    /// Pinned against the commercial reference the default was matched to (~15 layers at 35 µm), and
+    /// pinned as a *layer count* because that is the unit the comparison was made in.
+    #[test]
+    fn default_raft_is_about_fifteen_layers_at_35um() {
+        let layers = (Raft::default().thickness_mm / 0.035).round() as i32;
+        assert!(
+            (13..=18).contains(&layers),
+            "default raft is {layers} layers at 35 µm — the reference prints about 15"
+        );
+        // The scoop-under ramp has to survive the thinner slab: the edge and the bevel run are
+        // proportional to the thickness, not absolute, or the ramp flattens into a shelf.
+        let d = Raft::default();
+        let angle = ((d.thickness_mm - d.edge_height_mm) / d.bevel_width_mm)
+            .atan()
+            .to_degrees();
+        assert!(
+            (20.0..=40.0).contains(&angle),
+            "rim ramp is {angle:.0}° — it should stay near the ~30° scoop-under edge"
+        );
+        assert!(
+            d.edge_height_mm < d.thickness_mm,
+            "the edge must be thinner than the slab"
         );
     }
 }

@@ -151,11 +151,45 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   so bars crossing at junctions and pillar feet standing in the slab OR at slice time instead of
   XOR-carving (so it slices + 3D-draws for free; rebuilt on every Generate and on load via
   `realize`). Footprint
+  **The web (`RaftStyle::Voronoi`) is a Delaunay truss over the pillar feet** (2026-07, user, from a
+  Lychee reference shot: *"the placement of the pillars on the intersections seems very neat and
+  smart"*). It used to scatter jittered seeds, take their Delaunay, and draw the **Voronoi cell walls**
+  between circumcenters — organic, but with no relationship to where the pillars stood, so a foot
+  landed wherever it happened to fall along a wall. It now draws the **Delaunay edges of the bases
+  themselves**, which is the dual of that: every bar is a direct strut between two feet (shortest load
+  path) and every foot is a node where several bars meet. The old build could not have satisfied this
+  even in principle — a circumcenter is equidistant from its seeds, so a wall never passes through one.
+  Nodes come from three sources in priority order: **pillar bases** (never moved or filtered — the
+  point of the exercise); **boundary samples** along the bar-clip outline at `cell_mm` spacing, without
+  which the triangulation spans only the hull of the feet and leaves the margin ring bare between the
+  outermost bars and the rim; and **gap fill** (jittered seeds kept only where nothing is already
+  within `0.75 · cell`), so a sparsely supported plate still gets a braced web while dense clusters are
+  left alone. Everything after the bases is admitted only if clear of what's there — coincident nodes
+  give the triangulation degenerate circumcircles. Edges joining two boundary samples are dropped: they
+  run along the outline, exactly where the rim band already stands. The enum variant keeps the name
+  `Voronoi` for serde stability on saved projects; `cell_mm` no longer means seed spacing for this
+  style and its tooltip says so. `web_segments` is split out from `web` so the property that matters is
+  asserted on centrelines rather than reverse-engineered from tessellated meshes
+  (`web_bars_meet_at_every_pillar_foot` requires ≥3 bars at each foot).
+  **Default thickness is ~15 layers, not 43** (2026-07, same reference): `thickness_mm` 1.5 → **0.55**
+  (≈16 layers at 35 µm, ≈11 at 50 µm). A raft only has to survive the scrape and hold the bottom layers
+  down; the rest is resin, print time and peel force on a part that gets thrown away. The rim geometry
+  is **proportional to the slab, not absolute**, so it had to move with it: `edge_height_mm` 0.4 → 0.15
+  and `bevel_width_mm` 2.0 → 0.8 hold the ~27° scoop-under ramp that 0.4/2.0 would have flattened to
+  about 4°. `lip_height_mm` 1.5 → 0.6 keeps the Lip rim in proportion. `margin_mm` stays 3.0 (the bevel
+  budget `bevel ≤ margin − 0.55` is still satisfied with room to spare).
+  `default_raft_is_about_fifteen_layers_at_35um` pins the height **as a layer count** — the unit the
+  comparison was actually made in — and pins the ramp angle to a 20–40° band. A related trap was fixed
+  in passing: `every_style_builds_a_slab` asserted `mx.z >= 1.4`, a literal silently pinned to the
+  then-current default, so a deliberate retune read as a regression; it now derives the expectation
+  from the config.
+  Footprint
   covers all bases + margin (default **3.0** — the bevel's budget, see below) via **Hull**
   (**32**-point rings→convex-hull = Minkowski rounded offset, chord error ~0.015 mm; the old 8
   printed visibly faceted arcs) or **Rectangle** (bbox); styles **Solid / Grid / Lip / Voronoi**
-  (jittered-seed Bowyer–Watson Delaunay → cell-wall web, clipped to footprint; hex-web is the
-  documented fallback). Sparse patterns rely on the existing per-pillar feet as coverage pads.
+  (the last is the Bowyer–Watson Delaunay **truss over the pillar feet** described just above,
+  clipped to the footprint, falling back to a grid if the node set degenerates). Sparse patterns
+  rely on the existing per-pillar feet as coverage pads.
   **Beveled scoop-under rim (2026-07, user-picked over top-chamfer/cupped-lip):** the outline stays a
   thin edge (`Raft.edge_height_mm`, default 0.4) and the top slopes up to full thickness over
   `Raft.bevel_width_mm` (default 2.0 → ~29° ramp, the commercial removal edge; both fields
