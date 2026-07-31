@@ -21,7 +21,16 @@ pub fn overhang_points(model: &PositionedModel, cfg: &SupportConfig) -> Vec<Supp
     let cos_t = cfg.overhang_angle_deg.to_radians().cos();
     let spacing = cfg.point_spacing_mm.max(0.3);
     let mut pts = Vec::new();
-    for tri in model.world_triangles() {
+    // With internal support off, the hollow shell stops contributing faces — the cavity roof is a
+    // real overhang, but a pillar answering it is sealed in the part forever. Note the shell is wound
+    // *inward* (its normals face into the cavity), so its roof reads as a downward face and a hollow
+    // model would otherwise grow a full forest of unreachable pillars.
+    let tris = if cfg.support_internal {
+        model.world_triangles()
+    } else {
+        model.outer_world_triangles()
+    };
+    for tri in tris {
         let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
         if n.z >= -cos_t {
             continue; // upward / vertical / too steep to need support
@@ -237,6 +246,89 @@ mod tests {
         assert!(
             (p.x - 13.5 * 0.25).abs() < 0.26 && (p.y - 6.5 * 0.25).abs() < 0.26,
             "anchor should sit on the floating cell, got {p:?}"
+        );
+    }
+
+    /// A box wound outward, or inward when `inward` (which is how a real hollow shell comes out —
+    /// its normals face into the cavity, verified as a negative signed volume against the outer
+    /// mesh's positive one).
+    fn cuboid(lo: Vec3, hi: Vec3, inward: bool) -> oni_geo::Mesh {
+        let c = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b) = (lo, hi);
+        let v = [
+            c(a.x, a.y, a.z),
+            c(b.x, a.y, a.z),
+            c(b.x, b.y, a.z),
+            c(a.x, b.y, a.z),
+            c(a.x, a.y, b.z),
+            c(b.x, a.y, b.z),
+            c(b.x, b.y, b.z),
+            c(a.x, b.y, b.z),
+        ];
+        #[rustfmt::skip]
+        let faces = [
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+            [2, 3, 7], [2, 7, 6], [1, 2, 6], [1, 6, 5], [0, 4, 7], [0, 7, 3],
+        ];
+        let mut m = oni_geo::Mesh {
+            triangles: faces
+                .iter()
+                .map(|f| oni_geo::Triangle::new(v[f[0]], v[f[1]], v[f[2]]))
+                .collect(),
+        };
+        if inward {
+            for t in &mut m.triangles {
+                t.vertices.swap(1, 2);
+            }
+        }
+        m
+    }
+
+    /// A hollow box has no external overhang at all — every downward face it owns is the cavity
+    /// roof. So it isolates the toggle exactly: on, the roof is supported; off, nothing is detected.
+    ///
+    /// The default must stay **on**, because that roof is a genuine unsupported span. What the
+    /// toggle buys is the choice to leave it bare rather than seal pillars inside the part.
+    #[test]
+    fn internal_support_toggle_governs_the_cavity_roof() {
+        let mut pm = oni_geo::place_on_plate(
+            cuboid(Vec3::ZERO, Vec3::splat(30.0), false),
+            Vec3::ONE,
+            [0.0; 3],
+            Vec3::new(30.0, 30.0, 0.0),
+        );
+        pm.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(28.0), true));
+
+        let cfg = SupportConfig::default();
+        assert!(cfg.support_internal, "internal support must default to on");
+        let on = overhang_points(&pm, &cfg).len();
+        assert!(
+            on > 0,
+            "the cavity roof is a downward face — it must be detected when internal support is on"
+        );
+
+        let off = SupportConfig {
+            support_internal: false,
+            ..cfg
+        };
+        assert_eq!(
+            overhang_points(&pm, &off).len(),
+            0,
+            "internal support is off, and this box's only overhang is inside the cavity"
+        );
+
+        // The outer surface is untouched by the toggle: tip the same box so it has a real external
+        // overhang, and that one is found either way.
+        let mut tilted = oni_geo::place_on_plate(
+            cuboid(Vec3::ZERO, Vec3::splat(30.0), false),
+            Vec3::ONE,
+            [0.6, 0.0, 0.0],
+            Vec3::new(30.0, 30.0, 0.0),
+        );
+        tilted.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(28.0), true));
+        assert!(
+            !overhang_points(&tilted, &off).is_empty(),
+            "disabling internal support must not suppress the model's own outer overhangs"
         );
     }
 }

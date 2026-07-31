@@ -5978,6 +5978,11 @@ impl App {
         let total: usize = counts.iter().map(|(_, n)| n).sum();
         let focused = self.preflight_topic;
         let sel = self.selected_attention;
+        let bare_roofs = self
+            .objects
+            .iter()
+            .filter(|o| o.hollow_shell.is_some() && !o.support_cfg.support_internal)
+            .count();
 
         section(ui, "Pre-flight checks", |ui| {
             if running {
@@ -6030,6 +6035,21 @@ impl App {
                             {
                                 set_topic = Some(Some(topic));
                             }
+                        });
+                    }
+                    // A *setting*, not a detection — so it can't be a browsable topic, but it has to
+                    // be said here: no check will ever flag a bare cavity roof. The roof stays
+                    // attached to its walls, so it is neither an island nor an overhang the
+                    // generator reports; it just sags, and the user chose that.
+                    if bare_roofs > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(WARN, icons::WARN);
+                            ui.weak(format!(
+                                "{bare_roofs} hollow object{} printing with support inside hollows \
+                                 off — the cavity roof spans unsupported and may sag or tear. \
+                                 Nothing above detects this.",
+                                if bare_roofs == 1 { "" } else { "s" }
+                            ));
                         });
                     }
                     last_scan_line(ui, self.last_scan.as_ref());
@@ -6326,6 +6346,27 @@ impl App {
                         ui.label("On model")
                             .on_hover_text("Let pillars land on lower model surfaces instead of always routing to the plate.");
                         ui.checkbox(&mut cfg.allow_on_model, "Allow supports on model");
+                        ui.end_row();
+                        ui.label("Inside")
+                            .on_hover_text(
+                                "Support overhangs on a hollow model's inner surface — mainly the \
+                                 cavity roof, which is a real unsupported span.\n\nTurning this off \
+                                 is a trade, not a cleanup: the roof then prints as a bare bridge \
+                                 and can sag or tear away from the walls. But internal pillars are \
+                                 sealed in the part forever, add resin exactly where hollowing \
+                                 removed it, and show through a clear resin.\n\nDetached islands \
+                                 inside the cavity are still anchored either way — that material \
+                                 would otherwise fall into the vat.",
+                            );
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut cfg.support_internal, "Support inside hollows");
+                            reset_btn(
+                                ui,
+                                &mut cfg.support_internal,
+                                d.support_internal,
+                                "internal support",
+                            );
+                        });
                         ui.end_row();
                         ui.label("Bracing")
                             .on_hover_text("X-cross braces between neighbouring pillars, regenerated live with every support change.");
@@ -6945,6 +6986,11 @@ impl App {
             .iter()
             .filter(|p| p.severity == Severity::Critical)
             .count();
+        let bare_roofs = self
+            .objects
+            .iter()
+            .filter(|o| o.hollow_shell.is_some() && !o.support_cfg.support_internal)
+            .count();
         let fresh = self.preflight_fresh();
         section(ui, "Pre-flight", |ui| {
             if self.over_height {
@@ -6967,6 +7013,16 @@ impl App {
                     WARN,
                     format!(
                         "{} {trap_total} resin trap(s) — drain in Prepare ▸ Drain.",
+                        icons::WARN
+                    ),
+                );
+            }
+            if bare_roofs > 0 {
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "{} {bare_roofs} hollow object(s) with support inside hollows off — the \
+                         cavity roof spans unsupported.",
                         icons::WARN
                     ),
                 );

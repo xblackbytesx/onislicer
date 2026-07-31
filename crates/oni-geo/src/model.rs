@@ -193,6 +193,25 @@ impl PositionedModel {
         tris
     }
 
+    /// The **outer** mesh alone in world space — no hollow shell, no supports.
+    ///
+    /// This is the surface a tool can physically reach. The hollow shell is geometry sealed inside
+    /// the part, so anything that acts on a surface the user has to touch (removing a support, say)
+    /// wants this rather than [`world_triangles`](Self::world_triangles).
+    pub fn outer_world_triangles(&self) -> Vec<[Vec3; 3]> {
+        self.mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                [
+                    self.transform.transform_point3(t.vertices[0]),
+                    self.transform.transform_point3(t.vertices[1]),
+                    self.transform.transform_point3(t.vertices[2]),
+                ]
+            })
+            .collect()
+    }
+
     /// The base mesh + hollow inner shell in world space (no supports). They stay one group: the
     /// nested shell must cut the cavity out of the body via even-odd fill.
     fn base_world_triangles(&self) -> Vec<[Vec3; 3]> {

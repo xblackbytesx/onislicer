@@ -356,6 +356,19 @@ pub struct SupportConfig {
     pub base_radius_mm: f32,
     /// Allow pillars to land on lower model surfaces instead of always routing to the plate.
     pub allow_on_model: bool,
+    /// Support overhangs on a hollow model's **inner** surface — chiefly the cavity roof, which is a
+    /// genuine unsupported span and the reason this defaults to `true`.
+    ///
+    /// Turning it off is a real trade, not a cleanup: the roof then prints as a bare bridge and can
+    /// sag or tear off its walls. But internal pillars are sealed inside the part forever — you can
+    /// never reach in to remove them — so they add cured resin exactly where hollowing removed it,
+    /// and they are visible through the shell on a clear resin. Same shape of choice as
+    /// [`SupportConfig::allow_on_model`]: on by default because it is structurally right, off when
+    /// the finish matters more.
+    ///
+    /// Only overhang *faces* are filtered. A detached island inside the cavity is material that will
+    /// fall into the vat, so it is still anchored regardless.
+    pub support_internal: bool,
     /// Lift the model this far off the plate when generating supports, leaving room for the pillars
     /// (and a raft) underneath. `0.0` = model stays on the plate. Applied by the caller before
     /// generation (the generator works in the already-positioned frame).
@@ -386,6 +399,7 @@ impl Default for SupportConfig {
             pillar_radius_mm: 0.6,
             base_radius_mm: 1.5,
             allow_on_model: true,
+            support_internal: true,
             lift_mm: 5.0,
             bracing: Bracing::default(),
             raft: None,

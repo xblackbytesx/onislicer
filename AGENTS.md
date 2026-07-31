@@ -117,6 +117,31 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   **rebuilt immediately on load** via `oni_support::realize` (tessellate + raft → `Vec<Mesh>`,
   deterministic — exact, 3MF stays interop-clean). This is the editable substrate the manual-support
   feature plugs into (each pillar/point is a stored entity; manual edits extend the same struct).
+- **Internal supports are a toggle, on by default** (`SupportConfig.support_internal`, 2026-07, user).
+  `overhang_points` reads `world_triangles()`, which includes the **hollow shell** — and the shell is
+  wound **inward** (verified: our real shells report a negative `signed_volume` against the outer
+  mesh's positive one), so the cavity roof presents as a downward face. A hollowed model therefore
+  grows a full forest of pillars sealed inside it. Measured on a hollow 30 mm box: **81 of 81** tips
+  internal, standing on the cavity floor and reaching the roof.
+  **On by default because it is structurally right** — the roof is a genuine unsupported span, and
+  this is what Lychee does too. The toggle exists because the trade is real and the user's call: an
+  internal pillar can *never* be removed, it puts cured resin exactly where hollowing took it out,
+  and it is plainly visible through a clear resin. Same shape as `allow_on_model`.
+  **Only overhang *faces* are filtered**, never islands: a detached blob inside the cavity is
+  material that will drop into the vat, so it is anchored regardless of this setting.
+  `PositionedModel::outer_world_triangles()` (public, mesh only — the surface a tool can physically
+  reach) is the geometry source when it's off; the container-level `#[serde(default)]` on
+  `SupportConfig` means saved projects inherit `true` with no migration.
+  **Surfaced in the pre-flight, because nothing detects it.** A bare cavity roof stays attached to
+  its walls, so it is neither an island nor a reported overhang — no check will ever flag it. Both
+  pre-flight readouts (Prepare ▸ Pre-flight overview and Export ▸ Pre-flight) therefore carry an
+  explicit amber line counting hollow objects with the toggle off, and the Prepare one says outright
+  that nothing above detects it. It is deliberately **not** a browsable topic (topics are findings
+  with positions) and deliberately **not** a Slice-gate modal — it's a setting the user chose, and
+  nagging on every slice is the failure mode the trap modal already flirts with.
+  **Infill does not interfere** (measured, since the collision `SolidGrid` slices the model and so
+  now sees lattice struts as solid): with infill on, the same box still placed all 81 internal tips —
+  one pillar merely landed on a strut instead of the floor.
 - **Rafts + elevation.** Elevation is a *support-generation* setting: Generate lifts the object by
   `SupportConfig.lift_mm` (default 5 mm, 0 = flat) via `SceneObject.support_lift_mm`, folded into
   `positioned()`'s Z so the model floats consistently in view + slice (pillars route down to z=0).
