@@ -647,9 +647,15 @@ file header; printer specs were cross-checked ≥2 sources. Phrozen `mirror`/CTB
 records *who shipped* a profile (bundled/community/user, for registry precedence), this records **how
 good the numbers are**. They're independent, and conflating them hid a real problem — a manufacturer's
 setting and our own extrapolation looked *identically authoritative* in the picker. `Published` (the
-vendor's own figure for this resin+printer+height) · `VendorRange` (the baseline of a published range)
-· `Derived` (extrapolated by us) · `Measured` (you ran an exposure test — the only ground truth for
-your setup) · `Unknown` (`#[serde(default)]`, the honest answer for a third-party file).
+vendor's own figure for this resin+printer+height) · `Community` (a shared profile with a real track
+record) · `VendorRange` (the baseline of a published range) · `Derived` (extrapolated by us) ·
+`Measured` (you ran an exposure test — the only ground truth for your setup) · `Unknown`
+(`#[serde(default)]`, the honest answer for a third-party file).
+**`Community` deliberately outranks `VendorRange`** — the surprising bit, and the point: a vendor's
+range is one lab's number for an idealised machine and ships with "test on your printer" attached,
+while a profile behind 500+ users and 100+ finished prints is empirical evidence from the exact
+combination. `needs_test()` therefore flags only `Unknown`/`VendorRange`/`Derived` — the line is
+between numbers grounded in *this* combination working and somebody's starting point.
 The bundled split is **5 published / 19 vendor-range / 26 derived**: only Elegoo's per-printer
 **50 µm** figures are published, because even inside that tuned set the 35 µm entries are the 50 µm
 baseline scaled, and the cross-brand tuned entries say outright they are "not first-party". So **the
@@ -665,6 +671,18 @@ anchor we have (Elegoo publishes 50 and 35, not 30). Relatedly, UVtools' "layer 
 decimal digits" warning is a **generic default in its Suggestions system**, not a machine limit —
 Elegoo themselves publish 35 µm settings for these printers, and our layer Z is exact integer
 micrometres (`z_um = (i+1)·layer_height_um`, `cpu.rs`) so nothing rounds on our side.
+**Retuned from community data (2026-07, user).** LycheeSlicer's shared library had vetted profiles for
+the exact Saturn 4 Ultra + SUNLU ABS-Like combination, and they showed our extrapolation ran **10–12 %
+hot**: 2.5 s at 50 µm where we had 2.8 (500+ users, 100+ prints), 2.1 s at 35 µm where we had 2.3.
+Those SUNLU `tuned_for` entries are now `Community`. Three cross-checks fell out of the same data:
+the community's Mars 3 Pro figure at 35 µm is **exactly our 2.3 s**, so the *scaling method* is sound
+and only the per-machine anchor was off; every Saturn 4 Ultra profile shows **"Lift/Retract Distance
+Settings: off"**, a third independent confirmation of `PeelMode::Tilt`; and all four use a **1 s**
+settle before curing where we had 0.5 s — matching Elegoo's own reference file, which retroactively
+vindicates the UVtools wait-time warning that was dismissed here as generic advice.
+**Known gap this exposed:** community profiles set **bottom-specific waits** (the 30 µm one rests
+40 s before each burn-in layer); `PrintSettings` has one set of rests for all layers, so only the
+normal-layer values survive. Worth closing — burn-in settle time drives first-layer adhesion.
 UI: the label sits beside the resin picker, tinted `WARN` when `needs_test()`, with `hint()` on hover;
 the resin editor has a "Settings from" combo so a calibrated profile can be marked `Measured`. The
 real follow-up is the **calibration-print generator** (Tier 2) — provenance labels the problem,

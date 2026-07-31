@@ -143,6 +143,17 @@ pub enum Provenance {
     /// Extrapolated by us — a different layer height, or another printer's numbers carried across.
     /// Reasoned, but nobody measured it.
     Derived,
+    /// A **community profile with a real track record** — many people printing this resin on this
+    /// printer at this layer height, successfully.
+    ///
+    /// Deliberately ranked *above* [`Self::VendorRange`], which is the surprising part: a vendor's
+    /// published range is one lab's number for an idealised machine, while a profile behind hundreds
+    /// of users and hundreds of finished prints is empirical evidence from the exact combination.
+    /// Vendors even say so themselves — every range ships with "test on your printer".
+    ///
+    /// Record the sample size in a comment beside the profile; it's context for a human reading the
+    /// TOML, not something the slicer reasons about.
+    Community,
     /// Measured with an exposure test. The only value that is ground truth for *your* setup.
     Measured,
 }
@@ -155,6 +166,7 @@ impl Provenance {
             Provenance::Published => "manufacturer setting",
             Provenance::VendorRange => "vendor range baseline",
             Provenance::Derived => "estimated",
+            Provenance::Community => "community-proven",
             Provenance::Measured => "measured by you",
         }
     }
@@ -182,6 +194,13 @@ impl Provenance {
                  this is a reasoned estimate rather than measured data. Run an exposure test before \
                  trusting it for a long print."
             }
+            Provenance::Community => {
+                "Settings many people have printed successfully with, on this exact printer and \
+                 resin. Empirical rather than theoretical — which is why they rank above a vendor's \
+                 published range, since a range is one lab's figure and ships with 'test on your \
+                 printer' attached. Still worth confirming on yours; vats, temperature and LCD age \
+                 all shift the answer."
+            }
             Provenance::Measured => {
                 "You calibrated these on your own printer. The only settings here that are ground \
                  truth for your setup."
@@ -190,6 +209,11 @@ impl Provenance {
     }
 
     /// Whether the UI should nudge toward an exposure test.
+    /// Whether the UI should flag these settings as wanting an exposure test.
+    ///
+    /// The line sits between numbers grounded in *this* combination working — `Published`,
+    /// `Community`, `Measured` — and numbers that are somebody's starting point: an unattributed
+    /// profile, the middle of a vendor's range, or our own extrapolation.
     pub fn needs_test(self) -> bool {
         matches!(
             self,
@@ -886,31 +910,73 @@ mod tests {
         }
     }
 
-    /// The distinction that makes the field worth having: a 35 µm variant is the 50 µm baseline
-    /// scaled, so it can never claim to be a manufacturer setting. If someone later adds a genuinely
-    /// published fine-layer profile they'll have to change this test deliberately, which is the point.
+    /// The distinction that makes the field worth having: **no manufacturer publishes our fine-layer
+    /// numbers**. A 35 µm variant is either the 50 µm baseline scaled (`Derived`) or replaced with a
+    /// community profile for that exact combination (`Community`) — never `Published`, which would
+    /// claim a vendor stands behind it.
+    ///
+    /// This test already earned its keep once: it failed the moment the SUNLU Saturn 4 Ultra entries
+    /// moved to community data, forcing the change to be deliberate rather than silent.
     #[test]
-    fn extrapolated_fine_layer_profiles_are_never_marked_published() {
+    fn fine_layer_profiles_are_never_marked_published() {
         let reg = ProfileRegistry::with_bundled();
-        let derived = reg
+        let fine: Vec<&ResinProfile> = reg
             .resins()
             .filter(|r| r.base.layer_height_um == 35)
-            .inspect(|r| {
-                assert_eq!(
+            .collect();
+        assert!(fine.len() >= 20, "expected the whole fine-layer tier");
+        for r in &fine {
+            assert!(
+                matches!(
                     r.provenance,
-                    Provenance::Derived,
-                    "{}: 35 µm profiles are scaled from the 50 µm baseline",
-                    r.meta.id
-                );
-            })
-            .count();
-        assert!(derived >= 20, "expected the whole fine-layer tier");
+                    Provenance::Derived | Provenance::Community | Provenance::Measured
+                ),
+                "{}: no vendor publishes a 35 µm figure for us to claim, got {:?}",
+                r.meta.id,
+                r.provenance
+            );
+        }
+        // The bulk is still our own extrapolation; only the combinations with real-world evidence
+        // have been promoted out of it.
+        assert!(
+            fine.iter()
+                .filter(|r| r.provenance == Provenance::Derived)
+                .count()
+                >= 18,
+            "most of the fine tier is still derived"
+        );
         // And the manufacturer's own per-printer figures are recorded as such.
         assert!(
             reg.resins()
                 .any(|r| r.provenance == Provenance::Published && r.tuned_for.is_some()),
             "the Elegoo per-printer set should be marked published"
         );
+    }
+
+    /// The community entries must actually differ from the extrapolation they replaced — otherwise
+    /// the promotion is a label change with no substance behind it.
+    #[test]
+    fn community_profiles_carry_real_measured_numbers() {
+        let reg = ProfileRegistry::with_bundled();
+        let community: Vec<&ResinProfile> = reg
+            .resins()
+            .filter(|r| r.provenance == Provenance::Community)
+            .collect();
+        assert!(!community.is_empty(), "the SUNLU Saturn 4 Ultra set");
+        for r in community {
+            // A 1 s settle before curing is what every community profile and Elegoo's own reference
+            // file use; our extrapolated profiles had 0.5 s.
+            assert!(
+                (r.base.exposure.light_off_delay_s - 1.0).abs() < 1e-4,
+                "{}: community profiles rest 1 s before curing",
+                r.meta.id
+            );
+            assert!(
+                r.base.exposure.transition_layers >= 6,
+                "{}: community profiles ramp over more layers than our flat 4-5",
+                r.meta.id
+            );
+        }
     }
 
     #[test]

@@ -58,29 +58,43 @@ density_g_ml = 1.10
 provenance = "derived"
 base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, bottom_s = 33.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
-# Printer-tuned (cross-brand): SUNLU ABS-Like Black on the Elegoo Saturn 4 Ultra 12K. Not first-party
-# manufacturer data — a principled estimate from SUNLU's ABS-Like range nudged for that printer's COB
-# engine. `tuned_for` groups it under the Saturn 4 Ultra 12K in the resin picker. Validate with a test.
+# Printer-tuned: SUNLU ABS-Like on the Elegoo Saturn 4 Ultra 12K, from **community profiles with a
+# real track record** (LycheeSlicer's shared library) rather than our own extrapolation — see
+# `Provenance::Community`. SUNLU's Grey and Black ABS-Like are interchangeable in practice, so the
+# Grey profiles apply.
+#
+# These replaced derived numbers that ran ~10-12 % hot (2.8 s where 500 users print at 2.5 s).
+# `light_off_delay_s` is the pause *before* curing: the community uses 1 s across every variant and
+# so does Elegoo's own reference file — we had 0.5 s.
+#
+# NOTE: the community profiles also set **bottom-specific waits** (the 30 µm one rests 40 s before
+# each burn-in layer). `PrintSettings` has one set of rests for all layers, so only the normal-layer
+# values survive here — a real gap worth closing.
 
 [[resins]]
+# 500+ users, 13+ approvals, 100+ prints — the best-evidenced profile in the bundle.
 meta = { id = "sunlu/abs-like-black-saturn4ultra-50", schema_version = 1, name = "SUNLU ABS-Like Black — Saturn 4 Ultra 12K · 50 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
 material = "ABS-Like"
 color = "Black"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
-provenance = "derived"
-base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.8, bottom_s = 34.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+provenance = "community"
+base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.5, bottom_s = 35.0, transition_layers = 8, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.0, rest_after_lift_s = 0.0 } }
 
 [[resins]]
+# 5+ users, 10+ prints. Less evidence behind it than the 50 µm entry above, but it is still the only
+# figure measured on *this* printer at this height — 2.1 s rather than the 2.3 s our extrapolation
+# produced (which happens to be exactly the community's Mars 3 Pro value, i.e. the cross-printer
+# carry-over this profile exists to replace).
 meta = { id = "sunlu/abs-like-black-saturn4ultra-35", schema_version = 1, name = "SUNLU ABS-Like Black — Saturn 4 Ultra 12K · 35 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
 material = "ABS-Like"
 color = "Black"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
-provenance = "derived"
-base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, bottom_s = 31.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+provenance = "community"
+base = { layer_height_um = 35, bottom_layers = 5, exposure = { normal_s = 2.1, bottom_s = 30.0, transition_layers = 6, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.5, rest_after_lift_s = 0.0 } }
 
 [[resins]]
 meta = { id = "sunlu/water-washable-grey", schema_version = 1, name = "SUNLU Water-Washable Grey — 50 µm", short_name = "sunlu-water-washable-grey", source = "bundled", license = "CC0-1.0" }
