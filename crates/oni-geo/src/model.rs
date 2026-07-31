@@ -8,6 +8,7 @@
 use crate::mesh::{Aabb, Mesh};
 use crate::support::SupportStructure;
 use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
 
 /// A cylindrical drain hole, as a **world-space** capsule segment `a → b` of radius `radius_mm`. The
 /// slicer erases this volume from each layer's bitmap (raster subtraction), connecting a hollow cavity
@@ -17,6 +18,84 @@ pub struct DrainHole {
     pub a: Vec3,
     pub b: Vec3,
     pub radius_mm: f32,
+}
+
+/// A lattice filling a hollowed model's cavity, to stiffen a thin shell without refilling it.
+///
+/// **Implicit, never a mesh.** MSLA rasterizes every layer anyway, so the lattice is evaluated as a
+/// scalar field per pixel at print resolution — a gyroid *mesh* over an organic model would be
+/// millions of triangles, while the field is a few lines of arithmetic and is exact at 19 µm rather
+/// than limited by any voxel grid. This is the one place resin has it easier than FDM: with no
+/// toolpath to plan, an arbitrary shape costs exactly what a simple one costs.
+///
+/// **Drainage is the constraint that picks the pattern.** Uncured resin has to get out, so the
+/// default is a sparse strut lattice that leaves the cavity essentially open. Because the field is
+/// applied inside the slicer's compositor, the trap/cup/island detectors voxelize through it for
+/// free — an infill that traps resin is caught by the existing pre-flight rather than by the printer.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Infill {
+    pub pattern: InfillPattern,
+    /// Lattice period (mm): the spacing between neighbouring struts.
+    pub cell_mm: f32,
+    /// Strut diameter (mm).
+    pub strut_mm: f32,
+}
+
+impl Default for Infill {
+    fn default() -> Self {
+        // Sparse by default: infill raises the per-layer cross-section and therefore peel force,
+        // which is the opposite of why the model was hollowed. ~2 % solid at these numbers.
+        Self {
+            pattern: InfillPattern::Cubic,
+            cell_mm: 6.0,
+            strut_mm: 1.0,
+        }
+    }
+}
+
+/// Which lattice fills the cavity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfillPattern {
+    /// Rods along all three axes meeting at the lattice points. Open in every direction, so resin
+    /// drains past it from anywhere — the reason commercial resin slicers ship strut lattices and
+    /// not the surface patterns FDM favours.
+    #[default]
+    Cubic,
+}
+
+impl Infill {
+    /// Is local-space point `p` inside a strut?
+    ///
+    /// Evaluated in the model's **own** frame so rotating or moving the object doesn't reshuffle its
+    /// infill. For the cubic lattice: the axis-aligned rods run through every lattice point, so a
+    /// point is solid when its distance to the nearest rod centreline — measured in the two axes
+    /// perpendicular to that rod — is under the strut radius.
+    pub fn is_solid(&self, p: Vec3) -> bool {
+        let a = self.cell_mm.max(0.1);
+        let r = (self.strut_mm.max(0.01) * 0.5).min(a * 0.49);
+        // Distance from each coordinate to the nearest lattice plane.
+        let d = |t: f32| (t - a * (t / a).round()).abs();
+        let (dx, dy, dz) = (d(p.x), d(p.y), d(p.z));
+        let r2 = r * r;
+        match self.pattern {
+            InfillPattern::Cubic => {
+                dy * dy + dz * dz < r2 || dx * dx + dz * dz < r2 || dx * dx + dy * dy < r2
+            }
+        }
+    }
+
+    /// Fraction of the cavity the lattice fills (0–1), for showing the cost of a setting.
+    ///
+    /// Three mutually-perpendicular rods per cell, minus the double-counted overlaps where they
+    /// cross. Approximate — good enough to tell 2 % from 30 % while dragging a slider.
+    pub fn solid_fraction(&self) -> f32 {
+        let a = self.cell_mm.max(0.1);
+        let r = (self.strut_mm.max(0.01) * 0.5).min(a * 0.49);
+        let rods = 3.0 * std::f32::consts::PI * r * r * a;
+        let overlap = 2.0 * (2.0 * r).powi(3);
+        ((rods - overlap) / (a * a * a)).clamp(0.0, 1.0)
+    }
 }
 
 /// A mesh with a placement transform and an (optional, v1-empty) support structure.
@@ -32,6 +111,10 @@ pub struct PositionedModel {
     /// Drain holes (world space) to subtract from the sliced layers. Not geometry — `world_triangles`
     /// ignores them; the slicer reads them directly.
     pub drain_holes: Vec<DrainHole>,
+    /// Lattice filling the hollow cavity. Like the drain holes this is *not* geometry — the slicer
+    /// evaluates it per pixel (see [`Infill`]), so it needs a `hollow_shell` to have a cavity to
+    /// fill and is ignored on a solid model.
+    pub infill: Option<Infill>,
 }
 
 impl PositionedModel {
@@ -42,6 +125,7 @@ impl PositionedModel {
             supports: None,
             hollow_shell: None,
             drain_holes: Vec::new(),
+            infill: None,
         }
     }
 
@@ -167,7 +251,13 @@ impl PositionedModel {
             .as_ref()
             .map(|s| s.solids.iter().map(|m| m.signed_volume().abs()).sum())
             .unwrap_or(0.0);
-        (solid - cavity).max(0.0) + supports
+        // A lattice cures a fraction of the cavity back in. `solid_fraction` is the periodic cell's
+        // average, which is what the cavity's many cells average out to — good to a boundary cell.
+        let infill = match (self.infill, self.hollow_shell.as_ref()) {
+            (Some(f), Some(_)) => cavity * f.solid_fraction(),
+            _ => 0.0,
+        };
+        (solid - cavity).max(0.0) + infill + supports
     }
 
     /// Translate so the model's lowest point rests on the plate (world z = 0).
@@ -291,6 +381,17 @@ mod tests {
             "got {}",
             m.cured_volume_mm3()
         );
+
+        // Infill cures part of that cavity back in, so it must not read as free volume.
+        m.infill = Some(Infill::default());
+        let f = Infill::default().solid_fraction();
+        assert!(f > 0.0 && f < 1.0, "fraction out of range: {f}");
+        assert!(
+            (m.cured_volume_mm3() - (784.0 + 216.0 * f)).abs() < 1e-2,
+            "got {}",
+            m.cured_volume_mm3()
+        );
+        m.infill = None;
 
         // Supports are world-space and add on top.
         m.supports = Some(crate::support::SupportStructure {

@@ -69,6 +69,8 @@ pub struct ProjectObject {
     pub hollow_wall_mm: Option<f32>,
     /// Drain holes (local frame); stored verbatim and restored on load.
     pub drain_holes: Vec<DrainHoleData>,
+    /// Cavity lattice, or `None` for an empty shell. Absent in files written before infill existed.
+    pub infill: Option<oni_geo::Infill>,
     /// Generated supports + raft (resolved set), or `None` if unsupported. Re-realized on load.
     pub support: Option<SupportData>,
     /// The object's **live** support + raft settings — a per-object property, saved even when no
@@ -173,6 +175,8 @@ struct MetaObject {
     #[serde(default)]
     drain_holes: Vec<DrainHoleData>,
     #[serde(default)]
+    infill: Option<oni_geo::Infill>,
+    #[serde(default)]
     support: Option<SupportData>,
     #[serde(default)]
     support_cfg: Option<SupportConfig>,
@@ -208,6 +212,7 @@ impl Meta {
                     position_mm: o.position_mm,
                     hollow_wall_mm: o.hollow_wall_mm,
                     drain_holes: o.drain_holes.clone(),
+                    infill: o.infill,
                     support: o.support.clone(),
                     support_cfg: o.support_cfg,
                     support_edits: o.support_edits.clone(),
@@ -355,6 +360,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             position_mm: m.position_mm,
             hollow_wall_mm: m.hollow_wall_mm,
             drain_holes: m.drain_holes,
+            infill: m.infill,
             support: m.support,
             support_cfg: m.support_cfg,
             support_edits: m.support_edits,
@@ -608,6 +614,7 @@ mod tests {
                 scale_locked: false,
                 position_mm: [50.0, 30.0, 0.0],
                 hollow_wall_mm: Some(1.9),
+                infill: Some(oni_geo::Infill::default()),
                 drain_holes: vec![DrainHoleData {
                     point: [1.0, 0.5, 0.2],
                     dir: [0.0, 0.0, -1.0],
@@ -695,6 +702,11 @@ mod tests {
         assert!((o.position_mm[0] - 50.0).abs() < 1e-3);
         assert!((o.rotation_deg[2] - 45.0).abs() < 1e-3);
         assert_eq!(o.hollow_wall_mm, Some(1.9));
+        assert_eq!(
+            o.infill,
+            Some(oni_geo::Infill::default()),
+            "the cavity lattice round-trips"
+        );
         assert_eq!(o.drain_holes.len(), 1);
         assert!((o.drain_holes[0].radius_mm - 1.5).abs() < 1e-3);
         assert!((o.drain_holes[0].point[0] - 1.0).abs() < 1e-3);

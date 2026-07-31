@@ -50,6 +50,10 @@ struct TriGroup {
 /// CPU slicer holding world-space triangle groups baked once from a [`PositionedModel`].
 pub struct CpuSlicer {
     groups: Vec<TriGroup>,
+    /// The hollow shell on its own, plus the lattice to put inside it — present only when the model
+    /// has both. Group 0 already composites shell-carves-model into the printed wall; this is the
+    /// *cavity* that carving leaves behind, which is the region the lattice is allowed to fill.
+    cavity: Option<(TriGroup, oni_geo::Infill, glam::Mat4)>,
     z_min: f32,
     z_max: f32,
     /// Phase timers (shared across a [`MultiSlicer`](crate::MultiSlicer)'s sub-slicers). A measurement
@@ -89,8 +93,44 @@ impl CpuSlicer {
             z_min = 0.0;
             z_max = 0.0;
         }
+        // Bake the shell separately when there's a lattice to put in it. The inverse transform comes
+        // along because the lattice is evaluated in the model's **own** frame — otherwise moving or
+        // rotating the object would slide the infill through it.
+        let cavity = match (model.infill, model.hollow_shell.as_ref()) {
+            (Some(infill), Some(shell)) if !shell.is_empty() => {
+                let tris: Vec<[Vec3; 3]> = shell
+                    .triangles
+                    .iter()
+                    .map(|t| {
+                        [
+                            model.transform.transform_point3(t.vertices[0]),
+                            model.transform.transform_point3(t.vertices[1]),
+                            model.transform.transform_point3(t.vertices[2]),
+                        ]
+                    })
+                    .collect();
+                let (mut g_min, mut g_max) = (f32::INFINITY, f32::NEG_INFINITY);
+                for t in &tris {
+                    for v in t {
+                        g_min = g_min.min(v.z);
+                        g_max = g_max.max(v.z);
+                    }
+                }
+                Some((
+                    TriGroup {
+                        tris,
+                        z_min: g_min,
+                        z_max: g_max,
+                    },
+                    infill,
+                    model.transform.inverse(),
+                ))
+            }
+            _ => None,
+        };
         Self {
             groups,
+            cavity,
             z_min,
             z_max,
             timings: Arc::new(SliceTimings::default()),
@@ -123,7 +163,20 @@ impl CpuSlicer {
         // composite `MultiSlicer` uses across objects). That's what makes overlapping support
         // solids union into solid material; a single even-odd pass over everything would XOR the
         // overlaps into hollow voids.
-        for group in &self.groups {
+        // The cavity is filled as one more group, but gated: only pixels the lattice claims get
+        // written, so the shell's interior contributes struts instead of solid material. Gating at
+        // write time is what keeps this allocation-free — a full-resolution cavity mask would be
+        // 59 MB per layer on a 12K panel.
+        let cavity_pass = self
+            .cavity
+            .as_ref()
+            .map(|(g, infill, inv)| (g, infill, inv));
+        for (group, gate) in self
+            .groups
+            .iter()
+            .map(|g| (g, None))
+            .chain(cavity_pass.map(|(g, infill, inv)| (g, Some((infill, inv)))))
+        {
             if plane_z < group.z_min || plane_z > group.z_max {
                 continue; // group not present on this layer
             }
@@ -204,14 +257,38 @@ impl CpuSlicer {
 
                 let base = row * w;
                 let out = &mut bmp.pixels[base + px0..base + px1];
-                if grayscale {
-                    for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
-                        *dst = (*dst).max((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                match gate {
+                    // The cavity: keep only what the lattice fills. Walked incrementally — the
+                    // world position steps by one pixel pitch, so the model-local position steps by
+                    // a constant vector, and a per-pixel matrix multiply becomes three adds.
+                    Some((infill, inv)) => {
+                        let (mx, my) = params.pixel_mm();
+                        let world0 = Vec3::new(
+                            params.plate_origin_mm.x + (px0 as f32 + 0.5) * mx,
+                            params.plate_origin_mm.y + (row as f32 + 0.5) * my,
+                            plane_z,
+                        );
+                        let mut p = inv.transform_point3(world0);
+                        let step = inv.transform_vector3(Vec3::new(mx, 0.0, 0.0));
+                        for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
+                            // Binary inside the shell: infill is interior, so its edges gain
+                            // nothing from anti-aliasing.
+                            if c >= 0.5 && infill.is_solid(p) {
+                                *dst = 255;
+                            }
+                            p += step;
+                        }
                     }
-                } else {
-                    for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
-                        if c >= 0.5 {
-                            *dst = 255;
+                    None if grayscale => {
+                        for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
+                            *dst = (*dst).max((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        }
+                    }
+                    None => {
+                        for (dst, &c) in out.iter_mut().zip(&cov[px0..px1]) {
+                            if c >= 0.5 {
+                                *dst = 255;
+                            }
                         }
                     }
                 }
@@ -328,6 +405,56 @@ mod tests {
             mirror: Mirror::None,
             antialias: AntiAlias::None,
         }
+    }
+
+    /// The lattice must actually add material inside the cavity — and only inside it.
+    ///
+    /// Sliced mid-cavity, a hollow box is a ring of wall around empty space. Turning on infill has to
+    /// put struts in that space, and has to leave the wall and the outside untouched. A gate that
+    /// silently did nothing would pass the drainage test in `trap.rs` for the wrong reason, so this
+    /// pins the other half.
+    #[test]
+    fn infill_fills_the_cavity_and_only_the_cavity() {
+        let p = params(200, 100.0); // 0.1 mm pixels over 20 mm
+        let mut pm = PositionedModel::new(box_mesh(20.0, 20.0, 20.0));
+        let mut shell = box_mesh(16.0, 16.0, 16.0);
+        for t in &mut shell.triangles {
+            for v in &mut t.vertices {
+                *v += Vec3::splat(2.0);
+            }
+        }
+        pm.hollow_shell = Some(shell);
+
+        let lit = |m: &PositionedModel| {
+            CpuSlicer::new(m)
+                .slice_layer(100, &p) // z ≈ 10.05 mm, mid-cavity
+                .unwrap()
+                .bitmap
+                .pixels
+                .iter()
+                .filter(|&&v| v > 0)
+                .count()
+        };
+
+        let hollow = lit(&pm);
+        pm.infill = Some(oni_geo::Infill {
+            pattern: oni_geo::InfillPattern::Cubic,
+            cell_mm: 4.0,
+            strut_mm: 1.2,
+        });
+        let filled = lit(&pm);
+
+        assert!(
+            filled > hollow,
+            "infill added nothing: {hollow} → {filled} lit pixels"
+        );
+        // A sparse lattice is a long way from refilling the cavity — the whole point is stiffening
+        // without paying the resin and peel-force cost of a solid part.
+        let solid = 200 * 200;
+        assert!(
+            filled < hollow + (solid - hollow) / 2,
+            "lattice filled over half the cavity ({hollow} → {filled}) — that's not sparse"
+        );
     }
 
     #[test]

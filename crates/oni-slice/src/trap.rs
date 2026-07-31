@@ -1297,6 +1297,37 @@ mod tests {
         );
     }
 
+    /// **A lattice must not turn a drained cavity back into a trap.** This is the whole reason resin
+    /// slicers ship open strut lattices rather than the surface patterns FDM favours, and it's
+    /// checkable here because the infill is evaluated inside the slicer's compositor — the trap flood
+    /// voxelizes through the same path, so it sees the struts without any extra plumbing.
+    #[test]
+    fn a_strut_lattice_does_not_re_trap_a_drained_cavity() {
+        let outer = box_mesh(Vec3::ZERO, Vec3::splat(20.0));
+        let inner = box_mesh(Vec3::splat(2.0), Vec3::splat(16.0));
+        let mut pm = PositionedModel::new(outer);
+        pm.hollow_shell = Some(inner);
+        pm.drain_holes.push(oni_geo::DrainHole {
+            a: Vec3::new(10.0, 10.0, 20.5),
+            b: Vec3::new(10.0, 10.0, 10.0),
+            radius_mm: 1.5,
+        });
+        assert!(
+            detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default()).is_empty(),
+            "baseline: the drained cavity is clear"
+        );
+
+        pm.infill = Some(oni_geo::Infill {
+            pattern: oni_geo::InfillPattern::Cubic,
+            cell_mm: 5.0,
+            strut_mm: 1.0,
+        });
+        assert!(
+            detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default()).is_empty(),
+            "a sparse strut lattice leaves the cavity open — resin still drains past it"
+        );
+    }
+
     // --- Suction cups (pockets open only downward) ---
 
     fn detect_cups(occ: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<SuctionCup> {

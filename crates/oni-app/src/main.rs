@@ -726,6 +726,9 @@ struct SceneObject {
     hollow_key: Option<([f32; 3], f32)>,
     /// Drain holes (local frame); subtracted from the slice to drain the cavity.
     drain_holes: Vec<DrainHoleLocal>,
+    /// Cavity lattice, applied at slice time inside the hollow shell (see `oni_geo::Infill`).
+    /// `None` = an empty shell. Persisted per object; meaningless without a hollow.
+    infill: Option<oni_geo::Infill>,
     /// Mesh printability check (holes, non-manifold edges, …), computed on construction and refreshed
     /// after a repair. Drives the build-plate tint and the object-list warning icon.
     health: MeshHealth,
@@ -773,6 +776,7 @@ impl SceneObject {
             hollow_shell: None,
             hollow_key: None,
             drain_holes: Vec::new(),
+            infill: None,
             health,
             defects,
             traps: Vec::new(),
@@ -822,6 +826,7 @@ impl SceneObject {
         pm.supports = self.supports.clone();
         pm.hollow_shell = self.hollow_shell.clone();
         pm.drain_holes = self.world_drain_holes(pm.transform);
+        pm.infill = self.infill;
         pm
     }
 
@@ -840,6 +845,12 @@ impl SceneObject {
             for v in s.iter().chain(std::iter::once(&w)) {
                 v.to_bits().hash(&mut h);
             }
+        }
+        // Infill is sliced material, so it changes what the pre-flight sees — a lattice can seal a
+        // cavity that drained without it.
+        if let Some(f) = self.infill {
+            f.cell_mm.to_bits().hash(&mut h);
+            f.strut_mm.to_bits().hash(&mut h);
         }
         self.drain_holes.len().hash(&mut h);
         for d in &self.drain_holes {
@@ -4438,6 +4449,7 @@ impl App {
                     position_mm: o.pos,
                     // Persist the wall (deterministic re-hollow on load); None when solid.
                     hollow_wall_mm: o.hollow_key.map(|k| k.1),
+                    infill: o.infill,
                     drain_holes: o
                         .drain_holes
                         .iter()
@@ -4532,6 +4544,7 @@ impl App {
                     SceneObject::new(o.name, o.mesh, o.rotation_deg, o.scale_pct, o.position_mm);
                 so.locked = o.locked;
                 so.scale_locked = o.scale_locked;
+                so.infill = o.infill;
                 so
             })
             .collect();
@@ -5806,6 +5819,8 @@ impl App {
     fn hollow_panel(&mut self, ui: &mut egui::Ui, s: usize) {
         let mut do_hollow = false;
         let mut do_solid = false;
+        let mut set_infill: Option<Option<oni_geo::Infill>> = None;
+        let infill = self.objects.get(s).and_then(|o| o.infill);
         let pending = self
             .objects
             .get(s)
@@ -5869,7 +5884,72 @@ impl App {
             } else {
                 ui.weak("Solid · Hollow offsets an inner shell inward by the wall thickness.");
             }
+
+            // Infill only means something once there's a cavity to put it in.
+            if has {
+                ui.add_space(6.0);
+                let mut on = infill.is_some();
+                let mut cfg = infill.unwrap_or_default();
+                if ui
+                    .checkbox(&mut on, "Lattice infill")
+                    .on_hover_text(
+                        "Stiffen a thin shell with a lattice inside the cavity. Struts are drawn \
+                         straight into each layer at print resolution — no mesh is built — and the \
+                         pattern stays fixed to the model, so rotating it doesn't reshuffle the \
+                         infill.\n\nKeep it sparse: infill raises the cross-section per layer, and \
+                         with it the peel force you hollowed the model to reduce.",
+                    )
+                    .changed()
+                {
+                    set_infill = Some(on.then_some(cfg));
+                }
+                if on {
+                    form(ui, "infill", |ui| {
+                        ui.label("Cell size").on_hover_text(
+                            "Spacing between struts (mm). Bigger cells mean a lighter, more open \
+                             lattice that resin drains through more freely.",
+                        );
+                        let mut changed = ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.cell_mm)
+                                    .speed(0.1)
+                                    .range(1.0..=20.0)
+                                    .suffix(" mm"),
+                            )
+                            .changed();
+                        ui.end_row();
+                        ui.label("Strut").on_hover_text(
+                            "Strut diameter (mm). Below roughly twice your layer height the struts \
+                             get fragile and may not survive cleaning.",
+                        );
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.strut_mm)
+                                    .speed(0.05)
+                                    .range(0.2..=5.0)
+                                    .suffix(" mm"),
+                            )
+                            .changed();
+                        ui.end_row();
+                        if changed {
+                            set_infill = Some(Some(cfg));
+                        }
+                    });
+                    ui.weak(format!(
+                        "≈{:.0}% of the cavity solid · re-run the pre-flight after changing this.",
+                        cfg.solid_fraction() * 100.0
+                    ));
+                }
+            }
         });
+        if let Some(next) = set_infill {
+            if let Some(o) = self.objects.get_mut(s) {
+                o.infill = next;
+            }
+            // The lattice is sliced material, so the last pre-flight no longer describes this model.
+            self.needs_rebuild = true;
+            self.preview_dirty = true;
+        }
         if do_hollow {
             self.hollow_object(s);
         }

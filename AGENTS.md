@@ -396,6 +396,40 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   whole surface is drawn in it. Traps keep the magenta; the two separate by hue rather than
   brightness. `detected_voids_carry_their_shape_not_just_a_box` uses an L-shaped cavity, whose box is
   nearly twice its volume, so a mask that degraded back to a box fails loudly.
+- **Lattice infill is an implicit field sampled per pixel, never a mesh** (`oni_geo::Infill`,
+  2026-07, user). Hollowing to 1.9 mm to cut resin and peel force leaves a thin shell that can bow or
+  crack; infill braces it from inside. FDM slicers must build infill as toolpaths, but **MSLA only
+  ever emits a bitmap**, so the whole feature is one predicate: `Infill::is_solid(p: Vec3) -> bool`
+  evaluated at each pixel's **local** position. Phase 1 ships `InfillPattern::Cubic` (three orthogonal
+  rod families on a period, `cell_mm` 6.0 / `strut_mm` 1.0 by default).
+  **Where it plugs in**: `CpuSlicer` carries an optional `cavity: (TriGroup, Infill, Mat4)` built from
+  `model.infill` + `model.hollow_shell`, and the group loop chains it after the real groups with a
+  gate — inside the cavity's even-odd span it writes 255 **only** where the field says solid. The
+  slicer walks the local position **incrementally** (`p += step`) rather than materializing a mask: a
+  full-resolution lattice mask on a 12K panel is 59 MB *per layer*, which would violate the streaming
+  memory rule for a feature that needs no memory at all.
+  **The field is evaluated in the model's own frame** (`transform.inverse()`), so rotating an object
+  turns the lattice with it instead of re-cutting the struts at new angles — the same reasoning that
+  puts scale before rotation. It also means `cell_mm`/`strut_mm` are pre-scale figures: a 2× scaled
+  model gets 2× cells.
+  **Interaction with the pre-flight, which is the part with teeth**: infill is cured material, so it
+  is hashed into `preflight_key` and a lattice **can re-seal a cavity that drained without it** — a
+  strut passing across a drain channel's mouth is exactly the geometry the trap detector should
+  flag. It is deliberately not special-cased away (`a_strut_lattice_does_not_re_trap_a_drained_cavity`
+  pins the sane case: an open cell stays drained). Cubic is chosen first partly for this reason — it
+  is the pattern with straight, mutually-orthogonal drain paths. **Gyroid and friends are Phase 2 with
+  a drainage caveat attached**, not because they're harder to evaluate (they're a one-line implicit
+  surface) but because a triply-periodic minimal surface separates space into two channels, and resin
+  in the wrong one has a long, tortuous path out.
+  **`solid_fraction()` is analytic** (three rods minus their pairwise overlaps, over the cell volume),
+  used for the panel's "≈N% solid" readout *and* by `cured_volume_mm3`, which now adds
+  `cavity × solid_fraction` back — without it an infilled model under-quotes resin, weight and cost.
+  The fraction is a ratio of volumes so it survives any affine transform unchanged.
+  UI lives in the **Hollow** panel and only appears once a shell exists (infill without a cavity is
+  meaningless). Persisted per object (`ProjectObject.infill`, `#[serde(default)]`).
+  **The honest caveat, surfaced in the tooltip:** infill raises each layer's cross-section, and peel
+  force scales with cross-section — so a dense lattice gives back the force reduction hollowing bought.
+  Keep it sparse.
 - **Pre-flight is a set of focused steps, one per problem class** (`PreflightTopic`, 2026-07, user).
   It used to be one flat browser: a single critical island buried among twenty-six "may sag"
   overhangs, with traps and cups counted but not browsable at all — the important thing was the
@@ -1182,7 +1216,11 @@ the standing "what's missing" list — pull from Tier 1 first.
 - ~~Non-uniform (per-axis) scaling~~ — **DONE** (2026-07; Size mm + Scale % rows with a link toggle,
   see the key-contracts bullet).
 - **Tree/trunk-merged supports** (Phase 6 "tree-merge mode"), **auto drain-hole placement**
-  (lowest-point detection — noted follow-up), **hollow infill lattice**.
+  (lowest-point detection — noted follow-up).
+- ~~Hollow infill lattice~~ — **Phase 1 DONE** (2026-07; implicit `Infill` field sampled per pixel,
+  Cubic pattern, see the key-contracts bullet). Phase 2: more patterns (gyroid/schwarz — implicit
+  one-liners, but note the drainage caveat there), adaptive density. Phase 3: grayscale "dimming" of
+  infill pixels to soften the shell/lattice junction, off by default.
 - **Plane-cut tool** to split oversized models into printable parts with capped cut faces (we only
   have the render-only clip today).
 - ~~X/Y size compensation~~ — **DONE** (2026-07, see the slicing-contract note above).
