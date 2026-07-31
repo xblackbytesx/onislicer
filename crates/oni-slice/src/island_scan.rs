@@ -459,4 +459,104 @@ mod tests {
             "a connected overhang is not an island"
         );
     }
+
+    /// **Infill's cross-build struts must not print detached.** A cubic lattice's X and Y rods run
+    /// across the build direction, so each one's underside is an overhang; rotate the model and a rod
+    /// becomes a long shallow beam whose cross-section migrates layer by layer. The structural claim
+    /// is that neither detaches — every rod meets the two families it crosses at a node, and under
+    /// any rotation each node has arms leading downward, so the lattice is one downward-connected
+    /// network anchored to the shell where it clips. This slices it for real and checks.
+    ///
+    /// **Differential on purpose**: the assertion is that infill adds no island the same model lacks
+    /// without it. An absolute "zero islands" would measure the *mesh* as much as the lattice — a
+    /// box's triangulation diagonal can graze a scan line and emit a spurious one-pixel row, which
+    /// would fail the test for a reason that has nothing to do with infill.
+    #[test]
+    fn infill_struts_never_print_as_islands() {
+        use crate::cpu::CpuSlicer;
+        use crate::slicer::Slicer;
+        use glam::Vec3;
+        use oni_geo::{Infill, InfillPattern, Mesh, Triangle};
+
+        /// A box from `lo` to `hi`, wound outward.
+        fn cuboid(lo: Vec3, hi: Vec3) -> Mesh {
+            let c = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+            let (a, b) = (lo, hi);
+            let v = [
+                c(a.x, a.y, a.z),
+                c(b.x, a.y, a.z),
+                c(b.x, b.y, a.z),
+                c(a.x, b.y, a.z),
+                c(a.x, a.y, b.z),
+                c(b.x, a.y, b.z),
+                c(b.x, b.y, b.z),
+                c(a.x, b.y, b.z),
+            ];
+            #[rustfmt::skip]
+            let faces = [
+                [0, 2, 1], [0, 3, 2], // bottom
+                [4, 5, 6], [4, 6, 7], // top
+                [0, 1, 5], [0, 5, 4], // -Y
+                [2, 3, 7], [2, 7, 6], // +Y
+                [1, 2, 6], [1, 6, 5], // +X
+                [0, 4, 7], [0, 7, 3], // -X
+            ];
+            Mesh {
+                triangles: faces
+                    .iter()
+                    .map(|f| Triangle::new(v[f[0]], v[f[1]], v[f[2]]))
+                    .collect(),
+            }
+        }
+
+        // 50 µm pixels, 35 µm layers — a real Saturn-class pitch. The two must stay *incommensurate*:
+        // at 50/50 the cuboid's 45° diagonal lands on a pixel row every single layer, which turns a
+        // measure-zero rasterizer degeneracy into a systematic one and buries the signal under 27
+        // one-pixel artifact rows that infill has no part in.
+        let p = SliceParams {
+            resolution: Resolution::new(240, 240),
+            pixel_size_um: (100.0, 100.0),
+            layer_height_um: 70,
+            plate_origin_mm: Vec2::ZERO,
+            mirror: Mirror::None,
+            antialias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
+        };
+
+        // Axis-aligned (rods exactly horizontal — the flat-overhang worst case) and tilted (each rod
+        // a shallow migrating beam, which is what a rotated model actually prints).
+        for rot_deg in [[0.0f32; 3], [18.0, 27.0, 0.0]] {
+            let rot = rot_deg.map(f32::to_radians);
+            let count = |infill: Option<Infill>| {
+                let mut pm = oni_geo::place_on_plate(
+                    cuboid(Vec3::ZERO, Vec3::splat(20.0)),
+                    Vec3::ONE,
+                    rot,
+                    Vec3::new(12.0, 12.0, 0.0),
+                );
+                pm.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(18.0)));
+                pm.infill = infill;
+                let layers = (pm.world_aabb().unwrap().max.z / 0.07).ceil() as u32 + 1;
+                let slicer = CpuSlicer::new(&pm);
+                let mut s = IslandScanner::new(&p, IslandParams::default());
+                for k in 0..layers {
+                    if let Ok(l) = slicer.slice_layer(k, &p) {
+                        s.push(&l);
+                    }
+                }
+                s.finish().total()
+            };
+
+            let bare = count(None);
+            let filled = count(Some(Infill {
+                pattern: InfillPattern::Cubic,
+                cell_mm: 5.0,
+                strut_mm: 1.0,
+            }));
+            assert!(
+                filled <= bare,
+                "infill detached at rotation {rot_deg:?}: {bare} island(s) hollow → {filled} infilled"
+            );
+        }
+    }
 }

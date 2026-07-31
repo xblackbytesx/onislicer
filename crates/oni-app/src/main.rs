@@ -5891,7 +5891,7 @@ impl App {
                 let mut on = infill.is_some();
                 let mut cfg = infill.unwrap_or_default();
                 if ui
-                    .checkbox(&mut on, "Lattice infill")
+                    .checkbox(&mut on, "Infill")
                     .on_hover_text(
                         "Stiffen a thin shell with a lattice inside the cavity. Struts are drawn \
                          straight into each layer at print resolution — no mesh is built — and the \

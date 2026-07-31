@@ -47,7 +47,7 @@ impl Default for Infill {
         // which is the opposite of why the model was hollowed. ~2 % solid at these numbers.
         Self {
             pattern: InfillPattern::Cubic,
-            cell_mm: 6.0,
+            cell_mm: 5.0,
             strut_mm: 1.0,
         }
     }

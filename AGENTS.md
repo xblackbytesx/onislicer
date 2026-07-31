@@ -430,6 +430,25 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   **The honest caveat, surfaced in the tooltip:** infill raises each layer's cross-section, and peel
   force scales with cross-section — so a dense lattice gives back the force reduction hollowing bought.
   Keep it sparse.
+  **Verified: the cross-build struts don't print detached** (`infill_struts_never_print_as_islands`,
+  2026-07, user asked). A cubic lattice's X and Y rods run across the build direction, so every one's
+  underside is an overhang, and a rotated model turns each into a long shallow beam whose
+  cross-section migrates layer by layer. They hold because the lattice is **one downward-connected
+  network**: each rod meets the two families it crosses at a node, under any rotation every node has
+  arms leading downward, and clipped rod ends terminate on the shell. Confirmed by slicing an infilled
+  hollow box for real, axis-aligned and tilted, and feeding the export layers to `IslandScanner`.
+  Sag isn't a concern either — cured resin is near-neutrally buoyant in liquid resin, and nodes are
+  `cell_mm` apart, a shorter span than the support bracing already prints at a thinner radius.
+  **The test is differential** (infill must add no island the model lacks without it), not absolute,
+  and that distinction is load-bearing: the first cut asserted zero and failed with 23 islands, none
+  of which were struts. They were **one-pixel-wide rows spanning the whole cavity**, lying on the
+  diagonal the test cuboid's ±X faces are triangulated along — the scanline degeneracy already
+  documented for the trap voxelizer, reproduced at print resolution because that test picked
+  0.05 mm pixels with 0.05 mm layers, so the 45° diagonal landed on a pixel row *every* layer. The
+  same scene without infill scored **27**, i.e. infill was bridging four of them. At an incommensurate
+  35 µm / 50 µm pitch both counts go to zero. Two things worth keeping: an absolute island assertion
+  measures the mesh as much as the feature under test, and commensurate pixel/layer pitch turns a
+  measure-zero rasterizer degeneracy into a systematic one.
 - **Pre-flight is a set of focused steps, one per problem class** (`PreflightTopic`, 2026-07, user).
   It used to be one flat browser: a single critical island buried among twenty-six "may sag"
   overhangs, with traps and cups counted but not browsable at all — the important thing was the
