@@ -25,6 +25,32 @@ pub struct VoxelGrid {
 }
 
 impl VoxelGrid {
+    /// Wrap an occupancy mask that was voxelized elsewhere.
+    ///
+    /// Exists so a region found by another pass — a resin trap or suction cup from
+    /// `oni_slice::trap` — can be run through [`crate::dt`] + [`crate::surface_nets`] to get its
+    /// actual surface. Those detectors can't call into this crate (it depends on `oni-slice`, not
+    /// the other way round), so they hand back a mask and the caller meshes it here.
+    ///
+    /// `occ` must be `nx * ny * nz` long, indexed `(k * ny + j) * nx + i`.
+    pub fn from_occupancy(
+        origin: Vec3,
+        cell: f32,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        occ: Vec<bool>,
+    ) -> Option<Self> {
+        (occ.len() == nx * ny * nz && nx > 0 && ny > 0 && nz > 0).then_some(Self {
+            nx,
+            ny,
+            nz,
+            cell: cell.max(1e-3),
+            origin,
+            occ,
+        })
+    }
+
     /// Voxelize `mesh` at cubic pitch `cell` with `pad_cells` empty cells around every face.
     /// Returns `None` if the mesh has no bounding box (empty).
     pub fn build(mesh: &Mesh, cell: f32, pad_cells: usize) -> Option<VoxelGrid> {

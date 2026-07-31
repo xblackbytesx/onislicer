@@ -376,9 +376,26 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   **Not** filtered by `min_thickness_mm`: a thin wide pocket is the *worst* case for suction, not the
   most negligible — slot flow resistance goes as ~1/h³ — so volume and cross-section rank severity
   and thinness is never a reason to dismiss one. `area_mm2` is the largest single-layer
-  cross-section, since peel force scales with that rather than volume. UI: cyan wire boxes
-  (`COLOR_CUP`) beside the magenta traps — both are enclosed pockets, but a trap is a hard "must
-  drain" and a cup is a peel-force judgement call, so they must be tellable apart at a glance.
+  cross-section, since peel force scales with that rather than volume.
+- **Voids are drawn as their own shape, not a bounding box** (2026-07, user — "seeing a wireframed
+  fluid mesh inside the model is the best way to convey something residing inside"). Both `ResinTrap`
+  and `SuctionCup` carry a `VoxelBlob`: the component's cells cropped to their own extent with one
+  empty cell of padding (which is what lets an isosurface close around them). The app turns that into
+  a wireframe via **the hollowing pipeline, reused wholesale** — `VoxelGrid::from_occupancy` →
+  `dt::interior_distance_mm` → `surface_nets::extract` at half a cell → weld → 3 Laplacian passes →
+  unique edges. It's a handful of lines precisely because that machinery already existed; the only
+  new code in `oni-hollow` is the `from_occupancy` constructor, since the detectors can't call
+  into that crate (it depends on `oni-slice`, not the reverse) and so hand back a mask instead.
+  `Scene::overlay` is already depth-test-disabled, so these read as an **x-ray of the fluid inside
+  the part** — which is the mental model you need to aim a drain hole. Falls back to the box if a
+  region is too small to extract a surface from. Smoothing can't invent detail below the ≥0.3 mm
+  cell, so the blobs stay chunkier than a print-resolution tool's; that's the honest ceiling here.
+  **Colour carries the whole trap/cup distinction now**, so it had to survive a crowded viewport:
+  cups moved from cyan to **violet** (`COLOR_CUP`), because cyan sat on top of `COLOR_ATTN_WARN` and
+  in the same family as the teal supports and tip markers — tolerable for a sparse box, a mess once a
+  whole surface is drawn in it. Traps keep the magenta; the two separate by hue rather than
+  brightness. `detected_voids_carry_their_shape_not_just_a_box` uses an L-shaped cavity, whose box is
+  nearly twice its volume, so a mask that degraded back to a box fails loudly.
 - **Two-tier island detection** (2026-07, after the first real `.goo` was cross-checked in UVtools).
   Islands are found **twice, at different resolutions, on purpose**:
   1. **Voxel pass** (`trap.rs`, ≥0.3 mm grid) — the fast *interactive* check, run on demand while

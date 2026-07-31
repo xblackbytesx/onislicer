@@ -24,7 +24,7 @@ use oni_profiles::{
 };
 use oni_slice::{
     detect_preflight, Island, IslandParams, IslandScan, MultiSlicer, ResinTrap, SliceParams,
-    Slicer, SuctionCup, TrapParams,
+    Slicer, SuctionCup, TrapParams, VoxelBlob,
 };
 use oni_support::SupportSession;
 use oni_types::{AntiAlias, FormatId, Mirror, Resolution};
@@ -71,13 +71,18 @@ const BUILD_BOX_COLOR: [f32; 3] = [0.34, 0.40, 0.52];
 const BUILD_BOX_OVER_COLOR: [f32; 3] = [0.90, 0.28, 0.24];
 /// Drain-hole markers — a vivid orange that pops against the model + supports.
 const COLOR_DRAIN: [f32; 3] = [1.0, 0.42, 0.02];
-/// Resin-trap markers — an alarming hot magenta-red wireframe box around each enclosed void, read
-/// as a "fix this before printing" warning (distinct from the orange drain markers you fix it with).
+/// Resin-trap wireframes — an alarming hot magenta-red surface around each enclosed void, read as a
+/// "fix this before printing" warning (distinct from the orange drain markers you fix it with).
 const COLOR_TRAP: [f32; 3] = [1.0, 0.15, 0.45];
-/// **Suction cups** — cyan wire boxes, deliberately distinct from the magenta traps. Both are
-/// enclosed pockets, but a trap is a hard "must drain" while a cup is a peel-force judgement call,
-/// so they must be tellable apart at a glance in the viewport.
-const COLOR_CUP: [f32; 3] = [0.25, 0.85, 1.0];
+/// **Suction cups** — violet, and deliberately *not* cyan.
+///
+/// Traps and cups are drawn as the same kind of thing (a wireframe of the trapped volume), so colour
+/// carries the entire distinction and has to survive a crowded viewport. Cyan was the obvious pick
+/// and the wrong one: it sits on top of `COLOR_ATTN_WARN` (`0.0, 0.85, 1.0`) and in the same family
+/// as the teal supports and tip markers — tolerable for a sparse box, a mess once a whole surface is
+/// drawn in it. Violet is unused elsewhere in the palette and separates from the trap magenta by hue
+/// rather than brightness, which survives both light and dark surroundings.
+const COLOR_CUP: [f32; 3] = [0.72, 0.45, 1.0];
 /// **Attention-point** markers — a small, half-embedded (depth-tested), tip-sized ball at every spot
 /// that needs a support, in two **bright, saturated** severities so they never dissolve into the
 /// shaded model: **Critical** (an *island* = geometry that WILL print detached) is vivid red;
@@ -2001,14 +2006,14 @@ impl App {
         let traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
         if traps > 0 {
             issues.push(format!(
-                "{traps} resin trap(s) — enclosed cavities that won't drain (magenta boxes)."
+                "{traps} resin trap(s) — enclosed cavities that will not drain (magenta pockets)."
             ));
         }
         let cups: usize = self.objects.iter().map(|o| o.cups.len()).sum();
         if cups > 0 {
             issues.push(format!(
                 "{cups} suction cup(s) — pockets sealed above that drain only downward; they fight \
-                 the peel and can delaminate or blow out (cyan boxes)."
+                 the peel and can delaminate or blow out (violet pockets)."
             ));
         }
         // Count the same unified set the panels and the browser show, so the gate can't quote a
@@ -5667,7 +5672,7 @@ impl App {
                     ui.colored_label(
                         WARN,
                         format!(
-                            "{} {traps} resin trap(s) — drain each magenta box.",
+                            "{} {traps} resin trap(s) — drain each magenta pocket.",
                             icons::WARN
                         ),
                     );
@@ -5676,7 +5681,7 @@ impl App {
                     ui.colored_label(
                         WARN,
                         format!(
-                            "{} {cups} suction cup(s) — drain each cyan box.",
+                            "{} {cups} suction cup(s) — drain each violet pocket.",
                             icons::WARN
                         ),
                     )
@@ -8489,16 +8494,122 @@ fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
 
 /// Draw a **magenta** wireframe box around each resin trap, in the **overlay** line channel
 /// (depth-test disabled) so a box inside a hollow cavity still shows.
+/// Draw resin traps and suction cups as **wireframes of the trapped volume itself**, not as bounding
+/// boxes.
+///
+/// A box tells you roughly where a cavity is; the cavity's own surface tells you what it is — which
+/// way it drains, how it snakes through the model, whether one drain hole can reach all of it. Since
+/// `Scene::overlay` is drawn with depth-testing disabled, these read as an x-ray of the fluid sitting
+/// inside the part, which is precisely the mental model you need to aim a drain hole.
+///
+/// Traps and cups differ only by colour, because they *are* the same kind of object — an enclosed
+/// voxel region — separated by how they drain (see `oni_slice::trap`).
 fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
     for obj in objects {
         for trap in &obj.traps {
-            wire_box(&mut scene.overlay, trap.aabb.min, trap.aabb.max, COLOR_TRAP);
+            blob_wireframe(&mut scene.overlay, &trap.shape, COLOR_TRAP, trap.aabb);
         }
-        // Cups get their own colour: the two failures look identical in a wireframe but call for
-        // different judgement — a trap must be drained, a cup is a severity call about peel force.
         for cup in &obj.cups {
-            wire_box(&mut scene.overlay, cup.aabb.min, cup.aabb.max, COLOR_CUP);
+            blob_wireframe(&mut scene.overlay, &cup.shape, COLOR_CUP, cup.aabb);
         }
+    }
+}
+
+/// How many Laplacian passes to smooth an extracted cavity surface.
+///
+/// The detectors run on a ≥0.3 mm grid, so the raw isosurface is visibly faceted. Smoothing can't
+/// invent detail below the cell size, but it turns a stair-stepped lump into something that reads as
+/// a fluid volume — and it costs nothing next to the detection that produced it.
+const BLOB_SMOOTH_PASSES: usize = 3;
+
+/// Build the wireframe for one cavity: mask → distance field → isosurface → smooth → unique edges.
+///
+/// Reuses the hollowing pipeline wholesale (`dt` + `surface_nets`), which is why this is a handful of
+/// lines rather than a meshing project. Falls back to the bounding box if the region is too small to
+/// extract a surface from — better a crude marker than none.
+fn blob_wireframe(out: &mut Vec<LineVertex>, blob: &VoxelBlob, color: [f32; 3], aabb: Aabb) {
+    let Some(grid) = oni_hollow::voxel::VoxelGrid::from_occupancy(
+        blob.origin,
+        blob.cell,
+        blob.nx,
+        blob.ny,
+        blob.nz,
+        blob.occ.clone(),
+    ) else {
+        wire_box(out, aabb.min, aabb.max, color);
+        return;
+    };
+    let dist = oni_hollow::dt::interior_distance_mm(&grid);
+    // Half a cell in from the mask boundary — the surface of the void itself rather than a shell
+    // inside it (which is what the same call means when hollowing).
+    let tris = oni_hollow::surface_nets::extract(&grid, &dist, blob.cell * 0.5);
+    if tris.is_empty() {
+        wire_box(out, aabb.min, aabb.max, color);
+        return;
+    }
+
+    // Weld by quantized position: surface nets emits a triangle soup, and smoothing needs to know
+    // which corners are the same point.
+    let quant = (blob.cell * 0.05).max(1e-4);
+    let key = |p: Vec3| {
+        (
+            (p.x / quant).round() as i64,
+            (p.y / quant).round() as i64,
+            (p.z / quant).round() as i64,
+        )
+    };
+    let mut index: std::collections::HashMap<(i64, i64, i64), u32> =
+        std::collections::HashMap::new();
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut faces: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
+    for t in &tris {
+        let mut f = [0u32; 3];
+        for (n, v) in t.vertices.iter().enumerate() {
+            f[n] = *index.entry(key(*v)).or_insert_with(|| {
+                verts.push(*v);
+                (verts.len() - 1) as u32
+            });
+        }
+        faces.push(f);
+    }
+
+    // Unique undirected edges, which also give us the smoothing adjacency for free.
+    let mut edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    for f in &faces {
+        for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
+            if a != b {
+                edges.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+
+    // Laplacian smoothing: pull every vertex toward the average of its neighbours.
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); verts.len()];
+    for &(a, b) in &edges {
+        adj[a as usize].push(b);
+        adj[b as usize].push(a);
+    }
+    for _ in 0..BLOB_SMOOTH_PASSES {
+        let prev = verts.clone();
+        for (i, v) in verts.iter_mut().enumerate() {
+            if adj[i].is_empty() {
+                continue;
+            }
+            let mean: Vec3 =
+                adj[i].iter().map(|&n| prev[n as usize]).sum::<Vec3>() / adj[i].len() as f32;
+            *v = prev[i].lerp(mean, 0.5);
+        }
+    }
+
+    for (a, b) in edges {
+        out.push(LineVertex {
+            pos: verts[a as usize].to_array(),
+            color,
+        });
+        out.push(LineVertex {
+            pos: verts[b as usize].to_array(),
+            color,
+        });
     }
 }
 

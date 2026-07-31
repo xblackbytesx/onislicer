@@ -37,8 +37,66 @@ use glam::{Vec2, Vec3};
 use oni_geo::{Aabb, PositionedModel};
 use oni_types::{AntiAlias, Mirror, Resolution};
 
+/// The **shape** of a detected void, as a compact local voxel mask.
+///
+/// Kept so the UI can draw the cavity itself rather than a bounding box: an enclosed pocket's box
+/// tells you roughly where it is, the mask tells you what it *is*. Cropped to the region's own extent
+/// with one empty cell of padding on every face, which is what lets an isosurface close cleanly
+/// around it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoxelBlob {
+    /// World position of cell `(0,0,0)`'s minimum corner.
+    pub origin: Vec3,
+    pub cell: f32,
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    /// Occupancy, indexed `(k*ny + j)*nx + i`.
+    pub occ: Vec<bool>,
+}
+
+impl VoxelBlob {
+    /// Crop a component's cells into their own padded local grid, mapped back to world space.
+    fn from_cells(
+        cells: &[(usize, usize, usize)],
+        cell: f32,
+        ox: f32,
+        oy: f32,
+        shift_z: f32,
+    ) -> Self {
+        let (mut lo, mut hi) = (
+            (usize::MAX, usize::MAX, usize::MAX),
+            (0usize, 0usize, 0usize),
+        );
+        for &(i, j, k) in cells {
+            lo = (lo.0.min(i), lo.1.min(j), lo.2.min(k));
+            hi = (hi.0.max(i), hi.1.max(j), hi.2.max(k));
+        }
+        // One empty cell of margin all round so the extracted surface closes instead of running off
+        // the edge of the grid.
+        let (nx, ny, nz) = (hi.0 - lo.0 + 3, hi.1 - lo.1 + 3, hi.2 - lo.2 + 3);
+        let mut occ = vec![false; nx * ny * nz];
+        for &(i, j, k) in cells {
+            let (x, y, z) = (i - lo.0 + 1, j - lo.1 + 1, k - lo.2 + 1);
+            occ[(z * ny + y) * nx + x] = true;
+        }
+        Self {
+            origin: Vec3::new(
+                ox + (lo.0 as f32 - 1.0) * cell,
+                oy + (lo.1 as f32 - 1.0) * cell,
+                (lo.2 as f32 - 1.0) * cell - shift_z,
+            ),
+            cell,
+            nx,
+            ny,
+            nz,
+            occ,
+        }
+    }
+}
+
 /// One detected enclosed void (resin trap), in world coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResinTrap {
     /// World-space bounding box of the enclosed empty region.
     pub aabb: Aabb,
@@ -46,6 +104,8 @@ pub struct ResinTrap {
     pub centroid: Vec3,
     /// Approximate trapped volume (voxel count × cell³), mm³.
     pub volume_mm3: f32,
+    /// The cavity's actual shape, for drawing it instead of its box.
+    pub shape: VoxelBlob,
 }
 
 /// One detected **island** — a **localized spot** where cured material first appears with no path
@@ -67,7 +127,7 @@ pub struct Island {
 /// resin has to be pulled in against the vacuum the rising pocket creates. That's what delaminates a
 /// print off its supports or blows a hole in a hollow wall, and it is invisible to the trap flood
 /// precisely because the cup is connected to the outside.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SuctionCup {
     /// World-space bounding box of the pocket.
     pub aabb: Aabb,
@@ -78,6 +138,8 @@ pub struct SuctionCup {
     /// Largest single-layer cross-section (mm²). Peel force scales with this, so it ranks severity
     /// better than volume: a wide shallow cup sucks harder than a narrow deep one.
     pub area_mm2: f32,
+    /// The pocket's actual shape, for drawing it instead of its box.
+    pub shape: VoxelBlob,
 }
 
 /// All pre-flight findings from a single voxelization of the final printable geometry.
@@ -395,6 +457,7 @@ fn detect_in_occupancy(
                     aabb,
                     centroid,
                     volume_mm3,
+                    shape: VoxelBlob::from_cells(&comp, cell, ox, oy, shift_z),
                 });
             }
         }
@@ -513,6 +576,8 @@ fn cups_in_grid(
         hi: (usize, usize, usize),
         /// The footprint on the most recent layer — what the "sealed above?" test reads.
         last: Vec<usize>,
+        /// Every cell the pocket occupies, kept so the UI can draw its shape rather than its box.
+        all: Vec<(usize, usize, usize)>,
         /// Cleared when a column is merged into another, so it is never emitted twice.
         live: bool,
     }
@@ -560,6 +625,7 @@ fn cups_in_grid(
             ),
             volume_mm3: volume,
             area_mm2: col.max_area as f32 * cell * cell,
+            shape: VoxelBlob::from_cells(&col.all, cell, ox, oy, shift_z),
         });
     };
 
@@ -631,8 +697,10 @@ fn cups_in_grid(
                                 cols[b].lo,
                                 cols[b].hi,
                             );
+                            let moved = std::mem::take(&mut cols[b].all);
                             cols[b].live = false;
                             let ca = &mut cols[a];
+                            ca.all.extend(moved);
                             ca.cells += cells;
                             ca.max_area = ca.max_area.max(max_area);
                             ca.sum = (ca.sum.0 + sum.0, ca.sum.1 + sum.1, ca.sum.2 + sum.2);
@@ -652,6 +720,7 @@ fn cups_in_grid(
                     lo: (usize::MAX, usize::MAX, usize::MAX),
                     hi: (0, 0, 0),
                     last: Vec::new(),
+                    all: Vec::new(),
                     live: true,
                 });
                 cols.len() - 1
@@ -667,6 +736,7 @@ fn cups_in_grid(
                 col.sum.2 += (k as f64 + 0.5) * cell as f64 - shift_z as f64;
                 col.lo = (col.lo.0.min(x), col.lo.1.min(y), col.lo.2.min(k));
                 col.hi = (col.hi.0.max(x), col.hi.1.max(y), col.hi.2.max(k));
+                col.all.push((x, y, k));
                 cur_owner[c2] = id as i32;
             }
             col.last.clear();
@@ -1272,6 +1342,41 @@ mod tests {
         // 3×3 over layers 1..=6 = 54 cells at 1 mm.
         assert!((cups[0].volume_mm3 - 54.0).abs() < 1e-3);
         assert!((cups[0].area_mm2 - 9.0).abs() < 1e-3, "3×3 cross-section");
+    }
+
+    /// Both kinds of void carry their **shape**, not just a box — that mask is what lets the UI draw
+    /// the cavity itself. An L-shaped trap is the test: its bounding box is nearly twice its volume,
+    /// so a mask that merely echoed the box would show up here as a filled corner.
+    #[test]
+    fn detected_voids_carry_their_shape_not_just_a_box() {
+        let (nx, ny, nz) = (13, 13, 13);
+        let solid = |i: usize, j: usize, k: usize| {
+            (1..=11).contains(&i) && (1..=11).contains(&j) && (1..=11).contains(&k)
+        };
+        // An L: one arm along X, one along Y, sharing a corner. The far corner stays solid.
+        let arm = |i: usize, j: usize, k: usize| {
+            (5..=7).contains(&k)
+                && (((3..=9).contains(&i) && (3..=5).contains(&j))
+                    || ((3..=5).contains(&i) && (3..=9).contains(&j)))
+        };
+        let occ = grid(nx, ny, nz, |i, j, k| solid(i, j, k) && !arm(i, j, k));
+
+        let traps = detect(&occ, nx, ny, nz);
+        assert_eq!(traps.len(), 1);
+        let shape = &traps[0].shape;
+        let filled = shape.occ.iter().filter(|&&b| b).count();
+
+        // The mask holds exactly the void's cells…
+        assert_eq!(filled as f32 * shape.cell.powi(3), traps[0].volume_mm3);
+        // …and is genuinely sparser than its own bounding box: an L fills well under three quarters
+        // of the box it sits in, so this fails loudly if the shape ever degrades to the box.
+        let box_cells = (shape.nx - 2) * (shape.ny - 2) * (shape.nz - 2);
+        assert!(
+            (filled as f32) < 0.75 * box_cells as f32,
+            "L-shape filled {filled} of {box_cells} box cells — that's a box, not a shape"
+        );
+        // Padded by one empty cell all round, so an isosurface can close around it.
+        assert!(shape.occ[0..shape.nx].iter().all(|&b| !b), "padding row");
     }
 
     /// The same pocket with the lid removed is a through-channel: it drains upward, so it must not
