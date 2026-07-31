@@ -396,6 +396,29 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   whole surface is drawn in it. Traps keep the magenta; the two separate by hue rather than
   brightness. `detected_voids_carry_their_shape_not_just_a_box` uses an L-shaped cavity, whose box is
   nearly twice its volume, so a mask that degraded back to a box fails loudly.
+- **Pre-flight is a set of focused steps, one per problem class** (`PreflightTopic`, 2026-07, user).
+  It used to be one flat browser: a single critical island buried among twenty-six "may sag"
+  overhangs, with traps and cups counted but not browsable at all — the important thing was the
+  hardest to reach, and every marker was drawn at once. Now `Islands · Traps · Cups · Overhangs`
+  (worst first) each get their own step, entered from an overview list.
+  **`App.preflight_topic` narrows the viewport, not just the panel** — that's the point. While a
+  topic is focused only its markers draw, so fixing islands isn't done while sifting overhang balls;
+  a cavity topic draws its wireframes and no balls at all. `selected_attention` indexes the *focused
+  topic's* list, and `topic_step_ui` is a free function precisely so the two panels that show it
+  (Prepare ▸ Pre-flight and Supports ▸ Edit) share **one** browser and therefore one meaning for that
+  index — previously each had its own browser over a different list, so the same index meant
+  different findings depending on which you last touched. A topic that empties out drops you back to
+  the overview rather than stranding you in an empty step.
+  **Each step carries its own remedy, and the verbs differ on purpose.** Traps *drain*; cups **vent**
+  — calling that "draining" was wrong, since a cup already drains, which is the entire distinction
+  from a trap (it's the vacuum on peel that hurts). `fix_focused_finding` dispatches: `drill_vent_at`
+  for cavities (closest surface point → drill along the line to the centroid, overshooting by
+  `DRAIN_PENETRATION_MM` so it breaks through rather than stopping in the wall), `add_support_at_attention`
+  for islands/overhangs. Both re-run the pre-flight so a fixed finding leaves the list.
+  **`focus_attention` now turns to face the finding**, not just centre on it: the eye is placed along
+  the direction from the object's centre out through the point, the one direction guaranteed not to
+  look through the part. Centring alone left far-side findings hidden behind the mesh — "focus" moved
+  the pivot without ever showing you the thing.
 - **Two-tier island detection** (2026-07, after the first real `.goo` was cross-checked in UVtools).
   Islands are found **twice, at different resolutions, on purpose**:
   1. **Voxel pass** (`trap.rs`, ≥0.3 mm grid) — the fast *interactive* check, run on demand while

@@ -322,6 +322,107 @@ enum SupportSel {
     Tip(usize),
 }
 
+/// One class of pre-flight finding, each with its **own** remedy and therefore its own step in the
+/// fixing flow.
+///
+/// The pre-flight used to present every finding in one flat browser: a single critical island buried
+/// among twenty-six "may sag" overhangs, with traps and cups counted but not browsable at all. That
+/// makes the important thing the hardest to reach. Splitting by topic lets you work one problem to
+/// completion — and lets the viewport show *only* that problem's markers while you do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreflightTopic {
+    /// Enclosed voids: resin can't get out at all. Fixed by **draining**.
+    Traps,
+    /// Pockets open only downward: resin does leave, but the plate has to pull it out against a
+    /// vacuum every layer. Fixed by **venting** — which is why calling it "draining" was wrong: a cup
+    /// already drains, that's the whole distinction from a trap.
+    Cups,
+    /// Cured material with no path to the plate — it prints detached. Fixed by **supporting**.
+    Islands,
+    /// Overhangs the auto-router couldn't anchor. They stay attached but may sag.
+    Overhangs,
+}
+
+impl PreflightTopic {
+    /// Overview order: worst first, so the thing that ruins a print is the thing you see first.
+    const ALL: [PreflightTopic; 4] = [
+        PreflightTopic::Islands,
+        PreflightTopic::Traps,
+        PreflightTopic::Cups,
+        PreflightTopic::Overhangs,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            PreflightTopic::Traps => "Resin traps",
+            PreflightTopic::Cups => "Suction cups",
+            PreflightTopic::Islands => "Islands",
+            PreflightTopic::Overhangs => "Unsupported overhangs",
+        }
+    }
+
+    /// Singular noun for the browser's per-item line.
+    fn item(self) -> &'static str {
+        match self {
+            PreflightTopic::Traps => "trap",
+            PreflightTopic::Cups => "cup",
+            PreflightTopic::Islands => "island",
+            PreflightTopic::Overhangs => "overhang",
+        }
+    }
+
+    /// What the finding does to a print, in one line.
+    fn consequence(self) -> &'static str {
+        match self {
+            PreflightTopic::Traps => "resin can't escape — suction on peel, or a blowout",
+            PreflightTopic::Cups => "drains only downward, so every peel fights a vacuum",
+            PreflightTopic::Islands => "prints detached and falls into the vat",
+            PreflightTopic::Overhangs => "stays attached but may sag or lose detail",
+        }
+    }
+
+    /// The action button's verb — deliberately different per topic.
+    fn remedy(self) -> &'static str {
+        match self {
+            PreflightTopic::Traps => "Drain this trap",
+            PreflightTopic::Cups => "Vent this cup",
+            PreflightTopic::Islands | PreflightTopic::Overhangs => "Add support here",
+        }
+    }
+
+    fn remedy_hint(self) -> &'static str {
+        match self {
+            PreflightTopic::Traps => {
+                "Drill a drain hole from the nearest surface into this cavity, so the resin inside \
+                 can get out."
+            }
+            PreflightTopic::Cups => {
+                "Drill a vent from the nearest surface into this pocket. It already drains downward \
+                 — the hole is what stops a vacuum forming as the plate lifts."
+            }
+            PreflightTopic::Islands => {
+                "Anchor this island: drop a manual support at the nearest surface point."
+            }
+            PreflightTopic::Overhangs => "Anchor this overhang: drop a manual support here.",
+        }
+    }
+
+    /// Critical topics will ruin the print; the others are judgement calls.
+    fn is_critical(self) -> bool {
+        matches!(self, PreflightTopic::Traps | PreflightTopic::Islands)
+    }
+
+    /// Marker colour, matching what the viewport draws for this topic.
+    fn color(self) -> [f32; 3] {
+        match self {
+            PreflightTopic::Traps => COLOR_TRAP,
+            PreflightTopic::Cups => COLOR_CUP,
+            PreflightTopic::Islands => COLOR_ATTN_CRIT,
+            PreflightTopic::Overhangs => COLOR_ATTN_WARN,
+        }
+    }
+}
+
 /// How bad a "needs a support here" spot is — drives the marker colour + browser label.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Severity {
@@ -1032,6 +1133,10 @@ struct App {
     /// Browsed attention point: a flat index into `attention_points()` (islands + unplaceable
     /// supports). Drives the highlighted marker + camera focus; cleared/clamped when the set changes.
     selected_attention: Option<usize>,
+    /// Which pre-flight topic the user is currently working through, if any. `None` is the overview
+    /// (every topic listed, everything drawn); `Some` narrows the panel *and the viewport* to one
+    /// class of problem, so fixing islands isn't done while sifting through overhang markers.
+    preflight_topic: Option<PreflightTopic>,
     /// In-progress object rename: `(object index, edit buffer)`. `Some` swaps that row's label for a
     /// text field; committed on Enter/click-away, dropped on Esc. `rename_focus` grabs the caret once.
     rename: Option<(usize, String)>,
@@ -1179,6 +1284,7 @@ impl App {
             show_preflight_gate: false,
             preflight_issues: Vec::new(),
             selected_attention: None,
+            preflight_topic: None,
             rename: None,
             rename_focus: false,
             prepare_tool: PrepareTool::default(),
@@ -1952,13 +2058,73 @@ impl App {
     /// Point the orbit camera at attention point `idx` (of `attention_points`) and zoom to a
     /// close-up, so the highlighted marker is centred and easy to find. Never zooms *out* past a
     /// comfortable frame. `needs_rebuild` re-tints the selected marker.
+    /// Every finding of one topic, in a stable order — the list its browser steps through.
+    ///
+    /// Traps and cups come straight off the objects; islands and overhangs are the Critical and
+    /// Warning halves of the unified attention list, which already handles the print-resolution vs
+    /// voxel de-duplication.
+    fn topic_points(&self, topic: PreflightTopic) -> Vec<AttentionPoint> {
+        match topic {
+            PreflightTopic::Traps | PreflightTopic::Cups => self
+                .objects
+                .iter()
+                .enumerate()
+                .flat_map(|(oi, o)| {
+                    let centroids: Vec<Vec3> = match topic {
+                        PreflightTopic::Traps => o.traps.iter().map(|t| t.centroid).collect(),
+                        _ => o.cups.iter().map(|c| c.centroid).collect(),
+                    };
+                    centroids.into_iter().map(move |pos| AttentionPoint {
+                        pos,
+                        severity: if topic.is_critical() {
+                            Severity::Critical
+                        } else {
+                            Severity::Warning
+                        },
+                        object: oi,
+                    })
+                })
+                .collect(),
+            PreflightTopic::Islands => self
+                .attention_points()
+                .into_iter()
+                .filter(|p| p.severity == Severity::Critical)
+                .collect(),
+            PreflightTopic::Overhangs => self
+                .attention_points()
+                .into_iter()
+                .filter(|p| p.severity == Severity::Warning)
+                .collect(),
+        }
+    }
+
+    /// Centre the orbit camera on finding `idx` of the focused topic **and turn to face it**.
+    ///
+    /// Centring alone wasn't enough: a point on the model's far side stayed hidden behind the mesh,
+    /// so "focus" moved the pivot without ever showing you the thing. The camera now also swings to
+    /// the outside of the model — the eye is placed along the direction from the object's centre out
+    /// through the point, which is the one direction guaranteed not to look through the part.
     fn focus_attention(&mut self, idx: usize) {
-        let Some(&ap) = self.attention_points().get(idx) else {
+        let Some(topic) = self.preflight_topic else {
+            return;
+        };
+        let Some(&ap) = self.topic_points(topic).get(idx) else {
             return;
         };
         self.selected_attention = Some(idx);
         self.cam.target = ap.pos;
         self.cam.distance = self.cam.distance.clamp(15.0, 55.0);
+
+        // Look from outside: the eye sits on the far side of the finding from the model's middle.
+        if let Some(bb) = self.object_aabbs.get(ap.object) {
+            let out = ap.pos - bb.center();
+            if out.length_squared() > 1e-6 {
+                let d = out.normalize();
+                self.cam.yaw = d.y.atan2(d.x);
+                // Same clamp the orbit drag uses, so focusing can't reach a pose dragging can't.
+                self.cam.pitch = d.z.clamp(-1.0, 1.0).asin().clamp(-1.4, 1.4);
+            }
+        }
         self.needs_rebuild = true;
     }
 
@@ -2118,15 +2284,15 @@ impl App {
         // Queued to the background instead: `apply_support_gen` re-resolves when it lands.
     }
 
-    /// "Add support here" from the attention browser: drop a manual support that anchors attention
-    /// point `idx`. Island (Critical) points are voxel-centroids that sit slightly *inside* the
-    /// mesh, so we snap to the nearest surface point of that point's object first; unplaceable
-    /// (Warning) points are already valid surface contacts and snap onto themselves. Then re-run the
-    /// pre-flight so a newly-grounded island leaves the browser.
-    fn add_support_at_attention(&mut self, idx: usize) {
-        let Some(ap) = self.attention_points().get(idx).copied() else {
-            return;
-        };
+    /// "Add support here": drop a manual support that anchors attention point `ap`. Island (Critical)
+    /// points are voxel-centroids that sit slightly *inside* the mesh, so we snap to the nearest
+    /// surface point of that point's object first; unplaceable (Warning) points are already valid
+    /// surface contacts and snap onto themselves. Then re-run the pre-flight so a newly-grounded
+    /// island leaves the browser.
+    ///
+    /// Takes the point rather than an index: the browsers are now per-topic, so an index only means
+    /// something alongside the topic it came from.
+    fn add_support_at_attention(&mut self, ap: AttentionPoint) {
         let oi = ap.object;
         let Some(obj) = self.objects.get(oi) else {
             return;
@@ -2165,6 +2331,60 @@ impl App {
         // A support may have grounded the island — re-check so the browser drops the cleared spot.
         self.run_preflight_check();
         self.status = "Added a support at the flagged spot.".to_string();
+    }
+
+    /// Drill a hole from the model's nearest outer surface into the cavity at `target` — the remedy
+    /// for a resin trap (let the resin out) and for a suction cup (let air in, so the peel isn't
+    /// fighting a vacuum). Same geometry either way; only the reason differs.
+    ///
+    /// Aimed rather than clicked: the cavity's centroid is *inside* the model, so we find the closest
+    /// point on the outer surface, drill along the line from there to the centroid, and run the
+    /// channel past it by `DRAIN_PENETRATION_MM` so it definitely breaks through into the void
+    /// instead of stopping inside the wall.
+    fn drill_vent_at(&mut self, oi: usize, target: Vec3) {
+        let Some(obj) = self.objects.get(oi) else {
+            return;
+        };
+        let xform = obj.positioned().transform;
+        let world_tris: Vec<[Vec3; 3]> = obj
+            .mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                [
+                    xform.transform_point3(t.vertices[0]),
+                    xform.transform_point3(t.vertices[1]),
+                    xform.transform_point3(t.vertices[2]),
+                ]
+            })
+            .collect();
+        let Some(surface) = closest_point_on_tris(target, &world_tris) else {
+            self.status = "Couldn't find a surface to drill from.".to_string();
+            return;
+        };
+        let inward = target - surface;
+        if inward.length_squared() < 1e-6 {
+            self.status = "That cavity is too close to the surface to aim at.".to_string();
+            return;
+        }
+        let dir = inward.normalize();
+        let inv = xform.inverse();
+        let hole = DrainHoleLocal {
+            point: inv.transform_point3(surface),
+            dir: inv.transform_vector3(dir).normalize_or_zero(),
+            radius_mm: (self.drain_diameter_mm * 0.5).max(0.1),
+            length_mm: inward.length() + DRAIN_PENETRATION_MM,
+        };
+        self.objects[oi].drain_holes.push(hole);
+        self.selected = Some(oi);
+        self.selected_attention = None;
+        self.needs_rebuild = true;
+        // The hole may have cleared the cavity — re-check so a fixed finding leaves the list.
+        self.run_preflight_check();
+        self.status = format!(
+            "Drilled a {:.1} mm hole into the flagged cavity.",
+            self.drain_diameter_mm
+        );
     }
 
     /// Re-resolve a marker selection onto the rebuilt structure: the tip whose contact sits where
@@ -2286,7 +2506,8 @@ impl App {
                 }
             }
             if let Some((_, i)) = best {
-                self.add_support_at_attention(i);
+                let ap = attn[i];
+                self.add_support_at_attention(ap);
                 return;
             }
         }
@@ -3330,13 +3551,22 @@ impl App {
                 self.enqueue_hollow(idx, wall, false);
             }
         }
-        // Keep the attention browser index valid — a stale-clear, re-check, or a newly-placed
-        // support can shrink the list.
-        if self
-            .selected_attention
-            .is_some_and(|i| i >= self.attention_points().len())
-        {
-            self.selected_attention = None;
+        // Keep the browser index valid — a stale-clear, re-check, or a newly-placed support/vent can
+        // shrink the list. The index belongs to the *focused topic*, so it must be measured against
+        // that topic's findings, not the unified set.
+        let focused_len = self.preflight_topic.map(|t| self.topic_points(t).len());
+        match focused_len {
+            // Topic emptied out entirely — the user fixed everything here, so drop back to the
+            // overview rather than stranding them in a step with nothing in it.
+            Some(0) => {
+                self.preflight_topic = None;
+                self.selected_attention = None;
+            }
+            Some(n) if self.selected_attention.is_some_and(|i| i >= n) => {
+                self.selected_attention = None;
+            }
+            None if self.selected_attention.is_some() => self.selected_attention = None,
+            _ => {}
         }
         let mut models = self.positioned_models();
         // AABBs/over-height use the outer mesh only (world_aabb ignores the shell). Attaching the
@@ -3375,8 +3605,23 @@ impl App {
         }
         add_drain_markers_to_scene(&mut scene, &self.objects);
         add_defect_markers_to_scene(&mut scene, &self.objects);
-        add_trap_markers_to_scene(&mut scene, &self.objects);
-        let attn = self.attention_points();
+        // While a pre-flight topic is focused the viewport shows **only that topic**. Sifting one
+        // critical island out of twenty-six amber overhangs is exactly the problem the focused steps
+        // exist to remove, and leaving every marker drawn would put it straight back.
+        let topic = self.preflight_topic;
+        let show = |t: PreflightTopic| topic.is_none_or(|f| f == t);
+        add_trap_markers_to_scene(
+            &mut scene,
+            &self.objects,
+            show(PreflightTopic::Traps),
+            show(PreflightTopic::Cups),
+        );
+        let attn: Vec<AttentionPoint> = match topic {
+            Some(t @ (PreflightTopic::Islands | PreflightTopic::Overhangs)) => self.topic_points(t),
+            // A cavity topic is focused: its wireframe is the marker, so no balls at all.
+            Some(_) => Vec::new(),
+            None => self.attention_points(),
+        };
         add_attention_markers_to_scene(&mut scene, &attn, self.selected_attention);
         // Cache the selected object's world triangles while editing supports, so the per-frame
         // hover pick tests occlusion without re-transforming the whole mesh on every mouse move.
@@ -5643,73 +5888,120 @@ impl App {
     fn preflight_section(&mut self, ui: &mut egui::Ui) {
         let mut do_check = false;
         let mut do_focus: Option<usize> = None;
+        let mut do_fix = false;
+        let mut set_topic: Option<Option<PreflightTopic>> = None;
         let running = self.preflight_job.is_some();
-        let traps: usize = self.objects.iter().map(|o| o.traps.len()).sum();
-        let cups: usize = self.objects.iter().map(|o| o.cups.len()).sum();
-        let attn = self.attention_points();
+        let counts: Vec<(PreflightTopic, usize)> = PreflightTopic::ALL
+            .iter()
+            .map(|&t| (t, self.topic_points(t).len()))
+            .collect();
+        let total: usize = counts.iter().map(|(_, n)| n).sum();
+        let focused = self.preflight_topic;
         let sel = self.selected_attention;
+
         section(ui, "Pre-flight checks", |ui| {
             if running {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.weak("Checking all objects…");
                 });
-            } else {
-                ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
-                    if ui
-                        .button("Check traps + islands")
-                        .on_hover_text(
-                            "Voxelizes each object's final printable geometry (hollow, drains, \
-                             supports) and flags enclosed voids that can't drain (magenta) and \
-                             material not connected to the plate (attention spheres).",
-                        )
-                        .clicked()
-                    {
-                        do_check = true;
+                return;
+            }
+            match focused {
+                // ---------------------------------------------------------------- overview
+                None => {
+                    ui.add_enabled_ui(!self.objects.is_empty(), |ui| {
+                        if ui
+                            .button("Check for problems")
+                            .on_hover_text(
+                                "Voxelizes each object's final printable geometry (hollow, drains, \
+                                 supports) and flags enclosed voids, pockets that fight the peel, \
+                                 and material not connected to the plate.",
+                            )
+                            .clicked()
+                        {
+                            do_check = true;
+                        }
+                    });
+                    if total == 0 {
+                        ui.weak(
+                            "Flags traps, suction cups and floating geometry. Also runs on Slice.",
+                        );
                     }
-                });
-                if traps > 0 {
-                    ui.colored_label(
-                        WARN,
-                        format!(
-                            "{} {traps} resin trap(s) — drain each magenta pocket.",
-                            icons::WARN
-                        ),
-                    );
+                    // One row per problem class, worst first. Each is its own job of work.
+                    for &(topic, n) in counts.iter().filter(|(_, n)| *n > 0) {
+                        ui.horizontal(|ui| {
+                            let c = topic.color();
+                            let tint = egui::Color32::from_rgb(
+                                (c[0] * 255.0) as u8,
+                                (c[1] * 255.0) as u8,
+                                (c[2] * 255.0) as u8,
+                            );
+                            ui.colored_label(tint, if topic.is_critical() { icons::WARN } else { "●" });
+                            if ui
+                                .button(format!("{n} {} ▸", topic.label().to_lowercase()))
+                                .on_hover_text(format!(
+                                    "{} — {}.\n\nOpens a focused step: the viewport shows only these, \
+                                     and you can walk them one at a time.",
+                                    topic.label(),
+                                    topic.consequence()
+                                ))
+                                .clicked()
+                            {
+                                set_topic = Some(Some(topic));
+                            }
+                        });
+                    }
+                    last_scan_line(ui, self.last_scan.as_ref());
                 }
-                if cups > 0 {
-                    ui.colored_label(
-                        WARN,
-                        format!(
-                            "{} {cups} suction cup(s) — drain each violet pocket.",
-                            icons::WARN
-                        ),
-                    )
-                    .on_hover_text(
-                        "A pocket sealed above that can only drain downward. Unlike a resin trap it \
-                         does empty eventually, but the plate has to pull it open against a vacuum \
-                         on every layer — the usual cause of a hollow model delaminating off its \
-                         supports or blowing out a wall. A drain hole near the top of the pocket \
-                         vents it.",
-                    );
+                // ---------------------------------------------------------------- one topic
+                Some(topic) => {
+                    let n = counts
+                        .iter()
+                        .find(|(t, _)| *t == topic)
+                        .map(|(_, n)| *n)
+                        .unwrap_or(0);
+                    match topic_step_ui(ui, topic, n, sel, true) {
+                        Some(TopicAction::Back) => set_topic = Some(None),
+                        Some(TopicAction::Focus(i)) => do_focus = Some(i),
+                        Some(TopicAction::Fix) => do_fix = true,
+                        None => {}
+                    }
                 }
-                if !attn.is_empty() {
-                    // Browse-only here: step the camera through each spot. Fixing (adding a support)
-                    // lives in the Supports ▸ Edit panel's copy of this browser.
-                    (do_focus, _) = attention_browser_ui(ui, &attn, sel, false);
-                    ui.weak("Centres the camera on each ball — add a tip (Supports ▸ Edit) or reorient.");
-                }
-                if traps == 0 && cups == 0 && attn.is_empty() {
-                    ui.weak("Flags undrainable cavities + floating geometry. Also runs on Slice.");
-                }
-                last_scan_line(ui, self.last_scan.as_ref());
             }
         });
+
+        if let Some(t) = set_topic {
+            self.preflight_topic = t;
+            self.selected_attention = None;
+            self.needs_rebuild = true;
+        }
         if do_check {
             self.run_preflight_check();
         }
         if let Some(i) = do_focus {
             self.focus_attention(i);
+        }
+        if do_fix {
+            self.fix_focused_finding();
+        }
+    }
+
+    /// Apply the focused topic's remedy to the selected finding: a drain/vent for a cavity, a manual
+    /// support for an island or overhang. Re-runs the pre-flight afterwards so a fixed problem
+    /// actually leaves the list.
+    fn fix_focused_finding(&mut self) {
+        let (Some(topic), Some(i)) = (self.preflight_topic, self.selected_attention) else {
+            return;
+        };
+        let Some(&ap) = self.topic_points(topic).get(i) else {
+            return;
+        };
+        match topic {
+            PreflightTopic::Traps | PreflightTopic::Cups => self.drill_vent_at(ap.object, ap.pos),
+            PreflightTopic::Islands | PreflightTopic::Overhangs => {
+                self.add_support_at_attention(ap)
+            }
         }
     }
 
@@ -6127,17 +6419,48 @@ impl App {
                 do_remove = true;
             }
         });
-        // Attention-point browser + one-click fix: browse each spot that still needs a support
-        // (islands red, unplaceable overhangs amber) and anchor the focused one right here.
-        let attn = self.attention_points();
+        // The same focused step the pre-flight panel shows, for the two topics a support fixes —
+        // one browser, one index space. Picking a topic here also narrows the viewport to it.
         let mut do_focus: Option<usize> = None;
-        let mut do_add: Option<usize> = None;
-        if !attn.is_empty() {
+        let mut do_add = false;
+        let mut set_topic: Option<Option<PreflightTopic>> = None;
+        let support_topics = [PreflightTopic::Islands, PreflightTopic::Overhangs];
+        let counts: Vec<usize> = support_topics
+            .iter()
+            .map(|&t| self.topic_points(t).len())
+            .collect();
+        if counts.iter().any(|&n| n > 0) {
+            let focused = self.preflight_topic.filter(|t| support_topics.contains(t));
             let sel = self.selected_attention;
-            section(ui, "Needs support", |ui| {
-                (do_focus, do_add) = attention_browser_ui(ui, &attn, sel, true);
-                ui.weak("Browse each spot; Add support here anchors the focused one.");
+            section(ui, "Needs support", |ui| match focused {
+                Some(topic) => {
+                    let n = counts[support_topics.iter().position(|t| *t == topic).unwrap_or(0)];
+                    match topic_step_ui(ui, topic, n, sel, true) {
+                        Some(TopicAction::Back) => set_topic = Some(None),
+                        Some(TopicAction::Focus(i)) => do_focus = Some(i),
+                        Some(TopicAction::Fix) => do_add = true,
+                        None => {}
+                    }
+                }
+                None => {
+                    ui.weak("Work one kind at a time:");
+                    for (&topic, &n) in support_topics.iter().zip(&counts) {
+                        if n > 0
+                            && ui
+                                .button(format!("{n} {} ▸", topic.label().to_lowercase()))
+                                .on_hover_text(topic.consequence())
+                                .clicked()
+                        {
+                            set_topic = Some(Some(topic));
+                        }
+                    }
+                }
             });
+        }
+        if let Some(t) = set_topic {
+            self.preflight_topic = t;
+            self.selected_attention = None;
+            self.needs_rebuild = true;
         }
         if let Some(class) = set_strength {
             self.set_selected_strength(class);
@@ -6151,8 +6474,8 @@ impl App {
         if let Some(i) = do_focus {
             self.focus_attention(i);
         }
-        if let Some(i) = do_add {
-            self.add_support_at_attention(i);
+        if do_add {
+            self.fix_focused_finding();
         }
     }
 
@@ -8504,13 +8827,17 @@ fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
 ///
 /// Traps and cups differ only by colour, because they *are* the same kind of object — an enclosed
 /// voxel region — separated by how they drain (see `oni_slice::trap`).
-fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject], traps: bool, cups: bool) {
     for obj in objects {
-        for trap in &obj.traps {
-            blob_wireframe(&mut scene.overlay, &trap.shape, COLOR_TRAP, trap.aabb);
+        if traps {
+            for trap in &obj.traps {
+                blob_wireframe(&mut scene.overlay, &trap.shape, COLOR_TRAP, trap.aabb);
+            }
         }
-        for cup in &obj.cups {
-            blob_wireframe(&mut scene.overlay, &cup.shape, COLOR_CUP, cup.aabb);
+        if cups {
+            for cup in &obj.cups {
+                blob_wireframe(&mut scene.overlay, &cup.shape, COLOR_CUP, cup.aabb);
+            }
         }
     }
 }
@@ -8671,96 +8998,79 @@ fn add_attention_markers_to_scene(
     }
 }
 
-/// The attention-point browser widget (shared by the pre-flight section and the Supports ▸ Edit
-/// panel): a severity summary, a ◀ Prev / "Point i/N · severity" / Next ▶ stepper over `sel`, and —
-/// when `allow_add` — an "Add support here" button for the focused point. Returns
-/// `(new_focus, add_index)` for the caller to apply (`focus_attention` / `add_support_at_attention`);
-/// `add_index` is the focused point's index when the button is clicked. Assumes `points` is
-/// non-empty. A free function so it has no `&self` borrow to fight.
-fn attention_browser_ui(
+/// What the focused-topic step wants the caller to do.
+enum TopicAction {
+    /// Leave the step, back to the overview list.
+    Back,
+    /// Browse to finding `i` of the focused topic.
+    Focus(usize),
+    /// Apply this topic's remedy to the selected finding.
+    Fix,
+}
+
+/// The focused step for one pre-flight topic: header, browser, and the topic's own fix button.
+///
+/// A free function returning an action rather than an `App` method, so the two panels that show it —
+/// Prepare ▸ Pre-flight and Supports ▸ Edit — share **one** browser and therefore one meaning for
+/// `selected_attention`. When each panel had its own browser over a different list, the same index
+/// referred to different findings depending on which one you'd last touched.
+fn topic_step_ui(
     ui: &mut egui::Ui,
-    points: &[AttentionPoint],
+    topic: PreflightTopic,
+    n: usize,
     sel: Option<usize>,
-    allow_add: bool,
-) -> (Option<usize>, Option<usize>) {
-    let n = points.len();
-    let n_crit = points
-        .iter()
-        .filter(|p| p.severity == Severity::Critical)
-        .count();
-    let n_warn = n - n_crit;
-    let mut focus = None;
-    let mut add = None;
-    if n_crit > 0 {
-        ui.colored_label(
-            WARN,
-            format!(
-                "{} {n_crit} island(s) — will print detached (red).",
-                icons::WARN
-            ),
-        );
+    show_back: bool,
+) -> Option<TopicAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if show_back && ui.button("← Back").clicked() {
+            action = Some(TopicAction::Back);
+        }
+        ui.label(egui::RichText::new(topic.label()).strong());
+    });
+    if n == 0 {
+        ui.weak("✓ All clear.");
+        return action;
     }
-    if n_warn > 0 {
-        ui.colored_label(
-            WARN,
-            format!(
-                "{} {n_warn} unsupported overhang(s) — may sag (amber).",
-                icons::WARN
-            ),
-        );
-    }
+    ui.weak(topic.consequence());
     ui.horizontal(|ui| {
         if ui
             .button("◀ Prev")
-            .on_hover_text("Focus the previous point")
+            .on_hover_text("Fly to the previous one")
             .clicked()
         {
-            focus = Some(match sel {
+            action = Some(TopicAction::Focus(match sel {
                 Some(i) if i > 0 => i - 1,
                 _ => n - 1,
-            });
+            }));
         }
         ui.label(match sel {
-            Some(i) => {
-                let sev = match points[i].severity {
-                    Severity::Critical => "critical",
-                    Severity::Warning => "warning",
-                };
-                format!("Point {}/{n} · {sev}", i + 1)
-            }
+            Some(i) => format!("{} {}/{n}", topic.item(), i + 1),
             None => format!("—/{n}"),
         });
         if ui
             .button("Next ▶")
-            .on_hover_text("Focus the next point")
+            .on_hover_text("Fly to the next one")
             .clicked()
         {
-            focus = Some(match sel {
+            action = Some(TopicAction::Focus(match sel {
                 Some(i) if i + 1 < n => i + 1,
                 _ => 0,
-            });
+            }));
         }
     });
-    if allow_add {
-        if let Some(i) = sel {
-            let hint = match points[i].severity {
-                Severity::Critical => {
-                    "Anchor this island: drop a manual support at the nearest surface point."
-                }
-                Severity::Warning => "Anchor this overhang: drop a manual support here.",
-            };
-            if ui
-                .button(format!("{} Add support here", icons::ADD))
-                .on_hover_text(hint)
-                .clicked()
-            {
-                add = Some(i);
-            }
-        } else {
-            ui.weak("Step to a point, then Add support here.");
+    if sel.is_some() {
+        if ui
+            .button(format!("{} {}", icons::ADD, topic.remedy()))
+            .on_hover_text(topic.remedy_hint())
+            .clicked()
+        {
+            action = Some(TopicAction::Fix);
         }
+    } else {
+        ui.weak("Step to one, then fix it.");
     }
-    (focus, add)
+    action
 }
 
 /// A solid UV-sphere (outward-facing CCW triangles with per-vertex outward normals) appended to a
