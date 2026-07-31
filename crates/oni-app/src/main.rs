@@ -2715,15 +2715,20 @@ impl App {
     /// Cumulative print time (seconds) at the end of each layer; `last()` is the total estimated
     /// print time. Drives the simulator's clock.
     ///
-    /// The model itself lives on `PrintSettings` (`oni-profiles`) — shared with the estimate
-    /// below *and* with the `printing_time` the format writers stamp into the file, so the machine's
-    /// own display can't contradict the number the app quoted.
+    /// The model is split the way the machine is (`oni-profiles`): the **resin** owns exposure,
+    /// the **printer** owns motion — so a tilt-release machine isn't charged for a Z lift it never
+    /// performs. Shared with the estimate below *and* with the `printing_time` the format writers
+    /// stamp into the file, so the machine's own display can't contradict the number the app quoted.
+    /// No printer selected → no estimate, rather than one from a guessed mechanism.
     fn estimate_layer_times(&self) -> Vec<f32> {
+        let Some(printer) = self.current_printer() else {
+            return Vec::new();
+        };
         let s = self.settings_from_ui();
         let mut cum = Vec::with_capacity(self.layer_count as usize);
         let mut t = 0.0f32;
         for i in 0..self.layer_count {
-            t += s.layer_seconds(i);
+            t += printer.layer_seconds(&s, i);
             cum.push(t);
         }
         cum
@@ -2732,8 +2737,9 @@ impl App {
     /// Total print time (seconds) for `layers` layers — the closed form of the same model
     /// `estimate_layer_times` accumulates.
     fn estimate_total_seconds(&self, layers: usize) -> f32 {
-        self.settings_from_ui()
-            .estimated_print_seconds(layers as u32)
+        self.current_printer()
+            .map(|p| p.estimated_print_seconds(&self.settings_from_ui(), layers as u32))
+            .unwrap_or(0.0)
     }
 
     /// Pre-slice estimate of resin volume / weight / cost / time from the current scene + resin.

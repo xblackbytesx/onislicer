@@ -111,7 +111,11 @@ pub fn slice_to_writer(
 
     // Resin usage from the geometry itself (`PositionedModel::cured_volume_mm3` — the same function
     // the app's estimate reads, so the figure on screen and the one in the file are one calculation).
-    let volume_ml = models.iter().map(|m| m.cured_volume_mm3()).sum::<f32>() / 1000.0;
+    // Kept in **mm³**, the unit these header fields actually use (Elegoo's own file pairs a volume
+    // of 11708.4 with 12.88 g, which only reconciles at 1.1 g/ml if it's mm³). Weight and cost
+    // convert to millilitres at the point of use.
+    let volume_mm3 = models.iter().map(|m| m.cured_volume_mm3()).sum::<f32>();
+    let volume_ml = volume_mm3 / 1000.0;
     let meta = PrintArtifactMeta {
         printer: cfg.printer.clone(),
         settings: cfg.settings,
@@ -119,7 +123,7 @@ pub fn slice_to_writer(
         pixel_size_um: cfg.printer.pixel_size(),
         layer_height_um: cfg.settings.layer_height_um,
         layer_count: 0, // filled in by the sink once the driver knows it
-        volume_ml,
+        volume_mm3,
         weight_g: volume_ml * cfg.density_g_ml,
         cost: volume_ml / 1000.0 * cfg.price_per_liter,
         previews: Vec::new(),

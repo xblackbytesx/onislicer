@@ -44,7 +44,7 @@ pub struct PrintArtifactMeta {
     /// geometry (and, for weight and cost, the resin's density and price). So they're carried here
     /// rather than computed in the writer. **`0` means "unknown"**, which is what these fields mean
     /// in the formats themselves — it's better to write a zero than to invent a number.
-    pub volume_ml: f32,
+    pub volume_mm3: f32,
     pub weight_g: f32,
     pub cost: f32,
     pub previews: Vec<PreviewImage>,

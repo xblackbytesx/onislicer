@@ -7,7 +7,15 @@
 #    under-stating the edge is the safe direction. Specs cross-checked against >=2 sources.
 #  * Resins: exposures are **manufacturer-range baselines**, NOT a guaranteed value — every vendor
 #    publishes a range and says "test on your printer". Treat them as a starting point and dial in
-#    with an exposure test. `mirror` defaults to "none"; confirm orientation on the first print.
+#    with an exposure test.
+#  * **`mirror = "x"` is verified**, not guessed: Elegoo's own ROOK.goo test file for the Saturn 4
+#    Ultra 12K carries `MirrorX = 1, MirrorY = 0`. Applied to every Elegoo printer here — same
+#    vendor, same optical arrangement — but only the Saturn 4 Ultra 12K is *evidence*; the rest is
+#    inference, so re-check if a print comes out mirrored on another model.
+#  * **`peel = "tilt"`** on the Saturn 4 Ultras: that machine tilts the vat instead of lifting the
+#    plate. The same reference file writes a lift distance of exactly one layer and a lift *speed of
+#    zero* — those fields describe nothing, so the resin's lift settings are never executed. Other
+#    Elegoo models are left as conventional lift until a reference file says otherwise.
 #  * **35 µm** profiles are the same resin at a finer layer: the 50 µm baseline with exposure scaled
 #    down for the thinner layer. Validate them the same way.
 
@@ -18,7 +26,7 @@ meta = { id = "elegoo/mars-3", schema_version = 1, name = "Elegoo Mars 3", short
 build_volume_mm = [143.43, 89.60, 175.0]
 resolution = { x = 4098, y = 2560 }
 pixel_size_um = [35.0, 35.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -26,7 +34,7 @@ meta = { id = "elegoo/mars-3-pro", schema_version = 1, name = "Elegoo Mars 3 Pro
 build_volume_mm = [143.43, 89.60, 175.0]
 resolution = { x = 4098, y = 2560 }
 pixel_size_um = [35.0, 35.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -34,7 +42,7 @@ meta = { id = "elegoo/mars-4-ultra", schema_version = 1, name = "Elegoo Mars 4 U
 build_volume_mm = [153.36, 77.76, 165.0]
 resolution = { x = 8520, y = 4320 }
 pixel_size_um = [18.0, 18.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -43,7 +51,7 @@ meta = { id = "elegoo/mars-4-max", schema_version = 1, name = "Elegoo Mars 4 Max
 build_volume_mm = [195.84, 122.4, 150.0]
 resolution = { x = 5760, y = 3600 }
 pixel_size_um = [34.0, 34.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -52,7 +60,7 @@ meta = { id = "elegoo/mars-5", schema_version = 1, name = "Elegoo Mars 5", short
 build_volume_mm = [143.43, 89.6, 150.0]
 resolution = { x = 4098, y = 2560 }
 pixel_size_um = [35.0, 35.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -61,7 +69,7 @@ meta = { id = "elegoo/mars-5-ultra", schema_version = 1, name = "Elegoo Mars 5 U
 build_volume_mm = [153.36, 77.76, 165.0]
 resolution = { x = 8520, y = 4320 }
 pixel_size_um = [18.0, 18.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -69,7 +77,7 @@ meta = { id = "elegoo/saturn-2", schema_version = 1, name = "Elegoo Saturn 2", s
 build_volume_mm = [218.88, 123.12, 250.0]
 resolution = { x = 7680, y = 4320 }
 pixel_size_um = [28.5, 28.5]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -78,7 +86,7 @@ meta = { id = "elegoo/saturn-3", schema_version = 1, name = "Elegoo Saturn 3 12K
 build_volume_mm = [218.88, 122.88, 250.0]
 resolution = { x = 11520, y = 5120 }
 pixel_size_um = [19.0, 24.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -86,7 +94,7 @@ meta = { id = "elegoo/saturn-3-ultra", schema_version = 1, name = "Elegoo Saturn
 build_volume_mm = [218.88, 122.88, 220.0]
 resolution = { x = 11520, y = 5120 }
 pixel_size_um = [19.0, 24.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -94,7 +102,7 @@ meta = { id = "elegoo/saturn-4", schema_version = 1, name = "Elegoo Saturn 4 12K
 build_volume_mm = [218.88, 122.88, 220.0]
 resolution = { x = 11520, y = 5120 }
 pixel_size_um = [19.0, 24.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 [[printers]]
@@ -102,7 +110,11 @@ meta = { id = "elegoo/saturn-4-ultra", schema_version = 1, name = "Elegoo Saturn
 build_volume_mm = [218.88, 122.88, 220.0]
 resolution = { x = 11520, y = 5120 }
 pixel_size_um = [19.0, 24.0]
-mirror = "none"
+mirror = "x"
+peel = "tilt"
+# 2.72 s/layer, derived from Elegoo's own ROOK.goo: printing_time 6497 s over 1000 layers,
+# minus its exposure sum (2780.7 s) and its after-retract waits (997.5 s).
+peel_cycle_s = 2.72
 default_format = "goo"
 
 [[printers]]
@@ -111,7 +123,9 @@ meta = { id = "elegoo/saturn-4-ultra-16k", schema_version = 1, name = "Elegoo Sa
 build_volume_mm = [211.68, 118.37, 220.0]
 resolution = { x = 15120, y = 6230 }
 pixel_size_um = [14.0, 19.0]
-mirror = "none"
+mirror = "x"
+peel = "tilt"
+peel_cycle_s = 2.72
 default_format = "goo"
 
 [[printers]]
@@ -119,7 +133,7 @@ meta = { id = "elegoo/jupiter", schema_version = 1, name = "Elegoo Jupiter", sho
 build_volume_mm = [277.848, 156.264, 300.0]
 resolution = { x = 5448, y = 3064 }
 pixel_size_um = [51.0, 51.0]
-mirror = "none"
+mirror = "x"
 default_format = "goo"
 
 # ----------------------------------------------------------------------------- Elegoo resins

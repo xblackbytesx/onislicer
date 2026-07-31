@@ -13,8 +13,14 @@
 //!   3. `rle_matches_reference` (behind `--features goo-reference`) — byte-for-byte diff of our
 //!      RLE against the `goo` crate.
 //!
-//! Still worth confirming on real hardware / in UVtools before trusting a print: the per-layer
-//! `data_len` convention and the lift-speed units (mm/min vs mm/s) are the most likely tweaks.
+//! **Validated against Elegoo's own `ROOK.goo`** (Saturn 4 Ultra 12K, 2026-07) — reading the vendor's
+//! file byte-for-byte settled every field that had been guesswork, and corrected four:
+//! `MirrorX = 1` (we shipped "none", so prints would have come out mirrored), the transition ramp
+//! belongs in the **per-layer table** (the header only *declares* it), `total_volume` is **mm³** not
+//! ml, and `exposure_delay_mode = 1` with the settle time in *after-retract*. It also showed the
+//! Saturn 4 Ultra writes a lift distance of one layer height at **speed 0** — it peels by tilting the
+//! vat — which is why motion now comes from the printer's [`PeelMode`] rather than the resin's lift
+//! settings. Anti-aliasing is off in the vendor file (`aa`/`grey`/`blur` all 0).
 
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
 use oni_slice::{runs, SlicedLayer};
@@ -123,14 +129,21 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     let p = &meta.printer;
     let s = &meta.settings;
     let (bx, by, bz) = p.build_size();
-    let aa = s.anti_alias.factor() as u16;
-    let grayscale = matches!(s.anti_alias, oni_types::AntiAlias::Grayscale { .. });
+    // Elegoo's reference file writes `0` here with AA off, so 0 — not 1 — is this field's "none".
+    let aa = match s.anti_alias {
+        oni_types::AntiAlias::None => 0,
+        other => other.factor() as u16,
+    };
     // `printing_time`, whole seconds — what the machine shows on its own display. Derived from the
     // settings + layer count already in `meta` rather than passed in, so the GUI and the CLI can't
     // quote different numbers and the figure always describes the file actually being written.
     // `as u32` saturates and maps NaN to 0, so a pathological profile writes the old "unknown" 0
     // rather than wrapping to a nonsense duration.
-    let print_time_s = s.estimated_print_seconds(meta.layer_count).round() as u32;
+    let print_time_s = p.estimated_print_seconds(s, meta.layer_count).round() as u32;
+    // What the machine actually moves per layer. On a tilt-release printer the resin's lift settings
+    // describe nothing — Elegoo's own file writes one layer height and a speed of zero — so writing
+    // our conventional 7 mm cycle would be inventing motion. See `PeelMode`.
+    let (lift_dist, lift_speed, retract_speed) = peel_motion(p, s, meta.layer_height_um);
 
     // 1. version + magic
     out.write_all(VERSION)?;
@@ -143,7 +156,7 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     sstr(out, &p.meta.name, 32)?;
     sstr(out, "", 32)?; // profile_name
                         // 3. AA / grey / blur levels
-    u16be(out, aa.max(1))?;
+    u16be(out, aa)?;
     u16be(out, 0)?;
     u16be(out, 0)?;
     // 4. previews + delimiters
@@ -162,30 +175,36 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     f32be(out, bz)?;
     f32be(out, meta.layer_height_um as f32 / 1000.0)?;
     f32be(out, s.exposure.normal_s)?;
-    boolb(out, false)?; // exposure_delay_mode
-    f32be(out, s.exposure.light_off_delay_s)?; // turn_off_time
-                                               // bottom before/after lift, after retract
-    f32be(out, s.lift.rest_before_lift_s)?;
-    f32be(out, s.lift.rest_after_lift_s)?;
-    f32be(out, s.lift.rest_after_lift_s)?;
+    // `exposure_delay_mode = 1` selects the individual wait times over the single light-off delay —
+    // what Elegoo's own file does (its `turn_off_time` is 0 and the settle sits in *after retract*).
+    // We carry both values, so each is written once into the slot that matches its meaning rather
+    // than double-counted: the light-off delay *is* the pause before the next cure.
+    boolb(out, true)?; // exposure_delay_mode
+    f32be(out, 0.0)?; // turn_off_time — superseded by the waits below
+    let (before, after_lift, before_cure) = (
+        s.lift.rest_before_lift_s,
+        s.lift.rest_after_lift_s,
+        s.exposure.light_off_delay_s,
+    );
+    // bottom before/after lift, after retract
+    f32be(out, before)?;
+    f32be(out, after_lift)?;
+    f32be(out, before_cure)?;
     // normal before/after lift, after retract
-    f32be(out, s.lift.rest_before_lift_s)?;
-    f32be(out, s.lift.rest_after_lift_s)?;
-    f32be(out, s.lift.rest_after_lift_s)?;
+    f32be(out, before)?;
+    f32be(out, after_lift)?;
+    f32be(out, before_cure)?;
     f32be(out, s.exposure.bottom_s)?;
     u32be(out, s.bottom_layers)?;
     // lift/retract distance+speed (bottom, then normal); we don't model bottom-specific motion yet
-    let lh = s.lift.lift_height_mm;
-    let ls = s.lift.lift_speed_mm_min;
-    let rs = s.lift.retract_speed_mm_min;
-    f32be(out, lh)?;
-    f32be(out, ls)?;
-    f32be(out, lh)?;
-    f32be(out, ls)?;
-    f32be(out, lh)?;
-    f32be(out, rs)?;
-    f32be(out, lh)?;
-    f32be(out, rs)?;
+    f32be(out, lift_dist)?;
+    f32be(out, lift_speed)?;
+    f32be(out, lift_dist)?;
+    f32be(out, lift_speed)?;
+    f32be(out, lift_dist)?;
+    f32be(out, retract_speed)?;
+    f32be(out, lift_dist)?;
+    f32be(out, retract_speed)?;
     // second lift/retract distance+speed (bottom + normal) — unused, zero
     for _ in 0..8 {
         f32be(out, 0.0)?;
@@ -196,15 +215,40 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     boolb(out, false)?; // advance_mode
     u32be(out, print_time_s)?; // printing_time
                                // Resin usage, straight from `meta` — 0 stays 0, which is this field's own "unknown".
-    f32be(out, meta.volume_ml)?; // total_volume
+                               // **Volume is mm³, not ml**: Elegoo's reference file pairs `total_volume = 11708.4` with
+                               // `total_weight = 12.88 g`, which is only consistent at 1.1 g/ml if the volume is mm³.
+    f32be(out, meta.volume_mm3)?; // total_volume
     f32be(out, meta.weight_g)?; // total_weight
     f32be(out, meta.cost)?; // total_price
     sstr(out, "$", 8)?; // price_unit
                         // header size, grey-scale flag, transition layers
     u32be(out, HEADER_SIZE as u32)?;
-    boolb(out, grayscale)?;
+    // `grey_scale_level` — **always true**. Elegoo's own file sets it with anti-aliasing off, so it
+    // isn't "AA is on"; it describes the layer data, which in `.goo` is 8-bit grey by definition.
+    boolb(out, true)?;
     u16be(out, s.exposure.transition_layers as u16)?;
     Ok(())
+}
+
+/// The `(lift_distance, lift_speed, retract_speed)` this machine actually performs.
+///
+/// A [`PeelMode::Tilt`] printer separates by tilting the vat, so the plate only steps to the next
+/// layer: Elegoo's own file writes a distance of exactly one layer height and **speed 0**, and we
+/// match it rather than inventing a lift cycle the machine will not run. A conventional printer gets
+/// the resin's lift settings, which are the motion it really performs.
+fn peel_motion(
+    printer: &oni_profiles::PrinterProfile,
+    s: &oni_profiles::PrintSettings,
+    layer_height_um: u32,
+) -> (f32, f32, f32) {
+    match printer.peel {
+        oni_profiles::PeelMode::Tilt => (layer_height_um as f32 / 1000.0, 0.0, 0.0),
+        oni_profiles::PeelMode::Lift => (
+            s.lift.lift_height_mm,
+            s.lift.lift_speed_mm_min,
+            s.lift.retract_speed_mm_min,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------- per-layer
@@ -215,31 +259,30 @@ fn write_layer_content(
     out: &mut dyn Write,
 ) -> Result<(), FormatError> {
     let s = &meta.settings;
-    let bottom = (layer.index) < s.bottom_layers;
-    let exposure = if bottom {
-        s.exposure.bottom_s
-    } else {
-        s.exposure.normal_s
-    };
+    // **The per-layer table is authoritative** — Elegoo's own file ramps exposure across its
+    // transition layers here (35 s → 32.0 → 29.1 → … → 20.2 → 2.5 s) while the header merely
+    // *declares* `transition_layers`. Writing a hard bottom→normal step, as this did until 2026-07,
+    // silently delivered no transition at all: a 12× exposure cliff right above the bottom layers,
+    // which is exactly the discontinuity transition layers exist to prevent.
+    let exposure = s.layer_exposure_seconds(layer.index);
     let z = layer.z_um as f32 / 1000.0;
-    let lh = s.lift.lift_height_mm;
-    let ls = s.lift.lift_speed_mm_min;
-    let rs = s.lift.retract_speed_mm_min;
+    let (lift_dist, lift_speed, retract_speed) =
+        peel_motion(&meta.printer, s, meta.layer_height_um);
 
     u16be(out, 0)?; // pause_flag
     f32be(out, 0.0)?; // pause_position_z
     f32be(out, z)?; // layer_position_z
     f32be(out, exposure)?;
-    f32be(out, s.exposure.light_off_delay_s)?; // layer_off_time
+    f32be(out, 0.0)?; // layer_off_time — the waits below carry it (see the header's delay mode)
     f32be(out, s.lift.rest_before_lift_s)?; // before_lift_time
     f32be(out, s.lift.rest_after_lift_s)?; // after_lift_time
-    f32be(out, s.lift.rest_after_lift_s)?; // after_retract_time
-    f32be(out, lh)?; // lift_distance
-    f32be(out, ls)?; // lift_speed
+    f32be(out, s.exposure.light_off_delay_s)?; // after_retract_time = the settle before curing
+    f32be(out, lift_dist)?; // lift_distance
+    f32be(out, lift_speed)?; // lift_speed
     f32be(out, 0.0)?; // second_lift_distance
     f32be(out, 0.0)?; // second_lift_speed
-    f32be(out, lh)?; // retract_distance
-    f32be(out, rs)?; // retract_speed
+    f32be(out, lift_dist)?; // retract_distance
+    f32be(out, retract_speed)?; // retract_speed
     f32be(out, 0.0)?; // second_retract_distance
     f32be(out, 0.0)?; // second_retract_speed
     u16be(out, 255)?; // light_pwm
@@ -373,7 +416,7 @@ mod tests {
             pixel_size_um: printer.pixel_size(),
             layer_height_um: settings.layer_height_um,
             layer_count,
-            volume_ml: 12.5,
+            volume_mm3: 12500.0,
             weight_g: 13.75,
             cost: 0.62,
             previews: Vec::new(),
@@ -422,7 +465,9 @@ mod tests {
         let written = be32(HEADER_SIZE - TAIL - 4);
         assert_eq!(
             written,
-            meta.settings.estimated_print_seconds(LAYERS).round() as u32,
+            meta.printer
+                .estimated_print_seconds(&meta.settings, LAYERS)
+                .round() as u32,
         );
         assert!(written > 0, "must not regress to the old hardcoded 0");
         // Sanity on the magnitude: 500 layers at ~2.5 s plus motion is hours — not seconds, not days.
@@ -451,7 +496,9 @@ mod tests {
         );
         // volume / weight / price sit immediately after printing_time.
         let at = HEADER_SIZE - TAIL;
-        assert!((bef32(at) - 12.5).abs() < 1e-4, "total_volume");
+        // **mm³, not ml** — Elegoo's own file pairs 11708.4 with 12.88 g, which only reconciles at
+        // 1.1 g/ml if this is mm³. Writing millilitres here under-reports by 1000×.
+        assert!((bef32(at) - 12500.0).abs() < 0.1, "total_volume is mm³");
         assert!((bef32(at + 4) - 13.75).abs() < 1e-4, "total_weight");
         assert!((bef32(at + 8) - 0.62).abs() < 1e-4, "total_price");
     }
@@ -469,6 +516,49 @@ mod tests {
         // Bottom + transition layers are a one-off, so doubling the layers is a shade under 2×.
         let ratio = long as f32 / short as f32;
         assert!((1.8..2.0).contains(&ratio), "ratio {ratio}");
+    }
+
+    /// **The per-layer table carries the transition ramp**, not just the header's declaration.
+    ///
+    /// Verified against Elegoo's own `ROOK.goo`, whose table steps 35 → 32.0 → 29.1 → 26.1 → 23.2 →
+    /// 20.2 → 2.5 s across its five transition layers. Writing a hard bottom→normal step (as this did
+    /// until the reference file was read) declares a transition in the header and then delivers none
+    /// — a 12× exposure cliff exactly where transition layers exist to prevent one.
+    #[test]
+    fn layer_records_carry_the_transition_ramp() {
+        let meta = sample_meta(20); // 5 bottom @ 30 s, 3 transition, 2.5 s normal
+        let bitmap = LayerBitmap::new(8, 8);
+        let exposure_at = |index: u32| {
+            let mut buf = Vec::new();
+            write_layer_content(
+                &meta,
+                &SlicedLayer {
+                    index,
+                    z_um: (index + 1) * 50,
+                    bitmap: bitmap.clone(),
+                },
+                &mut buf,
+            )
+            .unwrap();
+            // Layer record: u16 pause_flag, f32 pause_z, f32 z, then f32 exposure.
+            f32::from_be_bytes(buf[10..14].try_into().unwrap())
+        };
+
+        for i in 0..5 {
+            assert!((exposure_at(i) - 30.0).abs() < 1e-4, "bottom layer {i}");
+        }
+        // Three transition layers stepping 1/4, 2/4, 3/4 of the way from 30 s toward 2.5 s.
+        let ramp: Vec<f32> = (5..8).map(exposure_at).collect();
+        assert!(
+            ramp.windows(2).all(|w| w[1] < w[0]),
+            "must descend: {ramp:?}"
+        );
+        assert!(
+            ramp[0] < 30.0 && ramp[2] > 2.5,
+            "strictly between: {ramp:?}"
+        );
+        assert!((exposure_at(8) - 2.5).abs() < 1e-4, "then normal");
+        assert!((exposure_at(19) - 2.5).abs() < 1e-4);
     }
 
     fn roundtrip(pixels: &[u8]) {

@@ -491,14 +491,49 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   `short_name` (which describes products/hardware, not settings) — and it has to, or the 35 and 50 µm
   exports of one bottle would be indistinguishable. (The former known gap — `.goo` writing
   `printing_time = 0` — is **closed**; see the print-time-model bullet below.)
-- **The print-time model** (`impl PrintSettings` in `oni-profiles`, 2026-07). One implementation,
+- **Validated against the vendor's own file** (`ROOK.goo`, Elegoo's Saturn 4 Ultra 12K test print,
+  2026-07). Reading a manufacturer file byte-for-byte settled every `.goo` unknown at once and
+  **corrected four things we had wrong**. Cheapest verification in the project's history — do this
+  first for any new format or machine.
+  1. **`MirrorX = 1`.** Every Elegoo profile shipped `mirror = "none"`; every print would have come
+     out **mirrored**. Now `mirror = "x"` vendor-wide (evidence is the Saturn 4 Ultra 12K; the rest is
+     same-vendor inference, flagged as such in `elegoo.toml`).
+  2. **The transition ramp lives in the per-layer table.** Elegoo's table steps 35 → 32.0 → 29.1 →
+     26.1 → 23.2 → 20.2 → 2.5 s; the header only *declares* `transition_layers`. We wrote a hard
+     bottom→normal step, i.e. declared a transition and delivered none — a 12× exposure cliff exactly
+     where transition layers exist to prevent one. `write_layer_content` now calls the shared
+     `layer_exposure_seconds`, so the file and the time estimate ramp identically.
+  3. **`total_volume` is mm³, not ml** — the vendor pairs 11708.4 with 12.88 g, which only reconciles
+     at 1.1 g/ml as mm³. Our brand-new plumbing was under-reporting 1000×.
+  4. **`exposure_delay_mode = 1`** with `turn_off_time = 0` and the settle in **after-retract**. We
+     now write each of our two values once, in the slot matching its meaning, instead of writing the
+     light-off delay *and* duplicating a rest.
+  Also matched: `anti_aliasing_level = 0` (not 1) for "off", and `grey_scale_level = true` always —
+  the vendor sets it with AA off, so it describes the 8-bit layer data, not anti-aliasing. **AA is off
+  in the vendor's own file**, which settles a standing question.
+- **`PeelMode` — the peel mechanism is a printer property** (`oni-profiles`, 2026-07). The same
+  reference file writes a lift distance of exactly one layer height and a **lift speed of `0`**: the
+  Saturn 4 Ultra **tilts the vat** instead of lifting the plate, so the resin's `LiftSettings`
+  describe motion that never happens. Our 7 mm @ 60 mm/min was invented, and was the entire reason the
+  time estimate ran **~1.7× the vendor's**.
+  The fix is a split along the real seam: **the resin owns exposure, the printer owns motion.**
+  `PrinterProfile::{layer_motion_seconds, layer_seconds, estimated_print_seconds}` take the settings
+  and consult the resin's lift numbers *only* when `peel == Lift`; a `Tilt` machine charges
+  `peel_cycle_s` instead (2.72 s for the Saturn 4 Ultras, derived from the vendor file: 6497 s over
+  1000 layers minus its 2780.7 s of exposure and 997.5 s of waits). `goo.rs` writes what the machine
+  actually does via `peel_motion`. A resin can *tune* a lift cycle; it cannot decide whether one
+  happens — that's hardware, so it belongs on the printer. `peel_cycle_s = 0` means "not
+  characterised" and is simply omitted, since an under-estimate beats an invented number.
+- **The print-time model** (split across `PrintSettings`/`PrinterProfile` in `oni-profiles`,
+  2026-07). One implementation,
   three consumers: the app's pre-slice **estimate**, the simulator's per-layer **clock**, and the
-  **`printing_time`** stamped into the `.goo` header. A layer costs its exposure plus a fixed
-  `layer_motion_seconds()` overhead (lift + retract at mm/**min** speeds, both rests, light-off
-  delay); only `layer_exposure_seconds(i)` varies — bottom layers, then `transition_layers` ramping
-  `k/(t+1)` of the way toward normal (so the ramp approaches but never *reaches* `normal_s`), then
-  normal. `estimated_print_seconds(layers)` is the total.
-  **It lives on `PrintSettings`, not in the app**, for a specific reason: the number the machine
+  **`printing_time`** stamped into the `.goo` header. A layer costs its exposure plus the machine's
+  motion. **Exposure is the resin's** (`PrintSettings::layer_exposure_seconds(i)` — bottom layers,
+  then `transition_layers` ramping `k/(t+1)` toward normal, so the ramp approaches but never
+  *reaches* `normal_s`); **motion is the printer's** (`PrinterProfile::layer_motion_seconds`, which
+  reads the resin's lift numbers only when the machine actually lifts — see `PeelMode` above).
+  `PrinterProfile::estimated_print_seconds(settings, layers)` is the total.
+  **It lives in `oni-profiles`, not in the app**, for a specific reason: the number the machine
   displays disagreeing with the number the app quoted is the kind of small lie that erodes trust in
   every other estimate — so there is one model and the app's two copies were deleted in favour of it.
   It also means the writer needs **no new plumbing**: `PrintArtifactMeta` already carries `settings`

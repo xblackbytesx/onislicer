@@ -245,32 +245,16 @@ pub struct PrintSettings {
     pub xy_compensation_mm: [f32; 2],
 }
 
-/// **The print-time model** — one implementation, three consumers: the app's pre-slice estimate, the
-/// simulator's per-layer clock, and the `printing_time` written into the output file. It lives here,
-/// on the settings it reads, because a machine's own display disagreeing with the number the app
-/// quoted is exactly the kind of small lie that erodes trust in every other estimate.
-///
-/// A layer costs its **exposure** plus a fixed **motion** overhead; only the exposure varies by
-/// index. Everything is derived from `PrintSettings` alone, so it needs no scene and no geometry.
+/// **The print-time model**, split the way the machine is: the **resin** owns exposure, the
+/// **printer** owns motion (see [`PrinterProfile::layer_motion_seconds`]). One implementation, three
+/// consumers — the app's pre-slice estimate, the simulator's per-layer clock, and the `printing_time`
+/// written into the output file — because a machine's own display disagreeing with the number the
+/// app quoted is exactly the kind of small lie that erodes trust in every other estimate.
 impl PrintSettings {
-    /// Fixed per-layer overhead in seconds: lift up + retract down at the configured speeds, plus
-    /// the two rests and the light-off delay. Speeds are mm/**min**, hence the 60.
-    ///
-    /// A zero or negative speed means "not configured" and contributes no time rather than an
-    /// infinity — a bad profile should skew an estimate, never poison it with `inf`/`NaN`.
-    pub fn layer_motion_seconds(&self) -> f32 {
-        let per_mm = |speed_mm_min: f32| {
-            if speed_mm_min > 0.0 {
-                60.0 / speed_mm_min
-            } else {
-                0.0
-            }
-        };
-        self.lift.lift_height_mm * per_mm(self.lift.lift_speed_mm_min)
-            + self.lift.lift_height_mm * per_mm(self.lift.retract_speed_mm_min)
-            + self.lift.rest_before_lift_s
-            + self.lift.rest_after_lift_s
-            + self.exposure.light_off_delay_s
+    /// The waits that happen regardless of how the machine peels: the two rests and the light-off
+    /// delay. Kept apart from the peel motion, which belongs to the printer.
+    pub fn layer_wait_seconds(&self) -> f32 {
+        self.lift.rest_before_lift_s + self.lift.rest_after_lift_s + self.exposure.light_off_delay_s
     }
 
     /// Exposure (seconds) for layer `index`: the first `bottom_layers` get `bottom_s`, the next
@@ -290,21 +274,6 @@ impl PrintSettings {
         }
         self.exposure.normal_s
     }
-
-    /// Wall-clock duration of layer `index` — its exposure plus the motion overhead.
-    pub fn layer_seconds(&self, index: u32) -> f32 {
-        self.layer_exposure_seconds(index) + self.layer_motion_seconds()
-    }
-
-    /// Estimated total print time (seconds) for a job of `layers` layers.
-    pub fn estimated_print_seconds(&self, layers: u32) -> f32 {
-        // The motion term is constant, so only the exposures need summing.
-        let motion = self.layer_motion_seconds() * layers as f32;
-        (0..layers)
-            .map(|i| self.layer_exposure_seconds(i))
-            .sum::<f32>()
-            + motion
-    }
 }
 
 /// HARDWARE profile.
@@ -318,10 +287,85 @@ pub struct PrinterProfile {
     pub pixel_size_um: [f32; 2],
     #[serde(default)]
     pub mirror: Mirror,
+    /// How this machine separates each cured layer from the film — see [`PeelMode`]. Hardware, so it
+    /// lives here rather than on the resin, even though the *tuning* of a lift cycle is resin-ish.
+    #[serde(default)]
+    pub peel: PeelMode,
+    /// Seconds the peel mechanism costs per layer on a [`PeelMode::Tilt`] machine, where the resin's
+    /// lift height/speed describe nothing the printer does. `0` = not characterised, and the time
+    /// estimate then simply omits it (an under-estimate is better than an invented number).
+    /// Irrelevant for [`PeelMode::Lift`], which derives its motion time from the lift settings.
+    #[serde(default)]
+    pub peel_cycle_s: f32,
     pub default_format: FormatId,
 }
 
+/// How a printer separates each cured layer from the film.
+///
+/// This is the difference between "the plate hauls itself up 7 mm every layer" and "the vat tilts
+/// and the plate just steps to the next layer", and it changes what the slicer must write **and**
+/// what the time estimate may charge for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeelMode {
+    /// Conventional Z peel: the plate lifts clear, then returns. The resin's [`LiftSettings`] are
+    /// the motion the machine actually performs.
+    #[default]
+    Lift,
+    /// **Tilt release** — the vat tilts to break suction and the plate only advances one layer
+    /// height. Elegoo's Saturn 4 Ultra works this way.
+    ///
+    /// Established from Elegoo's own `.goo` for that machine: every lift/retract distance is `0.05`
+    /// (exactly one layer) and every lift/retract **speed is `0`**. Those fields describe nothing, so
+    /// a slicer must not invent a lift cycle here — writing our conventional 7 mm at 60 mm/min was
+    /// both wrong and the entire reason our print-time estimate ran ~1.7× the vendor's.
+    Tilt,
+}
+
 impl PrinterProfile {
+    /// Per-layer motion time (seconds) for **this machine**, reading the resin's lift numbers only
+    /// when the machine actually performs a lift.
+    ///
+    /// The printer owns this, not the resin, because the *mechanism* is hardware: a resin can tune a
+    /// lift cycle but it cannot decide whether one happens. Charging a tilt-release machine for
+    /// 7 mm of Z travel it never performs is what made our estimate run ~1.7× the vendor's.
+    ///
+    /// A zero or negative speed contributes no time rather than an infinity — a bad profile should
+    /// skew an estimate, never poison it with `inf`/`NaN`.
+    pub fn layer_motion_seconds(&self, settings: &PrintSettings) -> f32 {
+        let peel = match self.peel {
+            PeelMode::Tilt => self.peel_cycle_s.max(0.0),
+            PeelMode::Lift => {
+                let per_mm = |speed_mm_min: f32| {
+                    if speed_mm_min > 0.0 {
+                        60.0 / speed_mm_min
+                    } else {
+                        0.0
+                    }
+                };
+                let lift = &settings.lift;
+                lift.lift_height_mm * per_mm(lift.lift_speed_mm_min)
+                    + lift.lift_height_mm * per_mm(lift.retract_speed_mm_min)
+            }
+        };
+        peel + settings.layer_wait_seconds()
+    }
+
+    /// Wall-clock duration of layer `index` — the resin's exposure plus this machine's motion.
+    pub fn layer_seconds(&self, settings: &PrintSettings, index: u32) -> f32 {
+        settings.layer_exposure_seconds(index) + self.layer_motion_seconds(settings)
+    }
+
+    /// Estimated total print time (seconds) for a job of `layers` layers.
+    pub fn estimated_print_seconds(&self, settings: &PrintSettings, layers: u32) -> f32 {
+        // Motion is constant per layer, so only the exposures need summing.
+        let motion = self.layer_motion_seconds(settings) * layers as f32;
+        (0..layers)
+            .map(|i| settings.layer_exposure_seconds(i))
+            .sum::<f32>()
+            + motion
+    }
+
     pub fn pixel_size(&self) -> (f32, f32) {
         (self.pixel_size_um[0], self.pixel_size_um[1])
     }
@@ -645,11 +689,49 @@ mod tests {
         }
     }
 
+    /// A conventional printer, whose lift settings describe motion it really performs.
+    fn lift_printer() -> PrinterProfile {
+        ProfileRegistry::with_bundled()
+            .printers()
+            .find(|p| p.peel == PeelMode::Lift)
+            .expect("a lift-peel printer in the bundle")
+            .clone()
+    }
+
+    /// A tilt-release printer, where the vat moves instead of the plate.
+    fn tilt_printer() -> PrinterProfile {
+        ProfileRegistry::with_bundled()
+            .printers()
+            .find(|p| p.peel == PeelMode::Tilt)
+            .expect("a tilt-peel printer in the bundle")
+            .clone()
+    }
+
     #[test]
     fn layer_motion_is_lift_plus_retract_plus_rests() {
         let s = timing_settings();
         // 6 s up + 6 s down + 1.0 before + 1.5 after + 0.5 light-off.
-        assert!((s.layer_motion_seconds() - 15.0).abs() < 1e-4);
+        assert!((lift_printer().layer_motion_seconds(&s) - 15.0).abs() < 1e-4);
+    }
+
+    /// **A tilt-release machine must not be charged for a lift it never performs.** Established from
+    /// Elegoo's own file for the Saturn 4 Ultra, which writes a lift distance of one layer height and
+    /// a speed of zero. Charging the resin's 6 mm cycle here is what made our estimate run ~1.7× the
+    /// vendor's.
+    #[test]
+    fn a_tilt_printer_charges_its_peel_cycle_not_the_resins_lift() {
+        let s = timing_settings();
+        let tilt = tilt_printer();
+        let motion = tilt.layer_motion_seconds(&s);
+        // Only the peel cycle + the 3 s of waits — none of the 12 s of Z travel.
+        assert!(
+            (motion - (tilt.peel_cycle_s + 3.0)).abs() < 1e-4,
+            "got {motion}"
+        );
+        assert!(
+            motion < lift_printer().layer_motion_seconds(&s),
+            "tilt must be cheaper than hauling the plate 6 mm and back"
+        );
     }
 
     /// Bottom layers, then a ramp that approaches but never reaches `normal_s`, then normal.
@@ -672,13 +754,14 @@ mod tests {
     #[test]
     fn total_print_time_sums_exposure_and_motion() {
         let s = timing_settings();
-        assert_eq!(s.estimated_print_seconds(0), 0.0, "no layers, no time");
+        let p = lift_printer();
+        assert_eq!(p.estimated_print_seconds(&s, 0), 0.0, "no layers, no time");
         // 3×20 + 14 + 8 + 2 = 84 s of exposure over 6 layers, plus 6×15 s of motion.
-        assert!((s.estimated_print_seconds(6) - (84.0 + 90.0)).abs() < 1e-3);
+        assert!((p.estimated_print_seconds(&s, 6) - (84.0 + 90.0)).abs() < 1e-3);
         // The whole-job number must equal summing the per-layer durations, since the simulator
         // clocks layers one at a time while the estimate quotes the total.
-        let summed: f32 = (0..250).map(|i| s.layer_seconds(i)).sum();
-        assert!((s.estimated_print_seconds(250) - summed).abs() < 0.05);
+        let summed: f32 = (0..250).map(|i| p.layer_seconds(&s, i)).sum();
+        assert!((p.estimated_print_seconds(&s, 250) - summed).abs() < 0.05);
     }
 
     /// A profile with an unset (zero) speed must skew the estimate, never poison it with infinity.
@@ -687,10 +770,38 @@ mod tests {
         let mut s = timing_settings();
         s.lift.lift_speed_mm_min = 0.0;
         s.lift.retract_speed_mm_min = 0.0;
-        let t = s.estimated_print_seconds(100);
+        let p = lift_printer();
+        let t = p.estimated_print_seconds(&s, 100);
         assert!(t.is_finite(), "got {t}");
         // Only the rests + light-off (3 s) remain of the motion term.
-        assert!((s.layer_motion_seconds() - 3.0).abs() < 1e-4);
+        assert!((p.layer_motion_seconds(&s) - 3.0).abs() < 1e-4);
+    }
+
+    /// Verified against Elegoo's own `ROOK.goo`: the Saturn 4 Ultras mirror in X and peel by tilting.
+    /// Both were wrong before that file was read — a mirrored print is six wasted hours.
+    #[test]
+    fn saturn_4_ultra_matches_the_vendor_reference_file() {
+        let reg = ProfileRegistry::with_bundled();
+        for id in ["elegoo/saturn-4-ultra", "elegoo/saturn-4-ultra-16k"] {
+            let p = reg.printer(id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(
+                p.mirror,
+                Mirror::X,
+                "{id}: ROOK.goo has MirrorX=1, MirrorY=0"
+            );
+            assert_eq!(p.peel, PeelMode::Tilt, "{id}: tilt release, not a Z lift");
+            assert!(
+                p.peel_cycle_s > 0.0,
+                "{id}: tilt needs a characterised cycle"
+            );
+        }
+        // Every Elegoo panel mirrors in X — verified on the Saturn 4 Ultra, applied vendor-wide.
+        for p in reg
+            .printers()
+            .filter(|p| p.meta.id.0.starts_with("elegoo/"))
+        {
+            assert_eq!(p.mirror, Mirror::X, "{}", p.meta.id);
+        }
     }
 
     #[test]

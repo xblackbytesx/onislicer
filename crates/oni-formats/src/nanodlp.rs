@@ -223,7 +223,7 @@ mod tests {
             pixel_size_um: printer.pixel_size(),
             layer_height_um: settings.layer_height_um,
             layer_count,
-            volume_ml: 0.0,
+            volume_mm3: 0.0,
             weight_g: 0.0,
             cost: 0.0,
             previews: Vec::new(),
