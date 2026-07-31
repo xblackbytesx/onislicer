@@ -62,7 +62,7 @@ pub fn build(pillars: &[Pillar], cfg: &Raft) -> Vec<Mesh> {
     let mut out: Vec<Mesh> = Vec::new();
     let t = cfg.thickness_mm.max(0.1);
     let wall = cfg.wall_mm.max(0.1);
-    let bevel = resolve_bevel(&fam, cfg, t);
+    let bevel = resolve_bevel(&fam, cfg, t, wall);
     // The Lip rim rises from the full-thickness plateau (the outer edge is thin now), slightly
     // embedded so its outer half stays fused where the slope dips below `t`. The embed is a no-op
     // for the square-edge union (the slab already spans `[0, t]`), so it applies unconditionally.
@@ -76,7 +76,7 @@ pub fn build(pillars: &[Pillar], cfg: &Raft) -> Vec<Mesh> {
             let rim_poly: &[Vec2] = match &bevel {
                 Some(b) => {
                     extrude_beveled(&poly, &b.slope_end, b.edge_h, t, &mut out);
-                    &b.slope_end
+                    &b.rim
                 }
                 None => {
                     extrude_convex(&poly, 0.0, t, &mut out);
@@ -325,6 +325,14 @@ struct Bevel {
     /// `at(bevel_w + BAND_PLATEAU_MM/2)` — interior bars clip here, so their full-height ends
     /// terminate inside the band's full-height plateau (volume overlap, never above the slope).
     bar_clip: Vec<Vec2>,
+    /// `at(bevel_w + wall/2)` — the Lip rim's centreline, placed so the wall's **outer face** lands
+    /// on the slope end rather than straddling it.
+    ///
+    /// Centring the rim on `slope_end` was fine only while the bevel was wider than half the wall.
+    /// Narrow the bevel below that (0.3 against a 0.8 wall) and the rim overhangs the footprint
+    /// outline, planting a full-height wall on the thin scoop-under edge — the one place the rim
+    /// must never be.
+    rim: Vec<Vec2>,
     edge_h: f32,
 }
 
@@ -332,7 +340,7 @@ struct Bevel {
 /// monotonically, so checking the deepest one covers the shallower two; when the footprint is
 /// too small for the requested width it is halved a couple of times before giving up. `None` =
 /// emit the legacy square 90° edge (also the path for pre-bevel projects, whose fields are `0.0`).
-fn resolve_bevel(fam: &FootprintFamily, cfg: &Raft, t: f32) -> Option<Bevel> {
+fn resolve_bevel(fam: &FootprintFamily, cfg: &Raft, t: f32, wall: f32) -> Option<Bevel> {
     let mut bw = cfg.bevel_width_mm;
     if bw < MIN_BEVEL_MM || cfg.edge_height_mm <= 0.0 {
         return None;
@@ -345,10 +353,14 @@ fn resolve_bevel(fam: &FootprintFamily, cfg: &Raft, t: f32) -> Option<Bevel> {
         if let Some(inner) = fam.at(bw + BAND_PLATEAU_MM) {
             let slope_end = fam.at(bw)?;
             let bar_clip = fam.at(bw + BAND_PLATEAU_MM * 0.5)?;
+            // A footprint too small to take the rim inset keeps the old centred line — a cosmetic
+            // overhang on a tiny raft beats failing to build one.
+            let rim = fam.at(bw + wall * 0.5).unwrap_or_else(|| slope_end.clone());
             return Some(Bevel {
                 slope_end,
                 inner,
                 bar_clip,
+                rim,
                 edge_h,
             });
         }
@@ -1175,7 +1187,7 @@ mod tests {
 
         let fam = footprint_family(&bases, &c);
         let poly = fam.outline();
-        let bevel = resolve_bevel(&fam, &c, c.thickness_mm);
+        let bevel = resolve_bevel(&fam, &c, c.thickness_mm, c.wall_mm);
         let clip = bevel
             .as_ref()
             .map(|b| b.bar_clip.as_slice())
@@ -1215,15 +1227,22 @@ mod tests {
             (13..=18).contains(&layers),
             "default raft is {layers} layers at 35 µm — the reference prints about 15"
         );
-        // The scoop-under ramp has to survive the thinner slab: the edge and the bevel run are
-        // proportional to the thickness, not absolute, or the ramp flattens into a shelf.
+        // The scoop-under edge has to survive the thinner slab, but only a *lower* bound on the ramp
+        // is a real invariant. The failure mode is the rim staying absolute while the slab shrinks,
+        // flattening into a wide shelf (0.4/2.0 on this slab is ~4°). A steeper rim is a legitimate
+        // choice — a short chamfer still leaves the thin outer lip a scraper wedges under, with less
+        // flat apron — so bounding it above would pin one taste in defaults as a rule.
         let d = Raft::default();
         let angle = ((d.thickness_mm - d.edge_height_mm) / d.bevel_width_mm)
             .atan()
             .to_degrees();
         assert!(
-            (20.0..=40.0).contains(&angle),
-            "rim ramp is {angle:.0}° — it should stay near the ~30° scoop-under edge"
+            angle >= 20.0,
+            "rim ramp is {angle:.0}° — that flat a rim is a shelf, not a scoop-under edge"
+        );
+        assert!(
+            d.bevel_width_mm > MIN_BEVEL_MM,
+            "the default bevel must be a real bevel, not fall through to the square edge"
         );
         assert!(
             d.edge_height_mm < d.thickness_mm,

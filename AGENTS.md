@@ -175,11 +175,25 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   (≈16 layers at 35 µm, ≈11 at 50 µm). A raft only has to survive the scrape and hold the bottom layers
   down; the rest is resin, print time and peel force on a part that gets thrown away. The rim geometry
   is **proportional to the slab, not absolute**, so it had to move with it: `edge_height_mm` 0.4 → 0.15
-  and `bevel_width_mm` 2.0 → 0.8 hold the ~27° scoop-under ramp that 0.4/2.0 would have flattened to
-  about 4°. `lip_height_mm` 1.5 → 0.6 keeps the Lip rim in proportion. `margin_mm` stays 3.0 (the bevel
+  and `bevel_width_mm` 2.0 → **0.3** (user-picked, over an intermediate 0.8) keep a real scoop-under
+  edge: 0.4/2.0 against a 0.55 slab would have flattened the ramp to about **4°**, a shelf rather than
+  an edge. At 0.3 it is a short, steep (~53°) chamfer — still the thin outer lip a scraper wedges
+  under, with far less flat apron than a long shallow ramp.
+  `lip_height_mm` 1.5 → 0.6 keeps the Lip rim in proportion. `margin_mm` stays 3.0 (the bevel
   budget `bevel ≤ margin − 0.55` is still satisfied with room to spare).
   `default_raft_is_about_fifteen_layers_at_35um` pins the height **as a layer count** — the unit the
-  comparison was actually made in — and pins the ramp angle to a 20–40° band. A related trap was fixed
+  comparison was actually made in — and bounds the ramp angle **from below only**. The first cut
+  bounded it 20–40°, which failed the moment the bevel was deliberately narrowed: the real failure is
+  the rim staying absolute while the slab shrinks and flattening into a shelf, so an upper bound just
+  pins one taste in defaults as a rule. It also asserts the default stays above `MIN_BEVEL_MM`, or the
+  rim would silently fall through to the legacy square edge.
+  **Narrowing the bevel exposed a latent Lip-rim bug** (caught by `every_style_builds_a_slab`, which
+  asserts nothing full-height stands at the outline). `perimeter_wall` centres its bar on the line it
+  is given, and the Lip rim was placed on `slope_end` — correct only while the bevel was wider than
+  half the wall. At bevel 0.3 against a 0.8 wall the rim straddled the outline and planted a
+  full-height wall on the thin scoop-under edge, the one place it must never be. `Bevel` now carries
+  a dedicated `rim` line at `at(bevel + wall/2)`, so the wall's **outer face** lands on the slope end
+  and the whole rim sits on full-thickness slab at any bevel width. A related trap was fixed
   in passing: `every_style_builds_a_slab` asserted `mx.z >= 1.4`, a literal silently pinned to the
   then-current default, so a deliberate retune read as a regression; it now derives the expectation
   from the config.

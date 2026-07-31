@@ -272,11 +272,13 @@ impl Default for Raft {
             cell_mm: 3.0,
             wall_mm: 0.8,
             lip_height_mm: 0.6,
-            // The rim geometry is proportional to the slab, not absolute: 0.15 rising to 0.55 over
-            // 0.8 mm is a ~27° ramp, holding the ~30° scoop-under edge the thicker default had.
-            // Left at the old 0.4/2.0 these would have flattened it to about 4°.
+            // The rim geometry is proportional to the slab, not absolute — left at the old 0.4/2.0
+            // against a 0.55 slab these would have flattened the ramp to about 4°, losing the edge
+            // entirely. 0.15 rising to 0.55 over 0.3 mm is a short, steep (~53°) chamfer: it still
+            // leaves the thin outer lip a scraper wedges under, with far less of a flat apron than
+            // a long shallow ramp. User-picked over the wider 0.8.
             edge_height_mm: 0.15,
-            bevel_width_mm: 0.8,
+            bevel_width_mm: 0.3,
         }
     }
 }

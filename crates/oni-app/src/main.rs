@@ -6712,7 +6712,7 @@ impl App {
                     });
                     ui.end_row();
                     ui.label("Bevel")
-                        .on_hover_text("The rim thins to the edge height over this width so a scraper slides under (≈27° at defaults). 0 = square edge; wider than the margin allows halves to fit.");
+                        .on_hover_text("The rim thins to the edge height over this width so a scraper slides under (≈53° at defaults). 0 = square edge; wider than the margin allows halves to fit.");
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut r.bevel_width_mm)
