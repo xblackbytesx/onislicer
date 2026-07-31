@@ -720,13 +720,19 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   same function, so the figure on screen and the figure the printer displays are **one calculation**,
   not two that agree. Density/price ride on `JobConfig`, so the **CLI fills them too**.
   Still zero: **`.ctb`'s `print_time_s`** — the identical one-liner, left for a deliberate call.
-  **Known discrepancy (unfixed, needs hardware):** `write_layer_content` writes bottom-or-normal
-  exposure per layer with **no transition ramp**, while the header declares `transition_layers` and
-  the model above ramps. Whether the machine ramps from the header field or executes the per-layer
-  table is untested on real hardware, and writing the ramp into the table would *double-apply* it if
-  the former is true. Metadata is safe to be wrong; cure times are not — so this stays as-is until
-  someone confirms on a printer. Cost of the mismatch is a few seconds of over-estimate on a
-  multi-hour print.
+  **(Superseded.)** This bullet used to record a "known discrepancy, needs hardware": that
+  `write_layer_content` wrote bottom-or-normal exposure with no transition ramp while the header
+  declared `transition_layers`, with the open question of whether the machine ramps from the header
+  or the table. **`ROOK.goo` answered it** — Elegoo's own file steps the ramp in the **per-layer
+  table** (35 → 32.0 → 29.1 → 26.1 → 23.2 → 20.2 → 2.5 s) — and `write_layer_content` now calls the
+  shared `layer_exposure_seconds`, so file and estimate ramp identically. Left here as a marker
+  because the note outlived its fix by a while and read as an open hardware risk that no longer
+  existed.
+  **Still open (needs hardware or a deliberate call):** `PrintSettings` has **one** set of waits for
+  all layers (`layer_wait_seconds` = both rests + light-off delay), but community profiles set
+  **bottom-specific** ones — the 30 µm Saturn 4 Ultra profile rests 40 s before each burn-in layer.
+  Only the normal-layer values survive an import, and burn-in settle time is exactly what drives
+  first-layer adhesion, so this is the gap most likely to show up as a raft that doesn't stick.
 - **Mesh health + repair** (`oni-geo/src/repair.rs`). STL is triangle soup with no shared vertices, so
   both steps first **weld** coincident vertices, then build an **edge→face adjacency** map. Welding uses a
   spatial hash with a **3×3×3 neighbour search** (`tol = max_dim·1e-5`) so copies of a point that straddle a
