@@ -733,6 +733,43 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   **bottom-specific** ones — the 30 µm Saturn 4 Ultra profile rests 40 s before each burn-in layer.
   Only the normal-layer values survive an import, and burn-in settle time is exactly what drives
   first-layer adhesion, so this is the gap most likely to show up as a raft that doesn't stick.
+- **Built-in primitives** (`oni-geo/src/primitive.rs`, 2026-07, user — "should we ship something
+  like Lychee's chicken / Blender's Suzanne?"). Six shapes generated **procedurally, not shipped as
+  STLs**: a generated mesh is watertight and outward-wound *by construction*, costs no repository
+  bytes, and re-tessellates to any smoothness later — and a bundled model that tripped our own
+  mesh-health check would be a poor first impression. `Primitive::{Cube, Sphere, Cylinder, Cone,
+  Tube, Dome}` with `build(size_mm)`, inserted at 20 mm from an **Add shape** menu (Objects header +
+  the File menu), landing exactly like an STL import (plate centre → auto-arrange).
+  **The set is chosen for resin, not for geometry class.** Each shape past the baselines is the
+  simplest thing that produces one of the failures the pre-flight looks for, so "show me what a
+  suction cup is" stops requiring you to go find a model: the **Dome** is a shell resting rim-down —
+  sealed above, open below, a cup by construction; the **Tube** is the bore that *looks* like one and
+  isn't, because it drains straight through, and the pair is what makes the distinction concrete; the
+  **Sphere** is the canonical support test, and hollowing it makes a resin trap, which is why there is
+  deliberately **no** hollow-sphere primitive — the app's own Hollow button makes one and walking that
+  path teaches more than a pre-made shape.
+  **`the_primitives_demonstrate_what_they_claim_to` (in `trap.rs`) checks those claims against the
+  real detector** rather than trusting the tooltips: dome ⇒ cup and no trap, tube ⇒ neither, cube ⇒
+  neither. It also gets the cup detector off synthetic grids for once — a lathed shell is real
+  tessellated geometry through the real voxelizer.
+  **Implementation:** everything but the cube is one `revolve` of an `(r, z)` profile — open with both
+  ends on the axis (genus 0, poles collapsing to single vertices, quads degenerating to triangles) or
+  a closed loop clear of the axis (genus 1, the tube). Two winding traps, both caught by asserting
+  `signed_volume() > 0`: the revolve rule was globally inverted at first, and the **Dome's profile has
+  to run up the inside and back down the outside** — the intuitive direction traverses it the other
+  way and returns a dome with every normal flipped. The dome is also a *single* lathed surface rather
+  than a sphere nested in a sphere, because a `SceneObject` holds one mesh and the slicer fills
+  even-odd: a self-overlapping merge of separate solids would XOR-cancel into voids, the same
+  invariant that keeps support solids separate. RADIAL = 64 puts the chord error at ~12 µm on a 10 mm
+  radius — under one pixel on a 12K panel, so the facets can't print.
+  **Mascot is a separate pass** (a daruma, user's pick): it is a good *test* shape too — rounded mass
+  on a flat weighted base is exactly the "supports or not?" question, and its real-world form is a
+  hollow shell. The same one-mesh/no-self-overlap constraint points at defining it as an **SDF
+  extracted through the existing `VoxelGrid → dt → surface_nets → weld → smooth` pipeline**, which
+  produces one clean surface by construction. That pipeline lives in `oni-hollow`, *above*
+  `oni-geo` in the DAG, so the plan is an offline generator committed as a compact asset —
+  the `packaging/icongen/` pattern. Traditional daruma form is folk art and free to model; the
+  specific character design from *As the Gods Will* is not, and is not what we'd copy.
 - **Mesh health + repair** (`oni-geo/src/repair.rs`). STL is triangle soup with no shared vertices, so
   both steps first **weld** coincident vertices, then build an **edge→face adjacency** map. Welding uses a
   spatial hash with a **3×3×3 neighbour search** (`tol = max_dim·1e-5`) so copies of a point that straddle a

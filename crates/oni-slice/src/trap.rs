@@ -1572,4 +1572,53 @@ mod tests {
             "a support solid from the plate must ground the floater"
         );
     }
+
+    /// The built-in primitives claim, in their own tooltips, that a **dome is a suction cup** and a
+    /// **tube is not** — it looks like one but drains straight through. Those are assertions about
+    /// *this* detector, so they get checked here rather than trusted in a UI string.
+    ///
+    /// It also moves the cup detector off synthetic grids for once: a lathed hemispherical shell is
+    /// real tessellated geometry going through the real voxelizer.
+    #[test]
+    fn the_primitives_demonstrate_what_they_claim_to() {
+        use oni_geo::Primitive;
+
+        let placed = |p: Primitive| {
+            let mut m = oni_geo::place_on_plate(
+                p.build(20.0),
+                oni_geo::Vec3::ONE,
+                [0.0; 3],
+                oni_geo::Vec3::new(30.0, 30.0, 0.0),
+            );
+            m.drop_to_plate();
+            m
+        };
+        let params = TrapParams::default();
+
+        let dome = detect_preflight(&[placed(Primitive::Dome)], &params);
+        assert!(
+            !dome.cups.is_empty(),
+            "the Dome is sold as a suction cup and produced none"
+        );
+        assert!(
+            dome.traps.is_empty(),
+            "the Dome drains downward, so it is a cup and never a sealed trap: {:?}",
+            dome.traps.len()
+        );
+
+        // The distinguishing case: same downward-open void, but with a way out the top.
+        let tube = detect_preflight(&[placed(Primitive::Tube)], &params);
+        assert!(
+            tube.cups.is_empty(),
+            "the Tube's bore runs right through — flagging it as a cup would flag every vent hole"
+        );
+        assert!(tube.traps.is_empty(), "an open bore is not a sealed trap");
+
+        // And the baseline: a solid shape with no cavity at all must be quiet on both counts.
+        let cube = detect_preflight(&[placed(Primitive::Cube)], &params);
+        assert!(
+            cube.cups.is_empty() && cube.traps.is_empty(),
+            "a solid cube has no cavity to flag"
+        );
+    }
 }

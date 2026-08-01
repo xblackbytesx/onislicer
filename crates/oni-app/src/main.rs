@@ -108,6 +108,9 @@ const SUPPORT_REGEN_DEBOUNCE: f64 = 0.25;
 /// UI accent (amber) — active tab, selections, focus. Mirrors the viewport's selected-object colour.
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(238, 158, 64);
 const WARN: egui::Color32 = egui::Color32::from_rgb(230, 110, 60);
+/// Nominal size a built-in primitive is inserted at: big enough to show detail and to support
+/// meaningfully, small enough to be a quick test print on any machine in the catalog.
+const PRIMITIVE_SIZE_MM: f32 = 20.0;
 /// Stage-bar band fill — darker than the default panel fill so the workflow tabs read as their
 /// own chrome layer between the text menubar and the workspace.
 const STAGE_BAR_FILL: egui::Color32 = egui::Color32::from_gray(21);
@@ -4263,6 +4266,32 @@ impl App {
 
     /// Load a model file (STL or 3MF) and add its mesh(es) to the scene. Shared by the **+ Add model**
     /// button and drag-and-drop. Unknown extensions are reported, not loaded.
+    /// Drop a built-in shape on the plate. Same landing as an STL import — plate centre, then
+    /// auto-arrange — so a primitive and a loaded model behave identically once they're in the scene.
+    fn add_primitive(&mut self, p: oni_geo::Primitive) {
+        let (cx, cy) = self
+            .current_printer()
+            .map(|pr| {
+                let b = pr.build_size();
+                (b.0 * 0.5, b.1 * 0.5)
+            })
+            .unwrap_or((50.0, 50.0));
+        // 20 mm: big enough to show detail and to support meaningfully, small enough to be a quick
+        // test print on any machine in the catalog.
+        let mesh = p.build(PRIMITIVE_SIZE_MM);
+        let name = unique_object_name(&self.objects, p.label());
+        self.objects.push(SceneObject::new(
+            name.clone(),
+            mesh,
+            [0.0; 3],
+            [100.0; 3],
+            [cx, cy, 0.0],
+        ));
+        self.selected = Some(self.objects.len() - 1);
+        self.status = format!("Added {name} ({PRIMITIVE_SIZE_MM:.0} mm).");
+        self.arrange();
+    }
+
     fn add_model_path(&mut self, path: &Path) {
         let ext = path
             .extension()
@@ -4880,6 +4909,7 @@ impl App {
         let mut do_save = false;
         let mut do_save_as = false;
         let mut do_add = false;
+        let mut add_shape: Option<oni_geo::Primitive> = None;
         let mut open_recent: Option<PathBuf> = None;
         let mut open_settings = false;
         let mut open_manage: Option<ManageTab> = None;
@@ -4956,6 +4986,14 @@ impl App {
                     do_add = true;
                     ui.close_menu();
                 }
+                ui.menu_button(format!("{} Add shape", icons::ADD), |ui| {
+                    for p in oni_geo::Primitive::ALL {
+                        if ui.button(p.label()).on_hover_text(p.hint()).clicked() {
+                            add_shape = Some(p);
+                            ui.close_menu();
+                        }
+                    }
+                });
                 ui.separator();
                 if ui
                     .button(format!("{} Settings…", icons::SETTINGS))
@@ -5026,6 +5064,9 @@ impl App {
         }
         if do_add {
             self.add_object();
+        }
+        if let Some(p) = add_shape {
+            self.add_primitive(p);
         }
         if let Some(path) = open_recent {
             self.load_project_from(path);
@@ -5400,6 +5441,9 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.button(format!("{} Add model…", icons::ADD)).clicked() {
                     self.add_object();
+                }
+                if let Some(p) = add_shape_menu(ui) {
+                    self.add_primitive(p);
                 }
                 if !self.objects.is_empty() && ui.button("Arrange").clicked() {
                     self.arrange();
@@ -9838,6 +9882,39 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 /// File name without its extension (e.g. `cali-dragon.stl` → `cali-dragon`) — used to name objects.
+/// The "Add shape" menu. Returns the picked primitive, so the caller owns the `&mut self` borrow
+/// rather than this closure — the same reason the pre-flight topic UI is a free function.
+fn add_shape_menu(ui: &mut egui::Ui) -> Option<oni_geo::Primitive> {
+    let mut picked = None;
+    ui.menu_button(format!("{} Add shape", icons::ADD), |ui| {
+        for p in oni_geo::Primitive::ALL {
+            if ui.button(p.label()).on_hover_text(p.hint()).clicked() {
+                picked = Some(p);
+                ui.close_menu();
+            }
+        }
+    })
+    .response
+    .on_hover_text(
+        "Drop a built-in test shape on the plate — no file needed. Each one exercises something: \
+         a dome is a suction cup, a tube is the bore that looks like one but drains, a sphere is \
+         the canonical support test.",
+    );
+    picked
+}
+
+/// `Sphere`, then `Sphere 2`, `Sphere 3`… Primitives have no filename to distinguish them, so
+/// without this a plate of test shapes is a list of identical rows.
+fn unique_object_name(objects: &[SceneObject], base: &str) -> String {
+    if !objects.iter().any(|o| o.name == base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|c| !objects.iter().any(|o| &o.name == c))
+        .unwrap_or_else(|| base.to_string())
+}
+
 fn file_stem(path: &std::path::Path) -> String {
     path.file_stem()
         .map(|n| n.to_string_lossy().to_string())
