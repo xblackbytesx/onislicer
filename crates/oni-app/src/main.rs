@@ -9888,6 +9888,10 @@ fn add_shape_menu(ui: &mut egui::Ui) -> Option<oni_geo::Primitive> {
     let mut picked = None;
     ui.menu_button(format!("{} Add shape", icons::ADD), |ui| {
         for p in oni_geo::Primitive::ALL {
+            // The mascot is not a geometric primitive — set it apart from the test shapes.
+            if p == oni_geo::Primitive::Daruma {
+                ui.separator();
+            }
             if ui.button(p.label()).on_hover_text(p.hint()).clicked() {
                 picked = Some(p);
                 ui.close_menu();
