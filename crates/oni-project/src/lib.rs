@@ -633,6 +633,10 @@ mod tests {
                             radius_mm: 0.15,
                             pillar_radius_mm: 0.9,
                             depth_mm: 0.25,
+                            // Deliberately angled, not ZERO: a normal that round-trips as zero
+                            // would silently fall back to axis-aligned burying on reload, and a
+                            // zero fixture could never catch that.
+                            normal: Vec3::new(0.0, 0.6, 0.8),
                         }],
                         pillars: vec![oni_geo::support::Pillar {
                             base: Vec3::new(1.0, 1.0, 0.0),

@@ -117,6 +117,37 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   **rebuilt immediately on load** via `oni_support::realize` (tessellate + raft → `Vec<Mesh>`,
   deterministic — exact, 3MF stays interop-clean). This is the editable substrate the manual-support
   feature plugs into (each pillar/point is a stored entity; manual edits extend the same struct).
+- **Tips bury along the surface normal, not their own axis** (`SupportTip.normal` /
+  `SupportPoint.normal`, 2026-08, user — from a screenshot of an auto-supported sphere). The spike
+  used to embed along `contact − base`, making the advertised `depth_mm` a **vertical** measurement.
+  But what holds a tip in is the wedge of material between the buried spike and the nearby surface,
+  and that is a **perpendicular** distance: on a face θ off horizontal, axis-aligned burying reaches
+  only `depth · cos θ`, so a 45° face keeps 71% of its grip and a 60° face 50%. On a curved underside
+  the steepest faces are the outer ones — exactly the tips a sweeping peel front loads hardest.
+  Now `bury_dir` follows the contact's inward normal when known. It is also the *shortest* path to a
+  given bite, so it displaces the least material, leaves a round dimple instead of an elongated
+  gouge, and is the direction least likely to punch out through a thin wall.
+  **The normal is exact and free**: `overhang_points` already computes each face normal to classify
+  it, so it just carries `-n` along. Grid-derived **island** anchors have no surface to read and keep
+  the axis fallback — correct for them, since they sit on near-horizontal undersides by definition.
+  **Manual points also fall back** (documented in `session.rs`): the click knows the normal, but it
+  would have to persist through `ManualSupport` in the object's local frame, with the
+  inverse-transpose transform that implies — worth doing, deliberately not folded into this change.
+  **Geometry:** only the apex station moves; both rings keep the tip's axis, so the buried section is
+  a *sheared* frustum between parallel circles — a ruled surface that stays simple at any lean, where
+  rotating the apex ring would twist the strip. Guarded, not clamped: a normal pointing away from the
+  tip's own direction is incoherent and falls back, but lean beyond that is left alone, since
+  clamping would quietly reintroduce the shortfall this exists to remove.
+  **What the sphere actually gains, measured:** less than the 45° threshold suggests, because
+  `thin_points` keeps the **lowest** point per bucket and within a bucket the lowest is also the
+  *shallowest* — so coarse spacing systematically discards the steep outer samples. A 20 mm sphere
+  tops out near **28°** at the High preset (2.0 mm) and steeper at Very high (1.3 mm); the recovered
+  grip is real but ~12%, not 29%. `a_sphere_gets_angled_burying_that_still_tessellates_cleanly` pins
+  that at both presets, along with the invariant that every tip keeps a normal through
+  detect → thin → hole-avoid → route, and that each sheared column is still one clean manifold.
+  A test-methodology trap worth remembering: the first version measured bury depth as the max
+  projection over *all* column vertices, which the 0.3 mm contact ring's rim dominates — it read
+  0.212 either way and hid the whole effect. Measure at the apex.
 - **Internal supports are a toggle, on by default** (`SupportConfig.support_internal`, 2026-07, user).
   `overhang_points` reads `world_triangles()`, which includes the **hollow shell** — and the shell is
   wound **inward** (verified: our real shells report a negative `signed_volume` against the outer

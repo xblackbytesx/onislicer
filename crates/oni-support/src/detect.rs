@@ -37,7 +37,11 @@ pub fn overhang_points(model: &PositionedModel, cfg: &SupportConfig) -> Vec<Supp
         }
         for p in sample_triangle(&tri, spacing) {
             if p.z > PLATE_EPS_MM {
-                pts.push(SupportPoint::new(p, SupportPointKind::Overhang));
+                // `n` faces out of the material and downward (that is what made this an overhang),
+                // so `-n` is the direction a tip should bury along. Free here — the face normal is
+                // already computed to classify the triangle — and exact, which the occupancy grid
+                // could never be at its 0.25 mm cells.
+                pts.push(SupportPoint::with_normal(p, SupportPointKind::Overhang, -n));
             }
         }
     }

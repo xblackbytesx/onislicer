@@ -93,6 +93,7 @@ pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> 
             radius_mm: contact_r,
             pillar_radius_mm: pillar_r,
             depth_mm: depth_for(p, cfg),
+            normal: p.normal,
         });
         if l.joint_z > l.z + 0.05 {
             pillars.push(Pillar {

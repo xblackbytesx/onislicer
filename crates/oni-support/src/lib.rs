@@ -566,4 +566,75 @@ mod tests {
         assert!(lower >= 4, "lower slab needs its own supports, got {lower}");
         assert!(upper >= 4, "upper slab needs its own supports, got {upper}");
     }
+
+    /// End-to-end on the shape that prompted the fix. A sphere's supported band runs from the bottom
+    /// pole out to the overhang threshold, so the face angle under a tip climbs steadily toward the
+    /// rim — it is the shape where axis-aligned burying loses the most, and it loses it on exactly
+    /// the outer tips a sweeping peel front loads hardest.
+    ///
+    /// Also guards the geometry: burying along the normal shears the buried frustum, and every
+    /// column still has to come out a single closed manifold or it prints hollow under even-odd fill.
+    #[test]
+    fn a_sphere_gets_angled_burying_that_still_tessellates_cleanly() {
+        let model = oni_geo::place_on_plate(
+            oni_geo::Primitive::Sphere.build(20.0),
+            Vec3::ONE,
+            [0.0; 3],
+            Vec3::new(30.0, 30.0, 0.0),
+        );
+        // Both presets from the report: High and Very high.
+        for spacing in [2.0f32, 1.3] {
+            let cfg = SupportConfig {
+                point_spacing_mm: spacing,
+                ..Default::default()
+            };
+            let s = AutoSupportGenerator.generate(&model, &cfg).unwrap();
+            assert!(
+                s.tips.len() > 10,
+                "expected a forest at {spacing} mm, got {}",
+                s.tips.len()
+            );
+
+            // Every tip on the sphere's underside is an overhang contact, so every one should know
+            // which way the surface faces. A regression that dropped the normal anywhere upstream
+            // (detection, thinning, hole avoidance, routing) shows up right here as zeros.
+            let known = s
+                .tips
+                .iter()
+                .filter(|t| t.normal.length_squared() > 0.5)
+                .count();
+            assert_eq!(
+                known,
+                s.tips.len(),
+                "{} tip(s) lost their normal at {spacing} mm",
+                s.tips.len() - known
+            );
+
+            // The band really does present angled faces — otherwise this would pass on a flat
+            // underside and prove nothing. **Thinning caps how steep they get**: it keeps the
+            // *lowest* point per bucket, and within one bucket the lowest point is also the
+            // shallowest, so a coarse spacing systematically discards the steep outer samples. This
+            // sphere tops out near 28° at 2.0 mm and steeper at 1.3 mm — worth knowing, because it
+            // means the grip recovered here is real but smaller than the 45° threshold suggests.
+            let lean =
+                |t: &oni_geo::support::SupportTip| t.normal.dot(Vec3::Z).clamp(-1.0, 1.0).acos();
+            let steepest = s.tips.iter().map(lean).fold(0.0f32, f32::max);
+            assert!(
+                steepest > 0.35, // ~20°
+                "sphere should present faces off horizontal at {spacing} mm, steepest was {:.0}°",
+                steepest.to_degrees()
+            );
+
+            for (i, m) in s.solids.iter().enumerate() {
+                if m.triangles.is_empty() {
+                    continue;
+                }
+                let h = oni_geo::analyze(m);
+                assert!(
+                    h.is_clean(),
+                    "sheared column {i} is not a clean solid at {spacing} mm: {h:?}"
+                );
+            }
+        }
+    }
 }

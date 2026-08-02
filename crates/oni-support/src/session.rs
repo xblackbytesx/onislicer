@@ -85,6 +85,10 @@ impl SupportSession {
                 kind: SupportPointKind::Manual,
                 strength: a.strength,
                 depth_mm: a.depth_mm,
+                // A hand-placed point carries no surface normal yet (the click knows it, but it
+                // would have to persist through `ManualSupport` in the object frame) — so these
+                // keep the axis-aligned bury. Same behaviour as before this change, never worse.
+                normal: oni_geo::Vec3::ZERO,
             });
         }
         let (mut pts, hole_blocked) = avoid_holes(pts, drain_holes, &self.cfg);

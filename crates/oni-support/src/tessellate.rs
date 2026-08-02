@@ -163,8 +163,11 @@ fn column(pillar: Option<&Pillar>, tip: Option<&SupportTip>, cfg: &SupportConfig
             });
             if depth > 1e-3 {
                 stations.push(Station {
-                    center: tip.contact + dir * depth,
+                    center: tip.contact + bury_dir(tip, dir) * depth,
                     radius: TIP_APEX_R_MM,
+                    // Both rings keep the tip's own axis, so the buried section is a *sheared*
+                    // frustum between parallel circles — a ruled surface that stays simple at any
+                    // lean. Rotating the apex ring to the normal instead would twist the strip.
                     axis: dir,
                 });
             }
@@ -172,6 +175,32 @@ fn column(pillar: Option<&Pillar>, tip: Option<&SupportTip>, cfg: &SupportConfig
     }
 
     lathe(&stations)
+}
+
+/// Which way a tip's embedded spike burrows: the contact's **inward surface normal** when the
+/// detector knew it, else the tip's own axis.
+///
+/// Burying along the axis makes the advertised depth a *vertical* measurement, and what actually
+/// holds a tip in is the wedge of material between the spike and the nearby surface — a
+/// perpendicular distance. On a face at θ off horizontal that wedge is only `depth · cos θ` thick,
+/// so a 45° face keeps 71% of its grip and a 60° face 50%, and on a curved underside the steepest
+/// faces are the outer ones, which a sweeping peel front loads hardest. Along the normal the full
+/// depth is perpendicular by construction. It is also the shortest path to a given bite, so it
+/// displaces the least material, leaves a round dimple instead of an elongated gouge, and is the
+/// direction least likely to punch out through a thin wall.
+///
+/// Guarded, not clamped: a normal pointing away from the tip's own direction is incoherent (a
+/// surface facing away from the support that reaches it) and falls back rather than folding the
+/// spike back through the cone. Lean beyond that is left alone — the sheared frustum stays a valid
+/// closed surface at any angle under 90°, and clamping would quietly reintroduce the shortfall this
+/// exists to remove.
+fn bury_dir(tip: &SupportTip, axis: Vec3) -> Vec3 {
+    let n = tip.normal.normalize_or_zero();
+    if n.length_squared() > 0.5 && n.dot(axis) > 1e-3 {
+        n
+    } else {
+        axis
+    }
 }
 
 /// A bridge strut as its own closed capped cylinder. It may cross the pillars it braces — that's
@@ -282,6 +311,7 @@ mod tests {
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
+            normal: Vec3::ZERO,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1, "tip + its pillar fuse into one column");
@@ -307,6 +337,7 @@ mod tests {
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
+            normal: Vec3::ZERO,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1);
@@ -323,6 +354,7 @@ mod tests {
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
+            normal: Vec3::ZERO,
         };
         let lone_pillar = Pillar {
             base: Vec3::new(9.0, 9.0, 0.0),
@@ -359,6 +391,7 @@ mod tests {
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
             depth_mm: 0.25,
+            normal: Vec3::ZERO,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_solid(&solids[0], "spiked column");
@@ -413,6 +446,7 @@ mod tests {
             radius_mm: 0.3,
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
+            normal: Vec3::ZERO,
         };
         let c = cfg();
         let solids = tessellate(&[tip], &[pil], &[], &c);
@@ -468,6 +502,115 @@ mod tests {
         assert!(
             base_ring >= SEG,
             "expected a {SEG}-segment base ring, saw {base_ring} rim vertices"
+        );
+    }
+
+    /// **The advertised depth must be a perpendicular bite, whatever the face angle.** What holds a
+    /// tip in is the wedge of material between the buried spike and the nearby surface, and that is
+    /// measured perpendicular to the surface — so burying along the tip's own axis into a 45° face
+    /// reaches only `depth · cos 45°` ≈ 71% of what was asked for. On a curved underside it is the
+    /// outermost tips that sit on the steepest faces, and those are the ones a sweeping peel front
+    /// loads hardest.
+    #[test]
+    fn a_tip_on_an_angled_face_buries_its_full_depth_perpendicular() {
+        let contact = Vec3::new(5.0, 5.0, 11.0);
+        let depth = 0.25;
+        // A face at 45°, normal pointing up-and-inward (+X) into the material.
+        let n = Vec3::new(1.0, 0.0, 1.0).normalize();
+        let pil = Pillar {
+            base: Vec3::new(5.0, 5.0, 0.0),
+            top: Vec3::new(5.0, 5.0, 8.0),
+            radius_mm: 0.6,
+            foot_radius_mm: 1.5,
+            on_plate: true,
+        };
+        let angled = SupportTip {
+            contact,
+            base: pil.top,
+            radius_mm: 0.3,
+            pillar_radius_mm: 0.6,
+            depth_mm: depth,
+            normal: n,
+        };
+        // Locate the spike's end and report how far past the surface plane it reaches. Measured at
+        // the apex specifically, not as a max over the whole column: the contact ring is 0.3 mm
+        // across, so its rim out-projects the spike on an angled face and would mask the difference
+        // entirely (it reads 0.212 either way).
+        let apex_bite = |t: SupportTip, expect: Vec3| -> f32 {
+            let solids = tessellate(&[t], &[pil], &[], &cfg());
+            assert_solid(&solids[0], "angled-bury column");
+            let v = solids[0]
+                .triangles
+                .iter()
+                .flat_map(|tr| tr.vertices)
+                .min_by(|a, b| a.distance(expect).total_cmp(&b.distance(expect)))
+                .expect("column has vertices");
+            assert!(
+                v.distance(expect) < TIP_APEX_R_MM * 1.5,
+                "no spike end near {expect:?}; nearest vertex is {v:?}"
+            );
+            (v - contact).dot(n)
+        };
+
+        let with_normal = apex_bite(angled, contact + n * depth);
+        assert!(
+            (with_normal - depth).abs() < 0.02,
+            "spike should bite {depth} mm perpendicular, got {with_normal}"
+        );
+
+        // The old behaviour, still what a normal-less tip gets: burying straight up the axis falls
+        // short by exactly the cosine. Asserted rather than described, so the fix can't quietly
+        // regress to it.
+        let axis_only = apex_bite(
+            SupportTip {
+                normal: Vec3::ZERO,
+                ..angled
+            },
+            contact + Vec3::Z * depth,
+        );
+        let shortfall = depth * 45.0f32.to_radians().cos();
+        assert!(
+            (axis_only - shortfall).abs() < 0.02,
+            "axis-aligned bury reaches depth·cos45 = {shortfall}, got {axis_only}"
+        );
+        assert!(
+            with_normal > axis_only + 0.05,
+            "following the normal must actually gain grip: {axis_only} → {with_normal}"
+        );
+    }
+
+    /// A normal that faces away from the tip is incoherent — a surface pointing away from the very
+    /// support that reaches it — and must fall back rather than fold the spike back through the
+    /// cone it grows out of.
+    #[test]
+    fn an_incoherent_normal_falls_back_to_the_axis() {
+        let contact = Vec3::new(5.0, 5.0, 11.0);
+        let pil = Pillar {
+            base: Vec3::new(5.0, 5.0, 0.0),
+            top: Vec3::new(5.0, 5.0, 8.0),
+            radius_mm: 0.6,
+            foot_radius_mm: 1.5,
+            on_plate: true,
+        };
+        let tip = SupportTip {
+            contact,
+            base: pil.top,
+            radius_mm: 0.3,
+            pillar_radius_mm: 0.6,
+            depth_mm: 0.25,
+            normal: -Vec3::Z, // points back down, out of the model
+        };
+        let solids = tessellate(&[tip], &[pil], &[], &cfg());
+        assert_solid(&solids[0], "fallback column");
+        let max_z = solids[0]
+            .triangles
+            .iter()
+            .flat_map(|t| t.vertices)
+            .map(|v| v.z)
+            .fold(f32::MIN, f32::max);
+        assert!(
+            (max_z - (contact.z + 0.25)).abs() < 1e-4,
+            "must bury up the axis as before, got {max_z}"
         );
     }
 }

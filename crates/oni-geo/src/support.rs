@@ -100,6 +100,15 @@ pub struct SupportPoint {
     /// class is set, else [`SupportConfig::contact_depth_mm`]. An explicit depth wins over both.
     #[serde(default)]
     pub depth_mm: Option<f32>,
+    /// Unit **inward** surface normal at the contact — the direction that goes *into* the material.
+    /// `Vec3::ZERO` = unknown, and the tip then buries along its own axis (see [`SupportTip::normal`]).
+    ///
+    /// Known for overhang points, which is where it matters: those sit on angled faces by
+    /// definition. Grid-derived island anchors have no surface to read a normal from, but they sit
+    /// on near-horizontal undersides — that is what makes them islands — so the vertical fallback is
+    /// already the right answer for them.
+    #[serde(default)]
+    pub normal: Vec3,
 }
 
 impl SupportPoint {
@@ -109,6 +118,15 @@ impl SupportPoint {
             kind,
             strength: None,
             depth_mm: None,
+            normal: Vec3::ZERO,
+        }
+    }
+
+    /// A point that knows which way the surface faces. `normal` points **into** the material.
+    pub fn with_normal(pos: Vec3, kind: SupportPointKind, normal: Vec3) -> Self {
+        Self {
+            normal: normal.normalize_or_zero(),
+            ..Self::new(pos, kind)
         }
     }
 }
@@ -178,6 +196,16 @@ pub struct SupportTip {
     /// depth) = fall back to `SupportConfig::contact_depth_mm`.
     #[serde(default)]
     pub depth_mm: f32,
+    /// Unit **inward** surface normal at the contact; `Vec3::ZERO` = unknown.
+    ///
+    /// The spike buries along this rather than along the tip's own axis, so `depth_mm` is a *true
+    /// perpendicular* bite on an angled face. Burying along the axis instead only reaches
+    /// `depth · cos θ` into the material — a 45° face loses 29% of its grip, and it is precisely the
+    /// outermost tips on a curved underside (the ones a sweeping peel front loads hardest) that sit
+    /// on the steepest faces. `ZERO` reproduces the old axis-aligned behaviour exactly, which is
+    /// what legacy projects and normal-less island anchors get.
+    #[serde(default)]
+    pub normal: Vec3,
 }
 
 /// A vertical (or near-vertical) support column from `top` (just under the tip) down to `base`.
