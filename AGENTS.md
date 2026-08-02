@@ -117,6 +117,26 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   **rebuilt immediately on load** via `oni_support::realize` (tessellate + raft → `Vec<Mesh>`,
   deterministic — exact, 3MF stays interop-clean). This is the editable substrate the manual-support
   feature plugs into (each pillar/point is a stored entity; manual edits extend the same struct).
+- **Orbit pivots on the selected object** (`Settings.orbit_around_selection`, default **on**, 2026-08,
+  user). The camera is an orbit rig about `Camera::target`, which `frame` parks at the middle of the
+  build volume — so dragging swung an off-centre object *around the plate* instead of circling it.
+  **Not a regression** (`viewport.rs` predates all of this; `focus_attention` is the only thing that
+  has ever moved `target`), just the original behaviour finally being wrong for the job once you are
+  inspecting one part rather than laying out a plate.
+  **The pivot is not implemented by moving `target` onto the object**, which is the obvious approach
+  and is wrong twice over: it re-aims the camera (the object snaps to screen centre) and it throws
+  away any pan the moment a drag starts. Instead the **whole rig rotates about the pivot** — `target`
+  is swung around it by exactly the rotation the eye just took, so the pivot stays nailed to its pixel
+  and the scene revolves around it. With nothing selected the pivot *is* `target`, making it a literal
+  no-op, and it is suppressed in the simulator (there the subject is the plate, not an object).
+  That rotation is `orbit_rotation`, factored out precisely because it is easy to get wrong: pitch
+  turns about `(-sin yaw, cos yaw, 0)` and, under `eye_dir`'s convention, **increasing pitch is a
+  negative rotation about it**. A flipped sign passes every horizontal drag and fails only on vertical
+  ones, so `orbit_rotation_matches_the_eye` exercises both axes across several starting angles, and
+  `orbiting_a_pivot_keeps_it_fixed` asserts the property that actually matters — eye and target stay
+  equidistant from the pivot and subtend a constant angle at it, i.e. they move as one rigid body.
+  It takes the **post-clamp** angles, so a pitch drag that hit the ±1.4 limit rotates by what was
+  applied rather than what was requested.
 - **Tips bury along the surface normal, not their own axis** (`SupportTip.normal` /
   `SupportPoint.normal`, 2026-08, user — from a screenshot of an auto-supported sphere). The spike
   used to embed along `contact − base`, making the advertised `depth_mm` a **vertical** measurement.

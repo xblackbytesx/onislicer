@@ -580,6 +580,14 @@ impl PreviewQuality {
 struct Settings {
     /// Invert the vertical axis when orbiting the camera. On by default.
     invert_orbit_y: bool,
+    /// Orbit around the **selected object** instead of the plate centre. On by default.
+    ///
+    /// The camera is an orbit rig about `Camera::target`, which `frame` parks at the middle of the
+    /// build volume — so dragging swings an off-centre object around the plate rather than circling
+    /// it, which is the wrong pivot the moment you are inspecting one part. With nothing selected
+    /// the plate centre is still right (you are looking at the whole plate), so this keys off the
+    /// selection rather than being a mode.
+    orbit_around_selection: bool,
     /// On startup, offer to resume the most recent project. On by default.
     offer_resume: bool,
     /// While exporting, climb the 2D mask preview through the layers as they're sliced. On by default.
@@ -611,6 +619,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             invert_orbit_y: true,
+            orbit_around_selection: true,
             offer_resume: true,
             realtime_preview: true,
             show_slice_timing: false,
@@ -3797,6 +3806,16 @@ impl App {
         let drain_tool = self.drain_tool_active();
         let support_edit = self.support_edit_active();
         let selected_locked = self.selected_locked();
+        // `None` = orbit the rig's own target (the plate centre), i.e. the original behaviour.
+        // Suppressed in the simulator, where the subject is the plate and the part hanging off it,
+        // not one object.
+        let orbit_pivot = (self.settings.orbit_around_selection && !self.sim_active)
+            .then(|| {
+                self.selected
+                    .and_then(|i| self.object_aabbs.get(i))
+                    .map(|bb| bb.center())
+            })
+            .flatten();
         let Some(vp) = self.viewport.as_mut() else {
             ui.centered_and_justified(|ui| {
                 ui.weak("3D viewport unavailable (wgpu backend not active).");
@@ -3991,6 +4010,7 @@ impl App {
             match self.drag_mode {
                 DragMode::Orbit => {
                     let dd = response.drag_delta();
+                    let (yaw0, pitch0, target0) = (self.cam.yaw, self.cam.pitch, self.cam.target);
                     self.cam.yaw -= dd.x * 0.01;
                     let s = if self.settings.invert_orbit_y {
                         1.0
@@ -3998,6 +4018,17 @@ impl App {
                         -1.0
                     };
                     self.cam.pitch = (self.cam.pitch + s * dd.y * 0.01).clamp(-1.4, 1.4);
+
+                    // Orbit about the selected object rather than the rig's target. Rather than
+                    // moving `target` onto the object — which would re-aim the camera and undo any
+                    // pan the moment you started dragging — the *whole rig* is rotated about the
+                    // pivot: swing `target` around it by the same rotation the eye just took, so
+                    // the pivot stays nailed to its pixel and everything else revolves around it.
+                    // With no selection the pivot is `target` and this is exactly a no-op.
+                    if let Some(pivot) = orbit_pivot {
+                        let r = orbit_rotation(yaw0, pitch0, self.cam.yaw, self.cam.pitch);
+                        self.cam.target = pivot + r * (target0 - pivot);
+                    }
                 }
                 DragMode::GizmoTranslate {
                     axis,
@@ -7276,6 +7307,16 @@ impl App {
             |ui| {
                 section(ui, "Camera", |ui| {
                     ui.checkbox(&mut self.settings.invert_orbit_y, "Invert vertical orbit");
+                    ui.checkbox(
+                        &mut self.settings.orbit_around_selection,
+                        "Orbit around the selected object",
+                    )
+                    .on_hover_text(
+                        "Dragging circles the selected object, keeping it put on screen. Off, the \
+                         camera always pivots on the middle of the build volume, so an off-centre \
+                         object swings around the plate instead.\n\nWith nothing selected the plate \
+                         centre is the pivot either way.",
+                    );
                 });
                 section(ui, "Projects", |ui| {
                     ui.checkbox(
@@ -8762,6 +8803,24 @@ fn push_box(min: Vec3, max: Vec3, color: [f32; 3], out: &mut Vec<Vertex>) {
 ///
 /// Missing pieces are **dropped**, never emitted as empty segments: no printer,
 /// no resin or an empty plate must not yield `plate-1___.goo`.
+/// The world rotation an orbit drag applied, i.e. the `R` with
+/// `eye_dir(yaw1, pitch1) == R · eye_dir(yaw0, pitch0)`.
+///
+/// Needed to orbit about something other than the rig's target: rotating the *whole* rig about a
+/// pivot means swinging `target` by exactly the rotation the eye took, and the eye's motion is
+/// expressed as yaw/pitch rather than as a rotation. Takes the **post-clamp** angles, so a pitch
+/// drag that ran into the limit rotates by what was actually applied, not what was asked for.
+///
+/// Pitch turns about the horizontal axis across the view, `(-sin yaw, cos yaw, 0)`, and under
+/// `viewport::Camera::eye_dir`'s convention increasing pitch is a **negative** rotation about it —
+/// a sign that is easy to get backwards and would show up only as the pivot sliding during
+/// vertical drags, which is why `orbit_rotation_matches_the_eye` exists.
+fn orbit_rotation(yaw0: f32, pitch0: f32, yaw1: f32, pitch1: f32) -> oni_geo::Quat {
+    let axis = Vec3::new(-yaw0.sin(), yaw0.cos(), 0.0);
+    oni_geo::Quat::from_rotation_z(yaw1 - yaw0)
+        * oni_geo::Quat::from_axis_angle(axis, -(pitch1 - pitch0))
+}
+
 fn compose_output_name(
     prefix: &str,
     printer_short: Option<&str>,
@@ -10128,5 +10187,82 @@ mod tests {
                 gn.dot(outward)
             );
         }
+    }
+
+    /// `orbit_rotation` has to be *exactly* the rotation the eye underwent, or orbiting about a
+    /// pivot slides instead of pivoting. Checked against the camera's own `eye_dir` formula across a
+    /// spread of angles and both drag axes — a flipped pitch sign passes every horizontal drag and
+    /// fails only on vertical ones, so both are exercised.
+    #[test]
+    fn orbit_rotation_matches_the_eye() {
+        // Mirrors `viewport::Camera::eye_dir` (private there).
+        let eye_dir = |yaw: f32, pitch: f32| {
+            Vec3::new(
+                pitch.cos() * yaw.cos(),
+                pitch.cos() * yaw.sin(),
+                pitch.sin(),
+            )
+        };
+        for &(y0, p0) in &[(0.0f32, 0.0f32), (0.9, 0.6), (-2.3, -0.8), (3.0, 1.2)] {
+            for &(dy, dp) in &[
+                (0.0f32, 0.0f32),
+                (0.30, 0.0), // pure horizontal drag
+                (0.0, 0.25), // pure vertical drag — where a sign error hides
+                (0.0, -0.25),
+                (-0.40, 0.18),
+            ] {
+                let (y1, p1) = (y0 + dy, (p0 + dp).clamp(-1.4, 1.4));
+                let r = orbit_rotation(y0, p0, y1, p1);
+                let got = r * eye_dir(y0, p0);
+                let want = eye_dir(y1, p1);
+                assert!(
+                    got.distance(want) < 1e-5,
+                    "yaw {y0}+{dy}, pitch {p0}+{dp}: rotated to {got:?}, eye is at {want:?}"
+                );
+            }
+        }
+    }
+
+    /// The property that matters in the viewport: the pivot holds still. Rotating the rig about it
+    /// must move eye and target rigidly, so their distances to the pivot — and the angle they
+    /// subtend at it — are all preserved.
+    #[test]
+    fn orbiting_a_pivot_keeps_it_fixed() {
+        let eye_of = |yaw: f32, pitch: f32, dist: f32, target: Vec3| {
+            target
+                + Vec3::new(
+                    pitch.cos() * yaw.cos(),
+                    pitch.cos() * yaw.sin(),
+                    pitch.sin(),
+                ) * dist
+        };
+        let pivot = Vec3::new(14.0, -3.0, 8.0);
+        let (target0, dist) = (Vec3::new(60.0, 60.0, 10.0), 180.0);
+        let (y0, p0) = (0.9f32, 0.6f32);
+        let (y1, p1) = (y0 - 0.35, (p0 + 0.22).clamp(-1.4, 1.4));
+
+        let target1 = pivot + orbit_rotation(y0, p0, y1, p1) * (target0 - pivot);
+        let (eye0, eye1) = (eye_of(y0, p0, dist, target0), eye_of(y1, p1, dist, target1));
+
+        assert!(
+            ((eye1 - pivot).length() - (eye0 - pivot).length()).abs() < 1e-3,
+            "the eye must stay the same distance from the pivot"
+        );
+        assert!(
+            ((target1 - pivot).length() - (target0 - pivot).length()).abs() < 1e-3,
+            "so must the target"
+        );
+        // Same rigid motion for both ⇒ the pivot projects to the same pixel, which is the whole point.
+        let ang = |e: Vec3, t: Vec3| {
+            (e - pivot)
+                .normalize()
+                .dot((t - pivot).normalize())
+                .clamp(-1.0, 1.0)
+                .acos()
+        };
+        assert!(
+            (ang(eye1, target1) - ang(eye0, target0)).abs() < 1e-3,
+            "eye and target must swing together, not shear apart"
+        );
     }
 }
