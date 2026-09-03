@@ -107,7 +107,7 @@ impl SliceDriver {
 
     /// Run the full slice. `progress(done, total)` is called after each chunk.
     pub fn run(
-        slicer: &(dyn Slicer),
+        slicer: &dyn Slicer,
         params: &SliceParams,
         sink: &mut dyn LayerSink,
         cancel: &CancelToken,
@@ -157,7 +157,7 @@ impl SliceDriver {
 
 #[cfg(feature = "parallel")]
 fn slice_range(
-    slicer: &(dyn Slicer),
+    slicer: &dyn Slicer,
     params: &SliceParams,
     start: u32,
     end: u32,
@@ -171,7 +171,7 @@ fn slice_range(
 
 #[cfg(not(feature = "parallel"))]
 fn slice_range(
-    slicer: &(dyn Slicer),
+    slicer: &dyn Slicer,
     params: &SliceParams,
     start: u32,
     end: u32,

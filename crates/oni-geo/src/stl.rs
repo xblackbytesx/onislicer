@@ -84,7 +84,7 @@ fn parse_ascii(b: &[u8]) -> Result<Mesh, StlError> {
             verts.push(Vec3::new(x, y, z));
         }
     }
-    if verts.is_empty() || verts.len() % 3 != 0 {
+    if verts.is_empty() || !verts.len().is_multiple_of(3) {
         return Err(StlError::Malformed(format!("{} vertices", verts.len())));
     }
     let tris = verts

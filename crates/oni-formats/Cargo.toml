@@ -13,14 +13,14 @@ oni-slice = { workspace = true }
 oni-profiles = { workspace = true }
 thiserror = { workspace = true }
 serde_json = "1"
-png = "0.17"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+png = "0.18"
+zip = { version = "8", default-features = false, features = ["deflate"] }
 # Encrypted-CTB container: AES-256-CBC (settings + signature) and SHA-256 (signature digest).
 # Pure-Rust RustCrypto, MIT/Apache-2.0, no_std- + wasm-compatible (no getrandom), so oni-formats
 # stays wasm-clean. Pinned to the stable cipher-0.4 API generation.
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-sha2 = "0.10"
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+sha2 = "0.11"
 
 [dev-dependencies]
 # MIT-licensed reference encoder, used ONLY to byte-diff our GOO output in tests.

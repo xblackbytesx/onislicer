@@ -4,7 +4,6 @@
 //! selected object can be highlighted). World Z is up.
 
 use oni_geo::{Mat4, Vec2, Vec3};
-use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -192,6 +191,13 @@ impl Camera {
         )
     }
 
+    // glam 0.33 deprecated `*_rh` in favour of explicitly-named convention modules
+    // (`glam::camera::rh::proj::directx::*`). Deliberately NOT migrated here: the replacements
+    // differ in NDC depth/Y conventions between the `opengl`/`vulkan`/`directx` variants, and a
+    // wrong pick renders a plausible-looking but subtly incorrect viewport that no test catches.
+    // The deprecated calls are unchanged in behaviour, so this keeps the projection bit-identical.
+    // Migrate only alongside a visual check of the 3D view.
+    #[allow(deprecated)]
     fn view_proj(&self, aspect: f32) -> Mat4 {
         let eye = self.target + self.eye_dir() * self.distance;
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
@@ -311,8 +317,8 @@ pub fn plate_grid(bx: f32, by: f32) -> Vec<LineVertex> {
 }
 
 pub struct Viewport {
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     model_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     /// Depth-test-disabled line pipeline for the `Scene::overlay` channel (see-through markers).
@@ -386,8 +392,8 @@ impl Viewport {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
 
         let model_vbl = wgpu::VertexBufferLayout {
@@ -511,13 +517,13 @@ impl Viewport {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let cap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport-cap-pl"),
-            bind_group_layouts: &[&bgl, &cap_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl), Some(&cap_bgl)],
+            immediate_size: 0,
         });
         let cap_vbl = wgpu::VertexBufferLayout {
             array_stride: 20,
@@ -680,14 +686,14 @@ impl Viewport {
         };
         if let Some(tex) = &self.cap_tex {
             self.queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 &staging,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bpr),
                     rows_per_image: Some(h),
@@ -809,6 +815,7 @@ impl Viewport {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: color,
                     resolve_target: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.06,
@@ -827,6 +834,7 @@ impl Viewport {
                     }),
                     stencil_ops: None,
                 }),
+                multiview_mask: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
@@ -873,7 +881,6 @@ impl Viewport {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn make_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -895,7 +902,7 @@ fn make_pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: vs_entry,
+            entry_point: Some(vs_entry),
             compilation_options: Default::default(),
             buffers: &[vbl],
         },
@@ -910,12 +917,12 @@ fn make_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: depth_test,
-            depth_compare: if depth_test {
+            depth_write_enabled: Some(depth_test),
+            depth_compare: Some(if depth_test {
                 wgpu::CompareFunction::Less
             } else {
                 wgpu::CompareFunction::Always
-            },
+            }),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -926,7 +933,7 @@ fn make_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: fs_entry,
+            entry_point: Some(fs_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
@@ -934,7 +941,8 @@ fn make_pipeline(
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        multiview: None,
+
+        multiview_mask: None,
         cache: None,
     })
 }

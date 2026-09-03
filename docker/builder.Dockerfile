@@ -10,7 +10,7 @@
 # headless CLI for Linux/Windows and verifies the wasm gate. The GUI builds natively
 # (`make app`) or on a macOS CI runner at release time. See AGENTS.md > Build system.
 
-FROM rust:1.88-bookworm
+FROM rust:1.92-bookworm
 
 ARG ZIG_VERSION=0.13.0
 

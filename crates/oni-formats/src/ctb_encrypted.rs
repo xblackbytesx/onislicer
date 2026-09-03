@@ -351,14 +351,14 @@ fn write_preview(b: &mut Vec<u8>, size: (u32, u32), data_offset: usize, data_len
 /// AES-256-CBC encrypt with the fixed CTB key/IV. `data.len()` must be a multiple of 16 (both
 /// callers — the 288-byte settings and the 32-byte hash — are block-aligned).
 fn aes_cbc_encrypt(data: &[u8]) -> Vec<u8> {
-    use cbc::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
+    use cbc::cipher::{block_padding::NoPadding, BlockModeEncrypt, KeyIvInit};
     debug_assert_eq!(
         data.len() % 16,
         0,
         "CBC/NoPadding needs block-aligned input"
     );
     cbc::Encryptor::<aes::Aes256>::new(&AES_KEY.into(), &AES_IV.into())
-        .encrypt_padded_vec_mut::<NoPadding>(data)
+        .encrypt_padded_vec::<NoPadding>(data)
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -567,13 +567,13 @@ mod tests {
 
     #[test]
     fn aes_settings_block_roundtrips() {
-        use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
+        use cbc::cipher::{block_padding::NoPadding, BlockModeDecrypt, KeyIvInit};
         let plain: Vec<u8> = (0..SETTINGS_SIZE as u16).map(|i| i as u8).collect();
         let ct = aes_cbc_encrypt(&plain);
         assert_eq!(ct.len(), SETTINGS_SIZE);
         assert_ne!(ct, plain, "ciphertext must differ from plaintext");
         let pt = cbc::Decryptor::<aes::Aes256>::new(&AES_KEY.into(), &AES_IV.into())
-            .decrypt_padded_vec_mut::<NoPadding>(&ct)
+            .decrypt_padded_vec::<NoPadding>(&ct)
             .unwrap();
         assert_eq!(pt, plain, "AES-256-CBC must round-trip the settings block");
     }

@@ -1,6 +1,6 @@
 # Pinned toolchain for reproducible builds (used by the Docker builder and CI).
 [toolchain]
-channel = "1.88.0"
+channel = "1.92.0"
 components = ["rustfmt", "clippy"]
 targets = [
     "x86_64-unknown-linux-gnu",

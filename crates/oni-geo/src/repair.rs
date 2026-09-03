@@ -567,8 +567,7 @@ fn boundary_loops(faces: &[[u32; 3]], edges: &HashMap<(u32, u32), Vec<usize>>) -
         let mut lp: Vec<u32> = Vec::new();
         let mut cur = start;
         let mut guard = 0usize;
-        loop {
-            let Some(v) = next.get_mut(&cur) else { break };
+        while let Some(v) = next.get_mut(&cur) {
             let Some(nxt) = v.pop() else { break };
             lp.push(cur);
             cur = nxt;

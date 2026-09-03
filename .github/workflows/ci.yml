@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.92.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.92.0
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -41,3 +41,22 @@ jobs:
           cargo build --target wasm32-unknown-unknown
           -p oni-types -p oni-geo -p oni-slice
           -p oni-profiles -p oni-formats -p oni-core
+
+  audit:
+    name: Security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      # Installed rather than pulled from a third-party action so CI keeps the same
+      # trust surface it already had. `-D warnings` is cleared for the build of the
+      # tool itself: a lint in one of *its* dependencies is not our problem.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+        env:
+          RUSTFLAGS: ""
+      # Fails on any advisory affecting a locked dependency. Vet a new hit before
+      # silencing it; `--ignore RUSTSEC-XXXX-NNNN` with a comment is the escape hatch.
+      - name: Audit dependencies
+        run: cargo audit

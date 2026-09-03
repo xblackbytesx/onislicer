@@ -30,9 +30,9 @@ oni-types = { workspace = true }
 serde = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
-egui-phosphor = "0.7"
-egui-wgpu = "0.29"
-wgpu = "22"
+egui-phosphor = "0.13"
+egui-wgpu = "0.35"
+wgpu = "29"
 bytemuck = { version = "1", features = ["derive"] }
 rfd = { workspace = true }
 log = { workspace = true }

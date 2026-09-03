@@ -1019,10 +1019,10 @@ Manage; the ✎ pencils deep-link into the Manage overlay (right tab) with the s
 resin dropdown is **owned ∩ tuned-for-this-printer** (the two filters compose).
 
 **Modal overlays.** Settings + Manage render via a shared `modal_overlay(ctx, id, title, max_size, add)`
-helper (egui 0.29 has no built-in `Modal`): a dimmed full-screen backdrop `Area` (**Order::Middle** —
+helper (egui 0.29 had no built-in `Modal`; 0.32+ does, but this helper still owns the backdrop/stacking behaviour described here): a dimmed full-screen backdrop `Area` (**Order::Middle** —
 above the panels + the startup-registered viewport overlay, since later-registered areas stack higher
 within an order) that **swallows clicks** (so the panels behind don't react; click-outside closes) + a
-centered card `Area` (**Order::Foreground — NOT Tooltip**: egui 0.29 draws ComboBox popups at
+centered card `Area` (**Order::Foreground — NOT Tooltip**: egui draws ComboBox popups at
 Foreground, so a Tooltip-order card rendered any dropdown opened inside the modal *behind* itself —
 "the selector doesn't open"; at Foreground the popup, registered later, stacks above the card, the
 strictly-lower backdrop can never be press-raised over it, and real tooltips still top everything) with
@@ -1067,7 +1067,34 @@ we can *build* mac binaries from Linux, but **cannot codesign/notarize** without
 runner only at release; document `xattr -d com.apple.quarantine` for early adopters. The GUI for
 macOS additionally needs the macOS SDK/frameworks, so it is built on a mac runner, not via zigbuild.
 
-Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
+Toolchain is pinned in `rust-toolchain.toml` for reproducibility. **1.92.0** as of 2026-09,
+raised from 1.88 because egui 0.35 requires it.
+
+**Dependency currency is now enforced by CI** (2026-09). A `Security audit` job installs
+`cargo-audit` and fails on any advisory affecting a locked dependency; before it existed, 96
+packages had drifted behind their latest release unnoticed. Vet a new hit before silencing it,
+and prefer a bump over `--ignore`.
+
+**The egui 0.29 to 0.35 / wgpu 22 to 29 migration (2026-09)** is worth recording because two of
+its constraints are not obvious:
+
+- **egui and wgpu are one upgrade, not two.** `egui-wgpu` pins an exact wgpu major (0.35 requires
+  wgpu 29), so the 148 wgpu call sites and the 312 egui ones move together or not at all.
+- **`egui-phosphor` sets the ceiling.** Its latest release (0.13) requires egui `^0.35`, so egui
+  0.36 is unreachable while we depend on it. Going further means vendoring the crate: it is used
+  in exactly two places (the `icons` module's 16 re-exported constants, and one `add_to_fonts`
+  call), so the cost is a committed Phosphor TTF plus a small constants module, not a rewrite.
+- eframe's `App` trait replaced `update(ctx)` with **`ui(root_ui)`** plus an optional `logic(ctx)`,
+  and egui merged `TopBottomPanel`/`SidePanel` into one **`Panel`** shown *into* a `Ui` rather than
+  registered on the `Context`. `Area` still takes a `Context`, which is why the modal overlays and
+  the viewport overlay were untouched. Other renames: `Rounding` to `CornerRadius`, `Margin` to
+  integer values, `Frame::none()` to `Frame::NONE`, `ui.close_menu()` to `ui.close()`,
+  `ctx.style()`/`set_style` to the per-theme `all_styles_mut`.
+- **`Camera::view_proj` deliberately keeps glam's deprecated `*_rh` constructors** behind an
+  `#[allow(deprecated)]`. glam 0.33 replaced them with convention-named modules
+  (`camera::rh::proj::{opengl,vulkan,directx}`) that differ in NDC depth and Y direction; picking
+  the wrong one renders a plausible but subtly wrong viewport that no test catches. Migrate only
+  alongside a visual check.
 
 ## Format notes & gotchas
 
@@ -1317,7 +1344,7 @@ Toolchain is pinned in `rust-toolchain.toml` for reproducibility.
   grid/box/marker — supports/raft are sliced via `positioned_for_slice`, so the playback shows them
   building too), drops the clip floor below the slab, and gates gizmos/tools off. *Island/print-failure flagging is deferred.*
   Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping the cut
-  face. GUI graphics: egui/eframe/egui-wgpu 0.29, wgpu 22.1 (see `oni-app/src/viewport.rs`).
+  face. GUI graphics: egui/eframe/egui-wgpu 0.35, wgpu 29 (see `oni-app/src/viewport.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
   by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked

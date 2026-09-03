@@ -1531,8 +1531,8 @@ impl App {
     /// debounced/async edit (support regen or background hollow). History only commits at rest, so a
     /// whole drag or a tilt-then-regen collapses into one undo step.
     fn scene_settled(&self, ctx: &egui::Context) -> bool {
-        !ctx.is_using_pointer()
-            && !ctx.wants_keyboard_input()
+        ctx.dragged_id().is_none()
+            && !ctx.egui_wants_keyboard_input()
             && matches!(self.drag_mode, DragMode::None)
             && self.support_regen_at.is_none()
             && self.support_gen_active.is_none()
@@ -3178,7 +3178,8 @@ impl App {
     }
 
     /// Bottom transport bar for the simulator (play/pause/scrub/speed + readouts). Esc / ✕ closes it.
-    fn simulator_bar(&mut self, ctx: &egui::Context) {
+    fn simulator_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         if !self.sim_active {
             return;
         }
@@ -3190,7 +3191,7 @@ impl App {
         let h = self.layer_height_um as f32 / 1000.0;
         let max_layer = self.layer_count;
         let mut exit = false;
-        egui::TopBottomPanel::bottom("simulator-transport").show(ctx, |ui| {
+        egui::Panel::bottom("simulator-transport").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.strong("Simulator");
@@ -3747,6 +3748,7 @@ impl App {
             track,
             3.0,
             egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+            egui::StrokeKind::Middle,
         );
 
         let y_hi = clip_val_to_y(self.clip_hi, max, top, bottom);
@@ -4416,7 +4418,7 @@ impl App {
                 egui::Order::Foreground,
                 egui::Id::new("drop-overlay"),
             ));
-            let screen = ctx.screen_rect();
+            let screen = ctx.input(|i| i.viewport_rect());
             painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
             painter.text(
                 screen.center(),
@@ -4741,6 +4743,7 @@ impl App {
                 .collect();
             let img = egui::ColorImage {
                 size: [layer.bitmap.width as usize, layer.bitmap.height as usize],
+                source_size: egui::vec2(layer.bitmap.width as f32, layer.bitmap.height as f32),
                 pixels,
             };
             // Linear so the preview's grayscale AA reads as a smooth contour when magnified
@@ -4980,7 +4983,7 @@ impl App {
             ui.menu_button("File", |ui| {
                 if ui.button("Open project…").clicked() {
                     do_open = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 // "Save" overwrites the open file in place (Save As if it's a never-saved session);
                 // "Save as…" always prompts, e.g. to branch a derivative copy.
@@ -4989,14 +4992,14 @@ impl App {
                     .clicked()
                 {
                     do_save = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .add(egui::Button::new("Save project as…").shortcut_text("Ctrl+Shift+S"))
                     .clicked()
                 {
                     do_save_as = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.add_enabled_ui(!recent.is_empty(), |ui| {
                     ui.menu_button("Open recent", |ui| {
@@ -5007,7 +5010,7 @@ impl App {
                                 .unwrap_or_else(|| r.path.clone());
                             if ui.button(name).clicked() {
                                 open_recent = Some(PathBuf::from(&r.path));
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     });
@@ -5015,13 +5018,13 @@ impl App {
                 ui.separator();
                 if ui.button(format!("{} Add model…", icons::ADD)).clicked() {
                     do_add = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.menu_button(format!("{} Add shape", icons::ADD), |ui| {
                     for p in oni_geo::Primitive::ALL {
                         if ui.button(p.label()).on_hover_text(p.hint()).clicked() {
                             add_shape = Some(p);
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 });
@@ -5031,7 +5034,7 @@ impl App {
                     .clicked()
                 {
                     open_settings = true;
-                    ui.close_menu();
+                    ui.close();
                 }
             });
 
@@ -5041,25 +5044,25 @@ impl App {
                     .clicked()
                 {
                     do_undo = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .add_enabled(can_redo, egui::Button::new("Redo").shortcut_text("Ctrl+Y"))
                     .clicked()
                 {
                     do_redo = true;
-                    ui.close_menu();
+                    ui.close();
                 }
             });
 
             ui.menu_button("Manage", |ui| {
                 if ui.button("Printers…").clicked() {
                     open_manage = Some(ManageTab::Printers);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Resins…").clicked() {
                     open_manage = Some(ManageTab::Resins);
-                    ui.close_menu();
+                    ui.close();
                 }
             });
 
@@ -5070,7 +5073,7 @@ impl App {
                     .clicked()
                 {
                     open_simulator = true;
-                    ui.close_menu();
+                    ui.close();
                 }
             });
 
@@ -5181,33 +5184,35 @@ impl App {
     /// navigation hierarchy, deliberately unlike the quiet text menubar above it and the small
     /// segmented tool strips inside the panels below. Hand-painted like `segmented`, because
     /// `Button::fill` can't vary per state.
-    fn stage_bar(&mut self, ctx: &egui::Context) {
+    fn stage_bar(&mut self, ui: &mut egui::Ui) {
         const TAB_FONT: f32 = 14.5;
         const TAB_H: f32 = 30.0;
         const TAB_PAD_X: f32 = 20.0;
         const TAB_GAP: f32 = 8.0;
-        egui::TopBottomPanel::top("stage-bar")
+        egui::Panel::top("stage-bar")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(STAGE_BAR_FILL)
-                    .inner_margin(egui::Margin::symmetric(10.0, 7.0)),
+                    .inner_margin(egui::Margin::symmetric(10, 7)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 // Measure the row to center it (galley width is colour-independent, so the
                 // active tab's tint never shifts the layout).
                 let font = egui::FontId::proportional(TAB_FONT);
                 let widths: Vec<f32> = Tab::ALL
                     .iter()
                     .map(|t| {
-                        ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                t.label().to_owned(),
-                                font.clone(),
-                                egui::Color32::WHITE,
-                            )
-                        })
-                        .size()
-                        .x + 2.0 * TAB_PAD_X
+                        ui.ctx()
+                            .fonts_mut(|f| {
+                                f.layout_no_wrap(
+                                    t.label().to_owned(),
+                                    font.clone(),
+                                    egui::Color32::WHITE,
+                                )
+                            })
+                            .size()
+                            .x
+                            + 2.0 * TAB_PAD_X
                     })
                     .collect();
                 let total: f32 = widths.iter().sum::<f32>() + TAB_GAP * (Tab::ALL.len() - 1) as f32;
@@ -5229,13 +5234,13 @@ impl App {
                         if active {
                             ui.painter().rect_filled(
                                 rect,
-                                egui::Rounding::same(6.0),
+                                egui::CornerRadius::same(6),
                                 ACCENT.gamma_multiply(0.85),
                             );
                         } else if resp.hovered() {
                             ui.painter().rect_filled(
                                 rect,
-                                egui::Rounding::same(6.0),
+                                egui::CornerRadius::same(6),
                                 egui::Color32::from_gray(40),
                             );
                         }
@@ -5262,7 +5267,7 @@ impl App {
     /// sets the build volume / over-height check / default format and the resin sets exposure +
     /// motion, so both are **project-wide** choices — not an Export-stage afterthought. It states
     /// what the project targets; the pre-flight checks live in the Prepare tools.
-    fn project_bar(&mut self, ctx: &egui::Context) {
+    fn project_bar(&mut self, ui: &mut egui::Ui) {
         let prev_printer = self.printer_idx;
         let prev_resin = self.resin_idx;
         let mut open_printer_editor = false;
@@ -5337,13 +5342,13 @@ impl App {
             .map(|bb| bb.max.z)
             .fold(0.0_f32, f32::max);
 
-        egui::TopBottomPanel::top("project-bar")
+        egui::Panel::top("project-bar")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_gray(27))
-                    .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Printer").color(ACCENT).strong());
                     egui::ComboBox::from_id_salt("project-printer")
@@ -5559,7 +5564,7 @@ impl App {
                         resp.context_menu(|ui| {
                             if ui.button(format!("{} Rename", icons::EDIT)).clicked() {
                                 to_start_rename = Some(i);
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     }
@@ -5843,7 +5848,7 @@ impl App {
         if self.prepare_tool != PrepareTool::Hollow
             && !self.show_settings
             && !self.show_manage
-            && !ui.ctx().wants_keyboard_input()
+            && !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             self.set_prepare_tool(PrepareTool::Hollow);
@@ -6608,7 +6613,7 @@ impl App {
 
             // Del removes the selection (Esc is handled tab-wide in `prepare_tab`). Skipped while
             // a text field has focus so typing in a DragValue can't trigger it.
-            if !ui.ctx().wants_keyboard_input()
+            if !ui.ctx().egui_wants_keyboard_input()
                 && ui.input(|i| i.key_pressed(egui::Key::Delete))
                 && self.selected_support.is_some()
             {
@@ -7175,9 +7180,9 @@ impl App {
 
     /// Full-width app status bar: last action on the left (truncating), contextual key hints for
     /// the active tool on the right. The hints replace the per-section weak help texts.
-    fn status_bar(&mut self, ctx: &egui::Context) {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
         let hints = self.tool_hints();
-        egui::TopBottomPanel::bottom("status-bar").show(ctx, |ui| {
+        egui::Panel::bottom("status-bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(h) = hints {
@@ -7208,10 +7213,10 @@ impl App {
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(viewport.right_top() + egui::vec2(-VIEW_OVERLAY_MARGIN, VIEW_OVERLAY_MARGIN))
             .show(ctx, |ui| {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_black_alpha(160))
-                    .rounding(egui::Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             // Projection only applies to the 3D view; greyed (not hidden) in 2D
@@ -8257,19 +8262,19 @@ impl App {
     }
 
     /// A dismissable top banner offering to resume the most recent project.
-    fn resume_banner(&mut self, ctx: &egui::Context) {
+    fn resume_banner(&mut self, ui: &mut egui::Ui) {
         let Some(path) = self.resume_offer.clone() else {
             return;
         };
         let mut open = false;
         let mut dismiss = false;
-        egui::TopBottomPanel::top("resume-banner")
+        egui::Panel::top("resume-banner")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(38, 52, 70))
-                    .inner_margin(egui::Margin::same(6.0)),
+                    .inner_margin(egui::Margin::same(6)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(format!("{} Resume “{}”?", icons::RESUME, file_name(&path)));
                     open = ui.button("Open").clicked();
@@ -8295,7 +8300,12 @@ impl eframe::App for App {
         eframe::set_value(storage, "library", &self.library);
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    // eframe 0.35 replaced `update(ctx)` with `ui(root_ui)`: panels are now shown *into* a root
+    // `Ui` rather than registered on the `Context`. The frame body is otherwise unchanged: `ctx`
+    // is taken from the root ui so every non-panel call site (input, memory, repaint) reads as it
+    // did before.
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         self.poll_slice(ctx);
         self.poll_hollow();
         self.poll_support_gen();
@@ -8307,7 +8317,7 @@ impl eframe::App for App {
         // text-undo; checked Shift+S before plain S so the modified chord wins.
         let (mut do_undo, mut do_redo) = (false, false);
         let (mut do_save, mut do_save_as) = (false, false);
-        if !ctx.wants_keyboard_input() {
+        if !ctx.egui_wants_keyboard_input() {
             ctx.input_mut(|i| {
                 use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
                 if i.consume_shortcut(&Sc::new(M::COMMAND, Key::Z)) {
@@ -8341,20 +8351,20 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.manage_window(ctx);
         self.preflight_gate_window(ctx);
-        egui::TopBottomPanel::top("menubar").show(ctx, |ui| self.menu_bar(ui));
+        egui::Panel::top("menubar").show(ui, |ui| self.menu_bar(ui));
         // Project scope (printer + resin + build volume) sits directly under the menubar — above the
         // workflow stages, since it's a project-wide choice, not a per-stage step.
-        self.project_bar(ctx);
+        self.project_bar(ui);
         // The stage band sits under the project bar; the (transient) resume banner stacks below the
         // navigation chrome.
-        self.stage_bar(ctx);
-        self.resume_banner(ctx);
+        self.stage_bar(ui);
+        self.resume_banner(ui);
         // Added before the side panel so the bottom bar claims the full window width.
-        self.status_bar(ctx);
-        egui::SidePanel::left("tools")
-            .min_width(300.0)
-            .default_width(320.0)
-            .show(ctx, |ui| {
+        self.status_bar(ui);
+        egui::Panel::left("tools")
+            .min_size(300.0)
+            .default_size(320.0)
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
@@ -8367,7 +8377,7 @@ impl eframe::App for App {
         // Transport bar (reserves the bottom of the viewport area) while the simulator is open. Drawn
         // before the rebuild so that closing it (which re-flags a rebuild) restores the normal scene
         // this same frame — no one-frame flicker of the upside-down dressing.
-        self.simulator_bar(ctx);
+        self.simulator_bar(ui);
 
         // The simulator owns the scene (its own upside-down dressing) and animates only the clip/matrix,
         // so suppress scene rebuilds while it's open; `exit_simulator` re-flags a rebuild on close.
@@ -8377,8 +8387,8 @@ impl eframe::App for App {
 
         // Everything remaining after all panels = the central viewport rect (tracks the banner /
         // simulator stacking), used to pin the floating view controls.
-        let viewport_rect = ctx.available_rect();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let viewport_rect = ui.available_rect_before_wrap();
+        egui::CentralPanel::default().show(ui, |ui| {
             let size = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
             match self.view_mode {
@@ -8443,26 +8453,29 @@ fn setup_style(ctx: &egui::Context) {
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
 
-    let mut style = (*ctx.style()).clone();
-    let mut v = egui::Visuals::dark();
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
-    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
-    v.hyperlink_color = ACCENT;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
-    v.window_rounding = egui::Rounding::same(6.0);
-    v.menu_rounding = egui::Rounding::same(6.0);
-    for w in [
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.rounding = egui::Rounding::same(4.0);
-    }
-    style.visuals = v;
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
-    ctx.set_style(style);
+    // egui 0.32+ keeps one `Style` per theme, so there is no single `ctx.style()` any more.
+    // `all_styles_mut` writes both; that matches the previous behaviour, which pinned the dark
+    // visuals unconditionally rather than following the system theme.
+    ctx.all_styles_mut(|style| {
+        let mut v = egui::Visuals::dark();
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+        v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+        v.hyperlink_color = ACCENT;
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
+        v.window_corner_radius = egui::CornerRadius::same(6);
+        v.menu_corner_radius = egui::CornerRadius::same(6);
+        for w in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            w.corner_radius = egui::CornerRadius::same(4);
+        }
+        style.visuals = v;
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    });
 }
 
 /// The app-wide **reset-to-default convention** (VS Code/JetBrains-style): renders *nothing* while
@@ -8501,10 +8514,10 @@ fn segmented<T: Copy + PartialEq>(
 ) -> Option<T> {
     let mut picked = None;
     ui.push_id(id_salt, |ui| {
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(SEGMENT_BG)
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::same(3.0))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(3))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -8518,13 +8531,13 @@ fn segmented<T: Copy + PartialEq>(
                         if active {
                             ui.painter().rect_filled(
                                 rect,
-                                egui::Rounding::same(4.0),
+                                egui::CornerRadius::same(4),
                                 ACCENT.gamma_multiply(0.30),
                             );
                         } else if resp.hovered() {
                             ui.painter().rect_filled(
                                 rect,
-                                egui::Rounding::same(4.0),
+                                egui::CornerRadius::same(4),
                                 egui::Color32::from_gray(38),
                             );
                         }
@@ -8587,7 +8600,7 @@ fn modal_overlay(
     add: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut close = false;
-    let screen = ctx.screen_rect();
+    let screen = ctx.input(|i| i.viewport_rect());
 
     // Backdrop: dim + absorb clicks (anything outside the card closes the modal). `Order::Middle`:
     // it must cover the panels + the viewport overlay (also Middle, but registered since startup —
@@ -9953,7 +9966,7 @@ fn add_shape_menu(ui: &mut egui::Ui) -> Option<oni_geo::Primitive> {
             }
             if ui.button(p.label()).on_hover_text(p.hint()).clicked() {
                 picked = Some(p);
-                ui.close_menu();
+                ui.close();
             }
         }
     })
