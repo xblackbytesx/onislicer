@@ -45,6 +45,8 @@ const RIM_EMBED_MM: f32 = 0.3;
 /// Build the raft solids (world space) from the routed pillars — one closed mesh per piece. Empty
 /// when no pillar rests on the plate.
 pub fn build(pillars: &[Pillar], cfg: &Raft) -> Vec<Mesh> {
+    // The raft config is persisted with projects; out-of-range values would stall the grid walks.
+    let cfg = &cfg.clamped();
     let bases: Vec<Vec2> = pillars
         .iter()
         .filter(|p| p.on_plate)

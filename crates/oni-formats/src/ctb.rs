@@ -73,14 +73,13 @@ impl FormatWriter for CtbWriter {
             .as_ref()
             .expect("CtbWriter::begin must be called before write_layer");
         let s = &meta.settings;
-        let bottom = layer.index < s.bottom_layers;
         self.layers.push(CtbLayer {
             z_mm: layer.z_um as f32 / 1000.0,
-            exposure_s: if bottom {
-                s.exposure.bottom_s
-            } else {
-                s.exposure.normal_s
-            },
+            // v2 has no header transition field, so the per-layer table is the only place a
+            // bottom → normal ramp can be expressed (the same model `.goo` and the time estimate
+            // use; no risk of a board applying it twice). A hard step here is a 10×-plus exposure
+            // cliff right above the bottom layers. Confirm in UVtools before relying on it.
+            exposure_s: s.layer_exposure_seconds(layer.index),
             light_off_s: s.exposure.light_off_delay_s,
             rle: encode_rle7(&layer.bitmap.pixels),
         });
@@ -110,8 +109,9 @@ impl FormatWriter for CtbWriter {
         let off_layer_data = off_layer_table + layers.len() * LAYER_HEADER_SIZE;
 
         let overall_h = layers.last().map(|l| l.z_mm).unwrap_or(0.0);
-        let mut buf: Vec<u8> =
-            Vec::with_capacity(off_layer_data + layers.iter().map(|l| l.rle.len()).sum::<usize>());
+        // Header, previews and layer table only: the layer data (the bulk of the file) is written
+        // straight from each layer's own buffer below, not copied into this one first.
+        let mut buf: Vec<u8> = Vec::with_capacity(off_layer_data);
 
         // --- MagicHeader + SplitHeader ---
         u32(&mut buf, CTB_MAGIC);
@@ -198,12 +198,12 @@ impl FormatWriter for CtbWriter {
         }
         debug_assert_eq!(buf.len(), off_layer_data);
 
+        out.write_all(&buf)?;
+        drop(buf);
         // --- layer data ---
         for l in &layers {
-            buf.extend_from_slice(&l.rle);
+            out.write_all(&l.rle)?;
         }
-
-        out.write_all(&buf)?;
         Ok(())
     }
 }
@@ -239,11 +239,17 @@ fn encode_rle7(pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 * 1024);
     for run in runs(pixels) {
         let v7 = run.value >> 1; // 0..=127, msb clear
-        if run.len == 1 {
-            out.push(v7);
-        } else {
-            out.push(0x80 | v7);
-            push_run_len(&mut out, run.len);
+                                 // The 4-byte length form holds 28 bits; split anything longer (no current panel gets there).
+        let mut left = run.len;
+        while left > 0 {
+            let n = left.min((1 << 28) - 1);
+            if n == 1 {
+                out.push(v7);
+            } else {
+                out.push(0x80 | v7);
+                push_run_len(&mut out, n);
+            }
+            left -= n;
         }
     }
     out
@@ -343,6 +349,49 @@ mod tests {
             v.extend(std::iter::repeat_n(254u8, 70_000));
             v
         });
+    }
+
+    /// The per-layer table must carry the transition ramp, not a hard bottom → normal step.
+    #[test]
+    fn layer_table_ramps_through_the_transition_layers() {
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let printer = reg.printers().next().unwrap().clone();
+        let mut settings = reg.resins().next().unwrap().base;
+        settings.bottom_layers = 2;
+        settings.exposure.transition_layers = 3;
+        settings.exposure.bottom_s = 30.0;
+        settings.exposure.normal_s = 2.0;
+        let meta = crate::PrintArtifactMeta {
+            resolution: oni_types::Resolution::new(8, 8),
+            pixel_size_um: printer.pixel_size(),
+            printer,
+            settings,
+            layer_height_um: 50,
+            layer_count: 7,
+            volume_mm3: 0.0,
+            weight_g: 0.0,
+            cost: 0.0,
+            previews: Vec::new(),
+        };
+        let mut w = CtbWriter::new();
+        let mut sink = Vec::new();
+        w.begin(&meta, &mut sink).unwrap();
+        for index in 0..7 {
+            let layer = SlicedLayer {
+                index,
+                z_um: (index + 1) * 50,
+                bitmap: oni_slice::LayerBitmap::new(8, 8),
+            };
+            w.write_layer(&layer, &mut sink).unwrap();
+        }
+        let got: Vec<f32> = w.layers.iter().map(|l| l.exposure_s).collect();
+        let want: Vec<f32> = (0..7).map(|i| settings.layer_exposure_seconds(i)).collect();
+        assert_eq!(got, want);
+        assert!(
+            got[2] < 30.0 && got[2] > got[4] && got[4] > 2.0,
+            "a ramp: {got:?}"
+        );
+        w.finish(&mut sink).unwrap();
     }
 
     #[test]

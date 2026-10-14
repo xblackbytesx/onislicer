@@ -313,10 +313,20 @@ fn encode_layer(pixels: &[u8]) -> Vec<u8> {
     // Pre-size to skip the first reallocations: most layers' RLE fits in a few KiB; noisy ones grow.
     let mut out = Vec::with_capacity(8 * 1024);
     for run in runs(pixels) {
-        encode_run(&mut out, run.value, run.len);
+        // A token's length field is 28 bits. Today's largest panels (~94 Mpx) can't produce a
+        // longer run, but splitting keeps a bigger panel valid instead of silently truncating it.
+        let mut left = run.len;
+        while left > 0 {
+            let n = left.min(MAX_RUN);
+            encode_run(&mut out, run.value, n);
+            left -= n;
+        }
     }
     out
 }
+
+/// Longest run one GOO token can carry: `low4` plus up to three extra bytes = 28 bits.
+const MAX_RUN: u32 = (1 << 28) - 1;
 
 /// Encode one run. Control byte `[tag:2][nlen:2][low4:4]`:
 /// tag 0b00 = 0x00 (black), 0b11 = 0xFF (white), 0b01 = explicit grey (value byte follows).

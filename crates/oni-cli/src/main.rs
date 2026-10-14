@@ -193,7 +193,9 @@ fn run_slice(a: SliceArgs) -> Result<()> {
 
     let cancel = CancelToken::new();
     let progress = |done: u32, total: u32| {
-        let pct = if total == 0 { 100 } else { done * 100 / total };
+        let pct = (u64::from(done) * 100)
+            .checked_div(u64::from(total))
+            .unwrap_or(100);
         print!("\r  {done}/{total} layers ({pct}%)   ");
         let _ = std::io::stdout().flush();
     };

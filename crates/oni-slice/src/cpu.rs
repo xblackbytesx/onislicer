@@ -9,7 +9,6 @@ use crate::timings::SliceTimings;
 use glam::{Vec2, Vec3};
 use oni_geo::{intersect_triangle_z, PositionedModel};
 use oni_types::AntiAlias;
-use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -142,12 +141,19 @@ impl CpuSlicer {
         self.groups.iter().map(|g| g.tris.len()).sum()
     }
 
-    fn rasterize(&self, plane_z: f32, params: &SliceParams) -> LayerBitmap {
+    /// Rasterize this model's cross-section at `plane_z` and **OR** it into `bmp` (pixel max), in
+    /// world orientation: no mirror is applied. `bmp` must be `params.resolution` in size.
+    ///
+    /// Compositing into a caller-owned bitmap is what lets [`MultiSlicer`](crate::MultiSlicer)
+    /// union several objects into one frame (rather than allocating a full panel per object and
+    /// OR-ing them together), and leaving the mirror to the caller keeps every world-space pass
+    /// that follows (drain holes, compensation) in the frame its coordinates are in.
+    pub(crate) fn rasterize_into(&self, plane_z: f32, params: &SliceParams, bmp: &mut LayerBitmap) {
         let w = params.resolution.x as usize;
         let h = params.resolution.y as usize;
-        let mut bmp = LayerBitmap::new(params.resolution.x, params.resolution.y);
+        debug_assert_eq!((bmp.width as usize, bmp.height as usize), (w, h));
         if w == 0 || h == 0 {
-            return bmp;
+            return;
         }
         let f = params.antialias.factor().max(1) as usize;
         let inv_f = 1.0 / f as f32;
@@ -212,7 +218,9 @@ impl CpuSlicer {
             if edges.is_empty() {
                 continue;
             }
-            edges.sort_by(|a, b| a.y_lo.partial_cmp(&b.y_lo).unwrap_or(Ordering::Equal));
+            // `total_cmp`, not `partial_cmp().unwrap_or(Equal)`: the latter is not a total order once
+            // a NaN is present, and the std sort may panic on an inconsistent comparator.
+            edges.sort_by(|a, b| a.y_lo.total_cmp(&b.y_lo));
 
             // Clamp the content bbox to the grid: only rows [py0,py1) / columns [px0,px1) can be lit.
             let px0 = (min_x.floor().max(0.0) as usize).min(w);
@@ -246,7 +254,7 @@ impl CpuSlicer {
                         let ed = &edges[e];
                         xs.push(ed.x_lo + (scan_y - ed.y_lo) * ed.dxdy);
                     }
-                    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                    xs.sort_by(f32::total_cmp);
                     // Even-odd fill between crossing pairs (within this group only).
                     let mut i = 0;
                     while i + 1 < xs.len() {
@@ -296,15 +304,6 @@ impl CpuSlicer {
             self.timings
                 .add_raster(t_raster.elapsed().as_nanos() as u64);
         }
-
-        // Mirror once, after all groups have composited.
-        if params.mirror.flip_x() {
-            bmp.flip_x();
-        }
-        if params.mirror.flip_y() {
-            bmp.flip_y();
-        }
-        bmp
     }
 }
 
@@ -340,7 +339,10 @@ impl Slicer for CpuSlicer {
             return Err(SliceError::InvalidParams("layer height is zero".into()));
         }
         let plane_z = (z_index as f32 + 0.5) * params.layer_height_mm();
-        let bitmap = self.rasterize(plane_z, params);
+        let mut bitmap = LayerBitmap::new(params.resolution.x, params.resolution.y);
+        self.rasterize_into(plane_z, params, &mut bitmap);
+        // Mirror once, after every group has composited.
+        bitmap.mirror(params.mirror);
         let z_um = z_index
             .saturating_add(1)
             .saturating_mul(params.layer_height_um);
@@ -423,7 +425,7 @@ mod tests {
                 *v += Vec3::splat(2.0);
             }
         }
-        pm.hollow_shell = Some(shell);
+        pm.hollow_shell = Some(shell.into());
 
         let lit = |m: &PositionedModel| {
             CpuSlicer::new(m)
@@ -500,10 +502,13 @@ mod tests {
         // A closed 2×2×2 solid straddling the slab's top at its centre: overlap region z ∈ [1, 2].
         let column =
             box_mesh(2.0, 2.0, 2.0).transformed(&Mat4::from_translation(Vec3::new(4.0, 4.0, 1.0)));
-        model.supports = Some(SupportStructure {
-            solids: vec![column],
-            ..Default::default()
-        });
+        model.supports = Some(
+            SupportStructure {
+                solids: vec![column],
+                ..Default::default()
+            }
+            .into(),
+        );
         let slicer = CpuSlicer::new(&model);
         let p = params(100, 100.0);
         // Layer 15 → z = 1.55 mm: inside BOTH the slab (0..2) and the support solid (1..3).

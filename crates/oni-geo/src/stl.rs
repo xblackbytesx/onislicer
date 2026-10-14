@@ -17,6 +17,11 @@ pub enum StlError {
 }
 
 /// Load a mesh from STL bytes, auto-detecting binary vs ASCII.
+///
+/// Triangles with a non-finite coordinate (NaN/inf, from a corrupt or hostile file) are dropped:
+/// nothing downstream can place, slice or repair them, and a NaN that reaches a sort makes the
+/// comparator inconsistent, which the standard library is allowed to answer with a panic. The holes
+/// they leave show up in the mesh health check like any other, so Repair can close them.
 pub fn load_stl_bytes(bytes: &[u8]) -> Result<Mesh, StlError> {
     let mesh = if looks_binary(bytes) {
         parse_binary(bytes).or_else(|_| parse_ascii(bytes))
@@ -36,14 +41,26 @@ pub fn load_stl_path<P: AsRef<std::path::Path>>(path: P) -> Result<Mesh, crate::
     Ok(load_stl_bytes(&bytes)?)
 }
 
+/// Byte length of a binary STL holding `count` triangles, or `None` if that overflows `usize` (a
+/// real concern on 32-bit targets such as wasm32, where a hostile count would otherwise wrap).
+fn binary_len(count: u32) -> Option<usize> {
+    (count as usize).checked_mul(50)?.checked_add(84)
+}
+
+/// The triangle count stored in a binary STL header.
+fn binary_count(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[80], b[81], b[82], b[83]])
+}
+
 /// Heuristic: a binary STL of `n` triangles is exactly `84 + 50*n` bytes. This is the
 /// reliable discriminator even when a binary file happens to start with the word "solid".
 fn looks_binary(b: &[u8]) -> bool {
-    if b.len() < 84 {
-        return false;
-    }
-    let count = u32::from_le_bytes([b[80], b[81], b[82], b[83]]) as usize;
-    b.len() == 84 + count * 50
+    b.len() >= 84 && binary_len(binary_count(b)) == Some(b.len())
+}
+
+/// Build a triangle, or `None` if any coordinate is non-finite (see [`load_stl_bytes`]).
+fn finite_triangle(a: Vec3, b: Vec3, c: Vec3) -> Option<Triangle> {
+    (a.is_finite() && b.is_finite() && c.is_finite()).then(|| Triangle::new(a, b, c))
 }
 
 fn read_vec3(b: &[u8], o: usize) -> Vec3 {
@@ -55,19 +72,16 @@ fn parse_binary(b: &[u8]) -> Result<Mesh, StlError> {
     if b.len() < 84 {
         return Err(StlError::Truncated);
     }
-    let count = u32::from_le_bytes([b[80], b[81], b[82], b[83]]) as usize;
-    if b.len() < 84 + count * 50 {
+    let count = binary_count(b);
+    if binary_len(count).is_none_or(|need| b.len() < need) {
         return Err(StlError::Truncated);
     }
-    let mut tris = Vec::with_capacity(count);
-    let mut off = 84;
-    for _ in 0..count {
-        // bytes [off..off+12] are the (ignored) stored normal; vertices follow.
-        let a = read_vec3(b, off + 12);
-        let c0 = read_vec3(b, off + 24);
-        let c1 = read_vec3(b, off + 36);
-        tris.push(Triangle::new(a, c0, c1));
-        off += 50;
+    // The length check above bounds `count` by the file size, so this allocation can't be inflated.
+    let mut tris = Vec::with_capacity(count as usize);
+    for rec in b[84..].as_chunks::<50>().0.iter().take(count as usize) {
+        // bytes [0..12] are the (ignored) stored normal; the three vertices follow.
+        let (a, c0, c1) = (read_vec3(rec, 12), read_vec3(rec, 24), read_vec3(rec, 36));
+        tris.extend(finite_triangle(a, c0, c1));
     }
     Ok(Mesh::new(tris))
 }
@@ -88,8 +102,10 @@ fn parse_ascii(b: &[u8]) -> Result<Mesh, StlError> {
         return Err(StlError::Malformed(format!("{} vertices", verts.len())));
     }
     let tris = verts
-        .chunks_exact(3)
-        .map(|c| Triangle::new(c[0], c[1], c[2]))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|&[a, b, c]| finite_triangle(a, b, c))
         .collect();
     Ok(Mesh::new(tris))
 }
@@ -118,6 +134,27 @@ endsolid t";
     fn parses_ascii() {
         let m = load_stl_bytes(ASCII_TET.as_bytes()).unwrap();
         assert_eq!(m.triangle_count(), 1);
+    }
+
+    /// A NaN/inf coordinate must never reach the slicer: those triangles are dropped, the rest load.
+    #[test]
+    fn non_finite_triangles_are_dropped() {
+        let text = ASCII_TET.replace("endsolid t", "") + "facet normal 0 0 0\n outer loop\n  vertex nan 0 0\n  vertex 1 0 0\n  vertex 0 1 inf\n endloop\nendfacet\nendsolid t";
+        let m = load_stl_bytes(text.as_bytes()).unwrap();
+        assert_eq!(m.triangle_count(), 1, "only the finite facet survives");
+        let only_bad = "solid t\nfacet normal 0 0 0\n outer loop\n  vertex nan 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\nendfacet\nendsolid t";
+        assert!(matches!(
+            load_stl_bytes(only_bad.as_bytes()),
+            Err(StlError::Empty)
+        ));
+    }
+
+    /// A header claiming ~4 G triangles must be rejected as truncated, not trusted for an allocation.
+    #[test]
+    fn absurd_triangle_count_is_truncated() {
+        let mut buf = vec![0u8; 84 + 50];
+        buf[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_binary(&buf).is_err());
     }
 
     #[test]

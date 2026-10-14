@@ -27,7 +27,7 @@ use oni_geo::support::{
     SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportStructure,
 };
 use oni_geo::{DrainHole, Mesh, PositionedModel};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 /// The OniSlicer auto-support generator.
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,6 +77,10 @@ pub fn realize(structure: &SupportStructure, config: &SupportConfig) -> Vec<Mesh
 /// **Mandatory points (islands / minima) are never merged or dropped**: detection emits exactly
 /// one anchor per island, so merging two of them guarantees one feature prints detached in the
 /// vat — the worst support failure there is.
+///
+/// Output order is deterministic (mandatory points in input order, then overhang buckets in key
+/// order): the tip order feeds the solids' index contract, bracing partner choice and the project
+/// file, so a regenerate on the same input must reproduce the same structure.
 pub fn thin_points(points: Vec<SupportPoint>, spacing_mm: f32) -> Vec<SupportPoint> {
     let s = spacing_mm.max(0.3);
     let bucket = |p: &SupportPoint| {
@@ -94,7 +98,7 @@ pub fn thin_points(points: Vec<SupportPoint>, spacing_mm: f32) -> Vec<SupportPoi
             out.push(*p);
         }
     }
-    let mut cells: HashMap<(i32, i32, i32), SupportPoint> = HashMap::new();
+    let mut cells: BTreeMap<(i32, i32, i32), SupportPoint> = BTreeMap::new();
     for p in points {
         if p.kind.is_mandatory() {
             continue;
@@ -265,7 +269,7 @@ mod tests {
         let s = AutoSupportGenerator
             .generate(&model, &SupportConfig::default())
             .unwrap();
-        model.supports = Some(s);
+        model.supports = Some(s.into());
 
         // Slice at z≈0.95 mm — far below the slab, so anything lit must be support geometry.
         let slicer = CpuSlicer::new(&model);

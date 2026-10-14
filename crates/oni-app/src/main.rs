@@ -119,6 +119,10 @@ const SEGMENT_BG: egui::Color32 = egui::Color32::from_gray(18);
 /// Corner margin of the floating view-controls overlay (snug top-right of the viewport). The
 /// clip slider shares that edge, so its track starts *below* the overlay (see `clip_track`).
 const VIEW_OVERLAY_MARGIN: f32 = 12.0;
+/// How often a waiting state (history settling, a slice in progress) re-checks itself when nothing
+/// else wakes the UI. Background jobs request a repaint when they finish and input repaints on its
+/// own, so this is only a heartbeat; repainting every frame instead kept a core busy while idle.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Named Phosphor icon glyphs used in the UI (the font is registered in `setup_style`). Aliased so
 /// call sites read intent, not codepoints.
@@ -229,6 +233,16 @@ struct SupportGenDone {
 struct SupportGenActive {
     req: SupportGenReq,
     rx: mpsc::Receiver<SupportGenDone>,
+}
+
+/// The object a live drag is moving, split into the viewport's moving layer by `rebuild`.
+///
+/// `t0` is its placement when the layer was built (the coordinates the layer's vertices are in);
+/// each drag frame only recomputes `App::drag_delta = transform_now · t0⁻¹`. The full rebuild
+/// (slicer, preview, estimate, support/hollow invalidation) runs once, when the drag ends.
+struct DragLayer {
+    id: u64,
+    t0: Mat4,
 }
 
 /// What a viewport drag is currently doing.
@@ -684,7 +698,9 @@ struct SceneObject {
     /// Locked against transforms — hides the gizmo, makes drags orbit, and disables the numeric
     /// Transform controls / Auto-orient / Arrange for this object, so it can't be nudged by accident.
     locked: bool,
-    mesh: Mesh,
+    /// Shared, never mutated in place: undo snapshots, positioned models and background jobs all
+    /// hold the same triangles instead of copying them (a repair swaps in a new `Arc`).
+    mesh: Arc<Mesh>,
     rot: [f32; 3], // degrees
     /// Per-axis scale (percent of imported size) in the model's **own** frame — applied before the
     /// rotation, so the factors always act on the model's X/Y/Z. Equal components = uniform.
@@ -699,8 +715,9 @@ struct SceneObject {
     base_size: Vec3,
     pos: [f32; 3], // plate mm: (x, y) center, z lift
     /// Auto-generated supports (world space) + the transform they were built for. Cleared when the
-    /// object moves so stale supports never get sliced.
-    supports: Option<SupportStructure>,
+    /// object moves so stale supports never get sliced. Shared like `mesh`; the one in-place edit
+    /// (following a plain move) goes through `Arc::make_mut`.
+    supports: Option<Arc<SupportStructure>>,
     support_xform: Option<XformKey>,
     /// The world placement transform the supports were built at, so a plain move / Z-spin can rigidly
     /// transform them to follow the model instead of dropping them.
@@ -732,7 +749,7 @@ struct SceneObject {
     support_session: Option<Arc<SupportSession>>,
     support_session_key: Option<XformKey>,
     /// Hollow inner shell in **local** mesh coordinates (transforms with the object). `None` = solid.
-    hollow_shell: Option<Mesh>,
+    hollow_shell: Option<Arc<Mesh>>,
     /// `(scale_pct, wall_mm)` the shell was built at — survives move/rotate/lift, invalidated on scale
     /// change (which would distort the wall thickness).
     hollow_key: Option<([f32; 3], f32)>,
@@ -761,7 +778,14 @@ struct SceneObject {
 }
 
 impl SceneObject {
-    fn new(name: String, mesh: Mesh, rot: [f32; 3], scale_pct: [f32; 3], pos: [f32; 3]) -> Self {
+    fn new(
+        name: String,
+        mesh: impl Into<Arc<Mesh>>,
+        rot: [f32; 3],
+        scale_pct: [f32; 3],
+        pos: [f32; 3],
+    ) -> Self {
+        let mesh = mesh.into();
         let (health, defects) = oni_geo::analyze_with_defects(&mesh);
         let base_size = local_size(&mesh);
         Self {
@@ -799,18 +823,34 @@ impl SceneObject {
     }
 
     /// Positioned model: scale + rotate about the mesh centroid, drop onto the plate, then place
-    /// (including the support elevation, so the model floats consistently in view + slice).
+    /// (including the support elevation, so the model floats consistently in view + slice). Shares
+    /// the mesh rather than copying it.
     fn positioned(&self) -> PositionedModel {
-        oni_geo::place_on_plate(
-            self.mesh.clone(),
+        PositionedModel {
+            transform: self.transform(),
+            ..PositionedModel::new(self.mesh.clone())
+        }
+    }
+
+    /// The placement transform alone (what [`Self::positioned`] would carry), for the many callers
+    /// that only map points between the object's frame and the world.
+    fn transform(&self) -> Mat4 {
+        oni_geo::placement_transform(
+            &self.mesh,
             self.scale_vec(),
-            [
-                self.rot[0].to_radians(),
-                self.rot[1].to_radians(),
-                self.rot[2].to_radians(),
-            ],
+            self.rot.map(f32::to_radians),
             Vec3::new(self.pos[0], self.pos[1], self.pos[2] + self.support_lift_mm),
         )
+    }
+
+    /// The outer mesh in world space at transform `t` (no shell, no supports): what picking and
+    /// surface snapping test against.
+    fn world_tris(&self, t: Mat4) -> Vec<[Vec3; 3]> {
+        self.mesh
+            .triangles
+            .iter()
+            .map(|tri| tri.vertices.map(|v| t.transform_point3(v)))
+            .collect()
     }
 
     /// Scale as a factor per axis (the `place_on_plate` form of `scale_pct`).
@@ -1090,6 +1130,10 @@ struct App {
     clip_saved: Option<(u32, u32)>,
     /// True when some object exceeds the printer's build height (Z); drives the red box + warning.
     over_height: bool,
+    /// Cured-resin volume of the whole plate (mm³), recomputed by `rebuild` whenever geometry
+    /// changes. The Export tab shows the estimate every frame; deriving it there meant re-walking
+    /// every triangle of every mesh, shell and support solid on each repaint.
+    plate_volume_mm3: f32,
 
     // Print simulator (Tools ▸ Simulator): an upside-down, plate-lifting layer-by-layer playback that
     // reuses the layer clip + cap. `sim_active` swaps the scene dressing and applies the flip transform.
@@ -1116,6 +1160,14 @@ struct App {
     scene_upload: Option<Scene>,
     object_aabbs: Vec<Aabb>,
     drag_mode: DragMode,
+    /// Set when a transform change comes from a pointer drag (gizmo or a numeric field being
+    /// dragged), so the change is shown through the moving layer instead of a rebuild per frame.
+    live_xform: bool,
+    /// A live transform changed this frame; `drag_delta` needs refreshing.
+    live_dirty: bool,
+    drag_layer: Option<DragLayer>,
+    /// Transform applied to the moving layer: identity outside a drag.
+    drag_delta: Mat4,
     panning: bool,
     gizmo_mode: GizmoMode,
     settings: Settings,
@@ -1211,7 +1263,9 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value::<ProfileFile>(s, "user_profiles"))
         {
-            reg.merge_file(uf, ProfileSource::User);
+            for rejected in reg.merge_file(uf, ProfileSource::User) {
+                log::warn!("skipping a stored user profile: {rejected}");
+            }
         }
         let mut printer_ids: Vec<String> = reg.printers().map(|p| p.meta.id.0.clone()).collect();
         printer_ids.sort();
@@ -1277,6 +1331,7 @@ impl App {
             cap_idx: None,
             clip_saved: None,
             over_height: false,
+            plate_volume_mm3: 0.0,
             sim_active: false,
             sim_playing: false,
             sim_elapsed_s: 0.0,
@@ -1290,6 +1345,10 @@ impl App {
             scene_upload: None,
             object_aabbs: Vec::new(),
             drag_mode: DragMode::None,
+            live_xform: false,
+            live_dirty: false,
+            drag_layer: None,
+            drag_delta: Mat4::IDENTITY,
             panning: false,
             gizmo_mode: GizmoMode::Translate,
             settings,
@@ -1552,7 +1611,7 @@ impl App {
                 self.history_baseline_sig = sig;
                 self.history_seed_pending = false;
             } else {
-                ctx.request_repaint();
+                ctx.request_repaint_after(POLL_INTERVAL);
             }
             return;
         }
@@ -1560,7 +1619,7 @@ impl App {
             return;
         }
         if !self.scene_settled(ctx) {
-            ctx.request_repaint(); // keep checking until it settles
+            ctx.request_repaint_after(POLL_INTERVAL); // keep checking until it settles
             return;
         }
         let snap = self.scene_snapshot();
@@ -1764,7 +1823,7 @@ impl App {
         let n = s.tips.len();
         let braces = s.bridges.len();
         let unsupported = s.unsupported.len();
-        self.objects[idx].supports = Some(s);
+        self.objects[idx].supports = Some(Arc::new(s));
         self.objects[idx].support_xform = Some(key);
         self.objects[idx].support_xform_mat = Some(xform_mat);
         self.objects[idx].support_cfg_used = Some(cfg);
@@ -1901,18 +1960,7 @@ impl App {
                     // stays half-embedded even on large prints. Snapped to the **base model** only
                     // (not supports/raft), matching where "Add support here" attaches. Warnings are
                     // contacts, already on-surface. Done on the worker so the UI never pays for it.
-                    let tris: Vec<[Vec3; 3]> = pm
-                        .mesh
-                        .triangles
-                        .iter()
-                        .map(|t| {
-                            [
-                                pm.transform.transform_point3(t.vertices[0]),
-                                pm.transform.transform_point3(t.vertices[1]),
-                                pm.transform.transform_point3(t.vertices[2]),
-                            ]
-                        })
-                        .collect();
+                    let tris = pm.outer_world_triangles();
                     for isl in &mut r.islands {
                         if let Some(q) = closest_point_on_tris(isl.pos, &tris) {
                             isl.pos = q;
@@ -2320,19 +2368,8 @@ impl App {
         let Some(obj) = self.objects.get(oi) else {
             return;
         };
-        let xform = obj.positioned().transform;
-        let world_tris: Vec<[Vec3; 3]> = obj
-            .mesh
-            .triangles
-            .iter()
-            .map(|t| {
-                [
-                    xform.transform_point3(t.vertices[0]),
-                    xform.transform_point3(t.vertices[1]),
-                    xform.transform_point3(t.vertices[2]),
-                ]
-            })
-            .collect();
+        let xform = obj.transform();
+        let world_tris: Vec<[Vec3; 3]> = obj.world_tris(xform);
         let contact = closest_point_on_tris(ap.pos, &world_tris).unwrap_or(ap.pos);
         let fresh_start = obj.supports.is_none();
         let place = self.place_strength;
@@ -2368,19 +2405,8 @@ impl App {
         let Some(obj) = self.objects.get(oi) else {
             return;
         };
-        let xform = obj.positioned().transform;
-        let world_tris: Vec<[Vec3; 3]> = obj
-            .mesh
-            .triangles
-            .iter()
-            .map(|t| {
-                [
-                    xform.transform_point3(t.vertices[0]),
-                    xform.transform_point3(t.vertices[1]),
-                    xform.transform_point3(t.vertices[2]),
-                ]
-            })
-            .collect();
+        let xform = obj.transform();
+        let world_tris: Vec<[Vec3; 3]> = obj.world_tris(xform);
         let Some(surface) = closest_point_on_tris(target, &world_tris) else {
             self.status = "Couldn't find a surface to drill from.".to_string();
             return;
@@ -2452,21 +2478,10 @@ impl App {
         // World triangles for occlusion + the add-on-surface hit: the rebuild-maintained cache
         // while the edit tool is live (it always is when this runs); ad-hoc transform as a
         // defensive fallback for the one frame a mode flip hasn't rebuilt yet.
-        let xform = obj.positioned().transform;
+        let xform = obj.transform();
         let tris_fallback: Vec<[Vec3; 3]>;
         let tris: &[[Vec3; 3]] = if self.edit_pick_tris.is_empty() {
-            tris_fallback = obj
-                .mesh
-                .triangles
-                .iter()
-                .map(|tri| {
-                    [
-                        xform.transform_point3(tri.vertices[0]),
-                        xform.transform_point3(tri.vertices[1]),
-                        xform.transform_point3(tri.vertices[2]),
-                    ]
-                })
-                .collect();
+            tris_fallback = obj.world_tris(xform);
             &tris_fallback
         } else {
             &self.edit_pick_tris
@@ -2580,7 +2595,7 @@ impl App {
                 .point_for_tip(sel, i)
                 .is_some_and(|p| p.kind == SupportPointKind::Manual),
         };
-        let inv = self.objects[sel].positioned().transform.inverse();
+        let inv = self.objects[sel].transform().inverse();
         let local = inv.transform_point3(contact);
         let edits = &mut self.objects[sel].support_edits;
         if is_manual {
@@ -2590,9 +2605,9 @@ impl App {
                 .iter()
                 .enumerate()
                 .min_by(|a, b| {
-                    let da = (a.1.pos - local).length();
-                    let db = (b.1.pos - local).length();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    let da = (a.1.pos - local).length_squared();
+                    let db = (b.1.pos - local).length_squared();
+                    da.total_cmp(&db)
                 })
                 .map(|(i, _)| i)
             {
@@ -2619,14 +2634,14 @@ impl App {
         let is_manual = self
             .point_for_tip(sel, i)
             .is_some_and(|p| p.kind == SupportPointKind::Manual);
-        let inv = self.objects[sel].positioned().transform.inverse();
+        let inv = self.objects[sel].transform().inverse();
         let local = inv.transform_point3(contact);
         let edits = &mut self.objects[sel].support_edits;
         if is_manual {
             if let Some(m) = edits.added.iter_mut().min_by(|a, b| {
-                let da = (a.pos - local).length();
-                let db = (b.pos - local).length();
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                let da = (a.pos - local).length_squared();
+                let db = (b.pos - local).length_squared();
+                da.total_cmp(&db)
             }) {
                 m.strength = class;
             }
@@ -2655,14 +2670,14 @@ impl App {
         let is_manual = self
             .point_for_tip(sel, i)
             .is_some_and(|p| p.kind == SupportPointKind::Manual);
-        let inv = self.objects[sel].positioned().transform.inverse();
+        let inv = self.objects[sel].transform().inverse();
         let local = inv.transform_point3(contact);
         let edits = &mut self.objects[sel].support_edits;
         if is_manual {
             if let Some(m) = edits.added.iter_mut().min_by(|a, b| {
-                let da = (a.pos - local).length();
-                let db = (b.pos - local).length();
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                let da = (a.pos - local).length_squared();
+                let db = (b.pos - local).length_squared();
+                da.total_cmp(&db)
             }) {
                 m.depth_mm = depth;
             }
@@ -2718,7 +2733,7 @@ impl App {
         // Repair can drop debris shells / fill holes, so the model's own extent — and with it the
         // Size mm fields — has to be re-measured against the mesh that's actually there now.
         o.base_size = local_size(&mesh);
-        o.mesh = mesh;
+        o.mesh = Arc::new(mesh);
         o.health = health;
         o.defects = defects;
         // Mesh geometry changed → supports + hollow built from the old mesh are no longer valid.
@@ -2881,7 +2896,9 @@ impl App {
         };
         let now = ctx.input(|i| i.time);
         if now < at || !matches!(self.drag_mode, DragMode::None) {
-            ctx.request_repaint(); // keep waiting for the transform to settle / drag to end
+            // Wake exactly when the debounce expires (a drag in progress repaints by itself).
+            let wait = std::time::Duration::from_secs_f64((at - now).max(0.0));
+            ctx.request_repaint_after(wait.max(std::time::Duration::from_millis(10)));
             return;
         }
         self.support_regen_at = None;
@@ -2998,12 +3015,7 @@ impl App {
     /// exposure + motion model over the slicer's layer count; cost/weight use the resin's
     /// price/density.
     fn print_estimate(&self) -> PrintEstimate {
-        let vol_mm3: f32 = self
-            .objects
-            .iter()
-            .map(|o| o.positioned_for_slice().cured_volume_mm3())
-            .sum();
-        let volume_ml = vol_mm3 / 1000.0; // 1 ml = 1000 mm³
+        let volume_ml = self.plate_volume_mm3 / 1000.0; // 1 ml = 1000 mm³
         let resin = self.current_resin();
         let density = resin
             .as_ref()
@@ -3043,10 +3055,8 @@ impl App {
     /// Segments that cannot be resolved are **dropped**, never emitted empty — no
     /// resin selected or an empty plate must not produce `plate-1__50um_.goo`.
     ///
-    /// `est_seconds` is passed in rather than computed here because
-    /// [`Self::print_estimate`] folds over every mesh's triangles: the Export tab
-    /// already computes it once per frame for the estimate readout, and this
-    /// preview must not make that twice.
+    /// `est_seconds` is passed in rather than computed here so the Export tab can
+    /// share the one estimate it already shows.
     fn default_output_name(&self, est_seconds: Option<f32>) -> String {
         compose_output_name(
             &self.slice_name_prefix,
@@ -3284,7 +3294,7 @@ impl App {
         };
         match done.shell {
             Some(shell) => {
-                self.objects[idx].hollow_shell = Some(shell);
+                self.objects[idx].hollow_shell = Some(Arc::new(shell));
                 // A scale change since the request makes the wall wrong → the rebuild stale-drop will
                 // catch it (key holds the request's scale).
                 self.objects[idx].hollow_key = Some((done.req.scale, done.req.wall));
@@ -3350,8 +3360,7 @@ impl App {
         let Some(obj) = self.objects.get(sel) else {
             return;
         };
-        let pm = obj.positioned();
-        let t = pm.transform;
+        let t = obj.transform();
         // Owned snapshots so the immutable borrow of `obj` ends before we mutate the object below.
         let hole_surfs: Vec<(Vec3, f32)> = obj
             .drain_holes
@@ -3361,18 +3370,7 @@ impl App {
         // Depth is auto-derived so the channel always breaks into the cavity — which means sizing it
         // for the *thickest* the wall can be, not the number the user typed (see `wall_spread`).
         let wall = obj.hollow_key.map(|k| k.1).unwrap_or(0.0) * wall_spread(obj.scale_pct);
-        let tris: Vec<[Vec3; 3]> = pm
-            .mesh
-            .triangles
-            .iter()
-            .map(|tri| {
-                [
-                    t.transform_point3(tri.vertices[0]),
-                    t.transform_point3(tri.vertices[1]),
-                    t.transform_point3(tri.vertices[2]),
-                ]
-            })
-            .collect();
+        let tris = obj.world_tris(t);
 
         // 1) Removal: the click landed near an existing hole's surface point.
         let mut remove: Option<(f32, usize)> = None;
@@ -3488,6 +3486,53 @@ impl App {
         }
     }
 
+    /// Record a transform change made by a pointer drag: shown through the moving layer, with the
+    /// full rebuild deferred to the end of the drag.
+    fn mark_live_transform(&mut self) {
+        self.live_xform = true;
+        self.live_dirty = true;
+    }
+
+    /// A live drag is in progress: a transform drag was marked and a pointer drag (gizmo or a
+    /// dragged numeric field) is still held.
+    fn live_drag_active(&self) -> bool {
+        self.live_xform
+            && (matches!(
+                self.drag_mode,
+                DragMode::GizmoTranslate { .. }
+                    | DragMode::GizmoScale { .. }
+                    | DragMode::GizmoRotate { .. }
+            ) || self.egui_ctx.dragged_id().is_some())
+    }
+
+    /// Per-frame scene upkeep: end a finished live drag with one full rebuild, refresh the moving
+    /// layer's transform during one, and otherwise rebuild when something asked for it.
+    fn update_scene(&mut self) {
+        if !self.live_drag_active() && (self.live_xform || self.drag_layer.is_some()) {
+            self.live_xform = false;
+            self.live_dirty = false;
+            if self.drag_layer.take().is_some() {
+                self.drag_delta = Mat4::IDENTITY;
+                self.needs_rebuild = true;
+            }
+        }
+        if std::mem::take(&mut self.live_dirty) && !self.needs_rebuild {
+            // The fast path: one placement for the dragged object, no scene or slicer work. Falls
+            // back to a rebuild (which builds the layer) when there is no valid layer yet.
+            let target = self.drag_layer.as_ref().and_then(|l| {
+                let i = self.objects.iter().position(|o| o.id == l.id)?;
+                (self.selected == Some(i)).then_some((i, l.t0))
+            });
+            match target {
+                Some((i, t0)) => self.drag_delta = self.objects[i].transform() * t0.inverse(),
+                None => self.needs_rebuild = true,
+            }
+        }
+        if self.needs_rebuild {
+            self.rebuild();
+        }
+    }
+
     /// Recompute object AABBs, the viewport scene, and the slicer/preview from current objects.
     fn rebuild(&mut self) {
         self.needs_rebuild = false;
@@ -3540,9 +3585,10 @@ impl App {
                         self.support_regen_at = Some(now + SUPPORT_REGEN_DEBOUNCE);
                     } else {
                         // Pure move and/or Z-spin → rigidly transform the world-space supports to follow.
-                        let t1 = o.positioned().transform;
+                        let t1 = o.transform();
                         if let (Some(t0), Some(sup)) = (o.support_xform_mat, o.supports.as_mut()) {
-                            transform_supports(sup, t1 * t0.inverse());
+                            // Copy-on-write: an undo snapshot sharing the old structure keeps it.
+                            transform_supports(Arc::make_mut(sup), t1 * t0.inverse());
                         }
                         o.support_xform = Some(cur);
                         o.support_xform_mat = Some(t1);
@@ -3592,10 +3638,23 @@ impl App {
             None if self.selected_attention.is_some() => self.selected_attention = None,
             _ => {}
         }
-        let mut models = self.positioned_models();
-        // AABBs/over-height use the outer mesh only (world_aabb ignores the shell). Attaching the
-        // local hollow shell lets `scene_from_models` draw it (via world_triangles) so the layer-clip
-        // reveals interior walls; the cap already shows the cross-section.
+        // One placement per object, shared by everything below (all `Arc` clones, no mesh copies).
+        let slice_models: Vec<PositionedModel> = self
+            .objects
+            .iter()
+            .map(|o| o.positioned_for_slice())
+            .collect();
+        // The drawn models carry the hollow shell (so the layer clip reveals interior walls) but not
+        // the supports, which `add_supports_to_scene` draws in their own colours.
+        let models: Vec<PositionedModel> = slice_models
+            .iter()
+            .map(|m| PositionedModel {
+                supports: None,
+                drain_holes: Vec::new(),
+                ..m.clone()
+            })
+            .collect();
+        // AABBs/over-height use the outer mesh only (world_aabb ignores the shell).
         self.object_aabbs = models
             .iter()
             .map(|m| {
@@ -3603,17 +3662,32 @@ impl App {
                     .unwrap_or_else(|| Aabb::from_point(Vec3::ZERO))
             })
             .collect();
-        for (m, o) in models.iter_mut().zip(self.objects.iter()) {
-            m.hollow_shell = o.hollow_shell.clone();
-        }
         let build = printer.build_size();
         self.over_height = self.object_aabbs.iter().any(|bb| bb.max.z > build.2 + 1e-3);
         // Tint broken meshes (holes, non-manifold edges, flipped normals) dark red on the plate —
         // the same predicate as the object-list ⚠, so the two signals never disagree. Slivers and
         // duplicate faces deliberately don't flag (see `MeshHealth::is_clean`).
         let unhealthy: Vec<bool> = self.objects.iter().map(|o| !o.health.is_clean()).collect();
-        let mut scene =
-            scene_from_models(&models, self.selected, &unhealthy, build, self.over_height);
+        // A live drag moves one object: its geometry goes to the scene's moving layer, which the
+        // viewport transforms per frame instead of this function running again (see `DragLayer`).
+        let moving = if self.live_drag_active() {
+            self.selected.filter(|&i| i < self.objects.len())
+        } else {
+            None
+        };
+        self.drag_layer = moving.map(|i| DragLayer {
+            id: self.objects[i].id,
+            t0: slice_models[i].transform,
+        });
+        self.drag_delta = Mat4::IDENTITY;
+        let mut scene = scene_from_models(
+            &models,
+            self.selected,
+            &unhealthy,
+            build,
+            self.over_height,
+            moving,
+        );
         // Whole-column hover/selection tints apply only while the edit tool is live (mirrors the
         // marker gating below).
         let (edit_obj, hovered, selected_col) = if self.support_edit_active() {
@@ -3625,10 +3699,17 @@ impl App {
         // hide the model or the trap/drain markers — but always drawn while editing supports, so
         // you can see what you're editing.
         if self.settings.show_supports || self.support_edit_active() {
-            add_supports_to_scene(&mut scene, &self.objects, edit_obj, hovered, selected_col);
+            add_supports_to_scene(
+                &mut scene,
+                &self.objects,
+                edit_obj,
+                hovered,
+                selected_col,
+                moving,
+            );
         }
-        add_drain_markers_to_scene(&mut scene, &self.objects);
-        add_defect_markers_to_scene(&mut scene, &self.objects);
+        add_drain_markers_to_scene(&mut scene, &self.objects, moving);
+        add_defect_markers_to_scene(&mut scene, &self.objects, moving);
         // While a pre-flight topic is focused the viewport shows **only that topic**. Sifting one
         // critical island out of twenty-six amber overhangs is exactly the problem the focused steps
         // exist to remove, and leaving every marker drawn would put it straight back.
@@ -3639,34 +3720,28 @@ impl App {
             &self.objects,
             show(PreflightTopic::Traps),
             show(PreflightTopic::Cups),
+            moving,
         );
-        let attn: Vec<AttentionPoint> = match topic {
+        let mut attn: Vec<AttentionPoint> = match topic {
             Some(t @ (PreflightTopic::Islands | PreflightTopic::Overhangs)) => self.topic_points(t),
             // A cavity topic is focused: its wireframe is the marker, so no balls at all.
             Some(_) => Vec::new(),
             None => self.attention_points(),
         };
-        add_attention_markers_to_scene(&mut scene, &attn, self.selected_attention);
+        let mut highlighted = self.selected_attention;
+        if moving.is_some() {
+            // The dragged object's markers are stale until the drag ends; filtering shifts the
+            // indices, so nothing is highlighted for that short while either.
+            attn.retain(|a| Some(a.object) != moving);
+            highlighted = None;
+        }
+        add_attention_markers_to_scene(&mut scene, &attn, highlighted);
         // Cache the selected object's world triangles while editing supports, so the per-frame
         // hover pick tests occlusion without re-transforming the whole mesh on every mouse move.
         self.edit_pick_tris = if self.support_edit_active() {
             self.selected
                 .and_then(|s| self.objects.get(s))
-                .map(|obj| {
-                    let pm = obj.positioned();
-                    let t = pm.transform;
-                    pm.mesh
-                        .triangles
-                        .iter()
-                        .map(|tri| {
-                            [
-                                t.transform_point3(tri.vertices[0]),
-                                t.transform_point3(tri.vertices[1]),
-                                t.transform_point3(tri.vertices[2]),
-                            ]
-                        })
-                        .collect()
-                })
+                .map(|obj| obj.world_tris(obj.transform()))
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -3680,7 +3755,13 @@ impl App {
         // and never on a locked object (its whole point is that it can't be transformed).
         if self.tab == Tab::Layout && !self.selected_locked() {
             if let Some(aabb) = self.selected.and_then(|s| self.object_aabbs.get(s)) {
-                scene.grid.extend(gizmo_lines(self.gizmo_mode, aabb));
+                let lines = gizmo_lines(self.gizmo_mode, aabb);
+                // The gizmo rides along with the object it's dragging.
+                if moving.is_some() {
+                    scene.moving_lines.extend(lines);
+                } else {
+                    scene.grid.extend(lines);
+                }
             }
         }
         self.scene_upload = Some(scene);
@@ -3688,17 +3769,14 @@ impl App {
         if models.is_empty() {
             self.slicer = None;
             self.preview_params = None;
+            self.plate_volume_mm3 = 0.0;
             self.layer_count = 0;
             self.clip_lo = 0;
             self.clip_hi = 0;
             self.texture = None;
         } else {
-            let slice_models: Vec<PositionedModel> = self
-                .objects
-                .iter()
-                .map(|o| o.positioned_for_slice())
-                .collect();
             let slicer = MultiSlicer::new(&slice_models);
+            self.plate_volume_mm3 = slice_models.iter().map(|m| m.cured_volume_mm3()).sum();
             let settings = self.settings_from_ui();
             self.layer_height_um = settings.layer_height_um.max(1);
             let full = build_params(&printer, &settings);
@@ -4044,7 +4122,8 @@ impl App {
                         if let Some((s, _, _)) = closest_axis_param(origin, u, o, d) {
                             if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
                                 obj.pos[axis] = pos_grab[axis] + (s - s_grab);
-                                self.needs_rebuild = true;
+                                // `vp` holds `self.viewport`, so the fields, not `mark_live_transform()`.
+                                (self.live_xform, self.live_dirty) = (true, true);
                             }
                         }
                     }
@@ -4073,7 +4152,8 @@ impl App {
                                                 (scale_grab[i] * ratio).clamp(SCALE_MIN, SCALE_MAX);
                                         }
                                     }
-                                    self.needs_rebuild = true;
+                                    // `vp` holds `self.viewport`, so the fields, not `mark_live_transform()`.
+                                    (self.live_xform, self.live_dirty) = (true, true);
                                 }
                             }
                         }
@@ -4090,7 +4170,8 @@ impl App {
                             let delta = wrap_angle(angle - last_angle).to_degrees();
                             if let Some(obj) = self.selected.and_then(|i| self.objects.get_mut(i)) {
                                 obj.rot[axis] += delta;
-                                self.needs_rebuild = true;
+                                // `vp` holds `self.viewport`, so the fields, not `mark_live_transform()`.
+                                (self.live_xform, self.live_dirty) = (true, true);
                             }
                             self.drag_mode = DragMode::GizmoRotate {
                                 axis,
@@ -4136,11 +4217,16 @@ impl App {
             (lo, self.clip_hi as f32 * lh)
         };
         let uniforms = self.cam.uniforms(aspect, clip_z, sim_model);
+        let moving_uniforms = uniforms.with_object(self.drag_delta);
 
         // Cap the top cut with the rasterized cross-section so the cut reads as solid (matches 2D).
         // Re-slice only when the cut layer changes; otherwise the stored cap is just redrawn.
-        let cut =
-            self.layer_count > 0 && self.clip_hi < self.layer_count && !self.objects.is_empty();
+        // No cap mid-drag: it comes from the slicer, which is only rebuilt once the drag ends, so it
+        // would show the dragged object's cross-section where it started.
+        let cut = self.layer_count > 0
+            && self.clip_hi < self.layer_count
+            && !self.objects.is_empty()
+            && self.drag_layer.is_none();
         if cut {
             let idx = self.clip_hi.saturating_sub(1).min(self.layer_count - 1);
             if self.cap_idx != Some(idx) {
@@ -4168,7 +4254,7 @@ impl App {
 
         if let Some(rs) = frame.wgpu_render_state() {
             let mut renderer = rs.renderer.write();
-            if let Some(id) = vp.render(&mut renderer, w, h, uniforms) {
+            if let Some(id) = vp.render(&mut renderer, w, h, uniforms, moving_uniforms) {
                 drop(renderer);
                 ui.painter().image(
                     id,
@@ -4428,12 +4514,16 @@ impl App {
                 egui::Color32::WHITE,
             );
         }
-        // Add anything dropped this frame (native gives a real path; web has none → skip).
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for file in dropped {
-            if let Some(path) = file.path {
-                self.add_model_path(&path);
-            }
+        // Add anything dropped this frame (native-only app, so the path is always absolute).
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        for path in dropped {
+            self.add_model_path(&path);
         }
     }
 
@@ -4527,7 +4617,7 @@ impl App {
                     support: match (o.support_cfg_used, &o.supports) {
                         (Some(config), Some(structure)) => Some(oni_project::SupportData {
                             config,
-                            structure: structure.clone(),
+                            structure: SupportStructure::clone(structure),
                         }),
                         _ => None,
                     },
@@ -4654,9 +4744,9 @@ impl App {
             obj.support_lift_mm = data.config.lift_mm.max(0.0);
             let mut structure = data.structure;
             structure.solids = oni_support::realize(&structure, &data.config);
-            obj.supports = Some(structure);
+            obj.supports = Some(Arc::new(structure));
             let key = obj.xform_key();
-            let mat = obj.positioned().transform;
+            let mat = obj.transform();
             obj.support_xform = Some(key);
             obj.support_xform_mat = Some(mat);
             obj.support_regen = false;
@@ -4676,18 +4766,24 @@ impl App {
         };
         // A fresh scene shouldn't inherit a click-capturing tool from the previous one.
         self.reset_prepare_tools();
-        if let Some(i) = self
+        // The project names its printer and resin by id. One that isn't in this install's library
+        // silently falling back to whatever is selected would slice with other exposure settings
+        // than the project was set up for, so say so.
+        let mut missing: Vec<String> = Vec::new();
+        match self
             .printer_ids
             .iter()
             .position(|p| p == &project.printer_id)
         {
-            self.printer_idx = i;
+            Some(i) => self.printer_idx = i,
+            None => missing.push(format!("printer `{}`", project.printer_id)),
         }
         // Re-select the saved resin if it's present in this install; its `base` becomes the active
         // settings (the active model is printer hardware + resin settings).
         if let Some(rid) = &project.resin_id {
-            if let Some(i) = self.resin_ids.iter().position(|r| r == rid) {
-                self.resin_idx = i;
+            match self.resin_ids.iter().position(|r| r == rid) {
+                Some(i) => self.resin_idx = i,
+                None => missing.push(format!("resin `{rid}`")),
             }
         }
         self.layer_height_um = project.settings.layer_height_um.max(1);
@@ -4707,6 +4803,14 @@ impl App {
                 icons::WARN,
                 bad.name,
                 bad.health.summary()
+            );
+        }
+        if !missing.is_empty() {
+            self.status = format!(
+                "{} Opened {}, but its {} isn't in your library; check the printer and resin before slicing.",
+                icons::WARN,
+                file_name(&path),
+                missing.join(" and ")
             );
         }
         self.rebuild();
@@ -4774,12 +4878,7 @@ impl App {
             self.status = "No printer selected.".to_string();
             return;
         };
-        let models: Vec<PositionedModel> = self
-            .objects
-            .iter()
-            .map(|o| o.positioned_for_slice())
-            .collect();
-        if models.is_empty() {
+        if self.objects.is_empty() {
             self.status = "No objects to slice.".to_string();
             return;
         }
@@ -4791,6 +4890,11 @@ impl App {
         else {
             return;
         };
+        let models: Vec<PositionedModel> = self
+            .objects
+            .iter()
+            .map(|o| o.positioned_for_slice())
+            .collect();
 
         // The resin's density/price ride along so the file can advertise weight and cost, not just
         // volume. Absent values stay 0, which is these fields' own "unknown".
@@ -4930,7 +5034,8 @@ impl App {
                         }
                     }
                 }
-                ctx.request_repaint(); // keep the loop alive until the job finishes
+                // The worker wakes us after every batch; this is just the fallback heartbeat.
+                ctx.request_repaint_after(POLL_INTERVAL);
             }
         }
     }
@@ -5816,7 +5921,13 @@ impl App {
             ui.weak("Select an object to move, rotate or scale it.");
         }
         if changed {
-            self.needs_rebuild = true;
+            // A numeric field being dragged changes the transform every frame, exactly like a
+            // gizmo drag, so it takes the same cheap path; typed values and clicks rebuild at once.
+            if ui.ctx().dragged_id().is_some() && self.selected.is_some() {
+                self.mark_live_transform();
+            } else {
+                self.needs_rebuild = true;
+            }
         }
     }
 
@@ -6924,8 +7035,7 @@ impl App {
             ui.weak("Change the printer or resin in the bar at the top.");
         });
 
-        // Computed once per frame and shared with the filename preview below —
-        // `print_estimate` folds over every mesh's triangles.
+        // Shared with the filename preview below.
         let estimate = (!self.objects.is_empty()).then(|| self.print_estimate());
 
         section(ui, "Estimate", |ui| {
@@ -7658,8 +7768,9 @@ impl App {
             .map(|p| p.meta.id.0.clone())
             .chain(before_uf.resins.iter().map(|r| r.meta.id.0.clone()))
             .collect();
-        if self.reg.import_str(&text, ProfileSource::User).is_err() {
-            self.status = "That file isn't a valid profile TOML.".to_string();
+        if let Err(e) = self.reg.import_str(&text, ProfileSource::User) {
+            // Say *why*: "invalid" alone sends the user hunting through the whole file.
+            self.status = format!("Couldn't import that profile: {e}");
             return;
         }
         let uf = self.reg.user_profiles();
@@ -7750,6 +7861,7 @@ impl App {
                     .add(
                         egui::DragValue::new(&mut p.build_volume_mm[0])
                             .speed(0.1)
+                            .range(1.0..=10_000.0)
                             .prefix("X "),
                     )
                     .changed();
@@ -7757,6 +7869,7 @@ impl App {
                     .add(
                         egui::DragValue::new(&mut p.build_volume_mm[1])
                             .speed(0.1)
+                            .range(1.0..=10_000.0)
                             .prefix("Y "),
                     )
                     .changed();
@@ -7764,6 +7877,7 @@ impl App {
                     .add(
                         egui::DragValue::new(&mut p.build_volume_mm[2])
                             .speed(0.1)
+                            .range(1.0..=10_000.0)
                             .prefix("Z "),
                     )
                     .changed();
@@ -7773,19 +7887,35 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Resolution (px)");
                 changed |= ui
-                    .add(egui::DragValue::new(&mut p.resolution.x).speed(1.0))
+                    .add(
+                        egui::DragValue::new(&mut p.resolution.x)
+                            .speed(1.0)
+                            .range(1..=PrinterProfile::MAX_RESOLUTION),
+                    )
                     .changed();
                 changed |= ui
-                    .add(egui::DragValue::new(&mut p.resolution.y).speed(1.0))
+                    .add(
+                        egui::DragValue::new(&mut p.resolution.y)
+                            .speed(1.0)
+                            .range(1..=PrinterProfile::MAX_RESOLUTION),
+                    )
                     .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("Pixel size (µm)");
                 changed |= ui
-                    .add(egui::DragValue::new(&mut p.pixel_size_um[0]).speed(0.05))
+                    .add(
+                        egui::DragValue::new(&mut p.pixel_size_um[0])
+                            .speed(0.05)
+                            .range(1.0..=1000.0),
+                    )
                     .changed();
                 changed |= ui
-                    .add(egui::DragValue::new(&mut p.pixel_size_um[1]).speed(0.05))
+                    .add(
+                        egui::DragValue::new(&mut p.pixel_size_um[1])
+                            .speed(0.05)
+                            .range(1.0..=1000.0),
+                    )
                     .changed();
             });
             let bx = p.resolution.x as f32 * p.pixel_size_um[0] / 1000.0;
@@ -8381,8 +8511,8 @@ impl eframe::App for App {
 
         // The simulator owns the scene (its own upside-down dressing) and animates only the clip/matrix,
         // so suppress scene rebuilds while it's open; `exit_simulator` re-flags a rebuild on close.
-        if self.needs_rebuild && !self.sim_active {
-            self.rebuild();
+        if !self.sim_active {
+            self.update_scene();
         }
 
         // Everything remaining after all panels = the central viewport rect (tracks the banner /
@@ -8666,9 +8796,16 @@ fn scene_from_models(
     unhealthy: &[bool],
     build: (f32, f32, f32),
     over_height: bool,
+    moving: Option<usize>,
 ) -> Scene {
     let mut model = Vec::new();
+    let mut moving_model = Vec::new();
     for (i, m) in models.iter().enumerate() {
+        let out = if Some(i) == moving {
+            &mut moving_model
+        } else {
+            &mut model
+        };
         // A broken (holed / non-manifold / flipped-normal) model must read as dark red even when
         // it's the selected object — the freshly-imported object is selected, and that's exactly
         // the one you want flagged.
@@ -8684,7 +8821,7 @@ fn scene_from_models(
             let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
             let normal = [n.x, n.y, n.z];
             for v in t {
-                model.push(Vertex {
+                out.push(Vertex {
                     pos: [v.x, v.y, v.z],
                     normal,
                     color,
@@ -8703,8 +8840,8 @@ fn scene_from_models(
     Scene {
         model,
         grid,
-        overlay: Vec::new(),
-        overlay_tris: Vec::new(),
+        moving_model,
+        ..Default::default()
     }
 }
 
@@ -8772,8 +8909,7 @@ fn sim_scene(models: &[PositionedModel], build: (f32, f32, f32)) -> Scene {
     Scene {
         model,
         grid: Vec::new(),
-        overlay: Vec::new(),
-        overlay_tris: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -8933,10 +9069,16 @@ fn add_supports_to_scene(
     edit_obj: Option<usize>,
     hovered: Option<usize>,
     selected: Option<SupportSel>,
+    moving: Option<usize>,
 ) {
     for (oi, obj) in objects.iter().enumerate() {
         let Some(sup) = obj.supports.as_ref() else {
             continue;
+        };
+        let out = if Some(oi) == moving {
+            &mut scene.moving_model
+        } else {
+            &mut scene.model
         };
         let editing = edit_obj == Some(oi);
         for (i, m) in sup.solids.iter().enumerate() {
@@ -8954,7 +9096,7 @@ fn add_supports_to_scene(
             for t in &m.triangles {
                 let normal = [t.normal.x, t.normal.y, t.normal.z];
                 for v in t.vertices {
-                    scene.model.push(Vertex {
+                    out.push(Vertex {
                         pos: [v.x, v.y, v.z],
                         normal,
                         color,
@@ -9006,13 +9148,18 @@ fn add_support_edit_markers(
 
 /// Mark each drain hole with a **solid filled disc** the size of the hole, sat on the surface — so you
 /// see exactly where and how big each hole is (no outline).
-fn add_drain_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
+fn add_drain_markers_to_scene(scene: &mut Scene, objects: &[SceneObject], moving: Option<usize>) {
     const SEG: usize = 24;
-    for obj in objects {
+    for (oi, obj) in objects.iter().enumerate() {
         if obj.drain_holes.is_empty() {
             continue;
         }
-        let t = obj.positioned().transform;
+        let out = if Some(oi) == moving {
+            &mut scene.moving_model
+        } else {
+            &mut scene.model
+        };
+        let t = obj.transform();
         for h in &obj.drain_holes {
             let surf = t.transform_point3(h.point);
             let outward = -t.transform_vector3(h.dir).normalize_or_zero();
@@ -9033,7 +9180,7 @@ fn add_drain_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
             // Filled disc (triangle fan; the model pipeline draws no backfaces, so one winding suffices).
             for k in 0..SEG {
                 for p in [center, ring(k), ring((k + 1) % SEG)] {
-                    scene.model.push(Vertex {
+                    out.push(Vertex {
                         pos: [p.x, p.y, p.z],
                         normal,
                         color: COLOR_DRAIN,
@@ -9048,17 +9195,22 @@ fn add_drain_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
 /// edges in magenta, so the dark-red "broken" tint also says *where* it's broken. Segments come
 /// pre-lifted off the surface (see `oni_geo::DefectEdges`) in the object's local frame; they
 /// disappear on their own once a repair makes the health clean.
-fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
-    for obj in objects {
+fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject], moving: Option<usize>) {
+    for (oi, obj) in objects.iter().enumerate() {
         if obj.health.is_clean() || obj.defects.is_empty() {
             continue;
         }
-        let t = obj.positioned().transform;
+        let out = if Some(oi) == moving {
+            &mut scene.moving_lines
+        } else {
+            &mut scene.grid
+        };
+        let t = obj.transform();
         let mut lines = |segs: &[[Vec3; 2]], color: [f32; 3]| {
             for s in segs {
                 for p in s {
                     let w = t.transform_point3(*p);
-                    scene.grid.push(LineVertex {
+                    out.push(LineVertex {
                         pos: [w.x, w.y, w.z],
                         color,
                     });
@@ -9082,8 +9234,17 @@ fn add_defect_markers_to_scene(scene: &mut Scene, objects: &[SceneObject]) {
 ///
 /// Traps and cups differ only by colour, because they *are* the same kind of object — an enclosed
 /// voxel region — separated by how they drain (see `oni_slice::trap`).
-fn add_trap_markers_to_scene(scene: &mut Scene, objects: &[SceneObject], traps: bool, cups: bool) {
-    for obj in objects {
+fn add_trap_markers_to_scene(
+    scene: &mut Scene,
+    objects: &[SceneObject],
+    traps: bool,
+    cups: bool,
+    skip: Option<usize>,
+) {
+    for (oi, obj) in objects.iter().enumerate() {
+        if Some(oi) == skip {
+            continue; // being dragged: its findings describe where it was, not where it is
+        }
         if traps {
             for trap in &obj.traps {
                 blob_wireframe(&mut scene.overlay, &trap.shape, COLOR_TRAP, trap.aabb);
@@ -10124,6 +10285,34 @@ mod tests {
         }
     }
 
+    /// During a live drag the dragged object (and only it) lands in the moving layer, so the
+    /// viewport can transform it per frame without rebuilding everything else.
+    #[test]
+    fn the_dragged_object_goes_to_the_moving_layer() {
+        let tri = |x: f32| {
+            PositionedModel::new(Mesh::new(vec![oni_geo::Triangle::new(
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 1.0, 0.0, 0.0),
+                Vec3::new(x, 1.0, 0.0),
+            )]))
+        };
+        let models = [tri(0.0), tri(5.0), tri(10.0)];
+        let build = (100.0, 100.0, 100.0);
+        let still = scene_from_models(&models, Some(1), &[], build, false, None);
+        assert!(still.moving_model.is_empty());
+        let drag = scene_from_models(&models, Some(1), &[], build, false, Some(1));
+        assert_eq!(drag.moving_model.len(), 3, "one triangle moves");
+        assert_eq!(
+            drag.model.len(),
+            still.model.len() - 3,
+            "the rest stays put"
+        );
+        assert!(drag
+            .moving_model
+            .iter()
+            .all(|v| v.pos[0] >= 5.0 && v.pos[0] <= 6.0));
+    }
+
     #[test]
     fn snap_projects_onto_the_face() {
         // A point above the middle of the quad snaps straight down to the plane, same x/y.
@@ -10186,7 +10375,7 @@ mod tests {
         let center = Vec3::new(2.0, -1.0, 3.0);
         solid_sphere(&mut v, center, 1.5, [1.0, 0.0, 0.0]);
         assert!(!v.is_empty());
-        for tri in v.chunks_exact(3) {
+        for tri in v.as_chunks::<3>().0 {
             let p = |i: usize| Vec3::from_array(tri[i].pos);
             let (a, b, c) = (p(0), p(1), p(2));
             let gn = (b - a).cross(c - a);

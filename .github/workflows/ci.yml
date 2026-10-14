@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # The repository's default branch is `master`; with `main` here no push ever ran CI.
+    branches: [master]
   pull_request:
 
 env:
@@ -14,8 +15,8 @@ jobs:
     name: Test & lint (native)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -30,8 +31,8 @@ jobs:
     name: wasm-clean gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -39,15 +40,15 @@ jobs:
       - name: Build core vertical for wasm32
         run: >
           cargo build --target wasm32-unknown-unknown
-          -p oni-types -p oni-geo -p oni-slice
+          -p oni-types -p oni-geo -p oni-slice -p oni-support
           -p oni-profiles -p oni-formats -p oni-core
 
   audit:
     name: Security audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       # Installed rather than pulled from a third-party action so CI keeps the same
       # trust surface it already had. `-D warnings` is cleared for the build of the

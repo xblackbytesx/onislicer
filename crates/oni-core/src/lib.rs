@@ -70,6 +70,8 @@ pub enum CoreError {
     Format(#[from] FormatError),
     #[error("i/o error: {0}")]
     Io(String),
+    #[error("cannot slice with these settings: {0}")]
+    InvalidProfile(String),
 }
 
 /// Center the model on the plate and drop it onto the build surface (z = 0).
@@ -102,6 +104,13 @@ pub fn slice_to_writer(
     progress: &(dyn Fn(u32, u32) + Sync),
 ) -> Result<SliceOutcome, CoreError> {
     let t_total = std::time::Instant::now();
+    // The last line of defence for every shell: the app's editor, a CLI flag and an imported file
+    // all funnel through here, and a zero pixel pitch or a 10⁶-px panel must fail with a message
+    // rather than as a division by zero or an allocation the size of the disk.
+    cfg.printer
+        .validate()
+        .and_then(|()| cfg.settings.validate())
+        .map_err(CoreError::InvalidProfile)?;
     let params = build_params(&cfg.printer, &cfg.settings);
     let t_build = std::time::Instant::now();
     let slicer = MultiSlicer::new(models);
@@ -149,6 +158,13 @@ pub fn slice_to_writer(
 }
 
 /// Convenience: slice straight to a file path (native targets only).
+/// Slice straight to a file, **atomically**: the output is written to a temporary sibling and only
+/// renamed over `path` once it is complete and flushed to disk.
+///
+/// Writing in place meant a cancelled, failed or crashed export left a truncated file under the
+/// real name (and had already destroyed whatever good file was there). A half-written `.goo`
+/// copied to a printer is a failed print at best; now `path` is either the previous file or the
+/// finished new one, never something in between.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn slice_to_path<P: AsRef<std::path::Path>>(
     models: &[PositionedModel],
@@ -157,11 +173,45 @@ pub fn slice_to_path<P: AsRef<std::path::Path>>(
     cancel: &CancelToken,
     progress: &(dyn Fn(u32, u32) + Sync),
 ) -> Result<SliceOutcome, CoreError> {
-    let file = std::fs::File::create(path).map_err(|e| CoreError::Io(e.to_string()))?;
-    let mut buf = std::io::BufWriter::new(file);
-    let outcome = slice_to_writer(models, cfg, &mut buf, cancel, progress)?;
-    buf.flush().map_err(|e| CoreError::Io(e.to_string()))?;
-    Ok(outcome)
+    write_atomically(path.as_ref(), |out| {
+        slice_to_writer(models, cfg, out, cancel, progress)
+    })
+}
+
+/// Run `write` against a buffered temporary file next to `path`, then flush, sync and rename it
+/// into place. On any error the temporary file is removed and `path` is left untouched.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomically<T>(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut dyn Write) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    let io = |e: std::io::Error| CoreError::Io(format!("{}: {e}", path.display()));
+    let tmp = temp_sibling(path);
+    let result = (|| {
+        let file = std::fs::File::create(&tmp).map_err(io)?;
+        let mut buf = std::io::BufWriter::new(file);
+        let value = write(&mut buf)?;
+        let file = buf.into_inner().map_err(|e| io(e.into_error()))?;
+        file.sync_all().map_err(io)?;
+        drop(file);
+        std::fs::rename(&tmp, path).map_err(io)?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// `dir/.name.partial`: same directory (so the final rename never crosses a filesystem), hidden,
+/// and with an extension no slicer or printer will mistake for a print file.
+#[cfg(not(target_arch = "wasm32"))]
+fn temp_sibling(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    path.with_file_name(format!(".{name}.partial"))
 }
 
 /// Bridges the slice driver's [`LayerSink`] to a streaming [`FormatWriter`].
@@ -218,5 +268,64 @@ pub fn default_settings() -> PrintSettings {
             rest_before_lift_s: 0.0,
             rest_after_lift_s: 0.5,
         },
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("oni-core-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A failed write must leave the previous file exactly as it was, and no temporary behind.
+    #[test]
+    fn failed_write_keeps_the_old_file() {
+        let dir = scratch_dir("atomic-fail");
+        let path = dir.join("print.goo");
+        std::fs::write(&path, b"the good print").unwrap();
+        let r: Result<(), CoreError> = write_atomically(&path, |out| {
+            out.write_all(b"half a layer").unwrap();
+            Err(CoreError::Slice(SliceError::Cancelled))
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"the good print");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temp file removed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn successful_write_replaces_the_file() {
+        let dir = scratch_dir("atomic-ok");
+        let path = dir.join("print.goo");
+        std::fs::write(&path, b"old").unwrap();
+        write_atomically(&path, |out| {
+            out.write_all(b"new")
+                .map_err(|e| CoreError::Io(e.to_string()))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An invalid printer is refused before anything is sliced or written.
+    #[test]
+    fn invalid_printer_is_refused() {
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let mut printer = reg.printers().next().unwrap().clone();
+        printer.pixel_size_um = [0.0, 0.0];
+        let cfg = JobConfig::new(printer, default_settings());
+        let mut out = Vec::new();
+        let r = slice_to_writer(&[], &cfg, &mut out, &CancelToken::new(), &|_, _| {});
+        assert!(matches!(r, Err(CoreError::InvalidProfile(_))));
+        assert!(out.is_empty());
     }
 }

@@ -7,4 +7,4 @@ description = "Regenerates the OniSlicer app icons (png/ico/icns) from one resol
 
 [dependencies]
 image = "0.25"
-ico = "0.5"
+ico = "0.6"

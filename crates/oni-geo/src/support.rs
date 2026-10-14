@@ -446,10 +446,128 @@ impl Default for SupportConfig {
     }
 }
 
+// ---- Sanitizing values that came from a file ----------------------------------------------------
+//
+// Projects are shareable files, and every support number feeds a loop bound somewhere: a raft
+// margin of 1e30 mm makes the grid walk `x += cell` without `x` ever changing, a `route_around_steps`
+// of 4e9 spins for hours, a pillar 1e30 mm tall asks bracing for 1e30 bands. Serde can't express
+// NaN in JSON, but it happily reads 1e30, so everything is clamped to a range far wider than any
+// real print and narrower than "hangs the app". The ranges are supersets of what the UI offers, so
+// clamping is the identity for anything the app itself saved.
+
+/// Largest coordinate magnitude accepted from a file (mm): 100 m, well past any build plate.
+pub const MAX_COORD_MM: f32 = 100_000.0;
+
+/// `v` clamped to `[lo, hi]`, or `default` if it isn't a finite number (`f32::clamp` passes NaN
+/// straight through).
+fn fin(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+/// A point that is finite and inside [`MAX_COORD_MM`].
+pub fn sane_point(p: Vec3) -> bool {
+    p.is_finite() && p.abs().max_element() <= MAX_COORD_MM
+}
+
+impl Raft {
+    /// Every field forced into a sane range (see the module notes above).
+    pub fn clamped(self) -> Self {
+        let d = Raft::default();
+        Self {
+            thickness_mm: fin(self.thickness_mm, 0.05, 20.0, d.thickness_mm),
+            margin_mm: fin(self.margin_mm, 0.0, 50.0, d.margin_mm),
+            cell_mm: fin(self.cell_mm, 0.5, 100.0, d.cell_mm),
+            wall_mm: fin(self.wall_mm, 0.05, 20.0, d.wall_mm),
+            lip_height_mm: fin(self.lip_height_mm, 0.0, 20.0, d.lip_height_mm),
+            edge_height_mm: fin(self.edge_height_mm, 0.0, 20.0, 0.0),
+            bevel_width_mm: fin(self.bevel_width_mm, 0.0, 50.0, 0.0),
+            ..self
+        }
+    }
+}
+
+impl SupportConfig {
+    /// Every field forced into a sane range (see the module notes above). The identity for any
+    /// value the app's own controls can produce.
+    pub fn clamped(self) -> Self {
+        let d = SupportConfig::default();
+        let b = self.bracing;
+        Self {
+            overhang_angle_deg: fin(self.overhang_angle_deg, 0.0, 89.0, d.overhang_angle_deg),
+            point_spacing_mm: fin(self.point_spacing_mm, 0.3, 50.0, d.point_spacing_mm),
+            island_min_area_mm2: fin(self.island_min_area_mm2, 0.0, 1.0e4, d.island_min_area_mm2),
+            contact_radius_mm: fin(self.contact_radius_mm, 0.01, 5.0, d.contact_radius_mm),
+            contact_depth_mm: fin(self.contact_depth_mm, 0.0, 5.0, d.contact_depth_mm),
+            tip_length_mm: fin(self.tip_length_mm, 0.0, 50.0, d.tip_length_mm),
+            pillar_radius_mm: fin(self.pillar_radius_mm, 0.05, 10.0, d.pillar_radius_mm),
+            base_radius_mm: fin(self.base_radius_mm, 0.05, 20.0, d.base_radius_mm),
+            lift_mm: fin(self.lift_mm, 0.0, 200.0, d.lift_mm),
+            hole_avoid_margin_mm: fin(self.hole_avoid_margin_mm, 0.0, 20.0, d.hole_avoid_margin_mm),
+            route_around_steps: self.route_around_steps.min(64),
+            bracing: Bracing {
+                max_unbraced_height_mm: fin(b.max_unbraced_height_mm, 0.1, 1000.0, 3.0),
+                max_span_mm: fin(b.max_span_mm, 0.1, 100.0, 5.0),
+                radius_mm: fin(b.radius_mm, 0.01, 10.0, 0.35),
+                ..b
+            },
+            raft: self.raft.map(Raft::clamped),
+            ..self
+        }
+    }
+}
+
+impl SupportStructure {
+    /// Every stored coordinate finite and within [`MAX_COORD_MM`], every radius/depth finite and
+    /// plausible. A structure that fails this came from a damaged or hostile file and is safer
+    /// regenerated than realized.
+    pub fn is_sane(&self) -> bool {
+        let r = |v: f32| v.is_finite() && (0.0..=50.0).contains(&v);
+        self.points
+            .iter()
+            .chain(&self.unsupported)
+            .all(|p| sane_point(p.pos) && p.normal.is_finite() && p.depth_mm.is_none_or(r))
+            && self.tips.iter().all(|t| {
+                sane_point(t.contact)
+                    && sane_point(t.base)
+                    && t.normal.is_finite()
+                    && r(t.radius_mm)
+                    && r(t.pillar_radius_mm)
+                    && r(t.depth_mm)
+            })
+            && self.pillars.iter().all(|p| {
+                sane_point(p.base) && sane_point(p.top) && r(p.radius_mm) && r(p.foot_radius_mm)
+            })
+            && self
+                .bridges
+                .iter()
+                .all(|b| sane_point(b.a) && sane_point(b.b) && r(b.radius_mm))
+    }
+}
+
+impl SupportEdits {
+    /// Drop edits with an unusable position and clamp per-point depths into range.
+    pub fn sanitized(mut self) -> Self {
+        let depth = |d: f32| fin(d, 0.0, 5.0, 0.2);
+        self.added.retain(|m| sane_point(m.pos));
+        for m in &mut self.added {
+            m.depth_mm = m.depth_mm.map(depth);
+        }
+        self.removed.retain(|p| sane_point(*p));
+        self.overrides.retain(|(p, _)| sane_point(*p));
+        self.depth_overrides.retain(|(p, _)| sane_point(*p));
+        for (_, d) in &mut self.depth_overrides {
+            *d = depth(*d);
+        }
+        self
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SupportError {
-    #[error("support generation is not implemented yet")]
-    NotImplemented,
     #[error("model is empty")]
     EmptyModel,
 }
@@ -466,6 +584,44 @@ pub trait SupportGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Absurd numbers from a file are pulled back into range; values the app produces pass through.
+    #[test]
+    fn clamping_tames_hostile_values_and_keeps_real_ones() {
+        let d = SupportConfig {
+            raft: Some(Raft::default()),
+            ..SupportConfig::default()
+        };
+        assert_eq!(d.clamped(), d, "defaults are untouched");
+        let hostile = SupportConfig {
+            point_spacing_mm: f32::NAN,
+            lift_mm: 1e30,
+            route_around_steps: u32::MAX,
+            raft: Some(Raft {
+                margin_mm: 1e30,
+                cell_mm: 0.0,
+                ..Raft::default()
+            }),
+            ..SupportConfig::default()
+        }
+        .clamped();
+        assert_eq!(hostile.point_spacing_mm, d.point_spacing_mm);
+        assert!(hostile.lift_mm <= 200.0);
+        assert!(hostile.route_around_steps <= 64);
+        let raft = hostile.raft.unwrap();
+        assert!(raft.margin_mm <= 50.0 && raft.cell_mm >= 0.5);
+
+        let mut s = SupportStructure::default();
+        assert!(s.is_sane());
+        s.pillars.push(Pillar {
+            base: Vec3::new(1e30, 0.0, 0.0),
+            top: Vec3::ZERO,
+            radius_mm: 0.5,
+            foot_radius_mm: 1.0,
+            on_plate: true,
+        });
+        assert!(!s.is_sane());
+    }
 
     #[test]
     fn legacy_raft_json_loads_with_bevel_off() {

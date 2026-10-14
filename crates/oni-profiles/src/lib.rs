@@ -275,6 +275,55 @@ pub struct PrintSettings {
 /// written into the output file — because a machine's own display disagreeing with the number the
 /// app quoted is exactly the kind of small lie that erodes trust in every other estimate.
 impl PrintSettings {
+    /// Thickest layer accepted (µm). Real resin printing tops out around 200 µm; this only exists to
+    /// reject garbage, not to second-guess an unusual setup.
+    pub const MAX_LAYER_HEIGHT_UM: u32 = 1000;
+    /// Highest anti-aliasing factor accepted. Each step adds a supersampled scanline per pixel row,
+    /// so an unchecked `u8` (255) would make every layer cost hundreds of times what it should.
+    pub const MAX_AA_SAMPLES: u8 = 16;
+
+    /// Reject settings no printer could use. Called on import and before every slice, so a typo in
+    /// a hand-edited TOML fails with a message instead of an absurd allocation or a NaN exposure.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=Self::MAX_LAYER_HEIGHT_UM).contains(&self.layer_height_um) {
+            return Err(format!(
+                "layer height {} µm is outside 1..={} µm",
+                self.layer_height_um,
+                Self::MAX_LAYER_HEIGHT_UM
+            ));
+        }
+        if let oni_types::AntiAlias::Grayscale { samples } = self.anti_alias {
+            if samples > Self::MAX_AA_SAMPLES {
+                return Err(format!(
+                    "anti-aliasing ×{samples} exceeds ×{}",
+                    Self::MAX_AA_SAMPLES
+                ));
+            }
+        }
+        let e = &self.exposure;
+        let l = &self.lift;
+        for (name, v) in [
+            ("normal exposure", e.normal_s),
+            ("bottom exposure", e.bottom_s),
+            ("light-off delay", e.light_off_delay_s),
+            ("lift height", l.lift_height_mm),
+            ("lift speed", l.lift_speed_mm_min),
+            ("retract speed", l.retract_speed_mm_min),
+            ("rest before lift", l.rest_before_lift_s),
+            ("rest after lift", l.rest_after_lift_s),
+        ] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(format!("{name} must be a non-negative number, got {v}"));
+            }
+        }
+        for v in self.xy_compensation_mm {
+            if !(v.is_finite() && v.abs() <= 2.0) {
+                return Err(format!("X/Y compensation {v} mm is outside ±2 mm"));
+            }
+        }
+        Ok(())
+    }
+
     /// The waits that happen regardless of how the machine peels: the two rests and the light-off
     /// delay. Kept apart from the peel motion, which belongs to the printer.
     pub fn layer_wait_seconds(&self) -> f32 {
@@ -347,6 +396,43 @@ pub enum PeelMode {
 }
 
 impl PrinterProfile {
+    /// Largest panel axis accepted (px). The biggest shipping panels are ~15K wide; this leaves
+    /// headroom while keeping one layer bitmap within reason (an unchecked `u32` pair asks for
+    /// up to 16 EB, and `.goo` stores each axis in 16 bits anyway).
+    pub const MAX_RESOLUTION: u32 = 32_768;
+
+    /// Reject hardware no slice could be produced for: a zero or absurd panel, a non-positive
+    /// pixel pitch (division by zero in every pixel↔mm conversion) or build volume. Called on import
+    /// and before every slice.
+    pub fn validate(&self) -> Result<(), String> {
+        let r = self.resolution;
+        for (axis, v) in [("X", r.x), ("Y", r.y)] {
+            if !(1..=Self::MAX_RESOLUTION).contains(&v) {
+                return Err(format!(
+                    "{axis} resolution {v} px is outside 1..={}",
+                    Self::MAX_RESOLUTION
+                ));
+            }
+        }
+        for (axis, v) in [("X", self.pixel_size_um[0]), ("Y", self.pixel_size_um[1])] {
+            if !(v.is_finite() && (1.0..=1000.0).contains(&v)) {
+                return Err(format!("{axis} pixel size {v} µm is outside 1..=1000 µm"));
+            }
+        }
+        for (axis, v) in ["X", "Y", "Z"].into_iter().zip(self.build_volume_mm) {
+            if !(v.is_finite() && v > 0.0 && v <= 10_000.0) {
+                return Err(format!("{axis} build size {v} mm is outside (0, 10000] mm"));
+            }
+        }
+        if !(self.peel_cycle_s.is_finite() && self.peel_cycle_s >= 0.0) {
+            return Err(format!(
+                "peel cycle {} s must be non-negative",
+                self.peel_cycle_s
+            ));
+        }
+        Ok(())
+    }
+
     /// Per-layer motion time (seconds) for **this machine**, reading the resin's lift numbers only
     /// when the machine actually performs a lift.
     ///
@@ -468,6 +554,47 @@ pub enum ProfileError {
         kind: &'static str,
         id: String,
     },
+    #[error("{kind} profile `{id}` is invalid: {reason}")]
+    Invalid {
+        kind: &'static str,
+        id: String,
+        reason: String,
+    },
+}
+
+impl ProfileFile {
+    /// Every problem [`PrinterProfile::validate`] / [`PrintSettings::validate`] finds in this file.
+    pub fn problems(&self) -> Vec<ProfileError> {
+        let bad = |kind, id: &ProfileId, r: Result<(), String>| {
+            r.err().map(|reason| ProfileError::Invalid {
+                kind,
+                id: id.0.clone(),
+                reason,
+            })
+        };
+        let printers = self
+            .printers
+            .iter()
+            .filter_map(|p| bad("printer", &p.meta.id, p.validate()));
+        let resins = self
+            .resins
+            .iter()
+            .filter_map(|r| bad("resin", &r.meta.id, r.base.validate()));
+        let prints = self
+            .prints
+            .iter()
+            .filter_map(|p| bad("print", &p.meta.id, p.settings.validate()));
+        printers.chain(resins).chain(prints).collect()
+    }
+
+    /// Drop every profile that fails validation, returning what was dropped (for a warning).
+    fn retain_valid(&mut self) -> Vec<ProfileError> {
+        let problems = self.problems();
+        self.printers.retain(|p| p.validate().is_ok());
+        self.resins.retain(|r| r.base.validate().is_ok());
+        self.prints.retain(|p| p.settings.validate().is_ok());
+        problems
+    }
 }
 
 /// In-memory store of all known profiles, resolved by id with source precedence.
@@ -486,12 +613,23 @@ impl ProfileRegistry {
     /// A registry preloaded with the bundled (Elegoo) profiles.
     pub fn with_bundled() -> Self {
         let mut r = Self::new();
-        r.merge_file(bundled::bundled_file(), ProfileSource::Bundled);
+        let rejected = r.merge_file(bundled::bundled_file(), ProfileSource::Bundled);
+        debug_assert!(
+            rejected.is_empty(),
+            "bundled profiles must validate: {rejected:?}"
+        );
         r
     }
 
-    /// Merge a parsed file, tagging every profile with `source` and applying precedence.
-    pub fn merge_file(&mut self, mut file: ProfileFile, source: ProfileSource) {
+    /// Merge a parsed file, tagging every profile with `source` and applying precedence. Profiles
+    /// that fail validation are skipped and returned, so one bad entry in a stored or shared file
+    /// can't take the rest down with it (or reach the slicer).
+    pub fn merge_file(
+        &mut self,
+        mut file: ProfileFile,
+        source: ProfileSource,
+    ) -> Vec<ProfileError> {
+        let rejected = file.retain_valid();
         for mut p in file.printers.drain(..) {
             p.meta.source = source;
             self.insert_printer(p);
@@ -504,9 +642,11 @@ impl ProfileRegistry {
             pr.meta.source = source;
             self.insert_print(pr);
         }
+        rejected
     }
 
-    /// Import a TOML string (single profile or bundle) as a user/community source.
+    /// Import a TOML string (single profile or bundle) as a user/community source. All or nothing:
+    /// a file with any invalid profile is refused with the first problem, rather than half-imported.
     pub fn import_str(
         &mut self,
         toml_str: &str,
@@ -514,6 +654,9 @@ impl ProfileRegistry {
     ) -> Result<(), ProfileError> {
         let file: ProfileFile =
             toml::from_str(toml_str).map_err(|e| ProfileError::Parse(e.to_string()))?;
+        if let Some(problem) = file.problems().into_iter().next() {
+            return Err(problem);
+        }
         self.merge_file(file, source);
         Ok(())
     }
@@ -826,6 +969,45 @@ mod tests {
         {
             assert_eq!(p.mirror, Mirror::X, "{}", p.meta.id);
         }
+    }
+
+    /// Every bundled profile passes the same validation an import does (release builds don't run
+    /// the `debug_assert` in `with_bundled`, so this is the check that counts).
+    #[test]
+    fn bundled_profiles_validate() {
+        let problems = bundled::bundled_file().problems();
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// Garbage hardware or settings are refused at import, with the reason, and nothing is merged.
+    #[test]
+    fn invalid_profiles_are_refused_on_import() {
+        let reg = ProfileRegistry::with_bundled();
+        let mut bad = reg.printers().next().unwrap().clone();
+        bad.meta.id = ProfileId("user/broken".into());
+        bad.resolution = Resolution::new(0, 1_000_000);
+        let toml = toml::to_string(&ProfileFile {
+            printers: vec![bad],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut fresh = ProfileRegistry::with_bundled();
+        let err = fresh.import_str(&toml, ProfileSource::User).unwrap_err();
+        assert!(matches!(err, ProfileError::Invalid { .. }), "{err}");
+        assert!(
+            fresh.printer("user/broken").is_none(),
+            "nothing half-imported"
+        );
+
+        let mut s = reg.resins().next().unwrap().base;
+        s.layer_height_um = 0;
+        assert!(s.validate().is_err());
+        s.layer_height_um = 50;
+        s.anti_alias = oni_types::AntiAlias::Grayscale { samples: 255 };
+        assert!(s.validate().is_err());
+        s.anti_alias = oni_types::AntiAlias::Grayscale { samples: 8 };
+        s.exposure.normal_s = f32::NAN;
+        assert!(s.validate().is_err());
     }
 
     #[test]

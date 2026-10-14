@@ -14,7 +14,8 @@ oni-profiles = { workspace = true }
 thiserror = { workspace = true }
 serde_json = "1"
 png = "0.18"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+# CRC-32 for the NanoDLP archive (`zipstream`): SIMD-accelerated, no_std, already in the tree via png.
+crc32fast = "1"
 # Encrypted-CTB container: AES-256-CBC (settings + signature) and SHA-256 (signature digest).
 # Pure-Rust RustCrypto, MIT/Apache-2.0, no_std- + wasm-compatible (no getrandom), so oni-formats
 # stays wasm-clean. Pinned to the stable cipher-0.4 API generation.
@@ -23,6 +24,8 @@ cbc = { version = "0.2", features = ["alloc"] }
 sha2 = "0.11"
 
 [dev-dependencies]
+# Reads our streamed NanoDLP archives back in tests, as an independent ZIP implementation.
+zip = { version = "9", default-features = false }
 # MIT-licensed reference encoder, used ONLY to byte-diff our GOO output in tests.
 # Not a runtime dependency — nothing in `src/` references it.
 goo = "0.1.1"

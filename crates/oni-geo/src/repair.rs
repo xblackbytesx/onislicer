@@ -349,6 +349,10 @@ const SLIVER_REL: f32 = 1e-6;
 /// have shells of comparable size, while sculpt/boolean debris is orders of magnitude smaller (≤1 mm
 /// on a 100 mm model). Never fires on a single-shell mesh.
 const NOISE_SHELL_REL: f32 = 0.01;
+/// Largest hole rim (vertices) ear clipping is attempted on. Ear clipping as written is O(n³) per
+/// rim, which is instant for the holes a modelling slip leaves but would hang on the open bottom of
+/// a raw scan (tens of thousands of rim vertices). Past this, the centroid fan closes it in O(n).
+const EAR_CLIP_MAX_RIM: usize = 2048;
 
 /// Weld tolerance for this mesh (absolute mm), from [`WELD_REL`].
 fn weld_tol(mesh: &Mesh) -> f32 {
@@ -558,26 +562,29 @@ fn boundary_loops(faces: &[[u32; 3]], edges: &HashMap<(u32, u32), Vec<usize>>) -
             }
         }
     }
+    // Walk from each rim vertex in id order: deterministic (a HashMap's iteration order is random
+    // per process, which made repair output differ run to run) and a single pass over the starts,
+    // where re-scanning the whole map for the next unvisited edge cost O(loops × rim vertices).
+    let mut starts: Vec<u32> = next.keys().copied().collect();
+    starts.sort_unstable();
     let mut loops: Vec<Vec<u32>> = Vec::new();
-    loop {
-        let start = next
-            .iter()
-            .find_map(|(&k, v)| if v.is_empty() { None } else { Some(k) });
-        let Some(start) = start else { break };
-        let mut lp: Vec<u32> = Vec::new();
-        let mut cur = start;
-        let mut guard = 0usize;
-        while let Some(v) = next.get_mut(&cur) {
-            let Some(nxt) = v.pop() else { break };
-            lp.push(cur);
-            cur = nxt;
-            guard += 1;
-            if cur == start || guard > 10_000_000 {
-                break;
+    for start in starts {
+        while next.get(&start).is_some_and(|v| !v.is_empty()) {
+            let mut lp: Vec<u32> = Vec::new();
+            let mut cur = start;
+            let mut guard = 0usize;
+            while let Some(v) = next.get_mut(&cur) {
+                let Some(nxt) = v.pop() else { break };
+                lp.push(cur);
+                cur = nxt;
+                guard += 1;
+                if cur == start || guard > 10_000_000 {
+                    break;
+                }
             }
-        }
-        if lp.len() >= 3 {
-            loops.push(lp);
+            if lp.len() >= 3 {
+                loops.push(lp);
+            }
         }
     }
     loops
@@ -803,7 +810,10 @@ fn fill_holes(faces: &mut Vec<[u32; 3]>, positions: &mut Vec<Vec3>) -> usize {
         if lp.len() < 3 {
             continue;
         }
-        match ear_clip(lp, positions) {
+        let clipped = (lp.len() <= EAR_CLIP_MAX_RIM)
+            .then(|| ear_clip(lp, positions))
+            .flatten();
+        match clipped {
             Some(tris) => faces.extend(tris),
             None => {
                 let c = lp.iter().map(|&i| positions[i as usize]).sum::<Vec3>() / lp.len() as f32;

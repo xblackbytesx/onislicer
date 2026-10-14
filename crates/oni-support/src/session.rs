@@ -37,6 +37,8 @@ impl SupportSession {
         if model.mesh.is_empty() {
             return Err(SupportError::EmptyModel);
         }
+        // Every tunable bounds some loop below; a config from a damaged file must not hang us.
+        let cfg = &cfg.clamped();
         // Voxelize once: islands + all routing collision queries run against this (robust on
         // imperfect meshes), so nothing slips through the model.
         let grid = SolidGrid::build(model);

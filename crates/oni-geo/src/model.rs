@@ -9,6 +9,7 @@ use crate::mesh::{Aabb, Mesh};
 use crate::support::SupportStructure;
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// A cylindrical drain hole, as a **world-space** capsule segment `a → b` of radius `radius_mm`. The
 /// slicer erases this volume from each layer's bitmap (raster subtraction), connecting a hollow cavity
@@ -98,16 +99,23 @@ impl Infill {
     }
 }
 
-/// A mesh with a placement transform and an (optional, v1-empty) support structure.
+/// A mesh with a placement transform plus everything attached to it for slicing.
+///
+/// The heavy parts (`mesh`, `hollow_shell`, `supports`) are **shared, immutable** `Arc`s. A model is
+/// rebuilt from the app's scene objects on every edit and handed to background jobs, and undo keeps
+/// whole-scene snapshots; owning the triangle data would deep-copy every mesh each time (hundreds
+/// of MB per copy on a detailed sculpt). Anything that does need to change geometry builds a new
+/// mesh, or goes through `Arc::make_mut`, which copies only when the data is actually shared.
 #[derive(Debug, Clone)]
 pub struct PositionedModel {
-    pub mesh: Mesh,
+    pub mesh: Arc<Mesh>,
     pub transform: Mat4,
-    /// Reserved for Phase 6. `None` in v1. Pre-supported imported meshes need nothing here.
-    pub supports: Option<SupportStructure>,
+    /// Generated supports + raft (world space). `None` = unsupported; pre-supported imported meshes
+    /// need nothing here (their supports are part of `mesh`).
+    pub supports: Option<Arc<SupportStructure>>,
     /// Inner shell from hollowing, in the **same (local) frame as `mesh`** — so it's transformed by
     /// `transform` alongside the base mesh (unlike `supports.solids`, which are already world-space).
-    pub hollow_shell: Option<Mesh>,
+    pub hollow_shell: Option<Arc<Mesh>>,
     /// Drain holes (world space) to subtract from the sliced layers. Not geometry — `world_triangles`
     /// ignores them; the slicer reads them directly.
     pub drain_holes: Vec<DrainHole>,
@@ -118,9 +126,9 @@ pub struct PositionedModel {
 }
 
 impl PositionedModel {
-    pub fn new(mesh: Mesh) -> Self {
+    pub fn new(mesh: impl Into<Arc<Mesh>>) -> Self {
         Self {
-            mesh,
+            mesh: mesh.into(),
             transform: Mat4::IDENTITY,
             supports: None,
             hollow_shell: None,
@@ -301,20 +309,43 @@ impl PositionedModel {
 /// `scale` is **per axis** (`Vec3::splat(s)` = the old uniform behaviour) and is applied **before**
 /// the rotation, so its components always stretch the model's own axes — rotating a non-uniformly
 /// scaled model turns the stretched shape rather than re-mapping which axis is stretched.
-pub fn place_on_plate(mesh: Mesh, scale: Vec3, rot_rad: [f32; 3], offset: Vec3) -> PositionedModel {
-    let mut m = PositionedModel::new(mesh);
-    // The transform is still identity here, so the local box *is* the world box — read it directly
-    // rather than paying `world_aabb`'s full vertex pass for the same answer.
-    if let Some(bb) = m.mesh.aabb() {
-        // Center the bounding-box center at the origin so scale/rotate pivot about the object's
-        // center; `drop_to_plate` below re-seats it on the plate afterward.
-        m.translate(-bb.center());
+pub fn place_on_plate(
+    mesh: impl Into<Arc<Mesh>>,
+    scale: Vec3,
+    rot_rad: [f32; 3],
+    offset: Vec3,
+) -> PositionedModel {
+    let mesh = mesh.into();
+    let transform = placement_transform(&mesh, scale, rot_rad, offset);
+    PositionedModel {
+        transform,
+        ..PositionedModel::new(mesh)
     }
-    m.scale(scale.max(Vec3::splat(0.0001)));
-    m.rotate_euler(rot_rad[0], rot_rad[1], rot_rad[2]);
-    m.drop_to_plate();
-    m.translate(offset);
-    m
+}
+
+/// The transform [`place_on_plate`] would give `mesh`, without building a [`PositionedModel`].
+///
+/// For callers that only need the matrix (mapping a click into the object's frame, placing a
+/// marker): it still costs one pass over the vertices, since seating the model on the plate depends
+/// on its rotated extent, but it never touches anything else.
+pub fn placement_transform(mesh: &Mesh, scale: Vec3, rot_rad: [f32; 3], offset: Vec3) -> Mat4 {
+    // Center the bounding-box center at the origin so scale/rotate pivot about the object's center.
+    // The local box is the right one to read: nothing has been applied yet.
+    let center = mesh.aabb().map(|bb| bb.center()).unwrap_or(Vec3::ZERO);
+    let rot = Quat::from_euler(glam::EulerRot::XYZ, rot_rad[0], rot_rad[1], rot_rad[2]);
+    let m = Mat4::from_quat(rot)
+        * Mat4::from_scale(scale.max(Vec3::splat(0.0001)))
+        * Mat4::from_translation(-center);
+    // Drop onto the plate: the lowest *transformed vertex* goes to z = 0 (see `world_aabb` for why
+    // the corners of the local box would seat a rotated model too high).
+    let min_z = mesh
+        .triangles
+        .iter()
+        .flat_map(|t| t.vertices)
+        .map(|v| m.transform_point3(v).z)
+        .fold(f32::INFINITY, f32::min);
+    let drop = if min_z.is_finite() { -min_z } else { 0.0 };
+    Mat4::from_translation(offset + Vec3::new(0.0, 0.0, drop)) * m
 }
 
 #[cfg(test)]
@@ -394,7 +425,7 @@ mod tests {
         );
 
         // A nested shell is a cavity, not more material: 1000 − 216 = 784 mm³ of wall.
-        m.hollow_shell = Some(box_mesh(Vec3::splat(6.0)));
+        m.hollow_shell = Some(box_mesh(Vec3::splat(6.0)).into());
         assert!(
             (m.cured_volume_mm3() - 784.0).abs() < 1e-2,
             "got {}",
@@ -413,10 +444,13 @@ mod tests {
         m.infill = None;
 
         // Supports are world-space and add on top.
-        m.supports = Some(crate::support::SupportStructure {
-            solids: vec![box_mesh(Vec3::splat(2.0))], // 8 mm³
-            ..Default::default()
-        });
+        m.supports = Some(
+            crate::support::SupportStructure {
+                solids: vec![box_mesh(Vec3::splat(2.0))], // 8 mm³
+                ..Default::default()
+            }
+            .into(),
+        );
         assert!((m.cured_volume_mm3() - 792.0).abs() < 1e-2);
     }
 

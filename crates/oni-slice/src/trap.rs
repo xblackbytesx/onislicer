@@ -337,11 +337,14 @@ fn full_world_aabb(models: &[PositionedModel]) -> Option<Aabb> {
 fn shifted_up(m: &PositionedModel, dz: f32) -> PositionedModel {
     let mut m = m.clone();
     m.translate(Vec3::new(0.0, 0.0, dz));
-    if let Some(sup) = m.supports.as_mut() {
+    if let Some(sup) = m.supports.as_ref() {
+        // Only the solids are sliced, so only they are carried over (moved): the shared structure
+        // itself stays untouched, and the tips/pillars/points aren't copied for nothing.
         let t = glam::Mat4::from_translation(Vec3::new(0.0, 0.0, dz));
-        for solid in &mut sup.solids {
-            *solid = solid.transformed(&t);
-        }
+        m.supports = Some(std::sync::Arc::new(oni_geo::SupportStructure {
+            solids: sup.solids.iter().map(|s| s.transformed(&t)).collect(),
+            ..Default::default()
+        }));
     }
     for hole in &mut m.drain_holes {
         hole.a.z += dz;
@@ -1173,7 +1176,7 @@ mod tests {
         let outer = box_mesh(Vec3::ZERO, Vec3::splat(10.0));
         let inner = box_mesh(Vec3::splat(2.0), Vec3::splat(6.0)); // cavity [2,8]³
         let mut pm = PositionedModel::new(outer);
-        pm.hollow_shell = Some(inner);
+        pm.hollow_shell = Some(inner.into());
 
         let traps = detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default());
         assert_eq!(traps.len(), 1, "sealed hollow cavity must be flagged");
@@ -1229,11 +1232,14 @@ mod tests {
         let outer = box_mesh(Vec3::new(10.0, 0.0, 0.0), Vec3::splat(10.0));
         let inner = box_mesh(Vec3::new(12.0, 2.0, 2.0), Vec3::splat(6.0));
         let mut pm = PositionedModel::new(outer);
-        pm.hollow_shell = Some(inner);
-        pm.supports = Some(oni_geo::support::SupportStructure {
-            solids,
-            ..Default::default()
-        });
+        pm.hollow_shell = Some(inner.into());
+        pm.supports = Some(
+            oni_geo::support::SupportStructure {
+                solids,
+                ..Default::default()
+            }
+            .into(),
+        );
 
         let traps = detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default());
         assert_eq!(
@@ -1306,7 +1312,7 @@ mod tests {
         let outer = box_mesh(Vec3::ZERO, Vec3::splat(20.0));
         let inner = box_mesh(Vec3::splat(2.0), Vec3::splat(16.0));
         let mut pm = PositionedModel::new(outer);
-        pm.hollow_shell = Some(inner);
+        pm.hollow_shell = Some(inner.into());
         pm.drain_holes.push(oni_geo::DrainHole {
             a: Vec3::new(10.0, 10.0, 20.5),
             b: Vec3::new(10.0, 10.0, 10.0),
@@ -1458,10 +1464,13 @@ mod tests {
             box_mesh(Vec3::new(0.4, 0.4, 11.4), Vec3::new(2.7, 2.7, 0.6)),
         ];
         let mut pm = PositionedModel::new(box_mesh(Vec3::new(10.0, 0.0, 0.0), Vec3::splat(10.0)));
-        pm.supports = Some(oni_geo::support::SupportStructure {
-            solids: walls,
-            ..Default::default()
-        });
+        pm.supports = Some(
+            oni_geo::support::SupportStructure {
+                solids: walls,
+                ..Default::default()
+            }
+            .into(),
+        );
         let report = detect_preflight(std::slice::from_ref(&pm), &TrapParams::default());
         assert!(
             report.cups.is_empty(),
@@ -1561,10 +1570,13 @@ mod tests {
 
         // A pillar from the plate (z=0) up into the floater grounds it.
         let pillar = box_mesh(Vec3::new(2.5, 2.5, 0.0), Vec3::new(1.0, 1.0, 5.5));
-        pm.supports = Some(oni_geo::support::SupportStructure {
-            solids: vec![pillar],
-            ..Default::default()
-        });
+        pm.supports = Some(
+            oni_geo::support::SupportStructure {
+                solids: vec![pillar],
+                ..Default::default()
+            }
+            .into(),
+        );
         assert!(
             detect_preflight(std::slice::from_ref(&pm), &TrapParams::default())
                 .islands

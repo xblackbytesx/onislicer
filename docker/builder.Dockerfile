@@ -10,7 +10,7 @@
 # headless CLI for Linux/Windows and verifies the wasm gate. The GUI builds natively
 # (`make app`) or on a macOS CI runner at release time. See AGENTS.md > Build system.
 
-FROM rust:1.92-bookworm
+FROM rust:1.99-bookworm
 
 ARG ZIG_VERSION=0.13.0
 
@@ -29,8 +29,8 @@ RUN set -eux; \
     rm /tmp/zig.tar.xz; \
     zig version
 
-# Pinned for reproducibility. 0.22.x requires rustc >= 1.88 (matches the base image).
-RUN cargo install cargo-zigbuild --version 0.22.3 --locked
+# Pinned for reproducibility. 0.23.x requires rustc >= 1.88 (the base image is newer).
+RUN cargo install cargo-zigbuild --version 0.23.4 --locked
 
 RUN rustup target add \
     x86_64-unknown-linux-gnu \

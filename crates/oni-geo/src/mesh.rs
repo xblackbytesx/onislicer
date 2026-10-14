@@ -76,10 +76,9 @@ impl Mesh {
 
     /// Bounding box, or `None` for an empty mesh.
     pub fn aabb(&self) -> Option<Aabb> {
-        let mut iter = self.triangles.iter();
-        let first = iter.next()?;
+        let first = self.triangles.first()?;
         let mut bb = Aabb::from_point(first.vertices[0]);
-        for t in self.triangles.iter() {
+        for t in &self.triangles {
             for v in t.vertices {
                 bb.expand(v);
             }

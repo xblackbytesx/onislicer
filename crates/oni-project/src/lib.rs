@@ -22,11 +22,12 @@
 
 use glam::{Mat4, Vec3};
 use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
-use oni_geo::{place_on_plate, Mesh, Triangle};
+use oni_geo::{placement_transform, Mesh, Triangle};
 use oni_profiles::PrintSettings;
 use oni_types::FormatId;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, Write};
+use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -53,7 +54,8 @@ pub struct SupportData {
 #[derive(Clone, Debug)]
 pub struct ProjectObject {
     pub name: String,
-    pub mesh: Mesh,
+    /// Shared so saving a scene doesn't copy every mesh just to serialize it.
+    pub mesh: Arc<Mesh>,
     pub rotation_deg: [f32; 3],
     /// Per-axis scale (percent of imported size), in the model's own frame. Equal components = a
     /// uniform scale. See [`MetaObject::scale_pct_xyz`] for how this stays compatible with files
@@ -83,6 +85,57 @@ pub struct ProjectObject {
     /// Locked against transforms (move/rotate/scale) so it can't be nudged by accident. Persisted so
     /// a locked object stays locked across save/load.
     pub locked: bool,
+}
+
+impl ProjectObject {
+    /// Pull every number from the file into a usable range, dropping what can't be repaired.
+    ///
+    /// A project is a shareable file, and these values bound loops and allocations downstream (a
+    /// support coordinate of 1e30 mm stalls raft generation; a 1e30 % scale puts the model at
+    /// infinity). Stored supports that fail the check are dropped rather than clamped: they are a
+    /// derived result, and regenerating them is always possible and always correct.
+    fn sanitized(mut self) -> Self {
+        use oni_geo::support::{sane_point, MAX_COORD_MM};
+        let finite3 = |v: [f32; 3]| v.iter().all(|x| x.is_finite() && x.abs() <= MAX_COORD_MM);
+        if !finite3(self.rotation_deg) {
+            self.rotation_deg = [0.0; 3];
+        }
+        if !finite3(self.position_mm) {
+            self.position_mm = [0.0; 3];
+        }
+        for s in &mut self.scale_pct {
+            *s = if s.is_finite() && *s > 0.0 {
+                s.clamp(0.01, 100_000.0)
+            } else {
+                100.0
+            };
+        }
+        self.hollow_wall_mm = self
+            .hollow_wall_mm
+            .filter(|w| w.is_finite() && *w > 0.0 && *w <= 100.0);
+        self.drain_holes.retain(|d| {
+            sane_point(Vec3::from(d.point))
+                && sane_point(Vec3::from(d.dir))
+                && d.radius_mm.is_finite()
+                && (0.0..=100.0).contains(&d.radius_mm)
+                && d.length_mm.is_finite()
+                && (0.0..=1000.0).contains(&d.length_mm)
+        });
+        self.infill = self.infill.filter(|f| {
+            f.cell_mm.is_finite()
+                && (0.1..=1000.0).contains(&f.cell_mm)
+                && f.strut_mm.is_finite()
+                && (0.01..=1000.0).contains(&f.strut_mm)
+        });
+        self.support = self.support.filter(|s| s.structure.is_sane()).map(|mut s| {
+            s.config = s.config.clamped();
+            s.structure.raft = s.structure.raft.map(|r| r.clamped());
+            s
+        });
+        self.support_cfg = self.support_cfg.map(SupportConfig::clamped);
+        self.support_edits = self.support_edits.sanitized();
+        self
+    }
 }
 
 /// A full slicing project.
@@ -236,12 +289,15 @@ pub fn save<W: Write + Seek>(project: &Project, writer: W) -> Result<(), Project
         opts,
     )?;
     write_part(&mut zip, "_rels/.rels", RELS.as_bytes(), opts)?;
-    write_part(
-        &mut zip,
-        "3D/3dmodel.model",
-        model_xml(project).as_bytes(),
-        opts,
-    )?;
+    // Streamed into the zip rather than built as one String first: the XML for a detailed mesh runs
+    // to hundreds of MB, which used to exist in memory in full before compression even started.
+    zip.start_file("3D/3dmodel.model", opts)
+        .map_err(|e| ProjectError::Zip(e.to_string()))?;
+    {
+        let mut w = std::io::BufWriter::new(&mut zip);
+        write_model_xml(project, &mut w).map_err(|e| ProjectError::Io(e.to_string()))?;
+        w.flush().map_err(|e| ProjectError::Io(e.to_string()))?;
+    }
     let json = serde_json::to_string_pretty(&Meta::from_project(project))
         .map_err(|e| ProjectError::Json(e.to_string()))?;
     write_part(&mut zip, "Metadata/onislicer.json", json.as_bytes(), opts)?;
@@ -249,10 +305,30 @@ pub fn save<W: Write + Seek>(project: &Project, writer: W) -> Result<(), Project
     Ok(())
 }
 
-/// Convenience: save to a filesystem path.
+/// Save to a filesystem path, **atomically**: the package is written to a hidden temporary sibling,
+/// synced, and renamed over `path` only once complete. Writing in place meant a crash, a full disk
+/// or a failed write mid-save truncated the user's only copy of their project.
 pub fn save_path(project: &Project, path: impl AsRef<std::path::Path>) -> Result<(), ProjectError> {
-    let file = std::fs::File::create(path).map_err(|e| ProjectError::Io(e.to_string()))?;
-    save(project, file)
+    let path = path.as_ref();
+    let io = |e: std::io::Error| ProjectError::Io(format!("{}: {e}", path.display()));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "project".into());
+    let tmp = path.with_file_name(format!(".{name}.partial"));
+    let result = (|| {
+        let file = std::fs::File::create(&tmp).map_err(io)?;
+        let mut buf = std::io::BufWriter::new(file);
+        save(project, &mut buf)?;
+        let file = buf.into_inner().map_err(|e| io(e.into_error()))?;
+        file.sync_all().map_err(io)?;
+        drop(file);
+        std::fs::rename(&tmp, path).map_err(io)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn write_part<W: Write + Seek>(
@@ -268,53 +344,51 @@ fn write_part<W: Write + Seek>(
     Ok(())
 }
 
-fn model_xml(project: &Project) -> String {
-    let mut s = String::new();
-    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    s.push_str("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
-    s.push_str(" <resources>\n");
+fn write_model_xml(project: &Project, s: &mut impl Write) -> std::io::Result<()> {
+    writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+    writeln!(s, "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">")?;
+    writeln!(s, " <resources>")?;
     for (i, obj) in project.objects.iter().enumerate() {
-        s.push_str(&format!(
-            "  <object id=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n",
-            i + 1
-        ));
+        writeln!(s, "  <object id=\"{}\" type=\"model\">", i + 1)?;
+        writeln!(s, "   <mesh>\n    <vertices>")?;
         for t in &obj.mesh.triangles {
             for v in t.vertices {
-                s.push_str(&format!(
-                    "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n",
+                writeln!(
+                    s,
+                    "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>",
                     v.x, v.y, v.z
-                ));
+                )?;
             }
         }
-        s.push_str("    </vertices>\n    <triangles>\n");
+        writeln!(s, "    </vertices>\n    <triangles>")?;
         for k in 0..obj.mesh.triangles.len() {
             let b = k * 3;
-            s.push_str(&format!(
-                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
+            writeln!(
+                s,
+                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>",
                 b,
                 b + 1,
                 b + 2
-            ));
+            )?;
         }
-        s.push_str("    </triangles>\n   </mesh>\n  </object>\n");
+        writeln!(s, "    </triangles>\n   </mesh>\n  </object>")?;
     }
-    s.push_str(" </resources>\n <build>\n");
+    writeln!(s, " </resources>\n <build>")?;
     for (i, obj) in project.objects.iter().enumerate() {
-        let m = place_on_plate(
-            obj.mesh.clone(),
+        let m = placement_transform(
+            &obj.mesh,
             Vec3::from(obj.scale_pct) / 100.0,
             rot_rad(obj),
             Vec3::new(obj.position_mm[0], obj.position_mm[1], obj.position_mm[2]),
-        )
-        .transform;
-        s.push_str(&format!(
-            "  <item objectid=\"{}\" transform=\"{}\"/>\n",
+        );
+        writeln!(
+            s,
+            "  <item objectid=\"{}\" transform=\"{}\"/>",
             i + 1,
             transform_3mf(m)
-        ));
+        )?;
     }
-    s.push_str(" </build>\n</model>\n");
-    s
+    writeln!(s, " </build>\n</model>")
 }
 
 fn rot_rad(o: &ProjectObject) -> [f32; 3] {
@@ -353,7 +427,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
         .zip(meta.objects)
         .map(|(mesh, m)| ProjectObject {
             name: m.name,
-            mesh,
+            mesh: Arc::new(mesh),
             rotation_deg: m.rotation_deg,
             scale_pct: m.scale_pct_xyz.unwrap_or([m.scale_pct; 3]),
             scale_locked: m.scale_locked,
@@ -366,6 +440,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             support_edits: m.support_edits,
             locked: m.locked,
         })
+        .map(ProjectObject::sanitized)
         .collect();
 
     Ok(Project {
@@ -401,22 +476,40 @@ pub fn import_3mf_path(
     import_3mf(file)
 }
 
+/// Most bytes one package part may decompress to. Real model parts reach hundreds of MB for a
+/// dense sculpt; the cap exists for the hostile case, a few KB of zip that inflates to terabytes
+/// (a "zip bomb") and would otherwise be read straight into memory.
+const MAX_PART_BYTES: u64 = 2 << 30;
+
 fn read_part<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
 ) -> Result<String, ProjectError> {
-    let mut file = archive
+    let file = archive
         .by_name(name)
         .map_err(|e| ProjectError::Zip(format!("{name}: {e}")))?;
-    let mut s = String::new();
-    file.read_to_string(&mut s)
+    let too_big = || ProjectError::Zip(format!("{name}: larger than {MAX_PART_BYTES} bytes"));
+    // The declared size is only a hint (the header can lie), so the read is capped as well.
+    if file.size() > MAX_PART_BYTES {
+        return Err(too_big());
+    }
+    let mut s = String::with_capacity(file.size() as usize);
+    file.take(MAX_PART_BYTES + 1)
+        .read_to_string(&mut s)
         .map_err(|e| ProjectError::Io(e.to_string()))?;
+    if s.len() as u64 > MAX_PART_BYTES {
+        return Err(too_big());
+    }
     Ok(s)
 }
 
 /// Locate the 3MF model part (`3D/3dmodel.model`, or any `*.model`) and read it.
 fn read_model_part<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<String, ProjectError> {
-    let names: Vec<String> = archive.file_names().map(|s| s.to_string()).collect();
+    // zip 9 reports names that aren't valid UTF-8 as errors; such a part can't be the model anyway.
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(|s| s.ok().map(|s| s.into_owned()))
+        .collect();
     let model = names
         .iter()
         .find(|n| n.as_str() == "3D/3dmodel.model")
@@ -426,8 +519,25 @@ fn read_model_part<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<String
     read_part(archive, &model)
 }
 
-/// Parse one `<object>`'s `<mesh>` into a Mesh (local coordinates).
-fn object_to_mesh(object: &roxmltree::Node<'_, '_>) -> Option<Mesh> {
+/// Millimetres per unit of a 3MF `<model unit="…">` (the spec's six values; absent = millimetre).
+/// `None` for anything else, which is refused rather than guessed at.
+fn unit_scale(doc: &roxmltree::Document<'_>) -> Result<f32, ProjectError> {
+    let unit = doc.root_element().attribute("unit").unwrap_or("millimeter");
+    match unit {
+        "micron" => Ok(0.001),
+        "millimeter" => Ok(1.0),
+        "centimeter" => Ok(10.0),
+        "inch" => Ok(25.4),
+        "foot" => Ok(304.8),
+        "meter" => Ok(1000.0),
+        other => Err(ProjectError::Xml(format!("unknown 3MF unit `{other}`"))),
+    }
+}
+
+/// Parse one `<object>`'s `<mesh>` into a Mesh (local coordinates, millimetres). Triangles with a
+/// non-finite or out-of-range vertex index are skipped (`f32::from_str` happily accepts "NaN" and
+/// "inf", and a NaN that reaches the slicer's sorts can panic).
+fn object_to_mesh(object: &roxmltree::Node<'_, '_>, mm_per_unit: f32) -> Option<Mesh> {
     let mesh_node = object
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "mesh")?;
@@ -440,11 +550,9 @@ fn object_to_mesh(object: &roxmltree::Node<'_, '_>) -> Option<Mesh> {
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "vertex")
         {
-            verts.push(Vec3::new(
-                attr_f32(&v, "x"),
-                attr_f32(&v, "y"),
-                attr_f32(&v, "z"),
-            ));
+            verts.push(
+                Vec3::new(attr_f32(&v, "x"), attr_f32(&v, "y"), attr_f32(&v, "z")) * mm_per_unit,
+            );
         }
     }
     let mut tris = Vec::new();
@@ -462,7 +570,9 @@ fn object_to_mesh(object: &roxmltree::Node<'_, '_>) -> Option<Mesh> {
                 attr_usize(&t, "v3"),
             );
             if let (Some(va), Some(vb), Some(vc)) = (verts.get(a), verts.get(b), verts.get(c)) {
-                tris.push(Triangle::new(*va, *vb, *vc));
+                if va.is_finite() && vb.is_finite() && vc.is_finite() {
+                    tris.push(Triangle::new(*va, *vb, *vc));
+                }
             }
         }
     }
@@ -471,16 +581,18 @@ fn object_to_mesh(object: &roxmltree::Node<'_, '_>) -> Option<Mesh> {
 
 fn parse_meshes(xml: &str) -> Result<Vec<Mesh>, ProjectError> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| ProjectError::Xml(e.to_string()))?;
+    let scale = unit_scale(&doc)?;
     Ok(doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "object")
-        .filter_map(|o| object_to_mesh(&o))
+        .filter_map(|o| object_to_mesh(&o, scale))
         .collect())
 }
 
 /// Parse objects + `<build>` item transforms; returns meshes with their transforms baked in.
 fn parse_3mf_objects(xml: &str) -> Result<Vec<ImportedMesh>, ProjectError> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| ProjectError::Xml(e.to_string()))?;
+    let scale = unit_scale(&doc)?;
     let mut by_id: std::collections::HashMap<u32, Mesh> = std::collections::HashMap::new();
     let mut order: Vec<u32> = Vec::new();
     for object in doc
@@ -488,7 +600,7 @@ fn parse_3mf_objects(xml: &str) -> Result<Vec<ImportedMesh>, ProjectError> {
         .filter(|n| n.is_element() && n.tag_name().name() == "object")
     {
         if let Some(id) = object.attribute("id").and_then(|s| s.parse::<u32>().ok()) {
-            if let Some(mesh) = object_to_mesh(&object) {
+            if let Some(mesh) = object_to_mesh(&object, scale) {
                 if !mesh.is_empty() {
                     by_id.insert(id, mesh);
                     order.push(id);
@@ -509,10 +621,14 @@ fn parse_3mf_objects(xml: &str) -> Result<Vec<ImportedMesh>, ProjectError> {
             .and_then(|s| s.parse::<u32>().ok())
         {
             if let Some(mesh) = by_id.get(&oid) {
+                // The transform's translation is in model units too, so it scales with the mesh:
+                // conjugating by the unit scale keeps the item where its file put it.
                 let xform = item
                     .attribute("transform")
                     .map(parse_transform)
                     .unwrap_or(Mat4::IDENTITY);
+                let unit = Mat4::from_scale(Vec3::splat(scale));
+                let xform = unit * xform * unit.inverse();
                 out.push(ImportedMesh {
                     name: format!("object {oid}"),
                     mesh: mesh.transformed(&xform),
@@ -539,7 +655,7 @@ fn parse_transform(s: &str) -> Mat4 {
         .split_whitespace()
         .filter_map(|t| t.parse().ok())
         .collect();
-    if v.len() == 12 {
+    if v.len() == 12 && v.iter().all(|x| x.is_finite()) {
         Mat4::from_cols_array(&[
             v[0], v[1], v[2], 0.0, v[3], v[4], v[5], 0.0, v[6], v[7], v[8], 0.0, v[9], v[10],
             v[11], 1.0,
@@ -597,7 +713,7 @@ mod tests {
             format: FormatId::Goo,
             objects: vec![ProjectObject {
                 name: "part".into(),
-                mesh: Mesh::new(vec![
+                mesh: Arc::new(Mesh::new(vec![
                     Triangle::new(
                         Vec3::new(0.0, 0.0, 0.0),
                         Vec3::new(2.0, 0.0, 0.0),
@@ -608,7 +724,7 @@ mod tests {
                         Vec3::new(0.0, 2.0, 1.0),
                         Vec3::new(0.0, 0.0, 3.0),
                     ),
-                ]),
+                ])),
                 rotation_deg: [10.0, 0.0, 45.0],
                 scale_pct: [120.0, 80.0, 150.0],
                 scale_locked: false,
@@ -682,6 +798,54 @@ mod tests {
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
             slice_name_prefix: Some("alien-skull-plate-1".into()),
         }
+    }
+
+    /// Values a hostile or damaged file could carry are tamed on load instead of reaching loops.
+    #[test]
+    fn hostile_values_are_sanitized_on_load() {
+        let mut project = sample_project();
+        let o = &mut project.objects[0];
+        o.scale_pct = [1e30, -5.0, 100.0];
+        o.position_mm = [1e30, 0.0, 0.0];
+        if let Some(sd) = o.support.as_mut() {
+            sd.structure.pillars[0].base = Vec3::new(1e30, 0.0, 0.0);
+            sd.config.route_around_steps = u32::MAX;
+        }
+        o.support_cfg = Some(SupportConfig {
+            lift_mm: 1e30,
+            ..SupportConfig::default()
+        });
+        let mut cursor = Cursor::new(Vec::new());
+        save(&project, &mut cursor).unwrap();
+        cursor.set_position(0);
+        let o = load(cursor).unwrap().objects.remove(0);
+        assert_eq!(o.scale_pct, [100_000.0, 100.0, 100.0]);
+        assert_eq!(o.position_mm, [0.0; 3]);
+        assert!(
+            o.support.is_none(),
+            "an insane stored structure is dropped, not realized"
+        );
+        assert!(o.support_cfg.unwrap().lift_mm <= 200.0);
+    }
+
+    /// A 3MF in inches must import at 25.4× its numbers, transform translation included.
+    #[test]
+    fn import_3mf_honours_the_unit() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="inch" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+ <resources>
+  <object id="1" type="model"><mesh>
+   <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+   <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+  </mesh></object>
+ </resources>
+ <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 2 0 0"/></build>
+</model>"#;
+        let meshes = parse_3mf_objects(xml).unwrap();
+        let bb = meshes[0].mesh.aabb().unwrap();
+        assert!((bb.min.x - 50.8).abs() < 1e-3, "translated 2 in: {bb:?}");
+        assert!((bb.max.x - 76.2).abs() < 1e-3, "1 in wide: {bb:?}");
+        assert!(parse_3mf_objects(&xml.replace("inch", "furlong")).is_err());
     }
 
     #[test]

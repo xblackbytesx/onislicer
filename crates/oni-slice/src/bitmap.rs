@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The per-layer bitmap. Always 8bpp grayscale, row-major, top row first.
 
+use oni_types::Mirror;
+
 /// One layer's image: `width * height` bytes, 0 = uncured, 255 = fully cured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerBitmap {
@@ -60,14 +62,14 @@ impl LayerBitmap {
     pub fn lit_bounds(&self) -> Option<(u32, u32, u32, u32)> {
         let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
         let w = self.width as usize;
+        if w == 0 {
+            return None; // `chunks_exact(0)` would panic, and there is nothing to bound anyway
+        }
         // Scanning a 90+ Mpx panel byte-by-byte is the dominant cost of compensation, and most rows
         // are entirely blank, so reject those a machine word at a time before looking closer.
         for (y, row) in self.pixels.chunks_exact(w).enumerate() {
-            if row
-                .chunks_exact(8)
-                .all(|c| u64::from_ne_bytes(c.try_into().unwrap()) == 0)
-                && row[row.len() - row.len() % 8..].iter().all(|&p| p == 0)
-            {
+            let (words, tail) = row.as_chunks::<8>();
+            if words.iter().all(|c| u64::from_ne_bytes(*c) == 0) && tail.iter().all(|&p| p == 0) {
                 continue;
             }
             let Some(first) = row.iter().position(|&p| p != 0) else {
@@ -204,23 +206,35 @@ impl LayerBitmap {
         self.pixels.iter().filter(|&&p| p != 0).count()
     }
 
+    /// Apply the printer's optical mirror in place (a no-op for [`Mirror::None`]).
+    pub fn mirror(&mut self, m: Mirror) {
+        if m.flip_x() {
+            self.flip_x();
+        }
+        if m.flip_y() {
+            self.flip_y();
+        }
+    }
+
     /// Mirror horizontally in place.
     pub fn flip_x(&mut self) {
         let w = self.width as usize;
+        if w == 0 {
+            return;
+        }
         for row in self.pixels.chunks_exact_mut(w) {
             row.reverse();
         }
     }
 
-    /// Mirror vertically in place.
+    /// Mirror vertically in place. Swaps whole rows (a `memcpy`-speed `swap_with_slice`) rather than
+    /// bytes, which matters at 50-90 Mpx per layer.
     pub fn flip_y(&mut self) {
         let w = self.width as usize;
         let h = self.height as usize;
         for y in 0..h / 2 {
-            let (top, bottom) = (y * w, (h - 1 - y) * w);
-            for x in 0..w {
-                self.pixels.swap(top + x, bottom + x);
-            }
+            let (head, tail) = self.pixels.split_at_mut((h - 1 - y) * w);
+            head[y * w..(y + 1) * w].swap_with_slice(&mut tail[..w]);
         }
     }
 }
@@ -277,6 +291,17 @@ fn mark_dirty_flags(changes: &[bool], r: usize, out: &mut [bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flip_y_swaps_rows() {
+        let mut b = LayerBitmap::new(3, 3);
+        b.fill_span(0, 0, 2, 7);
+        b.set(1, 1, 9);
+        b.flip_y();
+        assert_eq!(&b.pixels[6..9], &[7, 7, 7], "top row moved to the bottom");
+        assert_eq!(b.get(1, 1), 9, "the middle row of an odd height stays put");
+        assert_eq!(&b.pixels[0..3], &[0, 0, 0]);
+    }
 
     #[test]
     fn fill_and_flip() {

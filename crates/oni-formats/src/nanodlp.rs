@@ -17,16 +17,18 @@
 //! documented, so **validate by importing into NanoDLP**. PNGs are stored uncompressed in the ZIP
 //! (already deflate-compressed). Like CTB, layers are buffered and the archive is built in `finish`.
 
+use crate::zipstream::ZipStream;
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
 use oni_slice::SlicedLayer;
 use oni_types::FormatId;
-use std::io::{Cursor, Seek, Write};
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use std::io::Write;
 
+/// Streams the archive: the metadata entries go out in `begin` (everything they need, including
+/// the layer count, is known by then), each layer's PNG goes out as it is sliced, and `finish`
+/// writes only the central directory. It used to keep every PNG in memory and then build the whole
+/// zip in a second buffer, so a print's entire output existed twice before a byte was written.
 pub struct NanoDlpWriter {
-    meta: Option<PrintArtifactMeta>,
-    layers: Vec<Vec<u8>>, // PNG bytes per layer
+    zip: Option<ZipStream>,
 }
 
 impl Default for NanoDlpWriter {
@@ -37,10 +39,7 @@ impl Default for NanoDlpWriter {
 
 impl NanoDlpWriter {
     pub fn new() -> Self {
-        Self {
-            meta: None,
-            layers: Vec::new(),
-        }
+        Self { zip: None }
     }
 }
 
@@ -49,80 +48,43 @@ impl FormatWriter for NanoDlpWriter {
         FormatId::NanoDlp
     }
 
-    fn begin(&mut self, meta: &PrintArtifactMeta, _out: &mut dyn Write) -> Result<(), FormatError> {
-        self.meta = Some(meta.clone());
+    fn begin(&mut self, meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), FormatError> {
+        let layers = meta.layer_count as usize;
+        let mut zip = ZipStream::new();
+        zip.add(out, "meta.json", meta_json().as_bytes())?;
+        zip.add(out, "plate.json", plate_json(meta, layers).as_bytes())?;
+        zip.add(out, "info.json", info_json(layers).as_bytes())?;
+        zip.add(out, "profile.json", profile_json(meta).as_bytes())?;
+        zip.add(out, "override.json", b"{}")?;
+        let preview = encode_gray_png(200, 100, &vec![24u8; 200 * 100])?;
+        zip.add(out, "3d.png", &preview)?;
+        self.zip = Some(zip);
         Ok(())
     }
 
-    fn write_layer(
-        &mut self,
-        layer: &SlicedLayer,
-        _out: &mut dyn Write,
-    ) -> Result<(), FormatError> {
+    fn write_layer(&mut self, layer: &SlicedLayer, out: &mut dyn Write) -> Result<(), FormatError> {
+        let zip = self
+            .zip
+            .as_mut()
+            .expect("NanoDlpWriter::begin must be called before write_layer");
         let png = encode_gray_png(
             layer.bitmap.width,
             layer.bitmap.height,
             &layer.bitmap.pixels,
         )?;
-        self.layers.push(png);
+        // NanoDLP numbers layers from 1.
+        zip.add(out, &format!("{}.png", layer.index + 1), &png)?;
         Ok(())
     }
 
     fn finish(&mut self, out: &mut dyn Write) -> Result<(), FormatError> {
-        let meta = self.meta.take().unwrap_or_else(|| unreachable!());
-        let layers = std::mem::take(&mut self.layers);
-
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut zip = ZipWriter::new(&mut cursor);
-            let json = SimpleFileOptions::default();
-            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-
-            put(&mut zip, "meta.json", meta_json().as_bytes(), json)?;
-            put(
-                &mut zip,
-                "plate.json",
-                plate_json(&meta, layers.len()).as_bytes(),
-                json,
-            )?;
-            put(
-                &mut zip,
-                "info.json",
-                info_json(layers.len()).as_bytes(),
-                json,
-            )?;
-            put(
-                &mut zip,
-                "profile.json",
-                profile_json(&meta).as_bytes(),
-                json,
-            )?;
-            put(&mut zip, "override.json", b"{}", json)?;
-
-            let preview = encode_gray_png(200, 100, &vec![24u8; 200 * 100])?;
-            put(&mut zip, "3d.png", &preview, stored)?;
-
-            for (i, png) in layers.iter().enumerate() {
-                put(&mut zip, &format!("{}.png", i + 1), png, stored)?;
-            }
-            zip.finish().map_err(|e| FormatError::Io(e.to_string()))?;
-        }
-        out.write_all(&cursor.into_inner())?;
+        let zip = self
+            .zip
+            .take()
+            .expect("NanoDlpWriter::begin must be called before finish");
+        zip.finish(out)?;
         Ok(())
     }
-}
-
-fn put<W: Write + Seek>(
-    zip: &mut ZipWriter<W>,
-    name: &str,
-    bytes: &[u8],
-    opts: SimpleFileOptions,
-) -> Result<(), FormatError> {
-    zip.start_file(name, opts)
-        .map_err(|e| FormatError::Io(e.to_string()))?;
-    zip.write_all(bytes)
-        .map_err(|e| FormatError::Io(e.to_string()))?;
-    Ok(())
 }
 
 /// Encode an 8-bit grayscale PNG to bytes.
@@ -194,6 +156,7 @@ mod tests {
     use oni_profiles::{ExposureSettings, LiftSettings, PrintSettings};
     use oni_slice::LayerBitmap;
     use oni_types::AntiAlias;
+    use std::io::Cursor;
     use zip::ZipArchive;
 
     fn sample_meta(layer_count: u32) -> PrintArtifactMeta {

@@ -1067,13 +1067,31 @@ we can *build* mac binaries from Linux, but **cannot codesign/notarize** without
 runner only at release; document `xattr -d com.apple.quarantine` for early adopters. The GUI for
 macOS additionally needs the macOS SDK/frameworks, so it is built on a mac runner, not via zigbuild.
 
-Toolchain is pinned in `rust-toolchain.toml` for reproducibility. **1.92.0** as of 2026-09,
-raised from 1.88 because egui 0.35 requires it.
+Toolchain is pinned in `rust-toolchain.toml` for reproducibility: **1.99.0** as of 2026-10 (raised
+from 1.92; egui 0.36 needs 1.95). The same version is pinned in four places that must move together:
+`rust-toolchain.toml`, `rust-version` in the workspace manifest, the `FROM rust:` line of
+`docker/builder.Dockerfile`, and the three `dtolnay/rust-toolchain@` steps in CI. **Zig stays at
+0.13.0 on purpose**: newer Zig changes the default glibc that `cargo-zigbuild` links the Linux CLI
+against, which would silently raise the minimum distro. Bump it only together with an explicit
+`--target x86_64-unknown-linux-gnu.<glibc>` and a check on an older system.
 
 **Dependency currency is now enforced by CI** (2026-09). A `Security audit` job installs
 `cargo-audit` and fails on any advisory affecting a locked dependency; before it existed, 96
 packages had drifted behind their latest release unnoticed. Vet a new hit before silencing it,
 and prefer a bump over `--ignore`.
+
+**Current GUI stack (2026-10):** egui/eframe/egui-wgpu **0.36**, wgpu **30**, egui-phosphor **0.14**,
+glam **0.34**. The step from 0.35 / wgpu 29 was small: wgpu 30 made `VertexState::buffers` a slice of
+`Option<VertexBufferLayout>`, egui 0.36 turned dropped files into `Arc<dyn DroppedFile>` (read the
+path with `.path()`), and glam 0.34 removed the deprecated `*_rh` camera constructors.
+`Camera::view_proj` now uses `glam::camera::rh::{proj::directx, view::look_at_mat4}`: wgpu wants
+NDC depth in [0, 1] with Y up, which is the `directx` module (`vulkan` flips Y, `opengl` maps depth
+to [-1, 1]). The test `view_proj_matches_the_pre_glam_034_formulas` reproduces the old glam 0.33
+maths and asserts the new matrices match, which is the check the earlier note asked for in place of
+an eyeball comparison. The `egui-phosphor` ceiling described below is gone (0.14 targets egui 0.36).
+The one `cargo audit` notice left is `ttf-parser` marked unmaintained (RUSTSEC-2026-0192), pulled in by
+winit's `wayland-csd-adwaita` feature for GNOME window decorations; informational only, and winit
+0.30.13 is the latest release.
 
 **The egui 0.29 to 0.35 / wgpu 22 to 29 migration (2026-09)** is worth recording because two of
 its constraints are not obvious:
@@ -1090,11 +1108,62 @@ its constraints are not obvious:
   the viewport overlay were untouched. Other renames: `Rounding` to `CornerRadius`, `Margin` to
   integer values, `Frame::none()` to `Frame::NONE`, `ui.close_menu()` to `ui.close()`,
   `ctx.style()`/`set_style` to the per-theme `all_styles_mut`.
-- **`Camera::view_proj` deliberately keeps glam's deprecated `*_rh` constructors** behind an
-  `#[allow(deprecated)]`. glam 0.33 replaced them with convention-named modules
-  (`camera::rh::proj::{opengl,vulkan,directx}`) that differ in NDC depth and Y direction; picking
-  the wrong one renders a plausible but subtly wrong viewport that no test catches. Migrate only
-  alongside a visual check.
+- *(Superseded 2026-10, see above.)* `Camera::view_proj` kept glam's deprecated `*_rh`
+  constructors because the convention-named replacements differ in NDC depth and Y direction and a
+  wrong pick renders a plausible but subtly wrong viewport.
+
+**Quality invariants (2026-10 audit).** Each of these fixed a real defect; keep them.
+
+- **Geometry is shared, never copied.** `PositionedModel::{mesh, hollow_shell, supports}` and the
+  app's `SceneObject::{mesh, hollow_shell, supports}` are `Arc`s. Undo snapshots, every
+  `rebuild`, background jobs and saves used to deep-copy every mesh (a 30-step history held 30
+  copies of each). Change geometry by building a new mesh, or through `Arc::make_mut`, which
+  copies only when shared. `SceneObject::transform()` (backed by `oni_geo::placement_transform`)
+  is the way to get a placement matrix; `positioned()` only when a model is actually needed.
+- **The plate volume is cached** in `App::plate_volume_mm3`, refreshed by `rebuild`; the Export tab
+  shows the estimate every frame and must not walk the triangles to do it.
+- **Mirror last.** `CpuSlicer::rasterize_into` composites unmirrored into one shared frame;
+  `MultiSlicer` then erases drain holes, applies X/Y compensation and mirrors once. Holes are
+  world-space, so carving them after the flip put them on the wrong side of a MirrorX panel (every
+  Elegoo printer), leaving cavities sealed. Pinned by `drain_holes_follow_the_model_on_a_mirrored_panel`.
+- **The slice driver is memory-bounded and overlapped.** Batches are sized from a 1 GiB budget (two
+  batches in flight) with a floor of one layer per worker thread, instead of a fixed 64 layers
+  (~6 GB on a 16K panel). With `parallel`, batch N encodes on the calling thread while batch N+1
+  slices on a scoped thread, so `compute_ns` and `encode_ns` overlap. Layers still reach the sink in
+  order. A job over 1,000,000 layers is refused as nonsense (an infinite or absurd extent).
+- **Writes are atomic.** `oni_core::slice_to_path` and `oni_project::save_path` write a hidden
+  `.<name>.partial` sibling, sync it and rename it into place; on any error the temp is removed and
+  the old file survives. A cancelled export no longer leaves a truncated print file behind.
+- **Untrusted input is bounded.** `PrinterProfile::validate` / `PrintSettings::validate` run on
+  import (all or nothing), on stored user profiles at startup (bad ones skipped and logged) and
+  before every slice (`CoreError::InvalidProfile`). Project loads pass through
+  `ProjectObject::sanitized` (`SupportConfig::clamped`, `Raft::clamped`,
+  `SupportStructure::is_sane`, `SupportEdits::sanitized`), because support numbers bound loops: a
+  raft margin of 1e30 made the grid walk stall. Zip parts are capped at 2 GiB decompressed. STL and
+  3MF loaders drop triangles with non-finite vertices; slicer sorts use `total_cmp`. 3MF honours
+  `unit` (inch, cm, ...).
+- **Determinism.** `thin_points` buckets in a `BTreeMap` and `repair`'s hole loops walk rim vertices
+  in id order, so the same input always gives the same supports and the same repaired mesh.
+- **A drag never rebuilds the plate.** While a transform is being dragged (a gizmo, or a numeric
+  field being dragged), `rebuild` runs once to split the dragged object into the scene's moving
+  layer (`Scene::moving_model`/`moving_lines`, with its gizmo), and every following frame only sets
+  `App::drag_delta = transform_now · t0⁻¹`, which the viewport applies through the per-draw
+  `object` uniform (also folded into the clip key, so the layer clip still cuts the moving object
+  correctly). The full rebuild (slicer, preview, estimate, support and hollow invalidation) runs once
+  when the drag ends (`update_scene`). The section cap is hidden mid-drag because the slicer is
+  stale. Typed values and clicks still rebuild immediately. Changes go through
+  `mark_live_transform()`; setting `needs_rebuild` from a drag handler would bring back the
+  per-frame rebuild.
+- **NanoDLP streams.** `zipstream::ZipStream` writes stored entries (size and CRC known up front, so
+  no data descriptors) straight to the output and keeps only the central-directory list; Zip64
+  records appear only when needed. The writer used to hold every layer PNG and then a second full
+  copy of the zip. `oni-formats` no longer depends on `zip` (dev-dependency only, to read the
+  output back in tests).
+- **No per-frame polling.** Waiting states use `request_repaint_after` (`POLL_INTERVAL`, or the exact
+  debounce deadline); jobs wake the UI themselves when they finish.
+- **CTB exposure tables carry the transition ramp** (plain CTB v2 has no header field for it). The
+  encrypted container writes `PerLayerSettings = 0`, so its board ignores the table; a real ramp
+  there needs `TransitionLayerCount` set, which wants a hardware check first.
 
 ## Format notes & gotchas
 
@@ -1344,7 +1413,7 @@ its constraints are not obvious:
   grid/box/marker — supports/raft are sliced via `positioned_for_slice`, so the playback shows them
   building too), drops the clip floor below the slab, and gates gizmos/tools off. *Island/print-failure flagging is deferred.*
   Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping the cut
-  face. GUI graphics: egui/eframe/egui-wgpu 0.35, wgpu 29 (see `oni-app/src/viewport.rs`).
+  face. GUI graphics: egui/eframe/egui-wgpu 0.36, wgpu 30 (see `oni-app/src/viewport.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
   by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked

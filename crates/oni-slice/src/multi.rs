@@ -78,30 +78,27 @@ impl Slicer for MultiSlicer {
     }
 
     fn slice_layer(&self, z_index: u32, params: &SliceParams) -> Result<SlicedLayer, SliceError> {
+        if params.layer_height_um == 0 {
+            return Err(SliceError::InvalidParams("layer height is zero".into()));
+        }
         let plane_z = (z_index as f32 + 0.5) * params.layer_height_mm();
-        let mut acc: Option<SlicedLayer> = None;
+        // Every object ORs straight into one frame: one panel-sized buffer per layer however many
+        // objects share the plate.
+        let mut bitmap = LayerBitmap::new(params.resolution.x, params.resolution.y);
         for s in &self.slicers {
             let (zmin, zmax) = s.z_extent_mm();
             if plane_z < zmin || plane_z > zmax {
                 continue; // object not present on this layer
             }
-            let layer = s.slice_layer(z_index, params)?;
-            match &mut acc {
-                None => acc = Some(layer),
-                Some(a) => or_into(&mut a.bitmap, &layer.bitmap),
-            }
+            s.rasterize_into(plane_z, params, &mut bitmap);
         }
-        let mut layer = acc.unwrap_or_else(|| SlicedLayer {
-            index: z_index,
-            z_um: z_index
-                .saturating_add(1)
-                .saturating_mul(params.layer_height_um),
-            bitmap: LayerBitmap::new(params.resolution.x, params.resolution.y),
-        });
         // Drain holes carve through the composited bitmap (so a hole can't be re-filled by another
-        // object's union).
+        // object's union). This has to happen **before** the mirror: the holes are world-space
+        // capsules mapped with `world_to_pixel`, so on a mirrored panel (every Elegoo printer is
+        // MirrorX) carving after the flip punched them through the opposite side of the plate and
+        // left the cavity sealed.
         if !self.drain_holes.is_empty() {
-            erase_drain_holes(&mut layer.bitmap, plane_z, params, &self.drain_holes);
+            erase_drain_holes(&mut bitmap, plane_z, params, &self.drain_holes);
         }
         // X/Y size compensation, last and on the **composited** layer — same reasoning as the drain
         // holes above. Compensating each object separately and then unioning would pull both back
@@ -109,8 +106,16 @@ impl Slicer for MultiSlicer {
         // (`erode(A) ∪ erode(B) ⊊ erode(A ∪ B)`). Running it after the holes is deliberate too: a
         // shrink of the solid correctly *enlarges* every hole, which is the fix users are after.
         let (rx, ry) = compensation_radii(params);
-        layer.bitmap.compensate(rx, ry);
-        Ok(layer)
+        bitmap.compensate(rx, ry);
+        // The optical mirror, once, on the finished frame.
+        bitmap.mirror(params.mirror);
+        Ok(SlicedLayer {
+            index: z_index,
+            z_um: z_index
+                .saturating_add(1)
+                .saturating_mul(params.layer_height_um),
+            bitmap,
+        })
     }
 
     fn capabilities(&self) -> SlicerCaps {
@@ -119,13 +124,6 @@ impl Slicer for MultiSlicer {
             gpu: false,
             max_resolution: None,
         }
-    }
-}
-
-/// OR-composite `src` into `dst` (per-pixel max). Both must be the same size.
-fn or_into(dst: &mut LayerBitmap, src: &LayerBitmap) {
-    for (d, s) in dst.pixels.iter_mut().zip(src.pixels.iter()) {
-        *d = (*d).max(*s);
     }
 }
 
@@ -315,6 +313,53 @@ mod tests {
             gaps, 0,
             "compensating the composited layer must leave no seam where the boxes touch"
         );
+    }
+
+    /// Drain holes are world-space and must land where the model is, whatever the panel's mirror.
+    /// The regression: holes were carved *after* the mirror, so on a MirrorX printer (all of Elegoo's)
+    /// a hole off the plate's centre line went through empty space on the far side and the cavity it
+    /// was meant to drain stayed sealed.
+    #[test]
+    fn drain_holes_follow_the_model_on_a_mirrored_panel() {
+        let mut holed = PositionedModel::new(unit_box()); // occupies x, y ∈ [0, 2] mm
+        holed.drain_holes.push(DrainHole {
+            a: Vec3::new(1.0, 1.0, 2.5),
+            b: Vec3::new(1.0, 1.0, -0.5),
+            radius_mm: 0.4,
+        });
+        let slicer = MultiSlicer::new(&[holed]);
+        for mirror in [Mirror::None, Mirror::X, Mirror::Y, Mirror::Both] {
+            let params = SliceParams {
+                resolution: Resolution::new(40, 40),
+                pixel_size_um: (100.0, 100.0),
+                layer_height_um: 100,
+                plate_origin_mm: Vec2::ZERO,
+                mirror,
+                antialias: AntiAlias::None,
+                xy_compensation_mm: [0.0, 0.0],
+            };
+            let bmp = slicer.slice_layer(9, &params).unwrap().bitmap;
+            // World (1.05, 1.05) mm is pixel (10, 10) before the mirror; find it after.
+            let px = if mirror.flip_x() { 40 - 1 - 10 } else { 10 };
+            let py = if mirror.flip_y() { 40 - 1 - 10 } else { 10 };
+            assert_eq!(
+                bmp.get(px, py),
+                0,
+                "{mirror:?}: the hole must be open in the box"
+            );
+            // And it must not have punched anything at the mirror image of that spot.
+            let (mx, my) = (if mirror.flip_x() { 10 } else { 29 }, py);
+            assert_eq!(
+                bmp.get(mx, my),
+                0,
+                "{mirror:?}: nothing is printed over there anyway"
+            );
+            let lit = bmp.lit_pixels();
+            assert!(
+                lit > 300 && lit < 400,
+                "{mirror:?}: box minus hole, got {lit} px"
+            );
+        }
     }
 
     #[test]

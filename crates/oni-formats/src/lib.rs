@@ -13,6 +13,7 @@ pub mod ctb_encrypted;
 pub mod goo;
 pub mod nanodlp;
 pub mod svg;
+mod zipstream;
 
 use oni_profiles::{PrintSettings, PrinterProfile};
 use oni_slice::SlicedLayer;

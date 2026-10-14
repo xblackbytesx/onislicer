@@ -301,7 +301,7 @@ mod tests {
             [0.0; 3],
             Vec3::new(30.0, 30.0, 0.0),
         );
-        pm.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(28.0), true));
+        pm.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(28.0), true).into());
 
         let cfg = SupportConfig::default();
         assert!(cfg.support_internal, "internal support must default to on");
@@ -329,7 +329,7 @@ mod tests {
             [0.6, 0.0, 0.0],
             Vec3::new(30.0, 30.0, 0.0),
         );
-        tilted.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(28.0), true));
+        tilted.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(28.0), true).into());
         assert!(
             !overhang_points(&tilted, &off).is_empty(),
             "disabling internal support must not suppress the model's own outer overhangs"

@@ -18,6 +18,9 @@ struct Uniforms {
     // flip. Applied before view_proj. NOTE: `world_z` (clip key) stays pre-model, so the layer clip
     // band remains in slicer space.
     model: mat4x4<f32>,
+    // Per-draw object transform, applied first and *included* in the clip key: identity for the
+    // static scene, the live drag delta for the object being dragged (see `Scene::moving_model`).
+    object: mat4x4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -31,10 +34,11 @@ struct VOut {
 @vertex
 fn vs_model(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> VOut {
     var o: VOut;
-    o.clip = u.view_proj * u.model * vec4<f32>(pos, 1.0);
-    o.normal = normal;
+    let wp = u.object * vec4<f32>(pos, 1.0);
+    o.clip = u.view_proj * u.model * wp;
+    o.normal = (u.object * vec4<f32>(normal, 0.0)).xyz;
     o.color = color;
-    o.world_z = pos.z;
+    o.world_z = wp.z;
     return o;
 }
 
@@ -71,7 +75,7 @@ struct LineOut {
 @vertex
 fn vs_line(@location(0) pos: vec3<f32>, @location(1) color: vec3<f32>) -> LineOut {
     var o: LineOut;
-    o.clip = u.view_proj * u.model * vec4<f32>(pos, 1.0);
+    o.clip = u.view_proj * u.model * u.object * vec4<f32>(pos, 1.0);
     o.color = color;
     return o;
 }
@@ -134,6 +138,15 @@ pub struct Uniforms {
     light_dir: [f32; 4],
     clip: [f32; 4],
     model: [[f32; 4]; 4],
+    object: [[f32; 4]; 4],
+}
+
+impl Uniforms {
+    /// The same frame uniforms with a per-draw object transform (the live drag delta).
+    pub fn with_object(mut self, object: Mat4) -> Self {
+        self.object = object.to_cols_array_2d();
+        self
+    }
 }
 
 /// Vertical field of view (perspective) and, equivalently, the angle whose half-tangent sets the
@@ -142,7 +155,7 @@ pub struct Uniforms {
 const FOV: f32 = std::f32::consts::FRAC_PI_4; // 45°
 
 /// How the 3D scene is projected.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Projection {
     #[default]
     Perspective,
@@ -191,26 +204,25 @@ impl Camera {
         )
     }
 
-    // glam 0.33 deprecated `*_rh` in favour of explicitly-named convention modules
-    // (`glam::camera::rh::proj::directx::*`). Deliberately NOT migrated here: the replacements
-    // differ in NDC depth/Y conventions between the `opengl`/`vulkan`/`directx` variants, and a
-    // wrong pick renders a plausible-looking but subtly incorrect viewport that no test catches.
-    // The deprecated calls are unchanged in behaviour, so this keeps the projection bit-identical.
-    // Migrate only alongside a visual check of the 3D view.
-    #[allow(deprecated)]
+    // glam 0.34 removed the `*_rh` constructors in favour of convention-named modules. wgpu wants
+    // NDC depth in [0, 1] with Y up, which is the `directx` module (the `vulkan` one flips Y, the
+    // `opengl` one maps depth to [-1, 1]). That is exactly what the old `perspective_rh` /
+    // `orthographic_rh` produced; `view_proj_matches_the_pre_glam_034_formulas` pins it, since a
+    // wrong pick renders a plausible but subtly wrong viewport that nothing else would catch.
     fn view_proj(&self, aspect: f32) -> Mat4 {
+        use glam::camera::rh::{proj::directx, view::look_at_mat4};
         let eye = self.target + self.eye_dir() * self.distance;
-        let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
+        let view = look_at_mat4(eye, self.target, Vec3::Z);
         let far = self.distance * 4.0 + 2000.0;
         let proj = match self.projection {
-            Projection::Perspective => Mat4::perspective_rh(FOV, aspect, 0.5, far),
+            Projection::Perspective => directx::perspective(FOV, aspect, 0.5, far),
             Projection::Orthographic => {
                 // Half-height = distance·tan(½·FOV): the perspective view's apparent size at the
                 // target plane, so the model doesn't jump in size when toggling, and `distance`
                 // (zoom) and the pan math keep working unchanged.
                 let half_h = self.distance * (FOV * 0.5).tan();
                 let half_w = half_h * aspect;
-                Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.5, far)
+                directx::orthographic(-half_w, half_w, -half_h, half_h, 0.5, far)
             }
         };
         proj * view
@@ -226,6 +238,7 @@ impl Camera {
             light_dir: [dir.x, dir.y, dir.z, 0.0],
             clip: [clip_z.0, clip_z.1, 0.0, 0.0],
             model: model.to_cols_array_2d(),
+            object: Mat4::IDENTITY.to_cols_array_2d(),
         }
     }
 
@@ -260,6 +273,12 @@ pub struct Scene {
     /// **depth-tested** (occluded by the model, so each ball sits half-embedded in its surface) with
     /// a bright, nearly-flat, clip-less shader (`fs_overlay_tri`) so they pop against the model.
     pub overlay_tris: Vec<Vertex>,
+    /// The object being dragged (mesh, supports, markers) and its gizmo, drawn with a per-frame
+    /// transform instead of being rebuilt: a drag frame then costs one matrix upload rather than a
+    /// walk over every triangle on the plate plus a full vertex-buffer upload. Coordinates are the
+    /// object's world placement at the moment the drag started.
+    pub moving_model: Vec<Vertex>,
+    pub moving_lines: Vec<LineVertex>,
 }
 
 /// Wireframe of the build volume's height: 4 vertical corner edges + the top rectangle, rising to
@@ -328,6 +347,13 @@ pub struct Viewport {
     overlay_tri_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Second uniform set for the moving layer (same layout, its own `object` matrix).
+    moving_uniform_buf: wgpu::Buffer,
+    moving_bind_group: wgpu::BindGroup,
+    moving_model_vbuf: Option<wgpu::Buffer>,
+    moving_model_count: u32,
+    moving_line_vbuf: Option<wgpu::Buffer>,
+    moving_line_count: u32,
     model_vbuf: Option<wgpu::Buffer>,
     model_count: u32,
     grid_vbuf: Option<wgpu::Buffer>,
@@ -388,6 +414,20 @@ impl Viewport {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        let moving_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-moving-uniform"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let moving_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewport-moving-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: moving_uniform_buf.as_entire_binding(),
             }],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -563,6 +603,12 @@ impl Viewport {
             overlay_tri_pipeline,
             uniform_buf,
             bind_group,
+            moving_uniform_buf,
+            moving_bind_group,
+            moving_model_vbuf: None,
+            moving_model_count: 0,
+            moving_line_vbuf: None,
+            moving_line_count: 0,
             model_vbuf: None,
             model_count: 0,
             grid_vbuf: None,
@@ -613,6 +659,24 @@ impl Viewport {
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("viewport-overlay-vb"),
                     contents: bytemuck::cast_slice(&scene.overlay),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        });
+        self.moving_model_count = scene.moving_model.len() as u32;
+        self.moving_model_vbuf = (!scene.moving_model.is_empty()).then(|| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("viewport-moving-model-vb"),
+                    contents: bytemuck::cast_slice(&scene.moving_model),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        });
+        self.moving_line_count = scene.moving_lines.len() as u32;
+        self.moving_line_vbuf = (!scene.moving_lines.is_empty()).then(|| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("viewport-moving-line-vb"),
+                    contents: bytemuck::cast_slice(&scene.moving_lines),
                     usage: wgpu::BufferUsages::VERTEX,
                 })
         });
@@ -794,6 +858,7 @@ impl Viewport {
         w: u32,
         h: u32,
         uniforms: Uniforms,
+        moving: Uniforms,
     ) -> Option<egui::TextureId> {
         if w == 0 || h == 0 {
             return self.tex_id;
@@ -801,6 +866,10 @@ impl Viewport {
         self.ensure_targets(renderer, w, h);
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        if self.moving_model_vbuf.is_some() || self.moving_line_vbuf.is_some() {
+            self.queue
+                .write_buffer(&self.moving_uniform_buf, 0, bytemuck::bytes_of(&moving));
+        }
 
         let color = self.color_view.as_ref()?;
         let depth = self.depth_view.as_ref()?;
@@ -849,6 +918,18 @@ impl Viewport {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.draw(0..self.model_count, 0..1);
+            }
+            if let Some(vb) = &self.moving_line_vbuf {
+                pass.set_pipeline(&self.grid_pipeline);
+                pass.set_bind_group(0, &self.moving_bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..self.moving_line_count, 0..1);
+            }
+            if let Some(vb) = &self.moving_model_vbuf {
+                pass.set_pipeline(&self.model_pipeline);
+                pass.set_bind_group(0, &self.moving_bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..self.moving_model_count, 0..1);
             }
             if self.cap_visible {
                 if let (Some(vb), Some(bg)) = (&self.cap_vbuf, &self.cap_bind_group) {
@@ -904,7 +985,7 @@ fn make_pipeline(
             module: shader,
             entry_point: Some(vs_entry),
             compilation_options: Default::default(),
-            buffers: &[vbl],
+            buffers: &[Some(vbl)],
         },
         primitive: wgpu::PrimitiveState {
             topology,
@@ -945,4 +1026,76 @@ fn make_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The glam 0.33 `look_at_rh` / `perspective_rh` / `orthographic_rh` maths, reproduced from that
+    /// release (MIT/Apache) so the migration to glam 0.34's convention modules is checked against
+    /// what the viewport actually rendered before, not against our reading of the new docs.
+    fn legacy_view_proj(cam: &Camera, aspect: f32) -> Mat4 {
+        use glam::Vec4;
+        let eye = cam.target + cam.eye_dir() * cam.distance;
+        let f = (cam.target - eye).normalize();
+        let s = f.cross(Vec3::Z).normalize();
+        let u = s.cross(f);
+        let view = Mat4::from_cols(
+            Vec4::new(s.x, u.x, -f.x, 0.0),
+            Vec4::new(s.y, u.y, -f.y, 0.0),
+            Vec4::new(s.z, u.z, -f.z, 0.0),
+            Vec4::new(-eye.dot(s), -eye.dot(u), eye.dot(f), 1.0),
+        );
+        let (near, far) = (0.5, cam.distance * 4.0 + 2000.0);
+        let proj = match cam.projection {
+            Projection::Perspective => {
+                let (sin_fov, cos_fov) = (0.5 * FOV).sin_cos();
+                let h = cos_fov / sin_fov;
+                let w = h / aspect;
+                let r = far / (near - far);
+                Mat4::from_cols(
+                    Vec4::new(w, 0.0, 0.0, 0.0),
+                    Vec4::new(0.0, h, 0.0, 0.0),
+                    Vec4::new(0.0, 0.0, r, -1.0),
+                    Vec4::new(0.0, 0.0, r * near, 0.0),
+                )
+            }
+            Projection::Orthographic => {
+                let half_h = cam.distance * (FOV * 0.5).tan();
+                let half_w = half_h * aspect;
+                let (rw, rh) = (1.0 / (2.0 * half_w), 1.0 / (2.0 * half_h));
+                let r = 1.0 / (near - far);
+                Mat4::from_cols(
+                    Vec4::new(rw + rw, 0.0, 0.0, 0.0),
+                    Vec4::new(0.0, rh + rh, 0.0, 0.0),
+                    Vec4::new(0.0, 0.0, r, 0.0),
+                    Vec4::new(0.0, 0.0, r * near, 1.0),
+                )
+            }
+        };
+        proj * view
+    }
+
+    #[test]
+    fn view_proj_matches_the_pre_glam_034_formulas() {
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            for (yaw, pitch, distance) in [(0.3f32, 0.6f32, 180.0f32), (-2.1, -0.9, 35.0)] {
+                let cam = Camera {
+                    target: Vec3::new(60.0, 40.0, 25.0),
+                    yaw,
+                    pitch,
+                    distance,
+                    projection,
+                };
+                let (new, old) = (cam.view_proj(1.6), legacy_view_proj(&cam, 1.6));
+                for (a, b) in new.to_cols_array().iter().zip(old.to_cols_array()) {
+                    assert!(
+                        (a - b).abs() <= 1e-5 * b.abs().max(1.0),
+                        "{projection:?}: {new:?} vs {old:?}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -534,7 +534,7 @@ mod tests {
                     rot,
                     Vec3::new(12.0, 12.0, 0.0),
                 );
-                pm.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(18.0)));
+                pm.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(18.0)).into());
                 pm.infill = infill;
                 let layers = (pm.world_aabb().unwrap().max.z / 0.07).ceil() as u32 + 1;
                 let slicer = CpuSlicer::new(&pm);

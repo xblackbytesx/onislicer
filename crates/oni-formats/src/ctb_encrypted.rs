@@ -29,7 +29,7 @@
 //! the assumption the rasterizer already orients for the LCD.
 
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
-use oni_slice::SlicedLayer;
+use oni_slice::{runs, SlicedLayer};
 use oni_types::FormatId;
 use std::io::Write;
 
@@ -112,16 +112,15 @@ impl FormatWriter for CtbEncryptedWriter {
             .as_ref()
             .expect("CtbEncryptedWriter::begin must be called before write_layer");
         let s = &meta.settings;
-        let bottom = layer.index < s.bottom_layers;
         let mut rle = encode_grey7_rle(&layer.bitmap.pixels);
         layer_rle_crypt(LAYER_XOR_KEY, layer.index, &mut rle);
         self.layers.push(EncLayer {
             z_mm: layer.z_um as f32 / 1000.0,
-            exposure_s: if bottom {
-                s.exposure.bottom_s
-            } else {
-                s.exposure.normal_s
-            },
+            // Kept consistent with the time estimate and the plain CTB table. Note the settings
+            // block writes `PerLayerSettings = 0` and `TransitionLayerCount = 0`, so the board uses
+            // the global exposures and ignores these; giving this container a real ramp means
+            // setting one of those fields, which wants a hardware check first.
+            exposure_s: s.layer_exposure_seconds(layer.index),
             light_off_s: s.exposure.light_off_delay_s,
             rle,
         });
@@ -164,7 +163,9 @@ impl FormatWriter for CtbEncryptedWriter {
         let total = off_signature + 32 + 4; // signature + v4 trailer
 
         let overall_h = layers.last().map(|l| l.z_mm).unwrap_or(0.0);
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        // Everything up to the first layer; each layer's record + data is then streamed out on its
+        // own rather than the whole file being assembled in memory a second time.
+        let mut buf: Vec<u8> = Vec::with_capacity(off_first_layer);
 
         // --- FileHeader (48 bytes, plaintext) ---
         u32(&mut buf, MAGIC_CBT_ENCRYPTED);
@@ -285,9 +286,12 @@ impl FormatWriter for CtbEncryptedWriter {
             u32(&mut buf, 0); // Padding
         }
         debug_assert_eq!(buf.len(), off_first_layer);
+        out.write_all(&buf)?;
+        let mut pos = buf.len();
 
         // --- Per-layer: LayerDef (88 bytes) then its scrambled RLE ---
         for (i, l) in layers.iter().enumerate() {
+            buf.clear();
             u32(&mut buf, LAYER_DEF_SIZE as u32); // TableSize
             f32(&mut buf, l.z_mm);
             f32(&mut buf, l.exposure_s);
@@ -310,16 +314,19 @@ impl FormatWriter for CtbEncryptedWriter {
             f32(&mut buf, 0.0); // RestTimeAfterRetract
             f32(&mut buf, 255.0); // LightPWM
             u32(&mut buf, 0); // Unknown6
-            buf.extend_from_slice(&l.rle);
+            debug_assert_eq!(buf.len(), LAYER_DEF_SIZE);
+            out.write_all(&buf)?;
+            out.write_all(&l.rle)?;
+            pos += buf.len() + l.rle.len();
         }
-        debug_assert_eq!(buf.len(), off_signature);
+        debug_assert_eq!(pos, off_signature);
 
         // --- Signature: AES(SHA-256(checksum as 8 LE bytes)) ---
+        buf.clear();
         let hash = sha256(&CHECKSUM_VALUE.to_le_bytes());
         buf.extend_from_slice(&aes_cbc_encrypt(&hash));
         u32(&mut buf, V4_TRAILER);
-        debug_assert_eq!(buf.len(), total);
-
+        debug_assert_eq!(pos + buf.len(), total);
         out.write_all(&buf)?;
         Ok(())
     }
@@ -402,22 +409,33 @@ fn encode_grey7_rle(pixels: &[u8]) -> Vec<u8> {
     // opens a fresh run (an `add_rep` with stride 0 emits nothing).
     let mut color: u8 = 0x7f;
     let mut stride: u32 = 0;
-    for &px in pixels {
-        let grey7 = px >> 1;
+    // Walk 8-bit runs (the shared word-at-a-time scanner skips the empty plate fast) and merge the
+    // neighbours that quantize to the same grey-7 value (254 and 255 both become 127), which is
+    // exactly what the per-pixel reference loop does.
+    for run in runs(pixels) {
+        let grey7 = run.value >> 1;
         if grey7 == color {
-            stride += 1;
+            stride += run.len;
         } else {
             add_rep(&mut out, color, stride);
             color = grey7;
-            stride = 1;
+            stride = run.len;
         }
     }
     add_rep(&mut out, color, stride);
     out
 }
 
+/// Longest run one grey-7 token can carry (the 4-byte form has 28 length bits).
+const MAX_GREY7_RUN: u32 = (1 << 28) - 1;
+
 /// Emit one grey-7 run of `stride` pixels of `color` (0..=127). Nothing for `stride == 0`.
-fn add_rep(out: &mut Vec<u8>, color: u8, stride: u32) {
+fn add_rep(out: &mut Vec<u8>, color: u8, mut stride: u32) {
+    // Split what one token can't hold (unreachable on today's panels; keeps bigger ones valid).
+    while stride > MAX_GREY7_RUN {
+        add_rep(out, color, MAX_GREY7_RUN);
+        stride -= MAX_GREY7_RUN;
+    }
     if stride == 0 {
         return;
     }
@@ -468,6 +486,44 @@ mod tests {
     use super::*;
 
     /// Decode the grey-7 RLE back to 8bpp pixels (mirrors the printer's decoder), for round-trips.
+    /// The per-pixel encoder the run-based one replaced, kept as the reference it must match.
+    fn grey7_reference(pixels: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut color, mut stride) = (0x7fu8, 0u32);
+        for &px in pixels {
+            let grey7 = px >> 1;
+            if grey7 == color {
+                stride += 1;
+            } else {
+                add_rep(&mut out, color, stride);
+                color = grey7;
+                stride = 1;
+            }
+        }
+        add_rep(&mut out, color, stride);
+        out
+    }
+
+    #[test]
+    fn run_based_grey7_matches_the_per_pixel_reference() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..200 {
+            let len = (next() % 900) as usize;
+            // Include 254/255 neighbours: different bytes, the same grey-7 value, one run.
+            let palette = [0u8, 0, 0, 254, 255, 128, 129, 7];
+            let row: Vec<u8> = (0..len)
+                .map(|_| palette[(next() % palette.len() as u32) as usize])
+                .collect();
+            assert_eq!(encode_grey7_rle(&row), grey7_reference(&row), "{row:?}");
+        }
+    }
+
     fn decode_grey7_rle(data: &[u8], cap: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(cap);
         let mut i = 0;
