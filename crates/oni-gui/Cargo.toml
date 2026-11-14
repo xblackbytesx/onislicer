@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "oni-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OniSlicer desktop application, rebuilt on oni-scene. Replaces oni-app once it reaches parity."
+
+[[bin]]
+name = "onislicer"
+path = "src/main.rs"
+
+[dependencies]
+oni-scene = { workspace = true }
+oni-core = { workspace = true, features = ["parallel"] }
+oni-project = { workspace = true }
+oni-geo = { workspace = true }
+oni-slice = { workspace = true }
+oni-profiles = { workspace = true }
+oni-types = { workspace = true }
+glam = { workspace = true }
+serde = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+egui-phosphor = "0.14"
+egui-wgpu = "0.36"
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+rfd = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+
+# Present only so feature unification turns on winit's client-side decorations for the winit that
+# eframe pulls in (see the workspace manifest). Linux-only; a no-op elsewhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { workspace = true }

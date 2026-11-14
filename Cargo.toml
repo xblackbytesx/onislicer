@@ -13,6 +13,7 @@ members = [
     "crates/oni-core",
     "crates/oni-cli",
     "crates/oni-app",
+    "crates/oni-gui",
 ]
 # Phase 3 (web / remote) crates will join here:
 #   "crates/oni-proto", "crates/oni-client", "crates/oni-server", "crates/oni-web"

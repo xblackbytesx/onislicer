@@ -2170,6 +2170,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "oni-gui"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "eframe",
+ "egui",
+ "egui-phosphor",
+ "egui-wgpu",
+ "env_logger",
+ "glam",
+ "log",
+ "oni-core",
+ "oni-geo",
+ "oni-profiles",
+ "oni-project",
+ "oni-scene",
+ "oni-slice",
+ "oni-types",
+ "rfd",
+ "serde",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "oni-hollow"
 version = "0.1.0"
 dependencies = [

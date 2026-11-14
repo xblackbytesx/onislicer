@@ -68,7 +68,8 @@ Only `cli`, `app` (and future `server`) are native-only.
 | `oni-core` | `SliceJob` façade tying geo→slice→formats; progress/cancel. | ✅ |
 | `oni-project` | `.onislicer` (3MF/OPC ZIP) project read/write: meshes + `<build>` transforms + an `onislicer.json` metadata part. zip+roxmltree+serde_json. | ❌ (native; not in wasm gate) |
 | `oni-cli` | `oni slice model.stl --printer <id> -o out.goo`; `oni inspect file.goo [--compare other.goo]` (see "Inspecting `.goo` files"). | ❌ |
-| `oni-app` | Minimal eframe desktop app (viewport TODO). | ❌ |
+| `oni-app` | The original desktop app (one 10k-line `main.rs`, its own scene state). Still the complete one; being replaced by `oni-gui`. | ❌ |
+| `oni-gui` | **The rebuilt desktop app** (2026-11), on `oni-scene`. Binary `onislicer`, `make app-next`. See "The new app" below. | ❌ |
 
 ## The downward-only dependency rule (enforced)
 
@@ -1166,6 +1167,42 @@ via `merge_file(.., User)`, so user edits override bundled and survive restarts.
 longer a separate cascade facet — it's a field on the resin's `base` (duplicate a resin to make a
 35/20 µm variant).
 
+## The new app (`oni-gui`, 2026-11)
+
+The window around `oni-scene`. Built beside `oni-app` and to replace it; nothing here has
+been run on a GPU yet (the sandbox has none), so treat rendering and input as unverified until
+the owner has tried them. Logic is covered without a window (`app::tests`).
+
+- **Modules by concern**: `app` (state, the frame, actions), `panels` (everything but the 3D
+  view), `view3d` (3D view and its input), `draw` (scene to draw list), `render` (wgpu), `camera`,
+  `pick`, `workers` (threads for `oni_scene::Work`), `theme` (every colour and the egui style).
+- **The UI never edits the document.** Panels and the viewport push `Act`s; the frame applies them
+  in order after the UI is built. One path for every edit, and no borrows on the document while
+  it is being drawn. A numeric drag pushes `Begin` / `Commit` around its commands, so it is one
+  undo step.
+- **Geometry is uploaded once and drawn by transform** (`render`): a vertex buffer per mesh and
+  per support structure, in its own frame, kept while it keeps being drawn; a uniform per draw
+  carries transform and colour. Moving, selecting or recolouring an object uploads no vertices,
+  so there is no "moving layer". Supports during a drag are drawn through
+  `Object::supports_drawn`.
+- **Camera** (`camera`, tested): turntable, Z up. Orbit turns the view **about the point of the
+  model under the cursor** when the drag starts (then the selection, then the look-at point) and
+  that point stays fixed on screen; zoom closes in on the point under the cursor; pan follows the
+  pointer exactly. Named views, fit-to-view (`F`), orthographic toggle, short eased transitions.
+  Mouse: left-drag orbit, right/middle-drag pan, scroll zoom, click select, double-click centre.
+- **Selection is by ray against the mesh** (`pick`), not its bounding box.
+- **The job bar** shows printer, resin (grouped by vendor, one entry per bottle) and layer height,
+  and next to them which settings row is in use and whether it needs an exposure test.
+- **Issues panel** (right, every stage): each island, trap and suction cup as a row with layer and
+  size; a click flies the camera to it from outside the part. Islands are drawn as markers, voids
+  as boxes seen through the model.
+- **Done so far**: Layout (add STL/3MF/shapes, drop files, arrange, transform fields with linked
+  scale, auto-orient, repair, lock, rename, remove), Prepare (hollow, generate/clear supports with
+  overhang/spacing/lift), Export (job summary, print time, checks, slice to file), projects
+  (open/save), undo/redo. **Not yet**: transform gizmos, drain-hole and manual-support tools, layer
+  clip and 2D layer preview, simulator, raft and bracing settings, profile management, settings,
+  recent projects, the unsaved-changes prompt.
+
 ## Resins by bottle (`oni-profiles::resin`, 2026-11)
 
 The model the rewritten app uses, replacing "one resin entry per combination" in the UI. Decided
@@ -1202,8 +1239,9 @@ macOS additionally needs the macOS SDK/frameworks, so it is built on a mac runne
 
 Toolchain is pinned in `rust-toolchain.toml` for reproducibility: **1.99.0** as of 2026-10 (raised
 from 1.92; egui 0.36 needs 1.95). The same version is pinned in four places that must move together:
-`rust-toolchain.toml`, `rust-version` in the workspace manifest, the `FROM rust:` line of
-`docker/builder.Dockerfile`, and the three `dtolnay/rust-toolchain@` steps in CI. **Zig stays at
+`rust-toolchain.toml`, `rust-version` in the workspace manifest, the `FROM rust:` line and the
+`RUST_TOOLCHAIN` argument of `docker/builder.Dockerfile` (the image installs the pinned toolchain
+itself, so a `docker run` never downloads one), and the three `dtolnay/rust-toolchain@` steps in CI. **Zig stays at
 0.13.0 on purpose**: newer Zig changes the default glibc that `cargo-zigbuild` links the Linux CLI
 against, which would silently raise the minimum distro. Bump it only together with an explicit
 `--target x86_64-unknown-linux-gnu.<glibc>` and a check on an older system.

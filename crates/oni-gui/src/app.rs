@@ -1,0 +1,1009 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Application state and the frame.
+//!
+//! The UI never changes the document directly. Panels and the viewport push [`Act`]s; the frame
+//! applies them in order once the UI has been built. That keeps every edit on one path (so undo,
+//! unsaved changes and background work cannot be bypassed) and keeps UI code free of borrows on
+//! the document it is drawing.
+
+use crate::camera::{Camera, ViewPreset};
+use crate::render::Renderer;
+use crate::workers::Workers;
+use glam::Vec3;
+use oni_core::{CancelToken, JobConfig, SliceOutcome};
+use oni_geo::{Mesh, Primitive};
+use oni_profiles::{ProfileId, ProfileRegistry, Resin};
+use oni_scene::{
+    Command, Delivery, Editor, IslandReport, ObjectId, OrientQuality, Placement, ResolvedJob,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+
+/// Plate assumed while no printer is chosen (mm).
+const DEFAULT_PLATE: Vec3 = Vec3::new(218.0, 122.0, 220.0);
+/// Seconds a camera transition takes.
+const FLY_SECONDS: f64 = 0.2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Layout,
+    Prepare,
+    Export,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 3] = [Stage::Layout, Stage::Prepare, Stage::Export];
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Layout => "Layout",
+            Stage::Prepare => "Prepare",
+            Stage::Export => "Export",
+        }
+    }
+}
+
+/// Something the user asked for this frame.
+pub enum Act {
+    Cmd(Command),
+    /// Open / close a transaction around a drag.
+    Begin,
+    Commit,
+    Select(Option<ObjectId>),
+    AddModelDialog,
+    AddPrimitive(Primitive),
+    Arrange,
+    Orient(ObjectId),
+    Repair(ObjectId),
+    Undo,
+    Redo,
+    New,
+    Open,
+    Save,
+    SaveAs,
+    SetPrinter(Option<ProfileId>),
+    SetResin(Option<ProfileId>),
+    SetLayerHeight(u32),
+    FocusIssue(usize),
+    View(ViewPreset),
+    FrameAll,
+    FrameSelection,
+    Slice,
+    CancelSlice,
+}
+
+/// Something wrong with what will print, with where it is.
+#[derive(Clone)]
+pub struct Issue {
+    pub object: ObjectId,
+    pub kind: IssueKind,
+    /// World position to look at (mm).
+    pub pos: Vec3,
+    /// World box of the void, for traps and cups.
+    pub bounds: Option<(Vec3, Vec3)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum IssueKind {
+    Island {
+        layer: Option<u32>,
+        area_mm2: Option<f32>,
+    },
+    Trap {
+        volume_mm3: f32,
+    },
+    Cup {
+        area_mm2: f32,
+    },
+}
+
+/// A slice running on its own thread.
+pub struct SliceRun {
+    rx: Receiver<Result<SliceOutcome, String>>,
+    pub done: Arc<AtomicU32>,
+    pub total: Arc<AtomicU32>,
+    cancel: CancelToken,
+    path: PathBuf,
+}
+
+pub struct App {
+    pub editor: Editor,
+    pub reg: ProfileRegistry,
+    /// The resins by bottle, rebuilt when the profile library changes.
+    pub bottles: Vec<Resin>,
+    pub workers: Workers,
+    pub renderer: Option<Renderer>,
+    pub cam: Camera,
+    /// A camera transition in progress: from, to, start time.
+    fly: Option<(Camera, Camera, f64)>,
+    pub stage: Stage,
+    pub status: String,
+    pub project_path: Option<PathBuf>,
+    pub acts: Vec<Act>,
+    pub show_supports: bool,
+    pub focused_issue: Option<usize>,
+    /// Object being renamed in the list, with the text so far.
+    pub rename: Option<(ObjectId, String)>,
+    pub slice: Option<SliceRun>,
+    /// What the last slice wrote and found.
+    pub last_slice: Option<String>,
+    /// A unit sphere, drawn scaled as the island marker.
+    pub marker: Arc<Mesh>,
+    /// Height of the tallest thing on the plate (mm), refreshed when the plate changes.
+    pub plate_height_mm: f32,
+    /// Wall thickness offered in the Hollow panel.
+    pub wall_mm: f32,
+    /// Aspect ratio of the 3D view, kept from the last frame for framing.
+    pub view_aspect: f32,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::theme::apply(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        let mut app = Self::with(
+            cc.wgpu_render_state.as_ref().map(Renderer::new),
+            move || ctx.request_repaint(),
+        );
+        // Pick up the printer, resin and layer height from the last session.
+        let last: Option<(Option<String>, Option<String>, u32)> =
+            cc.storage.and_then(|s| eframe::get_value(s, "job"));
+        if let Some((printer, resin, um)) = last {
+            app.editor.load_job(
+                &app.reg,
+                oni_scene::PrintJob {
+                    printer: printer.map(ProfileId),
+                    resin: resin.map(ProfileId),
+                    layer_height_um: um,
+                    format: None,
+                },
+            );
+        }
+        app.frame_plate();
+        app
+    }
+
+    /// The app without a window: everything but the egui context and the saved session.
+    fn with(renderer: Option<Renderer>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let reg = ProfileRegistry::with_bundled();
+        // The island marker: a unit sphere centred on its own middle, wherever the primitive
+        // happens to put its origin.
+        let sphere = Primitive::Sphere.build(1.0);
+        let centre = sphere.aabb().map(|b| b.center()).unwrap_or(Vec3::ZERO);
+        let marker = sphere.transformed(&glam::Mat4::from_translation(-centre));
+        Self {
+            editor: Editor::new(),
+            bottles: reg.resins_by_bottle(),
+            workers: Workers::new(wake),
+            renderer,
+            cam: Camera::default(),
+            fly: None,
+            stage: Stage::Layout,
+            status: "Add a model to begin.".to_string(),
+            project_path: None,
+            acts: Vec::new(),
+            show_supports: true,
+            focused_issue: None,
+            rename: None,
+            slice: None,
+            last_slice: None,
+            marker: Arc::new(marker),
+            plate_height_mm: 0.0,
+            wall_mm: oni_scene::DEFAULT_WALL_MM,
+            view_aspect: 1.6,
+            reg,
+        }
+    }
+
+    /// The build volume (mm) of the chosen printer, or a stand-in while there is none.
+    pub fn plate(&self) -> Vec3 {
+        self.editor
+            .job()
+            .printer
+            .as_ref()
+            .and_then(|id| self.reg.printer(&id.0))
+            .map(|p| Vec3::from(p.build_size()))
+            .unwrap_or(DEFAULT_PLATE)
+    }
+
+    pub fn job(&self) -> Result<ResolvedJob, oni_scene::JobProblem> {
+        self.editor.resolved_job(&self.reg)
+    }
+
+    /// Everything the checks have found on the plate, worst kind first. Rebuilt on demand: it is
+    /// a few dozen entries read out of results the editor already holds.
+    pub fn issues(&self) -> Vec<Issue> {
+        let mut out = Vec::new();
+        for o in self.editor.scene().objects() {
+            let report: Option<IslandReport> = self.editor.islands(o.id());
+            for i in report.iter().flat_map(|r| &r.islands) {
+                out.push(Issue {
+                    object: o.id(),
+                    kind: IssueKind::Island {
+                        layer: i.layer,
+                        area_mm2: i.area_mm2,
+                    },
+                    pos: i.pos,
+                    bounds: None,
+                });
+            }
+        }
+        for o in self.editor.scene().objects() {
+            let Some(v) = o.voids() else { continue };
+            for t in &v.traps {
+                out.push(Issue {
+                    object: o.id(),
+                    kind: IssueKind::Trap {
+                        volume_mm3: t.volume_mm3,
+                    },
+                    pos: t.centroid,
+                    bounds: Some((t.aabb.min, t.aabb.max)),
+                });
+            }
+            for c in &v.cups {
+                out.push(Issue {
+                    object: o.id(),
+                    kind: IssueKind::Cup {
+                        area_mm2: c.area_mm2,
+                    },
+                    pos: c.centroid,
+                    bounds: Some((c.aabb.min, c.aabb.max)),
+                });
+            }
+        }
+        out
+    }
+
+    /// World bounds of one object, or of everything on the plate.
+    pub fn bounds(&self, only: Option<ObjectId>) -> Option<(Vec3, Vec3)> {
+        let mut acc: Option<(Vec3, Vec3)> = None;
+        for o in self.editor.scene().objects() {
+            if only.is_some_and(|id| id != o.id()) {
+                continue;
+            }
+            if let Some(bb) = o.positioned().world_aabb() {
+                acc = Some(match acc {
+                    Some((lo, hi)) => (lo.min(bb.min), hi.max(bb.max)),
+                    None => (bb.min, bb.max),
+                });
+            }
+        }
+        acc
+    }
+
+    fn fly_to(&mut self, goal: Camera, now: f64) {
+        self.fly = Some((self.cam, goal, now));
+    }
+
+    fn frame_plate(&mut self) {
+        let p = self.plate();
+        self.cam.look_from(ViewPreset::Home);
+        self.cam.frame(
+            Vec3::ZERO,
+            Vec3::new(p.x, p.y, p.z * 0.35),
+            self.view_aspect,
+        );
+    }
+
+    /// Advance a camera transition; true while one is running.
+    pub fn animate_camera(&mut self, now: f64) -> bool {
+        let Some((from, to, t0)) = self.fly else {
+            return false;
+        };
+        let t = ((now - t0) / FLY_SECONDS) as f32;
+        // Ease out: quick to start, settling at the end.
+        let eased = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+        self.cam = from.toward(&to, eased);
+        if t >= 1.0 {
+            self.fly = None;
+        }
+        true
+    }
+
+    /// Stop any transition: the user took hold of the camera.
+    pub fn grab_camera(&mut self) {
+        self.fly = None;
+    }
+
+    fn refresh_plate_height(&mut self) {
+        self.plate_height_mm = self
+            .editor
+            .scene()
+            .objects()
+            .iter()
+            .flat_map(|o| o.positioned_for_slice().world_triangles())
+            .flatten()
+            .map(|v| v.z)
+            .fold(0.0, f32::max);
+    }
+
+    fn say(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+    }
+
+    fn apply(&mut self, cmd: Command) -> Option<ObjectId> {
+        match self.editor.apply(cmd) {
+            Ok(id) => id,
+            Err(e) => {
+                self.say(format!("{e}."));
+                None
+            }
+        }
+    }
+
+    /// Put a mesh on the plate, centred, and lay the plate out again so nothing stacks.
+    fn add_mesh(&mut self, name: &str, mesh: Mesh) {
+        let plate = self.plate();
+        let placement = Placement {
+            pos_mm: [plate.x * 0.5, plate.y * 0.5, 0.0],
+            ..Placement::default()
+        };
+        let was_open = self.editor.in_transaction();
+        self.editor.begin();
+        match self.editor.add_mesh(name, mesh, placement) {
+            Ok(id) => {
+                if self.editor.scene().objects().len() > 1 {
+                    self.editor.arrange((plate.x, plate.y));
+                }
+                self.editor.select(Some(id));
+                let health = &self.editor.scene().get(id).unwrap().asset().health;
+                if health.is_clean() {
+                    self.say(format!("Added {name}."));
+                } else {
+                    self.say(format!(
+                        "Added {name}. The mesh has defects; Repair is in the Layout panel."
+                    ));
+                }
+            }
+            Err(e) => self.say(format!("Could not add {name}: {e}.")),
+        }
+        if !was_open {
+            self.editor.commit();
+        }
+    }
+
+    fn add_model_file(&mut self, path: &Path) {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".into());
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if ext == "stl" {
+            let loaded = std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| oni_geo::load_stl_bytes(&b).map_err(|e| e.to_string()));
+            match loaded {
+                Ok(mesh) => self.add_mesh(&stem, mesh),
+                Err(e) => self.say(format!("Could not read {}: {e}.", path.display())),
+            }
+        } else {
+            match oni_project::import_3mf_path(path) {
+                Ok(meshes) => {
+                    self.editor.begin();
+                    let many = meshes.len() > 1;
+                    for (i, m) in meshes.into_iter().enumerate() {
+                        let name = if many {
+                            format!("{stem} {}", i + 1)
+                        } else {
+                            stem.clone()
+                        };
+                        self.add_mesh(&name, m.mesh);
+                    }
+                    self.editor.commit();
+                }
+                Err(e) => self.say(format!("Could not read {}: {e}.", path.display())),
+            }
+        }
+    }
+
+    fn open_project(&mut self, path: PathBuf) {
+        match oni_project::load_path(&path) {
+            Ok(project) => {
+                let job = oni_project::print_job(&project, &self.reg);
+                let ids = self
+                    .editor
+                    .load(oni_project::scene_records(project.objects));
+                self.editor.load_job(&self.reg, job);
+                self.editor.select(ids.first().copied());
+                self.focused_issue = None;
+                self.frame_plate();
+                self.say(match self.job() {
+                    Ok(_) => format!("Opened {}.", path.display()),
+                    Err(e) => format!("Opened {}, but {e}.", path.display()),
+                });
+                self.project_path = Some(path);
+            }
+            Err(e) => self.say(format!("Could not open {}: {e}.", path.display())),
+        }
+    }
+
+    fn save_project(&mut self, path: PathBuf) {
+        let job = match self.job() {
+            Ok(j) => j,
+            Err(e) => {
+                self.say(format!("Cannot save yet: {e}."));
+                return;
+            }
+        };
+        if !self.editor.is_settled() {
+            self.say("Still computing; save again in a moment so the supports are included.");
+            return;
+        }
+        let project = oni_project::project_from_scene(self.editor.scene(), &job, None);
+        match oni_project::save_path(&project, &path) {
+            Ok(()) => {
+                self.editor.mark_saved();
+                self.say(format!("Saved {}.", path.display()));
+                self.project_path = Some(path);
+            }
+            Err(e) => self.say(format!("Could not save: {e}.")),
+        }
+    }
+
+    fn start_slice(&mut self) {
+        if self.slice.is_some() {
+            return;
+        }
+        let job = match self.job() {
+            Ok(j) => j,
+            Err(e) => return self.say(format!("Cannot slice: {e}.")),
+        };
+        if self.editor.scene().is_empty() {
+            return self.say("Nothing to slice: the plate is empty.");
+        }
+        if !self.editor.is_settled() {
+            return self.say("Still computing supports or hollowing; slice when it has finished.");
+        }
+        let ext = job.format.extension();
+        let name = format!(
+            "plate_{}_{}_{}um.{ext}",
+            job.printer.meta.short_name(),
+            job.resin.short_name,
+            job.settings.layer_height_um
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(name)
+            .add_filter(job.format.display_name(), &[ext])
+            .save_file()
+        else {
+            return;
+        };
+        let models: Vec<_> = self
+            .editor
+            .scene()
+            .objects()
+            .iter()
+            .map(|o| o.positioned_for_slice())
+            .collect();
+        let cfg = JobConfig {
+            printer: job.printer.clone(),
+            // The profile's own settings: the core applies the printer's say itself.
+            settings: job.row.settings,
+            format: job.format,
+            density_g_ml: job.resin.density_g_ml,
+            price_per_liter: job.resin.price_per_liter,
+        };
+        let (tx, rx) = channel();
+        let (done, total) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let cancel = CancelToken::new();
+        let (d, t, c, p) = (done.clone(), total.clone(), cancel.clone(), path.clone());
+        std::thread::spawn(move || {
+            let progress = move |n: u32, of: u32| {
+                d.store(n, Ordering::Relaxed);
+                t.store(of, Ordering::Relaxed);
+            };
+            let out = oni_core::slice_to_path(&models, &cfg, &p, &c, &progress)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(out);
+        });
+        self.slice = Some(SliceRun {
+            rx,
+            done,
+            total,
+            cancel,
+            path,
+        });
+        self.say("Slicing…");
+    }
+
+    fn poll_slice(&mut self) {
+        let Some(run) = &self.slice else { return };
+        let Ok(result) = run.rx.try_recv() else {
+            return;
+        };
+        let path = run.path.clone();
+        self.slice = None;
+        match result {
+            Ok(out) => {
+                let found = if out.islands.is_empty() {
+                    "no islands in the exported layers".to_string()
+                } else {
+                    format!(
+                        "{} island(s) and {} speck(s) in the exported layers",
+                        out.islands.islands.len(),
+                        out.islands.specks
+                    )
+                };
+                let msg = format!(
+                    "Wrote {} ({} layers); {found}.",
+                    path.display(),
+                    out.summary.layer_count
+                );
+                self.last_slice = Some(msg.clone());
+                self.say(msg);
+            }
+            Err(e) => self.say(format!("Slice failed: {e}.")),
+        }
+    }
+
+    fn report(&mut self, d: Delivery) {
+        let name = |id: ObjectId, e: &Editor| {
+            e.scene()
+                .get(id)
+                .map(|o| o.name().to_string())
+                .unwrap_or_default()
+        };
+        let msg = match d {
+            Delivery::Stale | Delivery::VoidsChecked { .. } => return,
+            Delivery::Hollowed {
+                wall_mm,
+                under_resolved,
+                ..
+            } => {
+                if under_resolved {
+                    format!(
+                        "Hollowed at {wall_mm:.1} mm; the inner surface is coarse at this size."
+                    )
+                } else {
+                    format!("Hollowed at {wall_mm:.1} mm.")
+                }
+            }
+            Delivery::TooThinToHollow { id, wall_mm } => format!(
+                "{} is too thin to hollow at a {wall_mm:.1} mm wall; it stays solid.",
+                name(id, &self.editor)
+            ),
+            Delivery::Supported {
+                supports,
+                braces,
+                unplaced,
+                ..
+            } => {
+                let mut s = format!("Generated {supports} supports");
+                if braces > 0 {
+                    s += &format!(", {braces} braces");
+                }
+                if unplaced > 0 {
+                    s += &format!(
+                        "; {unplaced} point(s) could not be reached and need a manual support"
+                    );
+                }
+                s + "."
+            }
+            Delivery::SupportsFailed { error, .. } => {
+                format!("Support generation failed: {error}.")
+            }
+            Delivery::IslandsScanned { id, islands, .. } => {
+                if islands == 0 {
+                    return;
+                }
+                format!(
+                    "{}: {islands} island(s) at print resolution. See Issues.",
+                    name(id, &self.editor)
+                )
+            }
+            Delivery::CheckFailed { error, .. } => format!("A check failed: {error}."),
+            Delivery::Repaired { report, .. } => {
+                if report.after.is_clean() {
+                    "Repaired: the mesh is clean.".to_string()
+                } else {
+                    "Repaired what could be repaired; some defects remain.".to_string()
+                }
+            }
+            Delivery::Oriented {
+                overhang_before_mm2: b,
+                overhang_after_mm2: a,
+                ..
+            } => format!("Oriented: overhang area {b:.0} to {a:.0} mm²."),
+            Delivery::NotOriented { .. } => "Could not find a better orientation.".to_string(),
+        };
+        self.say(msg);
+    }
+
+    fn run(&mut self, act: Act, now: f64) {
+        match act {
+            Act::Cmd(c) => {
+                self.apply(c);
+            }
+            Act::Begin => self.editor.begin(),
+            Act::Commit => self.editor.commit(),
+            Act::Select(id) => self.editor.select(id),
+            Act::AddModelDialog => {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Models", &["stl", "3mf"])
+                    .pick_files();
+                for path in picked.unwrap_or_default() {
+                    self.add_model_file(&path);
+                }
+            }
+            Act::AddPrimitive(p) => self.add_mesh(p.label(), p.build(20.0)),
+            Act::Arrange => {
+                let plate = self.plate();
+                let out = self.editor.arrange((plate.x, plate.y));
+                self.say(if out.placed == 0 {
+                    "Nothing to arrange.".to_string()
+                } else if out.fits {
+                    format!("Arranged {} object(s).", out.placed)
+                } else {
+                    format!(
+                        "Arranged {} object(s), but they do not all fit on the plate.",
+                        out.placed
+                    )
+                });
+            }
+            Act::Orient(id) => match self.editor.orient_work(id, OrientQuality::Balanced) {
+                Ok(w) => self.workers.request(w),
+                Err(e) => self.say(format!("{e}.")),
+            },
+            Act::Repair(id) => match self.editor.repair_work(id) {
+                Ok(w) => self.workers.request(w),
+                Err(e) => self.say(format!("{e}.")),
+            },
+            Act::Undo => {
+                if self.editor.undo() {
+                    self.say("Undone.");
+                }
+            }
+            Act::Redo => {
+                if self.editor.redo() {
+                    self.say("Redone.");
+                }
+            }
+            Act::New => {
+                // Keeps the printer and resin, as every slicer does.
+                self.editor.reset();
+                self.project_path = None;
+                self.focused_issue = None;
+                self.frame_plate();
+                self.say("New project.");
+            }
+            Act::Open => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("OniSlicer project", &["onislicer"])
+                    .pick_file()
+                {
+                    self.open_project(path);
+                }
+            }
+            Act::Save => match self.project_path.clone() {
+                Some(path) => self.save_project(path),
+                None => self.run(Act::SaveAs, now),
+            },
+            Act::SaveAs => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("OniSlicer project", &["onislicer"])
+                    .set_file_name("plate.onislicer")
+                    .save_file()
+                {
+                    self.save_project(path);
+                }
+            }
+            Act::SetPrinter(id) => {
+                let change = self.editor.set_printer(&self.reg, id);
+                self.frame_plate();
+                if let Some(n) = change.notice {
+                    self.say(n);
+                }
+            }
+            Act::SetResin(id) => {
+                if let Some(n) = self.editor.set_resin(&self.reg, id).notice {
+                    self.say(n);
+                }
+            }
+            Act::SetLayerHeight(um) => {
+                if let Some(n) = self.editor.set_layer_height(&self.reg, um).notice {
+                    self.say(n);
+                }
+            }
+            Act::FocusIssue(i) => {
+                if let Some(issue) = self.issues().get(i).cloned() {
+                    self.focused_issue = Some(i);
+                    self.editor.select(Some(issue.object));
+                    // Look at it from outside the part: along the line from the object's centre
+                    // through the issue, which is the one direction sure not to look through it.
+                    let mut goal = self.cam;
+                    goal.target = issue.pos;
+                    if let Some((lo, hi)) = self.bounds(Some(issue.object)) {
+                        let out = issue.pos - (lo + hi) * 0.5;
+                        if out.truncate().length() > 0.5 {
+                            goal.yaw = out.y.atan2(out.x);
+                        }
+                    }
+                    // Islands hang underneath: look up at them a little.
+                    goal.pitch = match issue.kind {
+                        IssueKind::Island { .. } => -0.25,
+                        _ => 0.45,
+                    };
+                    goal.distance = goal.distance.clamp(25.0, 70.0);
+                    self.fly_to(goal, now);
+                }
+            }
+            Act::View(preset) => {
+                let mut goal = self.cam;
+                goal.look_from(preset);
+                self.fly_to(goal, now);
+            }
+            Act::FrameAll | Act::FrameSelection => {
+                let only = match act {
+                    Act::FrameSelection => self.editor.selection(),
+                    _ => None,
+                };
+                let plate = self.plate();
+                let (lo, hi) = self
+                    .bounds(only)
+                    .unwrap_or((Vec3::ZERO, Vec3::new(plate.x, plate.y, plate.z * 0.35)));
+                let mut goal = self.cam;
+                goal.frame(lo, hi, self.view_aspect);
+                self.fly_to(goal, now);
+            }
+            Act::Slice => self.start_slice(),
+            Act::CancelSlice => {
+                if let Some(run) = &self.slice {
+                    run.cancel.cancel();
+                    self.say("Cancelling the slice…");
+                }
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let selection = self.editor.selection();
+        let acts = &mut self.acts;
+        ctx.input_mut(|i| {
+            use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
+            if i.consume_shortcut(&Sc::new(M::COMMAND | M::SHIFT, Key::Z))
+                || i.consume_shortcut(&Sc::new(M::COMMAND, Key::Y))
+            {
+                acts.push(Act::Redo);
+            } else if i.consume_shortcut(&Sc::new(M::COMMAND, Key::Z)) {
+                acts.push(Act::Undo);
+            }
+            if i.consume_shortcut(&Sc::new(M::COMMAND | M::SHIFT, Key::S)) {
+                acts.push(Act::SaveAs);
+            } else if i.consume_shortcut(&Sc::new(M::COMMAND, Key::S)) {
+                acts.push(Act::Save);
+            }
+            if i.consume_shortcut(&Sc::new(M::COMMAND, Key::N)) {
+                acts.push(Act::New);
+            }
+            if i.consume_shortcut(&Sc::new(M::COMMAND, Key::O)) {
+                acts.push(Act::Open);
+            }
+            if i.key_pressed(Key::F) {
+                acts.push(if selection.is_some() {
+                    Act::FrameSelection
+                } else {
+                    Act::FrameAll
+                });
+            }
+            if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                if let Some(id) = selection {
+                    acts.push(Act::Cmd(Command::Remove(id)));
+                }
+            }
+            if i.key_pressed(Key::Escape) {
+                acts.push(Act::Select(None));
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let job = self.editor.job();
+        let ids = (
+            job.printer.as_ref().map(|p| p.0.clone()),
+            job.resin.as_ref().map(|r| r.0.clone()),
+            job.layer_height_um,
+        );
+        eframe::set_value(storage, "job", &ids);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+
+        // Results from the background, and the work the scene now needs.
+        let delivered = self.workers.pump(&mut self.editor);
+        // A landed shell or support structure changes what is on the plate.
+        let landed = !delivered.is_empty();
+        for d in delivered {
+            self.report(d);
+        }
+        self.poll_slice();
+        if self.animate_camera(now) || self.slice.is_some() {
+            ctx.request_repaint();
+        }
+        self.shortcuts(&ctx);
+        // Files dropped on the window are added to the plate.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        for path in dropped {
+            self.add_model_file(&path);
+        }
+
+        crate::panels::menu_bar(self, ui);
+        crate::panels::job_bar(self, ui);
+        crate::panels::stage_bar(self, ui);
+        crate::panels::status_bar(self, ui);
+        crate::panels::tools(self, ui);
+        crate::panels::plate(self, ui);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| crate::view3d::show(self, ui, frame));
+
+        // A drag that ended without its field noticing (the panel changed under it) must not
+        // leave a transaction open: nothing is computed while one is.
+        if self.editor.in_transaction()
+            && self.acts.is_empty()
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.editor.commit();
+        }
+
+        // Apply what the user asked for, in the order they asked.
+        let acts = std::mem::take(&mut self.acts);
+        let changed = landed || !acts.is_empty();
+        for act in acts {
+            self.run(act, now);
+        }
+        if changed {
+            self.refresh_plate_height();
+            // The issue the user was looking at may be gone.
+            if self.focused_issue.is_some_and(|i| i >= self.issues().len()) {
+                self.focused_issue = None;
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::with(None, || {})
+    }
+
+    /// Let the background work finish, delivering as the frame loop would.
+    fn settle(app: &mut App) {
+        // Generous: an unoptimised test build scans islands slowly.
+        for _ in 0..60_000 {
+            let delivered = app.workers.pump(&mut app.editor);
+            for d in delivered {
+                app.report(d);
+            }
+            if app.editor.is_settled()
+                && app.editor.is_checked()
+                && app.workers.activity().is_none()
+            {
+                app.refresh_plate_height();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("background work did not settle");
+    }
+
+    /// The path a user takes on a first run, with no window: pick a printer and resin, add
+    /// shapes, hollow one, support it, and look at what the checks say and what gets drawn.
+    #[test]
+    fn a_first_session_end_to_end() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        assert!(app.job().is_ok());
+        assert!(app.plate().x > 200.0, "the plate is the printer's");
+
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        assert_eq!(app.editor.scene().objects().len(), 2);
+        let ball = app.editor.scene().objects()[0].id();
+        // Adding the second laid the plate out: the two do not overlap.
+        let (a, b) = (
+            app.bounds(Some(ball)).unwrap(),
+            app.bounds(app.editor.selection()).unwrap(),
+        );
+        assert!(a.1.x <= b.0.x || b.1.x <= a.0.x || a.1.y <= b.0.y || b.1.y <= a.0.y);
+        // One undo takes the cube and its arrange away together.
+        app.run(Act::Undo, 0.0);
+        assert_eq!(app.editor.scene().objects().len(), 1);
+        app.run(Act::Redo, 0.0);
+
+        app.run(Act::Cmd(Command::SetHollow(ball, Some(2.0))), 0.0);
+        settle(&mut app);
+        let issues = app.issues();
+        assert!(
+            issues
+                .iter()
+                .any(|i| matches!(i.kind, IssueKind::Trap { .. }) && i.object == ball),
+            "a sealed hollow sphere is a resin trap"
+        );
+        assert!(
+            !issues
+                .iter()
+                .any(|i| matches!(i.kind, IssueKind::Island { .. })),
+            "resting on the plate, nothing prints detached"
+        );
+        assert!(
+            app.editor.print_grid().is_some(),
+            "islands were measured at print resolution"
+        );
+
+        app.run(Act::Cmd(Command::GenerateSupports(ball)), 0.0);
+        settle(&mut app);
+        assert!(
+            app.status.starts_with("Generated") || app.status.contains("island"),
+            "{}",
+            app.status
+        );
+        assert!(app.plate_height_mm > 20.0, "lifted on its supports");
+
+        // The draw list: two meshes, the supports, a marker per island; and it is cheap to ask.
+        let frame = crate::draw::frame(&app, 1.6);
+        let islands = app
+            .issues()
+            .iter()
+            .filter(|i| matches!(i.kind, IssueKind::Island { .. }))
+            .count();
+        assert_eq!(frame.draws.len(), 3 + islands);
+        assert!(!frame.lines.is_empty());
+
+        // Flying to an issue selects its object and ends looking at it.
+        app.run(Act::FocusIssue(0), 0.0);
+        assert!(app.animate_camera(FLY_SECONDS * 2.0));
+        assert!((app.cam.target - app.issues()[0].pos).length() < 1e-3);
+        assert!(
+            !app.animate_camera(FLY_SECONDS * 3.0),
+            "the transition is over"
+        );
+    }
+
+    /// A printer switch that changes the settings in use is announced in the status line.
+    #[test]
+    fn a_settings_change_from_a_printer_switch_reaches_the_status_line() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::SetPrinter(Some("phrozen/sonic-mini-8k".into())), 0.0);
+        assert!(
+            app.status
+                .starts_with("Print settings changed with the printer"),
+            "{}",
+            app.status
+        );
+    }
+
+    /// Framing with nothing selected and nothing on the plate still has something to look at.
+    #[test]
+    fn framing_an_empty_plate_shows_the_plate() {
+        let mut app = app();
+        app.run(Act::FrameAll, 0.0);
+        app.animate_camera(FLY_SECONDS * 2.0);
+        let p = app.plate();
+        assert!((app.cam.target.truncate() - glam::Vec2::new(p.x, p.y) * 0.5).length() < 1.0);
+    }
+}

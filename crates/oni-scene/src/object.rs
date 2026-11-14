@@ -380,6 +380,22 @@ impl Object {
     pub fn supports(&self) -> Option<&SupportBuild> {
         self.support.as_ref()
     }
+    /// The built supports and the transform that draws them where the object is **now**.
+    ///
+    /// Outside a drag that transform is the identity (the structure is stored in world space at
+    /// the object's placement). During an open transaction the structure still sits where the
+    /// drag began; the transform carries it along so a viewport can show supports moving with
+    /// their model without anything being rebuilt.
+    pub fn supports_drawn(&self) -> Option<(&Arc<SupportStructure>, Mat4)> {
+        let b = self.support.as_ref()?;
+        let delta = if b.placement == self.placement {
+            Mat4::IDENTITY
+        } else {
+            self.transform * b.transform.inverse()
+        };
+        Some((&b.structure, delta))
+    }
+
     /// True while a support generation is owed and has not landed.
     pub fn supports_pending(&self) -> bool {
         self.support_wanted.is_some()

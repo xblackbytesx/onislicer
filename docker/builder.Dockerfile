@@ -32,12 +32,20 @@ RUN set -eux; \
 # Pinned for reproducibility. 0.23.x requires rustc >= 1.88 (the base image is newer).
 RUN cargo install cargo-zigbuild --version 0.23.4 --locked
 
-RUN rustup target add \
-    x86_64-unknown-linux-gnu \
-    aarch64-unknown-linux-gnu \
-    x86_64-pc-windows-gnu \
-    aarch64-apple-darwin \
-    x86_64-apple-darwin \
-    wasm32-unknown-unknown
+# Install exactly the toolchain `rust-toolchain.toml` pins, with its components and targets, and
+# make it the default. The base image's own toolchain can be a different patch release (the
+# `1.99` tag follows the newest 1.99.x); when it is, rustup finds the pinned one "missing" and
+# downloads all of it again on every `docker run`, since the containers are thrown away.
+# Keep this version and the lists in step with rust-toolchain.toml.
+ARG RUST_TOOLCHAIN=1.99.0
+RUN rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal \
+      --component rustfmt --component clippy \
+      --target x86_64-unknown-linux-gnu \
+      --target aarch64-unknown-linux-gnu \
+      --target x86_64-pc-windows-gnu \
+      --target aarch64-apple-darwin \
+      --target x86_64-apple-darwin \
+      --target wasm32-unknown-unknown \
+ && rustup default "${RUST_TOOLCHAIN}"
 
 WORKDIR /src

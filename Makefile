@@ -32,7 +32,7 @@ RUN = $(DOCKER) run --rm -t \
 
 WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-support -p oni-hollow -p oni-scene -p oni-profiles -p oni-formats -p oni-core
 
-.PHONY: image build build-linux build-windows build-wasm app install-desktop uninstall-desktop bundle-macos icons test test-goo clippy fmt fmt-check clean clean-cache dist-dirs
+.PHONY: image build build-linux build-windows build-wasm app app-next install-desktop uninstall-desktop bundle-macos icons test test-goo clippy fmt fmt-check clean clean-cache dist-dirs
 
 image:
 	$(DOCKER) build -t $(IMAGE) -f docker/builder.Dockerfile .
@@ -68,6 +68,14 @@ app: dist-dirs
 	@cp packaging/onislicer.desktop dist/
 	@cp crates/oni-app/assets/icon.png dist/onislicer.png
 	@echo "==> dist/oni-app  (run 'make install-desktop' for the title-bar icon + launcher entry)"
+
+# The rebuilt desktop app (crates/oni-gui, on oni-scene). Lives beside `app` until it
+# replaces it; both can be installed at once.
+app-next: dist-dirs
+	$(RUN) sh -c 'cargo build --release -p oni-gui && \
+		cp target/release/onislicer dist/onislicer && \
+		chown -R $$HOST_UID:$$HOST_GID dist Cargo.lock'
+	@echo "==> dist/onislicer"
 
 # Install the desktop entry + icon into the user's XDG dirs. This is what gives the window its
 # **title-bar icon and proper name on Wayland**: compositors resolve those by matching the window's
