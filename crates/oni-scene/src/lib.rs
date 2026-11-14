@@ -23,6 +23,7 @@
 mod arrange;
 mod check;
 mod editor;
+mod job;
 mod object;
 mod record;
 mod work;
@@ -30,6 +31,7 @@ mod work;
 pub use arrange::{Arranged, ARRANGE_GAP_MM};
 pub use check::{IslandFinding, IslandReport, PrintGrid, VoidReport};
 pub use editor::{Command, CommandError, Editor, Scene, HISTORY_CAP};
+pub use job::{JobChange, JobProblem, PrintJob, ResolvedJob, DEFAULT_LAYER_HEIGHT_UM};
 pub use object::{
     DrainDepth, DrainHoleLocal, HollowKey, HollowState, MeshAsset, Object, ObjectId, Placement,
     PrintKey, Stamp, SupportBuild, DEFAULT_WALL_MM, DRAIN_PENETRATION_MM, SCALE_MAX_PCT,

@@ -233,6 +233,55 @@ pub fn project_objects(scene: &oni_scene::Scene) -> Vec<ProjectObject> {
         .collect()
 }
 
+/// The print job a project was saved with.
+///
+/// The file names the stored settings profile that was in use (`resin_id`). That identifies both
+/// the bottle and the layer height, so the job comes back as the same three choices. A profile
+/// this install does not have leaves the resin unset and keeps the saved layer height; the job
+/// then reports the missing resin instead of slicing with something else.
+pub fn print_job(project: &Project, reg: &oni_profiles::ProfileRegistry) -> oni_scene::PrintJob {
+    let row = project.resin_id.as_deref().and_then(|profile| {
+        reg.resins_by_bottle().into_iter().find_map(|resin| {
+            let um = resin.row_for_profile(profile)?.layer_height_um();
+            Some((resin.id, um))
+        })
+    });
+    let printer = Some(project.printer_id.as_str())
+        .filter(|id| !id.is_empty())
+        .map(Into::into);
+    // Only an override is stored: a format equal to the printer's own follows the printer.
+    let printer_format = printer
+        .as_ref()
+        .and_then(|id: &oni_profiles::ProfileId| reg.printer(&id.0))
+        .map(|p| p.default_format);
+    oni_scene::PrintJob {
+        printer,
+        layer_height_um: row
+            .as_ref()
+            .map_or(project.settings.layer_height_um, |(_, um)| *um),
+        resin: row.map(|(id, _)| id),
+        format: Some(project.format).filter(|f| Some(*f) != printer_format),
+    }
+}
+
+/// A project file's contents for a scene and its resolved job.
+pub fn project_from_scene(
+    scene: &oni_scene::Scene,
+    job: &oni_scene::ResolvedJob,
+    slice_name_prefix: Option<String>,
+) -> Project {
+    Project {
+        printer_id: job.printer.meta.id.0.clone(),
+        // The row's own settings, before the printer's say: what the profile holds.
+        settings: job.row.settings,
+        format: job.format,
+        objects: project_objects(scene),
+        resin_id: Some(job.row.profile.0.clone()),
+        print_profile_id: None,
+        slice_name_prefix,
+    }
+}
+
 /// A full slicing project.
 #[derive(Clone, Debug)]
 pub struct Project {
@@ -1009,6 +1058,35 @@ mod tests {
         assert!(!back.solids.is_empty(), "realized on load");
         f.run_to_completion();
         assert!(f.is_settled() && f.scene().get(ids[0]).unwrap().hollow_shell().is_some());
+    }
+
+    /// The job comes back from the file as the same printer, bottle and layer height.
+    #[test]
+    fn the_print_job_survives_the_project_file() {
+        use oni_scene::Editor;
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let mut e = Editor::new();
+        e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+        e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+        e.set_layer_height(&reg, 35);
+        let project = project_from_scene(e.scene(), &e.resolved_job(&reg).unwrap(), None);
+        assert_eq!(
+            project.resin_id.as_deref(),
+            Some("elegoo/standard-grey-saturn4ultra-35"),
+            "older builds read this as the resin profile to select"
+        );
+        let mut bytes = Cursor::new(Vec::new());
+        save(&project, &mut bytes).unwrap();
+        bytes.set_position(0);
+        let job = print_job(&load(bytes).unwrap(), &reg);
+        assert_eq!(&job, e.job());
+
+        // A resin this install does not have: say so, do not substitute.
+        let mut foreign = project;
+        foreign.resin_id = Some("acme/mystery-resin".into());
+        let job = print_job(&foreign, &reg);
+        assert_eq!(job.resin, None);
+        assert_eq!(job.layer_height_um, 35);
     }
 
     #[test]

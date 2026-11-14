@@ -73,7 +73,7 @@ Only `cli`, `app` (and future `server`) are native-only.
 ## The downward-only dependency rule (enforced)
 
 Dependencies point **down the table only**: `app/cli → core → {formats, profiles, support, hollow, slice, geo} → types`
-(and `support → {slice, geo}`, `hollow → {slice, geo}`, `scene → {support, hollow, slice, geo}`, `project → scene`).
+(and `support → {slice, geo}`, `hollow → {slice, geo}`, `scene → {profiles, support, hollow, slice, geo}`, `project → scene`).
 Never let a native-only dep (tokio, winit, wgpu, rfd, …) leak into a wasm-clean crate.
 CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates on every PR
 (`make build-wasm`) — if that breaks, you introduced a forbidden dependency.
@@ -139,8 +139,14 @@ longer discards hollowing and supports.
 - **`Work::run_unless(&cancelled)`** lets a host abandon a long island scan the moment its object
   changes; other work ignores the flag.
 
-Not in the crate yet: the print job (printer, resin, format), which is where the profile redesign
-plugs in.
+- **The print job is three choices: printer, resin, layer height** (`PrintJob`, `Editor::set_printer`
+  / `set_resin` / `set_layer_height`). The settings are found from them, never picked, and
+  `resolved_job(&registry)` returns them with their origin (`ResolvedJob::origin`, `needs_test`).
+  Changing the job is not an undo step but does count as an unsaved change. It also sets the island
+  scan's `PrintGrid`. **A printer switch may change the settings in use, but never silently**
+  (decided 2026-11, user): `JobChange::notice` carries the sentence for the status line, and the
+  origin is always available for display. The layer height is kept across switches; when the resin
+  has no settings at it, the nearest is used and reported.
 
 ## Key traits & contracts
 
@@ -1159,6 +1165,25 @@ Duplicate/Export…/Import…. Registry mutation API: `upsert_*`/`remove_*`/`use
 via `merge_file(.., User)`, so user edits override bundled and survive restarts. Layer height is no
 longer a separate cascade facet — it's a field on the resin's `base` (duplicate a resin to make a
 35/20 µm variant).
+
+## Resins by bottle (`oni-profiles::resin`, 2026-11)
+
+The model the rewritten app uses, replacing "one resin entry per combination" in the UI. Decided
+with the user: **one `Resin` per bottle**, holding `SettingsRow`s keyed by layer height and an
+optional printer, each with its own provenance and source.
+
+- `Resin::resolve(printer, layer_height)`: a row tuned on that printer, else a generic row, else
+  one **borrowed** from another printer (`RowMatch::Borrowed`, always `needs_test`). Among rows for
+  the same key the user's beats community beats bundled, then better provenance first, so a user's
+  edited copy of a row replaces the one it was made from.
+- `Resolved::describe` gives the origin line (`Tuned for this printer · community-proven`).
+- `nearest_layer_height` keeps a layer height across printer and resin switches where it can.
+
+**Staging.** The stored schema is still `ResinProfile` (one per combination), which the old app
+edits. `ProfileRegistry::resins_by_bottle()` builds the new model from it by grouping on
+`short_name` (already defined as "names the bottle, shared by its variants"). A project file still
+stores the row's profile id in `resin_id`, so old and new builds read each other's files. When the
+old app is deleted, the stored schema becomes the per-bottle one and the bundled TOML is rewritten.
 
 ## Build & dev workflow
 

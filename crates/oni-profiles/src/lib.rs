@@ -12,6 +12,9 @@
 //! **User > Community > Bundled**.
 
 pub mod bundled;
+pub mod resin;
+
+pub use resin::{resins_from_profiles, Resin, Resolved, RowMatch, SettingsRow};
 
 use oni_types::{FormatId, Mirror, Resolution};
 use serde::{Deserialize, Serialize};
@@ -875,6 +878,12 @@ impl ProfileRegistry {
     }
     pub fn prints(&self) -> impl Iterator<Item = &PrintProfile> {
         self.prints.values()
+    }
+
+    /// The resins grouped by bottle, each with its table of settings rows (see [`resin`]). Built
+    /// from the stored profiles on each call; a few dozen entries, so there is nothing to cache.
+    pub fn resins_by_bottle(&self) -> Vec<Resin> {
+        resins_from_profiles(self.resins.values())
     }
 
     /// Whether `resin` should appear for `printer_id`: a generic resin (`tuned_for` is `None`), an exact

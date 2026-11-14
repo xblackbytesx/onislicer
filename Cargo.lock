@@ -2212,6 +2212,7 @@ dependencies = [
  "glam",
  "oni-geo",
  "oni-hollow",
+ "oni-profiles",
  "oni-slice",
  "oni-support",
  "oni-types",

@@ -14,5 +14,6 @@ oni-geo = { workspace = true }
 oni-slice = { workspace = true }
 oni-support = { workspace = true }
 oni-hollow = { workspace = true }
+oni-profiles = { workspace = true }
 glam = { workspace = true }
 thiserror = { workspace = true }

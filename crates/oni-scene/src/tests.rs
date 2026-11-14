@@ -1115,3 +1115,120 @@ fn a_scan_can_be_cancelled() {
         assert_eq!(w.run_unless(&cancelled).is_none(), is_scan);
     }
 }
+
+fn registry() -> oni_profiles::ProfileRegistry {
+    oni_profiles::ProfileRegistry::with_bundled()
+}
+
+/// Three choices in, one set of settings out, with its origin.
+#[test]
+fn a_job_resolves_printer_resin_and_layer_height_to_settings() {
+    let reg = registry();
+    let mut e = Editor::new();
+    assert_eq!(e.resolved_job(&reg).err(), Some(JobProblem::NoPrinter));
+    e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+    assert_eq!(e.resolved_job(&reg).err(), Some(JobProblem::NoResin));
+    e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+    let job = e.resolved_job(&reg).unwrap();
+    assert_eq!(job.resin.name, "Elegoo Standard Grey");
+    assert_eq!(job.settings.layer_height_um, 50);
+    assert_eq!(job.origin, "Tuned for this printer · manufacturer setting");
+    assert!(!job.needs_test);
+    assert_eq!(job.format, job.printer.default_format);
+    // The island scan now runs at this printer's resolution and this layer height.
+    let grid = e.print_grid().unwrap();
+    assert_eq!(grid.pixel_um, job.printer.pixel_size());
+    assert_eq!(grid.layer_height_um, 50);
+}
+
+/// The rule the user set: a printer switch may change the settings, but never silently.
+#[test]
+fn a_printer_switch_that_changes_the_settings_says_so() {
+    let reg = registry();
+    let mut e = Editor::new();
+    e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+    e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+    let tuned = e.resolved_job(&reg).unwrap();
+
+    let change = e.set_printer(&reg, Some("phrozen/sonic-mini-8k".into()));
+    let generic = e.resolved_job(&reg).unwrap();
+    assert_ne!(tuned.settings.exposure, generic.settings.exposure);
+    assert_eq!(
+        change.notice.as_deref(),
+        Some(
+            "Print settings changed with the printer: now Generic · vendor range baseline \
+             (was Tuned for this printer · manufacturer setting)."
+        )
+    );
+    // Same row before and after: nothing to announce.
+    let change = e.set_printer(&reg, Some("phrozen/sonic-mighty-8k".into()));
+    assert_eq!(change.notice, None);
+    assert_eq!(
+        e.print_grid().unwrap().pixel_um,
+        e.resolved_job(&reg).unwrap().printer.pixel_size()
+    );
+}
+
+/// Layer height is the user's choice and is kept across switches; when a resin lacks it, the
+/// nearest is used and reported.
+#[test]
+fn the_layer_height_is_kept_or_moved_openly() {
+    let reg = registry();
+    let mut e = Editor::new();
+    e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+    e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+    assert_eq!(e.set_layer_height(&reg, 35).notice, None);
+    assert_eq!(e.job().layer_height_um, 35);
+    assert!(
+        e.resolved_job(&reg).unwrap().needs_test,
+        "the 35 µm tier is extrapolated"
+    );
+    e.set_resin(&reg, Some("sunlu/abs-like-black".into()));
+    assert_eq!(
+        e.job().layer_height_um,
+        35,
+        "kept: the new resin has it too"
+    );
+
+    let change = e.set_layer_height(&reg, 20);
+    assert_eq!(e.job().layer_height_um, 35);
+    assert!(change
+        .notice
+        .unwrap()
+        .contains("no settings at 20 µm; using 35 µm"));
+}
+
+/// The job is part of what a project saves.
+#[test]
+fn changing_the_job_counts_as_an_unsaved_change() {
+    let reg = registry();
+    let mut e = Editor::new();
+    e.mark_saved();
+    e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+    assert!(e.has_unsaved_changes());
+    e.set_printer(&reg, None);
+    assert!(!e.has_unsaved_changes(), "back to what was saved");
+    e.load_job(
+        &reg,
+        PrintJob {
+            printer: Some("elegoo/mars-5-ultra".into()),
+            resin: Some("elegoo/standard-grey".into()),
+            ..PrintJob::default()
+        },
+    );
+    assert!(!e.has_unsaved_changes());
+    assert!(e.resolved_job(&reg).is_ok());
+}
+
+#[test]
+fn a_job_naming_a_missing_profile_says_which() {
+    let reg = registry();
+    let mut e = Editor::new();
+    e.set_printer(&reg, Some("acme/unknown".into()));
+    e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+    assert_eq!(
+        e.resolved_job(&reg).err(),
+        Some(JobProblem::UnknownPrinter("acme/unknown".into()))
+    );
+    assert_eq!(e.print_grid(), None);
+}

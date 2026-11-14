@@ -2,6 +2,7 @@
 //! The scene, the commands that change it, and the history that undoes them.
 
 use crate::check::PrintGrid;
+use crate::job::PrintJob;
 use crate::object::{Counters, DrainHoleLocal, MeshAsset, Object, ObjectId, Placement, Stamp};
 use crate::work::Ticket;
 use oni_geo::support::{SupportConfig, SupportEdits};
@@ -113,6 +114,9 @@ pub struct Editor {
     pub(crate) auto_check: bool,
     /// A check was asked for explicitly and is still owed.
     pub(crate) check_requested: bool,
+    pub(crate) job: PrintJob,
+    /// The job as last saved.
+    pub(crate) saved_job: PrintJob,
 }
 
 impl Default for Editor {
@@ -129,6 +133,8 @@ impl Default for Editor {
             grid: None,
             auto_check: true,
             check_requested: false,
+            job: PrintJob::default(),
+            saved_job: PrintJob::default(),
         }
     }
 }
@@ -249,12 +255,13 @@ impl Editor {
     /// Record that the scene as it stands is what is on disk.
     pub fn mark_saved(&mut self) {
         self.saved = self.scene.stamp;
+        self.saved_job = self.job.clone();
     }
 
-    /// Whether the scene differs from what was last saved. Undoing back to the saved state clears
-    /// it again.
+    /// Whether the scene or the print job differs from what was last saved. Undoing back to the
+    /// saved state clears it again.
     pub fn has_unsaved_changes(&self) -> bool {
-        self.scene.stamp != self.saved
+        self.scene.stamp != self.saved || self.job != self.saved_job
     }
 
     /// Replace the whole scene (a project was opened, or a new one started): history is cleared
