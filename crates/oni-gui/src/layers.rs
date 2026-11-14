@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The layer view: one layer of the print, seen from above, as the printer will expose it.
+//!
+//! Only the part of the plate that is on screen is sliced, at the resolution of the screen, so
+//! the picture is sharp at every zoom and costs the same whatever the panel. Zoomed out, a screen
+//! pixel covers several printer pixels and the slice is a preview. Zoomed in far enough that a
+//! printer pixel is at least a screen pixel, the slice is made **on the printer's own pixel
+//! grid** with the job's anti-aliasing and X/Y compensation: what is drawn is what is exposed.
+//!
+//! The view is not mirrored: it shows the plate from above, like the 3D view, whatever the panel
+//! does optically.
+
+use crate::app::{Act, App};
+use crate::theme;
+use glam::Vec2;
+use oni_scene::{ObjectId, PrintKey};
+use oni_slice::{LayerBitmap, MultiSlicer, SliceParams, Slicer};
+use oni_types::{AntiAlias, Mirror, Resolution};
+
+/// Printer pixels sliced beyond the visible window at native resolution, so X/Y compensation
+/// near the edge of the window sees its real neighbours.
+const NATIVE_PAD_PX: u32 = 8;
+/// Screen points a printer pixel must cover before the pixel grid is drawn.
+const GRID_FROM_PT: f32 = 7.0;
+/// Zoom per scroll unit: the exponent's scale.
+const ZOOM_SPEED: f32 = 0.0015;
+
+/// The part of the plate to slice and how finely.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    /// World XY (mm) of the bitmap's pixel (0, 0).
+    pub origin_mm: Vec2,
+    /// Size of one bitmap pixel (mm), per axis.
+    pub pixel_mm: Vec2,
+    pub size_px: (u32, u32),
+    /// True when the bitmap's pixels are the printer's pixels.
+    pub native: bool,
+}
+
+impl Window {
+    /// The window for a view centred on `center_mm` that shows `mm_per_px` millimetres per
+    /// screen pixel on a screen area of `screen_px`. `pitch_mm` is the printer's pixel pitch.
+    pub fn new(
+        center_mm: Vec2,
+        mm_per_px: f32,
+        screen_px: (u32, u32),
+        pitch_mm: Vec2,
+        max_side: u32,
+    ) -> Self {
+        let extent = Vec2::new(screen_px.0 as f32, screen_px.1 as f32) * mm_per_px;
+        let lo = center_mm - extent * 0.5;
+        if mm_per_px <= pitch_mm.min_element() {
+            // Whole printer pixels, on the panel's grid (which starts at the plate's corner).
+            let pad = NATIVE_PAD_PX as f32;
+            let first = (lo / pitch_mm).floor() - Vec2::splat(pad);
+            let count = (extent / pitch_mm).ceil() + Vec2::splat(2.0 * pad + 1.0);
+            Self {
+                origin_mm: first * pitch_mm,
+                pixel_mm: pitch_mm,
+                size_px: (
+                    (count.x as u32).clamp(1, max_side),
+                    (count.y as u32).clamp(1, max_side),
+                ),
+                native: true,
+            }
+        } else {
+            Self {
+                origin_mm: lo,
+                pixel_mm: Vec2::splat(mm_per_px),
+                size_px: (
+                    screen_px.0.clamp(1, max_side),
+                    screen_px.1.clamp(1, max_side),
+                ),
+                native: false,
+            }
+        }
+    }
+
+    /// The far corner of the bitmap in world XY (mm).
+    pub fn end_mm(&self) -> Vec2 {
+        self.origin_mm + self.pixel_mm * Vec2::new(self.size_px.0 as f32, self.size_px.1 as f32)
+    }
+
+    /// Slice parameters for this window. `job` is what the export would use.
+    pub fn params(&self, job: &SliceParams) -> SliceParams {
+        SliceParams {
+            resolution: Resolution::new(self.size_px.0, self.size_px.1),
+            pixel_size_um: (self.pixel_mm.x * 1000.0, self.pixel_mm.y * 1000.0),
+            layer_height_um: job.layer_height_um,
+            plate_origin_mm: self.origin_mm,
+            mirror: Mirror::None,
+            // A preview pixel is not a printer pixel: neither the job's anti-aliasing nor its
+            // compensation (a whole number of printer pixels) means anything on it.
+            antialias: if self.native {
+                job.antialias
+            } else {
+                AntiAlias::Grayscale { samples: 2 }
+            },
+            xy_compensation_mm: if self.native {
+                job.xy_compensation_mm
+            } else {
+                [0.0, 0.0]
+            },
+        }
+    }
+}
+
+/// Slice layer `index` of `slicer` over `window`. Row 0 is the front of the plate.
+pub fn render(
+    slicer: &MultiSlicer,
+    index: u32,
+    window: &Window,
+    job: &SliceParams,
+) -> Option<LayerBitmap> {
+    slicer
+        .slice_layer(index, &window.params(job))
+        .ok()
+        .map(|l| l.bitmap)
+}
+
+/// How many layers a print of this height has.
+pub fn layer_count(height_mm: f32, layer_height_um: u32) -> u32 {
+    if layer_height_um == 0 || !height_mm.is_finite() || height_mm <= 0.0 {
+        return 0;
+    }
+    let lh = layer_height_um as f32 / 1000.0;
+    // A hair under, so a height that is an exact multiple does not gain a layer to rounding.
+    ((height_mm / lh) - 1e-3).ceil().max(1.0) as u32
+}
+
+/// The layer the cut height shows on top: the cut at `clip_mm` keeps every layer below it.
+/// `None` (nothing cut) is the last layer.
+pub fn layer_at(clip_mm: Option<f32>, layer_height_um: u32, count: u32) -> u32 {
+    let last = count.saturating_sub(1);
+    match clip_mm {
+        None => last,
+        Some(z) => {
+            let lh = (layer_height_um as f32 / 1000.0).max(1e-6);
+            (((z / lh).round() as i64) - 1).clamp(0, last as i64) as u32
+        }
+    }
+}
+
+type SceneKey = Vec<(ObjectId, PrintKey)>;
+
+/// What the texture on screen was made from.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    scene: SceneKey,
+    index: u32,
+    window: Window,
+    job: (u32, [f32; 2], AntiAlias),
+}
+
+/// State of the layer view.
+pub struct LayerView {
+    pub center_mm: Vec2,
+    /// Millimetres per screen point.
+    pub mm_per_pt: f32,
+    /// Keep the whole plate in view until the user pans or zooms.
+    pub fit: bool,
+    slicer: Option<(SceneKey, MultiSlicer)>,
+    texture: Option<egui::TextureHandle>,
+    shown: Option<Shown>,
+}
+
+impl Default for LayerView {
+    fn default() -> Self {
+        Self {
+            center_mm: Vec2::ZERO,
+            mm_per_pt: 0.1,
+            fit: true,
+            slicer: None,
+            texture: None,
+            shown: None,
+        }
+    }
+}
+
+impl LayerView {
+    /// The slicer for the plate as it stands, rebuilt only when what prints has changed.
+    fn slicer(&mut self, app_scene: &oni_scene::Scene) -> &MultiSlicer {
+        let key: SceneKey = app_scene
+            .objects()
+            .iter()
+            .map(|o| (o.id(), o.print_key()))
+            .collect();
+        if self.slicer.as_ref().is_none_or(|(k, _)| *k != key) {
+            let models: Vec<_> = app_scene
+                .objects()
+                .iter()
+                .map(|o| o.positioned_for_slice())
+                .collect();
+            self.slicer = Some((key, MultiSlicer::new(&models)));
+        }
+        &self.slicer.as_ref().expect("just set").1
+    }
+}
+
+/// Show the layer view in the central area.
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let size = ui.available_size();
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, theme::LAYER_BACKGROUND);
+
+    let job = match app.job() {
+        Ok(job) => oni_core::build_params(&job.printer, &job.row.settings),
+        Err(e) => {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("No layers to show: {e}."),
+                egui::FontId::proportional(14.0),
+                theme::MUTED,
+            );
+            crate::view3d::overlay(app, ui, rect);
+            return;
+        }
+    };
+    let plate = app.plate();
+    let pitch = Vec2::new(job.pixel_size_um.0, job.pixel_size_um.1) / 1000.0;
+
+    // --- Pan, zoom, fit ---
+    let mut view = std::mem::take(&mut app.layers);
+    if response.double_clicked() {
+        view.fit = true;
+    }
+    if view.fit {
+        view.center_mm = Vec2::new(plate.x, plate.y) * 0.5;
+        view.mm_per_pt = (plate.x / rect.width())
+            .max(plate.y / rect.height())
+            .max(1e-4)
+            / 0.92;
+    }
+    if response.dragged() {
+        let d = response.drag_delta();
+        view.center_mm += Vec2::new(-d.x, d.y) * view.mm_per_pt;
+        view.fit = false;
+    }
+    let to_world = |view: &LayerView, pos: egui::Pos2| {
+        view.center_mm
+            + Vec2::new(pos.x - rect.center().x, rect.center().y - pos.y) * view.mm_per_pt
+    };
+    let hover = response.hover_pos();
+    if let Some(pos) = hover {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll != 0.0 {
+            // The point under the cursor stays under the cursor. In: until a printer pixel is
+            // a comfortable square on screen; out: a few plates wide.
+            let before = to_world(&view, pos);
+            let (min, max) = (
+                pitch.min_element() / 48.0,
+                plate.x.max(plate.y) * 4.0 / rect.width().min(rect.height()),
+            );
+            view.mm_per_pt = (view.mm_per_pt * (-scroll * ZOOM_SPEED).exp()).clamp(min, max);
+            view.center_mm += before - to_world(&view, pos);
+            view.fit = false;
+        }
+    }
+    let to_screen = |view: &LayerView, p: Vec2| {
+        egui::pos2(
+            rect.center().x + (p.x - view.center_mm.x) / view.mm_per_pt,
+            rect.center().y - (p.y - view.center_mm.y) / view.mm_per_pt,
+        )
+    };
+
+    // --- Slice what is on screen ---
+    let ppp = ui.ctx().pixels_per_point();
+    let screen_px = (
+        (rect.width() * ppp).round() as u32,
+        (rect.height() * ppp).round() as u32,
+    );
+    let max_side = ui.ctx().input(|i| i.max_texture_side) as u32;
+    let window = Window::new(
+        view.center_mm,
+        view.mm_per_pt / ppp,
+        screen_px,
+        pitch,
+        max_side,
+    );
+    let (_, hi) = view.slicer(app.editor.scene()).z_extent_mm();
+    let count = layer_count(hi, job.layer_height_um);
+    let index = layer_at(app.clip_mm, job.layer_height_um, count);
+    if count > 0 {
+        let scene = view
+            .slicer
+            .as_ref()
+            .map(|(k, _)| k.clone())
+            .unwrap_or_default();
+        let shown = Shown {
+            scene,
+            index,
+            window,
+            job: (job.layer_height_um, job.xy_compensation_mm, job.antialias),
+        };
+        if view.shown.as_ref() != Some(&shown) {
+            let slicer = &view.slicer.as_ref().expect("built above").1;
+            if let Some(bitmap) = render(slicer, index, &window, &job) {
+                let image = egui::ColorImage::from_gray(
+                    [bitmap.width as usize, bitmap.height as usize],
+                    &bitmap.pixels,
+                );
+                // Nearest: at native zoom every printer pixel is a crisp square.
+                let options = egui::TextureOptions::NEAREST;
+                match view.texture.as_mut() {
+                    Some(t) => t.set(image, options),
+                    None => {
+                        view.texture = Some(ui.ctx().load_texture("layer", image, options));
+                    }
+                }
+                view.shown = Some(shown);
+            }
+        }
+        if let (Some(tex), Some(shown)) = (&view.texture, &view.shown) {
+            // Row 0 is the front of the plate, which is the bottom of the screen.
+            let w = shown.window;
+            let (a, b) = (to_screen(&view, w.origin_mm), to_screen(&view, w.end_mm()));
+            painter.image(
+                tex.id(),
+                egui::Rect::from_min_max(egui::pos2(a.x, b.y), egui::pos2(b.x, a.y)),
+                egui::Rect::from_min_max(egui::pos2(0.0, 1.0), egui::pos2(1.0, 0.0)),
+                theme::LAYER_CURED,
+            );
+        }
+    } else {
+        view.shown = None;
+    }
+
+    // --- Pixel grid, plate outline ---
+    let px_pt = pitch / view.mm_per_pt;
+    if px_pt.min_element() >= GRID_FROM_PT {
+        let stroke = egui::Stroke::new(1.0, theme::LAYER_GRID);
+        let (w_lo, w_hi) = (
+            to_world(&view, rect.left_bottom()),
+            to_world(&view, rect.right_top()),
+        );
+        let mut k = (w_lo.x / pitch.x).floor();
+        while k * pitch.x <= w_hi.x {
+            let x = to_screen(&view, Vec2::new(k * pitch.x, 0.0)).x;
+            painter.vline(x, rect.y_range(), stroke);
+            k += 1.0;
+        }
+        let mut k = (w_lo.y / pitch.y).floor();
+        while k * pitch.y <= w_hi.y {
+            let y = to_screen(&view, Vec2::new(0.0, k * pitch.y)).y;
+            painter.hline(rect.x_range(), y, stroke);
+            k += 1.0;
+        }
+    }
+    let (p0, p1) = (
+        to_screen(&view, Vec2::ZERO),
+        to_screen(&view, Vec2::new(plate.x, plate.y)),
+    );
+    painter.rect_stroke(
+        egui::Rect::from_min_max(egui::pos2(p0.x, p1.y), egui::pos2(p1.x, p0.y)),
+        0.0,
+        egui::Stroke::new(1.0, theme::LAYER_PLATE),
+        egui::StrokeKind::Outside,
+    );
+
+    // --- Readout ---
+    let lh_mm = job.layer_height_um as f32 / 1000.0;
+    let mut text = if count == 0 {
+        "The plate is empty".to_owned()
+    } else {
+        format!(
+            "Layer {} of {count} · {:.3} mm · {}",
+            index + 1,
+            (index + 1) as f32 * lh_mm,
+            if window.native {
+                "printer pixels"
+            } else {
+                "preview, zoom in for printer pixels"
+            }
+        )
+    };
+    if let Some(pos) = hover {
+        let p = to_world(&view, pos);
+        let inside = p.x >= 0.0 && p.y >= 0.0 && p.x <= plate.x && p.y <= plate.y;
+        if inside {
+            text += &format!(
+                "\nX {:.2} mm · Y {:.2} mm · pixel {}, {}",
+                p.x,
+                p.y,
+                (p.x / pitch.x) as u32,
+                (p.y / pitch.y) as u32
+            );
+        }
+    }
+    painter.text(
+        rect.left_bottom() + egui::vec2(12.0, -10.0),
+        egui::Align2::LEFT_BOTTOM,
+        text,
+        egui::FontId::proportional(12.5),
+        theme::MUTED,
+    );
+    if !app.editor.is_settled() {
+        painter.text(
+            rect.center_top() + egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_TOP,
+            "Supports or hollowing are still being computed; this layer is not final.",
+            egui::FontId::proportional(12.5),
+            theme::WARN,
+        );
+    }
+
+    if response.clicked() && app.tool == crate::tools::Tool::Select {
+        // A click picks the object whose footprint is under the pointer.
+        if let Some(pos) = hover {
+            let p = to_world(&view, pos);
+            let hit = app.editor.scene().objects().iter().find(|o| {
+                app.bounds(Some(o.id())).is_some_and(|(lo, hi)| {
+                    p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
+                })
+            });
+            app.acts.push(Act::Select(hit.map(|o| o.id())));
+        }
+    }
+
+    app.layers = view;
+    crate::view3d::overlay(app, ui, rect);
+    crate::view3d::clip_slider(app, ui, rect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oni_geo::{Mesh, PositionedModel, Primitive};
+
+    const PITCH: Vec2 = Vec2::new(0.019, 0.024);
+
+    fn job() -> SliceParams {
+        SliceParams {
+            resolution: Resolution::new(11520, 5120),
+            pixel_size_um: (19.0, 24.0),
+            layer_height_um: 50,
+            plate_origin_mm: Vec2::ZERO,
+            mirror: Mirror::X,
+            antialias: AntiAlias::None,
+            xy_compensation_mm: [0.0, 0.0],
+        }
+    }
+
+    /// A 20 mm cube standing on the plate with its centre at (100, 60).
+    fn cube() -> MultiSlicer {
+        let mesh: Mesh = Primitive::Cube.build(20.0);
+        let mut m = PositionedModel::new(mesh);
+        m.center_on_plate(200.0, 120.0);
+        m.drop_to_plate();
+        MultiSlicer::new(&[m])
+    }
+
+    fn lit(b: &LayerBitmap, w: &Window, at: Vec2) -> bool {
+        let p = (at - w.origin_mm) / w.pixel_mm;
+        b.get(p.x as u32, p.y as u32) > 127
+    }
+
+    /// Zoomed out, the window is the screen: one bitmap pixel per screen pixel, and the cube is
+    /// where it stands, not mirrored, with the plate's front on row 0.
+    #[test]
+    fn a_preview_window_shows_the_plate_as_it_lies() {
+        let w = Window::new(Vec2::new(110.0, 60.0), 0.25, (1000, 600), PITCH, 8192);
+        assert!(!w.native);
+        assert_eq!(w.size_px, (1000, 600));
+        let b = render(&cube(), 10, &w, &job()).unwrap();
+        assert!(lit(&b, &w, Vec2::new(100.0, 60.0)));
+        assert!(lit(&b, &w, Vec2::new(91.0, 51.0)));
+        assert!(!lit(&b, &w, Vec2::new(88.0, 60.0)));
+        // Mirrored about the plate's middle the cube would be at X 118.9.
+        assert!(!lit(&b, &w, Vec2::new(118.0, 60.0)));
+        assert!(!lit(&b, &w, Vec2::new(100.0, 72.0)));
+    }
+
+    /// Zoomed in past one printer pixel per screen pixel, the bitmap's pixels are the panel's:
+    /// same pitch, and a grid that passes through the plate's corner.
+    #[test]
+    fn zoomed_in_the_pixels_are_the_printers() {
+        let w = Window::new(Vec2::new(90.0, 50.0), 0.004, (800, 500), PITCH, 8192);
+        assert!(w.native);
+        assert_eq!(w.pixel_mm, PITCH);
+        let steps = w.origin_mm / PITCH;
+        assert!((steps - steps.round()).abs().max_element() < 1e-3);
+        // The whole visible area is covered, with room to spare.
+        assert!(w.origin_mm.x <= 90.0 - 1.6 && w.end_mm().x >= 90.0 + 1.6);
+        assert!(w.origin_mm.y <= 50.0 - 1.0 && w.end_mm().y >= 50.0 + 1.0);
+        // The cube's corner at (90, 50): cured on its inside, clear outside, to the pixel.
+        let b = render(&cube(), 10, &w, &job()).unwrap();
+        assert!(lit(&b, &w, Vec2::new(90.05, 50.05)));
+        assert!(!lit(&b, &w, Vec2::new(89.95, 50.05)));
+        assert!(!lit(&b, &w, Vec2::new(90.05, 49.95)));
+    }
+
+    #[test]
+    fn layers_are_counted_and_found_from_the_cut_height() {
+        assert_eq!(layer_count(20.0, 50), 400);
+        assert_eq!(layer_count(20.01, 50), 401);
+        assert_eq!(layer_count(0.0, 50), 0);
+        assert_eq!(layer_count(5.0, 0), 0);
+        assert_eq!(layer_at(None, 50, 400), 399);
+        assert_eq!(layer_at(Some(0.0), 50, 400), 0);
+        assert_eq!(layer_at(Some(0.05), 50, 400), 0);
+        assert_eq!(layer_at(Some(1.0), 50, 400), 19);
+        assert_eq!(layer_at(Some(99.0), 50, 400), 399);
+    }
+}

@@ -7,7 +7,9 @@
 //! the document it is drawing.
 
 use crate::camera::{Camera, ViewPreset};
+use crate::gizmo::{Drag, Mode};
 use crate::render::Renderer;
+use crate::tools::Tool;
 use crate::workers::Workers;
 use glam::Vec3;
 use oni_core::{CancelToken, JobConfig, SliceOutcome};
@@ -71,6 +73,31 @@ pub enum Act {
     FrameSelection,
     Slice,
     CancelSlice,
+    SetTool(Tool),
+    /// Move the cut (and the layer shown in the layer view) up or down by this many layers.
+    StepLayer(i32),
+    /// Select the support whose contact is at this world point, in the selected object.
+    SelectSupport(Option<Vec3>),
+    RemoveSupport,
+    TuneSupport(crate::tools::Tune),
+    /// A click on an object's surface while a Prepare tool is active.
+    ToolClick {
+        object: ObjectId,
+        point: Vec3,
+        normal: Vec3,
+    },
+    OpenPath(PathBuf),
+    /// Generate supports for an object, automatic ones included.
+    Generate(ObjectId),
+    Quit,
+}
+
+/// What the unsaved-changes prompt is holding back.
+pub enum Pending {
+    New,
+    Open,
+    OpenPath(PathBuf),
+    Quit,
 }
 
 /// Something wrong with what will print, with where it is.
@@ -86,6 +113,8 @@ pub struct Issue {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum IssueKind {
+    /// A point the support generator wanted to hold but could not reach.
+    Unreached,
     Island {
         layer: Option<u32>,
         area_mm2: Option<f32>,
@@ -136,6 +165,28 @@ pub struct App {
     pub wall_mm: f32,
     /// Aspect ratio of the 3D view, kept from the last frame for framing.
     pub view_aspect: f32,
+    pub gizmo_mode: Mode,
+    /// A gizmo handle being dragged, and the object it moves.
+    pub gizmo_drag: Option<(ObjectId, Drag)>,
+    /// The Prepare tool that owns clicks on the model.
+    pub tool: Tool,
+    pub drain_diameter_mm: f32,
+    /// The support being edited: its contact in the selected object's own frame, which is where
+    /// it stays through a regeneration.
+    pub support_sel: Option<Vec3>,
+    /// Height (mm) above which the 3D view is cut away; `None` shows everything.
+    pub clip_mm: Option<f32>,
+    /// Show one layer from above instead of the 3D view.
+    pub view2d: bool,
+    pub layers: crate::layers::LayerView,
+    /// Recently opened or saved projects, newest first.
+    pub recent: Vec<PathBuf>,
+    /// An action waiting on the unsaved-changes prompt.
+    pub pending: Option<Pending>,
+    /// The user chose to discard changes: let the window close.
+    quit_confirmed: bool,
+    /// Set while an answered prompt carries its action out, so it is not asked again.
+    discarding: bool,
 }
 
 impl App {
@@ -160,6 +211,13 @@ impl App {
                 },
             );
         }
+        let recent: Option<Vec<String>> = cc.storage.and_then(|s| eframe::get_value(s, "recent"));
+        app.recent = recent
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect();
         app.frame_plate();
         app
     }
@@ -192,6 +250,18 @@ impl App {
             plate_height_mm: 0.0,
             wall_mm: oni_scene::DEFAULT_WALL_MM,
             view_aspect: 1.6,
+            gizmo_mode: Mode::Move,
+            gizmo_drag: None,
+            tool: Tool::Select,
+            support_sel: None,
+            drain_diameter_mm: 3.0,
+            clip_mm: None,
+            view2d: false,
+            layers: Default::default(),
+            recent: Vec::new(),
+            pending: None,
+            quit_confirmed: false,
+            discarding: false,
             reg,
         }
     }
@@ -225,6 +295,16 @@ impl App {
                         area_mm2: i.area_mm2,
                     },
                     pos: i.pos,
+                    bounds: None,
+                });
+            }
+        }
+        for o in self.editor.scene().objects() {
+            for p in o.supports().iter().flat_map(|b| &b.structure.unsupported) {
+                out.push(Issue {
+                    object: o.id(),
+                    kind: IssueKind::Unreached,
+                    pos: p.pos,
                     bounds: None,
                 });
             }
@@ -415,10 +495,65 @@ impl App {
                     Ok(_) => format!("Opened {}.", path.display()),
                     Err(e) => format!("Opened {}, but {e}.", path.display()),
                 });
+                self.remember(&path);
                 self.project_path = Some(path);
             }
             Err(e) => self.say(format!("Could not open {}: {e}.", path.display())),
         }
+    }
+
+    fn selected(&self) -> Option<&oni_scene::Object> {
+        self.editor
+            .selection()
+            .and_then(|id| self.editor.scene().get(id))
+    }
+
+    /// The support being edited, if it exists in what is built right now.
+    pub fn selected_support(&self) -> Option<(&oni_scene::Object, crate::tools::SupportInfo)> {
+        let o = self.selected()?;
+        let at = o.transform().transform_point3(self.support_sel?);
+        Some((o, crate::tools::support_info(o, at)?))
+    }
+
+    /// Put a project at the top of the recent list.
+    fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(8);
+    }
+
+    /// Hold `what` back behind the unsaved-changes prompt if there is anything to lose.
+    /// Returns true when it may go ahead now.
+    fn may_replace_scene(&mut self, what: Pending) -> bool {
+        if self.editor.has_unsaved_changes() && !self.discarding {
+            self.pending = Some(what);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// The user answered the unsaved-changes prompt.
+    pub fn resolve_pending(&mut self, save_first: bool, now: f64) {
+        let Some(what) = self.pending.take() else {
+            return;
+        };
+        if save_first {
+            self.run(Act::Save, now);
+            if self.editor.has_unsaved_changes() {
+                return; // the save did not happen (cancelled, or failed): keep everything
+            }
+        }
+        // The changes stay "unsaved" until something really replaces them: cancelling the file
+        // dialog after choosing Discard must leave the work, and the prompt, intact.
+        self.discarding = true;
+        match what {
+            Pending::New => self.run(Act::New, now),
+            Pending::Open => self.run(Act::Open, now),
+            Pending::OpenPath(p) => self.run(Act::OpenPath(p), now),
+            Pending::Quit => self.quit_confirmed = true,
+        }
+        self.discarding = false;
     }
 
     fn save_project(&mut self, path: PathBuf) {
@@ -438,6 +573,7 @@ impl App {
             Ok(()) => {
                 self.editor.mark_saved();
                 self.say(format!("Saved {}.", path.display()));
+                self.remember(&path);
                 self.project_path = Some(path);
             }
             Err(e) => self.say(format!("Could not save: {e}.")),
@@ -620,7 +756,35 @@ impl App {
             }
             Act::Begin => self.editor.begin(),
             Act::Commit => self.editor.commit(),
-            Act::Select(id) => self.editor.select(id),
+            Act::Select(id) => {
+                if id != self.editor.selection() {
+                    self.support_sel = None;
+                }
+                self.editor.select(id)
+            }
+            Act::SelectSupport(at) => {
+                self.support_sel = at.and_then(|at| {
+                    let o = self.selected()?;
+                    Some(o.transform().inverse().transform_point3(at))
+                });
+            }
+            Act::RemoveSupport => {
+                let cmd = self
+                    .selected_support()
+                    .and_then(|(o, info)| crate::tools::remove_support(o, info.tip.contact));
+                if let Some(cmd) = cmd {
+                    self.apply(cmd);
+                    self.support_sel = None;
+                }
+            }
+            Act::TuneSupport(tune) => {
+                let cmd = self
+                    .selected_support()
+                    .and_then(|(o, info)| crate::tools::tune_support(o, info.tip.contact, tune));
+                if let Some(cmd) = cmd {
+                    self.apply(cmd);
+                }
+            }
             Act::AddModelDialog => {
                 let picked = rfd::FileDialog::new()
                     .add_filter("Models", &["stl", "3mf"])
@@ -663,6 +827,9 @@ impl App {
                 }
             }
             Act::New => {
+                if !self.may_replace_scene(Pending::New) {
+                    return;
+                }
                 // Keeps the printer and resin, as every slicer does.
                 self.editor.reset();
                 self.project_path = None;
@@ -671,6 +838,9 @@ impl App {
                 self.say("New project.");
             }
             Act::Open => {
+                if !self.may_replace_scene(Pending::Open) {
+                    return;
+                }
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("OniSlicer project", &["onislicer"])
                     .pick_file()
@@ -750,6 +920,78 @@ impl App {
                 self.fly_to(goal, now);
             }
             Act::Slice => self.start_slice(),
+            Act::OpenPath(path) => {
+                if self.may_replace_scene(Pending::OpenPath(path.clone())) {
+                    self.open_project(path);
+                }
+            }
+            Act::Quit => {
+                if self.may_replace_scene(Pending::Quit) {
+                    self.quit_confirmed = true;
+                }
+            }
+            Act::StepLayer(by) => {
+                let lh = self.editor.job().layer_height_um as f32 / 1000.0;
+                let top = self.plate_height_mm;
+                if lh > 0.0 && top > 0.0 {
+                    let z = self.clip_mm.unwrap_or(top).min(top) + by as f32 * lh;
+                    // At the very top nothing is cut.
+                    self.clip_mm = (z < top - lh * 0.5).then_some(z.max(lh));
+                }
+            }
+            Act::SetTool(tool) => {
+                self.tool = tool;
+                self.support_sel = None;
+                if tool != Tool::Select {
+                    self.say(tool.hint());
+                }
+            }
+            Act::ToolClick {
+                object,
+                point,
+                normal,
+            } => {
+                let Some(o) = self.editor.scene().get(object) else {
+                    return;
+                };
+                use crate::tools::SupportClick;
+                let cmd = match self.tool {
+                    Tool::Select => return,
+                    Tool::Drain => {
+                        crate::tools::drain_click(o, point, normal, self.drain_diameter_mm)
+                    }
+                    Tool::Supports => match crate::tools::support_click(o, point) {
+                        SupportClick::Select(at) => {
+                            return self.run(Act::SelectSupport(Some(at)), now)
+                        }
+                        SupportClick::Add(cmd) => cmd,
+                    },
+                };
+                let added = self.tool == Tool::Supports;
+                self.apply(cmd);
+                if added {
+                    // The new support is the one being worked on.
+                    self.run(Act::SelectSupport(Some(point)), now);
+                }
+            }
+            Act::Generate(id) => {
+                // Generate means the automatic supports too, whatever a hand-placed start
+                // left switched off.
+                let manual_only = self
+                    .editor
+                    .scene()
+                    .get(id)
+                    .filter(|o| o.support_edits().manual_only)
+                    .map(|o| {
+                        let mut e = o.support_edits().clone();
+                        e.manual_only = false;
+                        e
+                    });
+                match manual_only {
+                    Some(edits) => self.apply(Command::SetSupportEdits(id, edits)),
+                    None => self.apply(Command::GenerateSupports(id)),
+                };
+            }
             Act::CancelSlice => {
                 if let Some(run) = &self.slice {
                     run.cancel.cancel();
@@ -764,6 +1006,8 @@ impl App {
             return;
         }
         let selection = self.editor.selection();
+        let (tool, stage) = (self.tool, self.stage);
+        let gizmo_mode = &mut self.gizmo_mode;
         let acts = &mut self.acts;
         ctx.input_mut(|i| {
             use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
@@ -793,12 +1037,36 @@ impl App {
                 });
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
-                if let Some(id) = selection {
+                if tool == Tool::Supports {
+                    // While editing supports, Delete is about supports, never the model.
+                    acts.push(Act::RemoveSupport);
+                } else if let Some(id) = selection {
                     acts.push(Act::Cmd(Command::Remove(id)));
                 }
             }
+            for (key, by) in [
+                (Key::ArrowUp, 1),
+                (Key::ArrowDown, -1),
+                (Key::PageUp, 10),
+                (Key::PageDown, -10),
+            ] {
+                if i.key_pressed(key) {
+                    acts.push(Act::StepLayer(by));
+                }
+            }
             if i.key_pressed(Key::Escape) {
-                acts.push(Act::Select(None));
+                acts.push(if tool != Tool::Select {
+                    Act::SetTool(Tool::Select)
+                } else {
+                    Act::Select(None)
+                });
+            }
+            if stage == Stage::Layout && i.modifiers.is_none() {
+                for mode in Mode::ALL {
+                    if i.key_pressed(mode.key()) {
+                        *gizmo_mode = mode;
+                    }
+                }
             }
         });
     }
@@ -813,6 +1081,12 @@ impl eframe::App for App {
             job.layer_height_um,
         );
         eframe::set_value(storage, "job", &ids);
+        let recent: Vec<String> = self
+            .recent
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        eframe::set_value(storage, "recent", &recent);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -844,6 +1118,21 @@ impl eframe::App for App {
             self.add_model_file(&path);
         }
 
+        // Closing the window with unsaved changes asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed {
+            if self.editor.has_unsaved_changes() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending = Some(Pending::Quit);
+            }
+        } else if self.quit_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // A click tool belongs to the Prepare stage; leaving the stage puts it down.
+        if self.stage != Stage::Prepare {
+            self.tool = Tool::Select;
+        }
+        crate::panels::unsaved_prompt(self, &ctx, now);
+
         crate::panels::menu_bar(self, ui);
         crate::panels::job_bar(self, ui);
         crate::panels::stage_bar(self, ui);
@@ -852,7 +1141,13 @@ impl eframe::App for App {
         crate::panels::plate(self, ui);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| crate::view3d::show(self, ui, frame));
+            .show(ui, |ui| {
+                if self.view2d {
+                    crate::layers::show(self, ui);
+                } else {
+                    crate::view3d::show(self, ui, frame);
+                }
+            });
 
         // A drag that ended without its field noticing (the panel changed under it) must not
         // leave a transaction open: nothing is computed while one is.
@@ -906,6 +1201,34 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("background work did not settle");
+    }
+
+    /// New with work on the plate waits for an answer; Cancel keeps the work, Discard goes ahead.
+    #[test]
+    fn unsaved_work_is_asked_about_before_it_is_replaced() {
+        let mut app = app();
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        assert!(app.editor.has_unsaved_changes());
+
+        app.run(Act::New, 0.0);
+        assert!(matches!(app.pending, Some(Pending::New)));
+        assert_eq!(app.editor.scene().objects().len(), 1, "nothing is lost yet");
+
+        // Cancel: the prompt closes and the work is still there, still unsaved.
+        app.pending = None;
+        assert!(app.editor.has_unsaved_changes());
+
+        app.run(Act::New, 0.0);
+        app.resolve_pending(false, 0.0);
+        assert!(app.pending.is_none());
+        assert!(app.editor.scene().objects().is_empty());
+
+        // Quit with changes waits too, and Discard lets the window close.
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        app.run(Act::Quit, 0.0);
+        assert!(!app.quit_confirmed);
+        app.resolve_pending(false, 0.0);
+        assert!(app.quit_confirmed);
     }
 
     /// The path a user takes on a first run, with no window: pick a printer and resin, add

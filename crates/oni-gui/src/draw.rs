@@ -4,6 +4,7 @@
 use crate::app::{App, IssueKind};
 use crate::render::{Draw, Frame, Geometry, LineVertex, Shading};
 use crate::theme::view;
+use crate::tools::Tool;
 use glam::{Mat4, Vec3};
 
 /// Radius of an island marker (mm).
@@ -125,7 +126,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
     let mut f = Frame {
         view_proj: app.cam.view_proj(aspect),
         light_dir: app.cam.eye_dir(),
-        clip_z: (-1.0e6, 1.0e6),
+        clip_z: (-1.0e6, app.clip_mm.unwrap_or(1.0e6)),
         background: view::BACKGROUND,
         ..Frame::default()
     };
@@ -163,6 +164,69 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                 }
             }
         }
+        // Seen only through the cut: the inside wall of a hollowed model.
+        if let (Some(shell), true) = (o.hollow_shell(), app.clip_mm.is_some()) {
+            f.draws.push(Draw {
+                geometry: Geometry::Mesh(shell.clone()),
+                transform: o.transform(),
+                color: view::SHELL,
+                shading: Shading::Lit,
+            });
+        }
+        // Drain holes: a ring at each mouth, visible through the model.
+        for h in o.drain_holes() {
+            let t = o.transform();
+            let centre = t.transform_point3(h.point);
+            let axis = t.transform_vector3(h.dir).normalize_or_zero();
+            let side = axis.any_orthonormal_vector();
+            let up = axis.cross(side);
+            let n = 20;
+            for i in 0..n {
+                let at = |k: usize| {
+                    let a = k as f32 / n as f32 * std::f32::consts::TAU;
+                    centre + (side * a.cos() + up * a.sin()) * h.radius_mm
+                };
+                line(&mut f.overlay_lines, at(i), at(i + 1), view::DRAIN);
+            }
+            line(
+                &mut f.overlay_lines,
+                centre,
+                centre + axis * h.radius_mm * 2.0,
+                view::DRAIN,
+            );
+        }
+        // While editing supports, every tip is a clickable marker.
+        if selected && app.tool == Tool::Supports {
+            let chosen = app.selected_support().map(|(_, info)| info.tip.contact);
+            if let Some(b) = o.supports() {
+                for tip in b.structure.tips.iter().take(MAX_MARKERS * 4) {
+                    let is_chosen = chosen == Some(tip.contact);
+                    f.draws.push(Draw {
+                        geometry: Geometry::Mesh(app.marker.clone()),
+                        transform: Mat4::from_translation(tip.contact)
+                            * Mat4::from_scale(Vec3::splat(if is_chosen { 1.4 } else { 0.8 })),
+                        color: if is_chosen {
+                            view::TIP_SELECTED
+                        } else {
+                            view::TIP
+                        },
+                        shading: Shading::Marker,
+                    });
+                    if is_chosen {
+                        // The whole column, seen through the model, so it is clear which one.
+                        line(
+                            &mut f.overlay_lines,
+                            tip.contact,
+                            tip.base,
+                            view::TIP_SELECTED,
+                        );
+                        if let Some(p) = b.structure.pillars.iter().find(|p| p.top == tip.base) {
+                            line(&mut f.overlay_lines, p.top, p.base, view::TIP_SELECTED);
+                        }
+                    }
+                }
+            }
+        }
         if app.show_supports {
             if let Some((structure, at)) = o.supports_drawn() {
                 f.draws.push(Draw {
@@ -178,6 +242,17 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
     for (i, issue) in app.issues().iter().enumerate().take(MAX_MARKERS) {
         let focused = app.focused_issue == Some(i);
         match issue.kind {
+            IssueKind::Unreached => f.draws.push(Draw {
+                geometry: Geometry::Mesh(app.marker.clone()),
+                transform: Mat4::from_translation(issue.pos)
+                    * Mat4::from_scale(Vec3::splat(2.0 * MARKER_MM)),
+                color: if focused {
+                    view::ISLAND_FOCUS
+                } else {
+                    view::UNREACHED
+                },
+                shading: Shading::Marker,
+            }),
             IssueKind::Island { .. } => f.draws.push(Draw {
                 geometry: Geometry::Mesh(app.marker.clone()),
                 // The marker mesh is a sphere of diameter 1.

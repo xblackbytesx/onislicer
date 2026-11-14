@@ -1196,12 +1196,51 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
 - **Issues panel** (right, every stage): each island, trap and suction cup as a row with layer and
   size; a click flies the camera to it from outside the part. Islands are drawn as markers, voids
   as boxes seen through the model.
-- **Done so far**: Layout (add STL/3MF/shapes, drop files, arrange, transform fields with linked
-  scale, auto-orient, repair, lock, rename, remove), Prepare (hollow, generate/clear supports with
-  overhang/spacing/lift), Export (job summary, print time, checks, slice to file), projects
-  (open/save), undo/redo. **Not yet**: transform gizmos, drain-hole and manual-support tools, layer
-  clip and 2D layer preview, simulator, raft and bracing settings, profile management, settings,
-  recent projects, the unsaved-changes prompt.
+- **Gizmos** (`gizmo`, tested): Move / Rotate / Scale on the selected, unlocked object in Layout
+  (keys from `Mode::key`, buttons above the transform fields). A left-drag that starts on a handle
+  edits; any other drag orbits. A drag is one undo step (`Begin` ... `Commit`). The scale gizmo
+  follows the object's link toggle. Handle maths is ray against axis or ring plane and is tested
+  without a window.
+- **Click tools** (`tools`, tested): the Prepare stage has Select / Drain / Supports. A click on
+  the selected object goes through `tools::drain_click` (surface adds a hole, a hole removes it)
+  or `support_click` (surface adds a support, a support selects it); a click on another object
+  still selects. Esc puts the tool down, and so does leaving Prepare.
+- **One support can be selected and tuned** (`App::support_sel`, `tools::support_info` /
+  `tune_support` / `remove_support`): click its tip or anywhere on its column
+  (`tools::pick_support`, ray against the tip and pillar segments, in front of the model), then
+  set its strength and tip depth in the panel or remove it (Del; while the support tool is active
+  Del never removes the model). The selection is the contact in the object's own frame, re-found
+  by proximity after each regeneration. A hand-placed support carries its settings in its `added`
+  entry; a generated one gets `overrides` / `depth_overrides` markers, one per support (setting
+  twice replaces, reset removes). "Restore removed" clears the removal markers.
+- **Layer view** (`layers`, tested): "Layers" in the view controls shows one layer from above.
+  Only the visible window is sliced, at screen resolution (`layers::Window`), through the same
+  `MultiSlicer` as the export, so it is sharp at any zoom. Once a printer pixel is at least a
+  screen pixel the window is on the printer's own pixel grid with the job's anti-aliasing and X/Y
+  compensation (the readout says "printer pixels"), and the pixel grid is drawn from 7 points per
+  pixel. Never mirrored: it is the plate from above. The slicer is rebuilt only when an object's
+  `PrintKey` changes; the texture only when layer, window or job change. Drag pans, scroll zooms
+  about the cursor, double-click fits the plate. The layer shown is the 3D view's cut height
+  (`App::clip_mm`, `layers::layer_at`), so both views share the slider; arrow up/down step one
+  layer, Page up/down ten (`Act::StepLayer`).
+- **`Act::Generate` turns the automatic supports back on** when the object was hand-supported
+  only (`manual_only`), then generates. Points the generator could not reach are Issues rows
+  (`IssueKind::Unreached`).
+- **Layer clip**: a vertical slider on the right edge of the 3D view (`App::clip_mm`), in layer
+  steps, cuts the view from the top down; the hollow shell is drawn while it is on.
+- **Raft, tips, pillars and bracing** are folded sections under Supports and edit the object's
+  own `SupportConfig`.
+- **Unsaved changes are asked about** before New, Open, Open recent, Quit and closing the window
+  (`Pending`, `App::resolve_pending`). Discard does not mark anything saved: if the file dialog
+  that follows is cancelled, the work is still there and still unsaved.
+- **Recent projects** (8, newest first) are kept in eframe storage under `recent`.
+- **Done so far**: Layout (add STL/3MF/shapes, drop files, arrange, gizmos, transform fields with
+  linked scale, auto-orient, repair, lock, rename, remove), Prepare (hollow, drain holes,
+  generate/clear supports, manual supports with per-support strength and tip depth, raft and
+  bracing settings), layer clip, 2D layer view, Export (job
+  summary, print time, checks, slice to file), projects (open/save/recent, unsaved prompt),
+  undo/redo. **Not yet**: simulator, profile management, settings, infill, fix-from-issue
+  buttons, issue markers in the layer view.
 
 ## Resins by bottle (`oni-profiles::resin`, 2026-11)
 

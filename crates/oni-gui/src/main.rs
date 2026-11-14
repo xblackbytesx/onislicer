@@ -3,16 +3,19 @@
 //!
 //! The document lives in `oni-scene`; this crate is the window around it. Modules by concern:
 //! `app` (state and the frame), `panels` (everything that is not the 3D view), `view3d` (the 3D
-//! view and its input), `draw` (scene to draw list), `render` (wgpu), `camera`, `pick`,
+//! view and its input), `layers` (the 2D layer view), `draw` (scene to draw list), `render` (wgpu), `camera`, `pick`,
 //! `workers` (background threads), `theme`.
 
 mod app;
 mod camera;
 mod draw;
+mod gizmo;
+mod layers;
 mod panels;
 mod pick;
 mod render;
 mod theme;
+mod tools;
 mod view3d;
 mod workers;
 

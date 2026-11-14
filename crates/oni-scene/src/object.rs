@@ -130,18 +130,21 @@ pub struct MeshAsset {
     pub defects: DefectEdges,
     /// Bounding-box size of the mesh as imported (the basis of the Size fields).
     pub size_mm: Vec3,
+    /// Centre of the mesh's bounding box, in its own frame: the pivot it rotates and scales about.
+    pub center: Vec3,
 }
 
 impl MeshAsset {
     pub fn new(mesh: impl Into<Arc<Mesh>>) -> Self {
         let mesh = mesh.into();
         let (health, defects) = oni_geo::analyze_with_defects(&mesh);
-        let size_mm = mesh.aabb().map(|bb| bb.size()).unwrap_or(Vec3::ZERO);
+        let bb = mesh.aabb();
         Self {
+            size_mm: bb.map(|bb| bb.size()).unwrap_or(Vec3::ZERO),
+            center: bb.map(|bb| bb.center()).unwrap_or(Vec3::ZERO),
             mesh,
             health,
             defects,
-            size_mm,
         }
     }
 }
@@ -350,6 +353,11 @@ impl Object {
     pub fn size_mm(&self) -> Vec3 {
         self.asset.size_mm * self.placement.scale()
     }
+    /// World position of the object's pivot: the centre it rotates and scales about.
+    pub fn pivot(&self) -> Vec3 {
+        self.transform.transform_point3(self.asset.center)
+    }
+
     /// The object's frame to the world, support lift included.
     pub fn transform(&self) -> Mat4 {
         self.transform

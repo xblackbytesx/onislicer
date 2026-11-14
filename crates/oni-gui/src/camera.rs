@@ -138,7 +138,6 @@ impl Camera {
     }
 
     /// Where a world point lands in the view (`[-1, 1]`, Y up), or `None` behind the eye.
-    #[cfg(test)]
     pub fn project(&self, aspect: f32, p: Vec3) -> Option<Vec2> {
         let clip = self.view_proj(aspect) * p.extend(1.0);
         (clip.w > 1e-6).then(|| Vec2::new(clip.x, clip.y) / clip.w)

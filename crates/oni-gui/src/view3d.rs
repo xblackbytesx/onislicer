@@ -6,11 +6,14 @@
 //! Orbit turns about the point of the model under the cursor when the drag starts (falling back
 //! to the selection, then to the look-at point), and zoom closes in on the point under the cursor.
 
-use crate::app::{Act, App};
+use crate::app::{Act, App, Stage};
 use crate::camera::{Projection, ViewPreset};
+use crate::gizmo::Gizmo;
 use crate::pick::pick;
 use crate::theme;
+use crate::tools::Tool;
 use glam::{Vec2, Vec3};
+use oni_scene::Command;
 
 /// Radians of orbit per pixel dragged.
 const ORBIT_SPEED: f32 = 0.0075;
@@ -45,9 +48,61 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         (hit, point)
     };
 
+    // --- Gizmo (Layout stage, on the selected, unlocked object) ---
+    let to_px = |pos: egui::Pos2| Vec2::new(pos.x - rect.left(), pos.y - rect.top());
+    let view_px = Vec2::new(rect.width(), rect.height());
+    let gizmo = (app.stage == Stage::Layout)
+        .then(|| app.editor.selection())
+        .flatten()
+        .and_then(|id| app.editor.scene().get(id))
+        .filter(|o| !o.locked())
+        .map(|o| {
+            (
+                o.id(),
+                o.placement(),
+                o.scale_locked(),
+                Gizmo::new(app.gizmo_mode, o.pivot(), &app.cam, rect.height()),
+            )
+        });
+    let mut hot = app.gizmo_drag.map(|(_, d)| d.axis);
+    if let (Some((id, placement, uniform, g)), None) = (&gizmo, app.gizmo_drag) {
+        hot = pointer.and_then(|p| g.hit(&app.cam, to_px(p), view_px));
+        if let (Some(axis), Some(p), true) = (
+            hot,
+            pointer,
+            response.drag_started_by(egui::PointerButton::Primary),
+        ) {
+            let (o, d) = app.cam.ray(aspect, ndc(rect, p));
+            if let Some(drag) = g.grab(axis, *placement, *uniform, o, d) {
+                app.gizmo_drag = Some((*id, drag));
+                // The whole drag is one undo step.
+                app.acts.push(Act::Begin);
+            }
+        }
+    }
+    if let Some((id, drag)) = app.gizmo_drag {
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some(p) = pointer {
+                let (o, d) = app.cam.ray(aspect, ndc(rect, p));
+                if let Some(placement) = drag.update(o, d) {
+                    app.acts
+                        .push(Act::Cmd(Command::SetPlacement(id, placement)));
+                }
+            }
+        }
+        if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            app.gizmo_drag = None;
+            app.acts.push(Act::Commit);
+        }
+    }
+    if hot.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    let orbiting = app.gizmo_drag.is_none();
+
     // --- Orbit ---
     let pivot_id = response.id.with("orbit-pivot");
-    if response.drag_started_by(egui::PointerButton::Primary) {
+    if orbiting && response.drag_started_by(egui::PointerButton::Primary) {
         app.grab_camera();
         let pivot = match pointer.map(|p| under(app, p)) {
             Some((Some(hit), _)) => hit.point,
@@ -60,7 +115,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         };
         ui.data_mut(|d| d.insert_temp(pivot_id, pivot.to_array()));
     }
-    if response.dragged_by(egui::PointerButton::Primary) {
+    if orbiting && response.dragged_by(egui::PointerButton::Primary) {
         let pivot = ui
             .data(|d| d.get_temp::<[f32; 3]>(pivot_id))
             .map(Vec3::from)
@@ -100,7 +155,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         }
     } else if response.clicked() {
         let hit = pointer.and_then(|p| under(app, p).0);
-        app.acts.push(Act::Select(hit.map(|h| h.object)));
+        // With the support tool, a click on a column (tip or pillar) in front of the model
+        // selects that support.
+        let column = pointer
+            .filter(|_| app.tool == Tool::Supports)
+            .and_then(|p| {
+                let o = app.editor.scene().get(app.editor.selection()?)?;
+                let (ro, rd) = app.cam.ray(aspect, ndc(rect, p));
+                crate::tools::pick_support(o, ro, rd)
+            })
+            .filter(|(_, t)| hit.is_none_or(|h| *t < h.t + 0.3));
+        match hit {
+            _ if column.is_some() => {
+                app.acts
+                    .push(Act::SelectSupport(column.map(|(contact, _)| contact)));
+            }
+            // A Prepare tool owns clicks on the selected object; any other click still selects.
+            Some(h) if app.tool != Tool::Select && app.editor.selection() == Some(h.object) => {
+                app.acts.push(Act::ToolClick {
+                    object: h.object,
+                    point: h.point,
+                    normal: h.normal,
+                });
+            }
+            _ => app.acts.push(Act::Select(hit.map(|h| h.object))),
+        }
+    }
+    if app.tool != Tool::Select && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
 
     // --- Draw ---
@@ -109,7 +191,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         (rect.width() * ppp).round() as u32,
         (rect.height() * ppp).round() as u32,
     );
-    let draw = crate::draw::frame(app, aspect);
+    let mut draw = crate::draw::frame(app, aspect);
+    if let Some((_, _, _, g)) = &gizmo {
+        g.lines(hot, &mut draw.overlay_lines);
+    }
     if let (Some(renderer), Some(rs)) = (app.renderer.as_mut(), frame.wgpu_render_state()) {
         let mut egui_renderer = rs.renderer.write();
         let tex = renderer.render(&mut egui_renderer, w, h, &draw);
@@ -132,16 +217,85 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         );
     }
     overlay(app, ui, rect);
+    clip_slider(app, ui, rect);
+}
+
+/// A vertical slider on the right edge that cuts the view away from the top down, to look
+/// inside: at hollow walls, drain holes, where supports meet the model.
+pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+    let top = app.plate_height_mm;
+    if top <= 0.0 || rect.height() < 240.0 {
+        app.clip_mm = None;
+        return;
+    }
+    let layer_mm = app.editor.job().layer_height_um as f32 / 1000.0;
+    egui::Area::new(egui::Id::new("clip-slider"))
+        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 64.0))
+        .pivot(egui::Align2::RIGHT_TOP)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    let mut z = app.clip_mm.unwrap_or(top).min(top);
+                    ui.spacing_mut().slider_width = (rect.height() - 190.0).clamp(120.0, 520.0);
+                    let r = ui
+                        .add(
+                            egui::Slider::new(&mut z, 0.0..=top)
+                                .vertical()
+                                .step_by(layer_mm as f64)
+                                .show_value(false),
+                        )
+                        .on_hover_text("Cut the view away from the top down to look inside");
+                    if r.changed() {
+                        // At the very top nothing is cut: back to showing everything.
+                        app.clip_mm = (z < top - layer_mm * 0.5).then_some(z);
+                    }
+                    let layer = (z / layer_mm).round() as u32;
+                    ui.label(egui::RichText::new(format!("{layer}")).small())
+                        .on_hover_text("Layer at the cut");
+                    if app.clip_mm.is_some() && ui.small_button("All").clicked() {
+                        app.clip_mm = None;
+                    }
+                });
+            });
+        });
 }
 
 /// View controls, floating in the top-right corner of the 3D view.
-fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     egui::Area::new(egui::Id::new("view-overlay"))
         .fixed_pos(rect.right_top() + egui::vec2(-12.0, 12.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    for (label, on, hint) in [
+                        ("3D", false, "The model in 3D"),
+                        (
+                            "Layers",
+                            true,
+                            "One layer from above, as the printer exposes it. \
+                             Arrow up and down step through the layers.",
+                        ),
+                    ] {
+                        if ui
+                            .selectable_label(app.view2d == on, label)
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            app.view2d = on;
+                        }
+                    }
+                    ui.separator();
+                    if app.view2d {
+                        if ui
+                            .small_button(theme::icon::FRAME)
+                            .on_hover_text("Fit the plate in view (double-click)")
+                            .clicked()
+                        {
+                            app.layers.fit = true;
+                        }
+                        return;
+                    }
                     for (label, preset) in [
                         ("Home", ViewPreset::Home),
                         ("Front", ViewPreset::Front),

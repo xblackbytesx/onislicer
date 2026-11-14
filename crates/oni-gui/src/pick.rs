@@ -10,6 +10,8 @@ pub struct Hit {
     pub object: ObjectId,
     /// World position of the hit (mm).
     pub point: Vec3,
+    /// Unit normal of the surface there, world space, pointing out of the model.
+    pub normal: Vec3,
     /// Distance along the ray.
     pub t: f32,
 }
@@ -53,23 +55,35 @@ fn ray_hits_box(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> bool {
 pub fn pick(scene: &Scene, o: Vec3, d: Vec3) -> Option<Hit> {
     let mut best: Option<Hit> = None;
     for obj in scene.objects() {
-        let Some(bb) = obj.mesh().aabb() else {
+        if obj.mesh().is_empty() {
             continue;
-        };
-        let inv = obj.transform().inverse();
+        }
+        let (c, half) = (obj.asset().center, obj.asset().size_mm * 0.5);
+        let bb = (c - half, c + half);
+        let t = obj.transform();
+        let inv = t.inverse();
         // An affine map keeps points on the ray in order, so `t` means the same in both frames
         // as long as the direction is left unnormalized.
         let (lo, ld) = (inv.transform_point3(o), inv.transform_vector3(d));
-        if !ray_hits_box(lo, ld, bb.min, bb.max) {
+        if !ray_hits_box(lo, ld, bb.0, bb.1) {
             continue;
         }
         for tri in &obj.mesh().triangles {
-            if let Some(t) = ray_triangle(lo, ld, &tri.vertices) {
-                if best.is_none_or(|b| t < b.t) {
+            if let Some(hit_t) = ray_triangle(lo, ld, &tri.vertices) {
+                if best.is_none_or(|b| hit_t < b.t) {
+                    // The normal from the triangle as placed, so it is right under any scale.
+                    let w = tri.vertices.map(|v| t.transform_point3(v));
+                    let mut normal = (w[1] - w[0]).cross(w[2] - w[0]).normalize_or_zero();
+                    if !obj.asset().health.inconsistent_winding && normal.dot(d) > 0.0 {
+                        // Hit from behind (looking out through a wall): still report the side
+                        // that faces the viewer, which is the side a tool acts on.
+                        normal = -normal;
+                    }
                     best = Some(Hit {
                         object: obj.id(),
-                        point: o + d * t,
-                        t,
+                        point: o + d * hit_t,
+                        normal,
+                        t: hit_t,
                     });
                 }
             }

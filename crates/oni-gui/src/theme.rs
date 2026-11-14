@@ -9,6 +9,12 @@ pub const DANGER: Color32 = Color32::from_rgb(235, 90, 80);
 pub const OK: Color32 = Color32::from_rgb(110, 200, 130);
 pub const MUTED: Color32 = Color32::from_gray(150);
 
+// The layer view: cured resin on an unlit panel.
+pub const LAYER_BACKGROUND: Color32 = Color32::from_rgb(10, 12, 16);
+pub const LAYER_CURED: Color32 = Color32::from_rgb(170, 215, 255);
+pub const LAYER_PLATE: Color32 = Color32::from_gray(95);
+pub const LAYER_GRID: Color32 = Color32::from_rgba_premultiplied(40, 44, 52, 120);
+
 pub const BAR_FILL: Color32 = Color32::from_gray(27);
 pub const STAGE_FILL: Color32 = Color32::from_gray(20);
 
@@ -29,6 +35,11 @@ pub mod view {
     pub const ISLAND_FOCUS: [f32; 3] = [1.0, 0.85, 0.30];
     pub const TRAP: [f32; 3] = [0.95, 0.25, 0.85];
     pub const CUP: [f32; 3] = [0.62, 0.42, 0.98];
+    pub const UNREACHED: [f32; 3] = [1.0, 0.72, 0.15];
+    pub const SHELL: [f32; 3] = [0.50, 0.52, 0.58];
+    pub const DRAIN: [f32; 3] = [1.0, 0.60, 0.15];
+    pub const TIP: [f32; 3] = [0.30, 0.90, 0.85];
+    pub const TIP_SELECTED: [f32; 3] = [1.0, 0.75, 0.25];
 }
 
 pub mod icon {

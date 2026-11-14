@@ -5,6 +5,7 @@
 
 use crate::app::{Act, App, IssueKind, Stage};
 use crate::theme::{self, form, icon, section};
+use crate::tools::Tool;
 use egui::RichText;
 use oni_geo::Primitive;
 use oni_scene::{Command, HollowState, ObjectId, Placement};
@@ -15,7 +16,7 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new("OniSlicer").strong());
             ui.add_space(6.0);
             ui.menu_button("File", |ui| {
-                let mut item = |ui: &mut egui::Ui, label: &str, keys: &str, act: Act| {
+                fn item(app: &mut App, ui: &mut egui::Ui, label: &str, keys: &str, act: Act) {
                     if ui
                         .add(egui::Button::new(label).shortcut_text(keys))
                         .clicked()
@@ -23,13 +24,34 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                         app.acts.push(act);
                         ui.close();
                     }
-                };
-                item(ui, "New project", "Ctrl+N", Act::New);
-                item(ui, "Open project…", "Ctrl+O", Act::Open);
-                item(ui, "Save project", "Ctrl+S", Act::Save);
-                item(ui, "Save project as…", "Ctrl+Shift+S", Act::SaveAs);
+                }
+                item(app, ui, "New project", "Ctrl+N", Act::New);
+                item(app, ui, "Open project…", "Ctrl+O", Act::Open);
+                let recent = app.recent.clone();
+                ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        for path in recent {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if ui
+                                .button(name)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                app.acts.push(Act::OpenPath(path));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                item(app, ui, "Save project", "Ctrl+S", Act::Save);
+                item(app, ui, "Save project as…", "Ctrl+Shift+S", Act::SaveAs);
                 ui.separator();
-                item(ui, "Add model…", "", Act::AddModelDialog);
+                item(app, ui, "Add model…", "", Act::AddModelDialog);
+                ui.separator();
+                item(app, ui, "Quit", "", Act::Quit);
             });
             ui.menu_button("Edit", |ui| {
                 if ui
@@ -244,6 +266,8 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                 } else if let Some(activity) = app.workers.activity() {
                     ui.add(egui::Spinner::new().size(12.0));
                     ui.label(RichText::new(activity).color(theme::MUTED));
+                } else if app.tool != Tool::Select {
+                    ui.label(RichText::new(app.tool.hint()).color(theme::MUTED));
                 } else if app.editor.has_unsaved_changes() {
                     ui.label(RichText::new("Unsaved changes").color(theme::MUTED));
                 }
@@ -339,6 +363,21 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
     }
 
     section(ui, "Transform");
+    ui.horizontal(|ui| {
+        for mode in crate::gizmo::Mode::ALL {
+            let key = format!("{:?}", mode.key());
+            if ui
+                .selectable_label(app.gizmo_mode == mode, mode.label())
+                .on_hover_text(format!(
+                    "Drag the handles on the model to {} it ({key})",
+                    mode.label().to_lowercase()
+                ))
+                .clicked()
+            {
+                app.gizmo_mode = mode;
+            }
+        }
+    });
     let Some(o) = selected(app) else {
         ui.label(RichText::new("Select an object to move, rotate or scale it.").weak());
         return;
@@ -481,6 +520,25 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         }),
     );
 
+    let holes = o.drain_holes().len();
+    let manual = o.support_edits().added.len();
+    let suppressed = o.support_edits().removed.len();
+
+    section(ui, "Tool");
+    ui.horizontal(|ui| {
+        for tool in Tool::ALL {
+            if ui
+                .selectable_label(app.tool == tool, tool.label())
+                .clicked()
+            {
+                app.acts.push(Act::SetTool(tool));
+            }
+        }
+    });
+    if app.tool != Tool::Select {
+        ui.label(RichText::new(app.tool.hint()).weak().small());
+    }
+
     section(ui, "Hollow");
     form(ui, "hollow", |ui| {
         ui.label("Wall").on_hover_text(
@@ -526,6 +584,32 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
+    section(ui, "Drain holes");
+    form(ui, "drain", |ui| {
+        ui.label("Diameter")
+            .on_hover_text("Diameter of newly drilled holes. 2 to 4 mm drains most resins.");
+        ui.add(
+            egui::DragValue::new(&mut app.drain_diameter_mm)
+                .speed(0.05)
+                .range(0.5..=15.0)
+                .suffix(" mm"),
+        );
+        ui.end_row();
+    });
+    ui.horizontal(|ui| {
+        ui.label(format!("{holes} hole(s)"));
+        if app.tool != Tool::Drain && ui.button("Place holes").clicked() {
+            app.acts.push(Act::SetTool(Tool::Drain));
+        }
+        if holes > 0 && ui.button("Remove all").clicked() {
+            app.acts.push(Act::Begin);
+            for i in (0..holes).rev() {
+                app.acts.push(Act::Cmd(Command::RemoveDrainHole(id, i)));
+            }
+            app.acts.push(Act::Commit);
+        }
+    });
+
     section(ui, "Supports");
     let mut c = cfg;
     form(ui, "supports", |ui| {
@@ -558,13 +642,22 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         );
         ui.end_row();
     });
+    egui::CollapsingHeader::new("Raft")
+        .id_salt("raft")
+        .show(ui, |ui| raft_settings(ui, &mut c));
+    egui::CollapsingHeader::new("Tips, pillars and bracing")
+        .id_salt("support-advanced")
+        .show(ui, |ui| support_details(ui, &mut c));
     if c != cfg {
         app.acts.push(Act::Cmd(Command::SetSupportConfig(id, c)));
     }
     ui.horizontal(|ui| {
         let label = if on { "Regenerate" } else { "Generate" };
         if ui.button(label).clicked() {
-            app.acts.push(Act::Cmd(Command::GenerateSupports(id)));
+            app.acts.push(Act::Generate(id));
+        }
+        if app.tool != Tool::Supports && ui.button("Edit by hand").clicked() {
+            app.acts.push(Act::SetTool(Tool::Supports));
         }
         if on && ui.button("Clear").clicked() {
             app.acts.push(Act::Cmd(Command::ClearSupports(id)));
@@ -574,6 +667,31 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
             ui.label("Generating…");
         }
     });
+    if manual + suppressed > 0 {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{manual} placed by hand · {suppressed} removed by hand"
+                ))
+                .weak(),
+            );
+            if suppressed > 0
+                && ui
+                    .small_button("Restore removed")
+                    .on_hover_text("Bring back every generated support that was removed by hand")
+                    .clicked()
+            {
+                if let Some(o) = selected(app) {
+                    let mut edits = o.support_edits().clone();
+                    edits.removed.clear();
+                    app.acts.push(Act::Cmd(Command::SetSupportEdits(id, edits)));
+                }
+            }
+        });
+    }
+    if app.tool == Tool::Supports {
+        selected_support(app, ui);
+    }
     if let Some((tips, unplaced, outdated)) = built {
         ui.label(format!("{tips} supports"));
         if unplaced > 0 {
@@ -591,6 +709,340 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
                     .weak(),
             );
         }
+    }
+}
+
+/// The support being edited with the support tool: its own strength and tip depth.
+fn selected_support(app: &mut App, ui: &mut egui::Ui) {
+    use crate::tools::Tune;
+    use oni_geo::support::SupportStrength;
+    section(ui, "Selected support");
+    let Some((_, info)) = app.selected_support() else {
+        ui.label(RichText::new("Click a support in the view to select it.").weak());
+        return;
+    };
+    let mut tune = Tune::default();
+    let (mut begin, mut commit) = (false, false);
+    form(ui, "selected-support", |ui| {
+        ui.label("Placed");
+        ui.label(if info.manual.is_some() {
+            "By hand"
+        } else {
+            "Generated"
+        });
+        ui.end_row();
+
+        ui.label("Strength").on_hover_text(
+            "Thickness of this one support: tip, pillar and foot. \
+             Default follows the object's support settings.",
+        );
+        let name = |s: Option<SupportStrength>| s.map_or("Default", |s| s.label());
+        egui::ComboBox::from_id_salt("support-strength")
+            .selected_text(name(info.strength))
+            .show_ui(ui, |ui| {
+                let choices = std::iter::once(None).chain(SupportStrength::ALL.map(Some));
+                for choice in choices {
+                    if ui
+                        .selectable_label(info.strength == choice, name(choice))
+                        .clicked()
+                        && info.strength != choice
+                    {
+                        tune.strength = Some(choice);
+                    }
+                }
+            });
+        ui.end_row();
+
+        ui.label("Tip depth").on_hover_text(
+            "How far this tip is buried in the model. Deeper holds better and leaves a larger mark.",
+        );
+        ui.horizontal(|ui| {
+            let mut depth = info.depth_mm.unwrap_or(info.tip.depth_mm);
+            let r = ui.add(
+                egui::DragValue::new(&mut depth)
+                    .speed(0.005)
+                    .range(0.05..=1.0)
+                    .suffix(" mm")
+                    .max_decimals(2),
+            );
+            begin = r.drag_started();
+            commit = r.drag_stopped();
+            if r.changed() {
+                tune.depth_mm = Some(Some(depth));
+            }
+            if info.depth_mm.is_some()
+                && ui
+                    .small_button("↺")
+                    .on_hover_text("Back to the depth that goes with its strength")
+                    .clicked()
+            {
+                tune.depth_mm = Some(None);
+            }
+        });
+        ui.end_row();
+
+        ui.label("Tip");
+        ui.label(format!(
+            "{:.2} mm wide · pillar {:.2} mm",
+            info.tip.radius_mm * 2.0,
+            info.tip.pillar_radius_mm * 2.0
+        ));
+        ui.end_row();
+    });
+    // A drag on the depth is one undo step.
+    if begin {
+        app.acts.push(Act::Begin);
+    }
+    if tune != Tune::default() {
+        app.acts.push(Act::TuneSupport(tune));
+    }
+    if commit {
+        app.acts.push(Act::Commit);
+    }
+    if ui
+        .button(format!("{} Remove", icon::TRASH))
+        .on_hover_text("Remove this support (Del)")
+        .clicked()
+    {
+        app.acts.push(Act::RemoveSupport);
+    }
+}
+
+/// A numeric row in a settings form.
+fn number(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    v: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) {
+    ui.label(label).on_hover_text(hint);
+    ui.add(
+        egui::DragValue::new(v)
+            .speed(0.02)
+            .range(range)
+            .suffix(suffix)
+            .max_decimals(2),
+    );
+    ui.end_row();
+}
+
+fn raft_settings(ui: &mut egui::Ui, c: &mut oni_geo::support::SupportConfig) {
+    use oni_geo::support::{Raft, RaftFootprint, RaftStyle};
+    let styles = [
+        (None, "None"),
+        (Some(RaftStyle::Solid), "Solid"),
+        (Some(RaftStyle::Grid), "Grid"),
+        (Some(RaftStyle::Lip), "Lip"),
+        (Some(RaftStyle::Voronoi), "Web"),
+    ];
+    let current = c.raft.map(|r| r.style);
+    form(ui, "raft-form", |ui| {
+        ui.label("Type").on_hover_text(
+            "A raft under the supports gives the plate something to hold and you something to pry off.",
+        );
+        egui::ComboBox::from_id_salt("raft-type")
+            .selected_text(
+                styles
+                    .iter()
+                    .find(|s| s.0 == current)
+                    .map_or("None", |s| s.1),
+            )
+            .show_ui(ui, |ui| {
+                for (style, label) in styles {
+                    if ui.selectable_label(current == style, label).clicked() {
+                        c.raft = style.map(|style| Raft {
+                            style,
+                            ..c.raft.unwrap_or_default()
+                        });
+                    }
+                }
+            });
+        ui.end_row();
+        let Some(r) = c.raft.as_mut() else { return };
+        ui.label("Outline")
+            .on_hover_text("Follow the supports' outline, or a plain rectangle");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut r.footprint, RaftFootprint::Hull, "Fitted");
+            ui.selectable_value(&mut r.footprint, RaftFootprint::Rectangle, "Rectangle");
+        });
+        ui.end_row();
+        number(
+            ui,
+            "Thickness",
+            "Height of the raft. About fifteen layers is plenty.",
+            &mut r.thickness_mm,
+            0.1..=5.0,
+            " mm",
+        );
+        number(
+            ui,
+            "Margin",
+            "How far the raft reaches past the outermost supports.",
+            &mut r.margin_mm,
+            0.5..=20.0,
+            " mm",
+        );
+        if matches!(r.style, RaftStyle::Grid | RaftStyle::Voronoi) {
+            number(
+                ui,
+                "Cell",
+                "Spacing of the bars.",
+                &mut r.cell_mm,
+                1.0..=20.0,
+                " mm",
+            );
+            number(
+                ui,
+                "Bar width",
+                "Width of each bar.",
+                &mut r.wall_mm,
+                0.3..=5.0,
+                " mm",
+            );
+        }
+        number(
+            ui,
+            "Edge height",
+            "Height of the thin outer edge a scraper slides under. 0 for a square edge.",
+            &mut r.edge_height_mm,
+            0.0..=2.0,
+            " mm",
+        );
+        number(
+            ui,
+            "Bevel",
+            "Width of the slope from the thin edge up to full thickness.",
+            &mut r.bevel_width_mm,
+            0.0..=5.0,
+            " mm",
+        );
+    });
+}
+
+fn support_details(ui: &mut egui::Ui, c: &mut oni_geo::support::SupportConfig) {
+    form(ui, "support-details", |ui| {
+        let mut tip_d = c.contact_radius_mm * 2.0;
+        number(
+            ui,
+            "Tip diameter",
+            "Diameter of the contact with the model. Smaller marks less, holds less.",
+            &mut tip_d,
+            0.1..=2.0,
+            " mm",
+        );
+        c.contact_radius_mm = tip_d * 0.5;
+        number(
+            ui,
+            "Tip depth",
+            "How far the tip is buried in the model so it fuses.",
+            &mut c.contact_depth_mm,
+            0.05..=1.0,
+            " mm",
+        );
+        number(
+            ui,
+            "Tip length",
+            "Length of the thin tapered part below the contact.",
+            &mut c.tip_length_mm,
+            0.5..=10.0,
+            " mm",
+        );
+        let mut pillar_d = c.pillar_radius_mm * 2.0;
+        number(
+            ui,
+            "Pillar diameter",
+            "Diameter of the column.",
+            &mut pillar_d,
+            0.3..=5.0,
+            " mm",
+        );
+        c.pillar_radius_mm = pillar_d * 0.5;
+        let mut base_d = c.base_radius_mm * 2.0;
+        number(
+            ui,
+            "Base diameter",
+            "Diameter of the foot on the plate.",
+            &mut base_d,
+            0.5..=10.0,
+            " mm",
+        );
+        c.base_radius_mm = base_d * 0.5;
+        ui.label("On model")
+            .on_hover_text("Let supports stand on the model where they cannot reach the plate");
+        ui.checkbox(&mut c.allow_on_model, "");
+        ui.end_row();
+        ui.label("Inside hollows").on_hover_text(
+            "Support the roof of a hollowed cavity. Those supports can never be removed.",
+        );
+        ui.checkbox(&mut c.support_internal, "");
+        ui.end_row();
+        ui.label("Bracing")
+            .on_hover_text("Cross-brace tall neighbouring supports so they do not sway");
+        ui.checkbox(&mut c.bracing.enabled, "");
+        ui.end_row();
+        if c.bracing.enabled {
+            number(
+                ui,
+                "Brace every",
+                "Height between braces on a tall support.",
+                &mut c.bracing.max_unbraced_height_mm,
+                1.0..=20.0,
+                " mm",
+            );
+            number(
+                ui,
+                "Brace span",
+                "Farthest apart two supports can be and still be braced.",
+                &mut c.bracing.max_span_mm,
+                1.0..=20.0,
+                " mm",
+            );
+            let mut brace_d = c.bracing.radius_mm * 2.0;
+            number(
+                ui,
+                "Brace diameter",
+                "Thickness of a brace.",
+                &mut brace_d,
+                0.2..=3.0,
+                " mm",
+            );
+            c.bracing.radius_mm = brace_d * 0.5;
+        }
+    });
+}
+
+/// Asks before unsaved work is replaced or the window closes.
+pub fn unsaved_prompt(app: &mut App, ctx: &egui::Context, now: f64) {
+    if app.pending.is_none() {
+        return;
+    }
+    let mut answer: Option<Option<bool>> = None; // Some(Some(save)) or Some(None) = cancel
+    let modal = egui::Modal::new(egui::Id::new("unsaved")).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.heading("Unsaved changes");
+        ui.label("This project has changes that have not been saved.");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                answer = Some(Some(true));
+            }
+            if ui.button("Discard").clicked() {
+                answer = Some(Some(false));
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(None);
+            }
+        });
+    });
+    if modal.should_close() {
+        answer = answer.or(Some(None));
+    }
+    match answer {
+        Some(Some(save)) => app.resolve_pending(save, now),
+        Some(None) => app.pending = None,
+        None => {}
     }
 }
 
@@ -845,6 +1297,9 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     ui.end_row();
                     for (i, issue) in issues.iter().enumerate() {
                         let (name, color, layer, size) = match issue.kind {
+                            IssueKind::Unreached => {
+                                ("No support", theme::WARN, "–".to_string(), "–".to_string())
+                            }
                             IssueKind::Island { layer, area_mm2 } => (
                                 "Island",
                                 theme::DANGER,
