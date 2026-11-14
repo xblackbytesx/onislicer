@@ -82,6 +82,8 @@ pub enum Act {
     /// Remove the user's own settings in use, going back to the row they stood in for.
     ResetSettings,
     SetFormat(Option<oni_types::FormatId>),
+    /// The user chose these in a file dialog.
+    Picked(Asked, Vec<PathBuf>),
     /// Play the print back layer by layer.
     Simulate,
     StopSimulation,
@@ -172,6 +174,20 @@ pub fn output_name(
         parts.push(compact_duration(seconds));
     }
     format!("{}.{ext}", parts.join("_"))
+}
+
+/// What a file dialog was opened for. The dialog runs on its own thread, so the window keeps
+/// drawing and answering the system while it is open; the answer comes back as [`Act::Picked`].
+pub enum Asked {
+    /// Models to add to the plate.
+    Models,
+    OpenProject,
+    SaveProject,
+    /// Where to write the sliced file.
+    Slice,
+    /// Where to write this text (an exported profile).
+    ExportText(String),
+    ImportProfiles,
 }
 
 /// How the app behaves, as the user set it. Kept between sessions.
@@ -301,6 +317,15 @@ pub struct App {
     /// Cured volume of the plate (mm³) and what it was measured for.
     volume: Option<(Vec<(ObjectId, oni_scene::PrintKey)>, f32)>,
     pub library: crate::library::Library,
+    /// The file dialog that is open, if one is: its answer arrives here.
+    dialog: Option<Receiver<(Asked, Vec<PathBuf>)>>,
+    /// What to carry on with once "Save" from the unsaved-changes prompt has a file to save to.
+    after_save: Option<Pending>,
+    /// Wakes the UI from another thread.
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// Tests: what the next file dialog "returns", instead of opening one.
+    #[cfg(test)]
+    pub fake_pick: Vec<PathBuf>,
     pub prefs: Prefs,
     pub show_prefs: bool,
     /// The simulator, while it is open.
@@ -377,6 +402,8 @@ impl App {
     /// The app without a window: everything but the egui context and the saved session.
     fn with(renderer: Option<Renderer>, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let reg = ProfileRegistry::with_bundled();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let wake_workers = wake.clone();
         // The island marker: a unit sphere centred on its own middle, wherever the primitive
         // happens to put its origin.
         let sphere = Primitive::Sphere.build(1.0);
@@ -385,7 +412,7 @@ impl App {
         Self {
             editor: Editor::new(),
             bottles: reg.resins_by_bottle(),
-            workers: Workers::new(wake),
+            workers: Workers::new(move || wake_workers()),
             renderer,
             cam: Camera::default(),
             fly: None,
@@ -411,6 +438,11 @@ impl App {
             view2d: false,
             show_settings: false,
             library: Default::default(),
+            dialog: None,
+            after_save: None,
+            wake: wake.clone(),
+            #[cfg(test)]
+            fake_pick: Vec::new(),
             prefs: Prefs::default(),
             show_prefs: false,
             sim: None,
@@ -710,9 +742,19 @@ impl App {
         if save_first {
             self.run(Act::Save, now);
             if self.editor.has_unsaved_changes() {
-                return; // the save did not happen (cancelled, or failed): keep everything
+                // Not saved yet. If that is because the dialog asking where to is still open,
+                // carry on when it answers; if the save failed, keep everything.
+                if self.dialog.is_some() {
+                    self.after_save = Some(what);
+                }
+                return;
             }
         }
+        self.carry_out(what, now);
+    }
+
+    /// Do what the unsaved-changes prompt was holding back.
+    fn carry_out(&mut self, what: Pending, now: f64) {
         // The changes stay "unsaved" until something really replaces them: cancelling the file
         // dialog after choosing Discard must leave the work, and the prompt, intact.
         self.discarding = true;
@@ -723,6 +765,51 @@ impl App {
             Pending::Quit => self.quit_confirmed = true,
         }
         self.discarding = false;
+    }
+
+    /// Open a file dialog without stopping the window: `dialog` runs on its own thread and its
+    /// answer comes back as [`Act::Picked`]. A blocking dialog on the UI thread is what made
+    /// the system offer to kill the app, since a window that is waiting for a dialog answers
+    /// nothing. One dialog at a time.
+    fn ask(&mut self, asked: Asked, dialog: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
+        if self.dialog.is_some() {
+            return self.say("A file dialog is already open.");
+        }
+        let (tx, rx) = channel();
+        self.dialog = Some(rx);
+        #[cfg(test)]
+        let dialog = {
+            let _ = dialog;
+            let fake = std::mem::take(&mut self.fake_pick);
+            move || fake
+        };
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((asked, dialog()));
+            wake();
+        });
+    }
+
+    /// Once per frame: take the answer of the open file dialog, if it has one.
+    pub fn poll_dialog(&mut self, now: f64) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.dialog else { return };
+        match rx.try_recv() {
+            Ok((asked, paths)) => {
+                self.dialog = None;
+                if paths.is_empty() {
+                    // Cancelled: nothing happens, and nothing that waited on it goes ahead.
+                    self.after_save = None;
+                } else {
+                    self.run(Act::Picked(asked, paths), now);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.dialog = None;
+                self.after_save = None;
+            }
+        }
     }
 
     fn save_project(&mut self, path: PathBuf) {
@@ -801,17 +888,15 @@ impl App {
             Ok(t) => t,
             Err(e) => return self.say(format!("Could not export: {e}.")),
         };
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{name}.toml"))
-            .add_filter("OniSlicer profiles", &["toml"])
-            .save_file()
-        else {
-            return;
-        };
-        match std::fs::write(&path, text) {
-            Ok(()) => self.say(format!("Exported {}.", path.display())),
-            Err(e) => self.say(format!("Could not write {}: {e}.", path.display())),
-        }
+        let name = format!("{name}.toml");
+        self.ask(Asked::ExportText(text), move || {
+            rfd::FileDialog::new()
+                .set_file_name(name)
+                .add_filter("OniSlicer profiles", &["toml"])
+                .save_file()
+                .into_iter()
+                .collect()
+        });
     }
 
     /// Take in a profile file's printers and resins as the user's. All or nothing.
@@ -980,13 +1065,30 @@ impl App {
         }
         let ext = job.format.extension();
         let name = self.output_name(&job);
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(name)
-            .add_filter(job.format.display_name(), &[ext])
-            .save_file()
-        else {
+        let filter = job.format.display_name();
+        self.ask(Asked::Slice, move || {
+            rfd::FileDialog::new()
+                .set_file_name(name)
+                .add_filter(filter, &[ext])
+                .save_file()
+                .into_iter()
+                .collect()
+        });
+    }
+
+    /// Slice the plate as it stands to `path`, on a thread of its own.
+    fn slice_to(&mut self, path: PathBuf) {
+        if self.slice.is_some() {
             return;
+        }
+        let job = match self.job() {
+            Ok(j) => j,
+            Err(e) => return self.say(format!("Cannot slice: {e}.")),
         };
+        // The plate may have changed while the dialog was open.
+        if self.editor.scene().is_empty() || !self.editor.is_settled() {
+            return self.say("The plate changed while choosing the file; slice again.");
+        }
         let models: Vec<_> = self
             .editor
             .scene()
@@ -1164,12 +1266,40 @@ impl App {
                     self.apply(cmd);
                 }
             }
-            Act::AddModelDialog => {
-                let picked = rfd::FileDialog::new()
+            Act::AddModelDialog => self.ask(Asked::Models, || {
+                rfd::FileDialog::new()
                     .add_filter("Models", &["stl", "3mf"])
-                    .pick_files();
-                for path in picked.unwrap_or_default() {
-                    self.add_model_file(&path);
+                    .pick_files()
+                    .unwrap_or_default()
+            }),
+            Act::Picked(asked, paths) => {
+                let first = paths[0].clone();
+                match asked {
+                    Asked::Models => {
+                        for path in &paths {
+                            self.add_model_file(path);
+                        }
+                    }
+                    Asked::OpenProject => self.open_project(first),
+                    Asked::SaveProject => {
+                        self.save_project(first);
+                        // "Save" from the unsaved-changes prompt: now do what it held back.
+                        match self.after_save.take() {
+                            Some(what) if !self.editor.has_unsaved_changes() => {
+                                self.carry_out(what, now)
+                            }
+                            _ => {}
+                        }
+                    }
+                    Asked::Slice => self.slice_to(first),
+                    Asked::ExportText(text) => match std::fs::write(&first, text) {
+                        Ok(()) => self.say(format!("Exported {}.", first.display())),
+                        Err(e) => self.say(format!("Could not write {}: {e}.", first.display())),
+                    },
+                    Asked::ImportProfiles => match std::fs::read_to_string(&first) {
+                        Ok(text) => self.import_profiles(&text),
+                        Err(e) => self.say(format!("Could not read {}: {e}.", first.display())),
+                    },
                 }
             }
             Act::AddPrimitive(p) => self.add_mesh(p.label(), p.build(20.0)),
@@ -1221,25 +1351,28 @@ impl App {
                 if !self.may_replace_scene(Pending::Open) {
                     return;
                 }
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("OniSlicer project", &["onislicer"])
-                    .pick_file()
-                {
-                    self.open_project(path);
-                }
+                self.ask(Asked::OpenProject, || {
+                    rfd::FileDialog::new()
+                        .add_filter("OniSlicer project", &["onislicer"])
+                        .pick_file()
+                        .into_iter()
+                        .collect()
+                });
             }
             Act::Save => match self.project_path.clone() {
                 Some(path) => self.save_project(path),
                 None => self.run(Act::SaveAs, now),
             },
             Act::SaveAs => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("OniSlicer project", &["onislicer"])
-                    .set_file_name("plate.onislicer")
-                    .save_file()
-                {
-                    self.save_project(path);
-                }
+                let name = format!("{}.onislicer", oni_profiles::slugify(&self.name_prefix));
+                self.ask(Asked::SaveProject, move || {
+                    rfd::FileDialog::new()
+                        .add_filter("OniSlicer project", &["onislicer"])
+                        .set_file_name(name)
+                        .save_file()
+                        .into_iter()
+                        .collect()
+                });
             }
             Act::SetPrinter(id) => {
                 let change = self.editor.set_printer(&self.reg, id);
@@ -1388,18 +1521,13 @@ impl App {
                 let text = self.reg.export_printer(&id.0);
                 self.export_text(&name, text);
             }
-            Act::ImportProfiles => {
-                let Some(path) = rfd::FileDialog::new()
+            Act::ImportProfiles => self.ask(Asked::ImportProfiles, || {
+                rfd::FileDialog::new()
                     .add_filter("OniSlicer profiles", &["toml"])
                     .pick_file()
-                else {
-                    return;
-                };
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => self.import_profiles(&text),
-                    Err(e) => self.say(format!("Could not read {}: {e}.", path.display())),
-                }
-            }
+                    .into_iter()
+                    .collect()
+            }),
             Act::SaveSettings(settings, provenance) => {
                 let job = match self.job() {
                     Ok(job) => job,
@@ -1759,6 +1887,7 @@ impl eframe::App for App {
             self.report(d);
         }
         self.poll_slice();
+        self.poll_dialog(now);
         self.tick_simulation(ctx.input(|i| i.stable_dt));
         if self.sim.as_ref().is_some_and(|s| s.playing) {
             ctx.request_repaint();
@@ -1934,6 +2063,76 @@ mod tests {
         assert!(app.slice.is_none(), "nothing started");
         app.run(Act::CancelSlice, 0.0);
         assert!(app.slice_concerns.is_none());
+    }
+
+    /// Let the (faked) file dialog answer, as the frame loop would.
+    fn answer(app: &mut App) {
+        for _ in 0..2000 {
+            app.poll_dialog(0.0);
+            if app.dialog.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the dialog never answered");
+    }
+
+    /// File dialogs do not stop the app: asking returns at once, the answer arrives later, and
+    /// the flows that go through a dialog still complete. Save from the unsaved-changes prompt
+    /// carries on with what it held back once the file is chosen, and a cancelled dialog
+    /// changes nothing.
+    #[test]
+    fn file_dialogs_answer_later_and_the_flows_still_complete() {
+        let dir = std::env::temp_dir().join(format!("onislicer-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p.onislicer");
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+
+        // Save as, cancelled: still unsaved, no file.
+        app.run(Act::SaveAs, 0.0);
+        assert!(
+            app.dialog.is_some(),
+            "asked, not answered: the app carries on meanwhile"
+        );
+        app.run(Act::Open, 0.0);
+        answer(&mut app);
+        assert!(app.editor.has_unsaved_changes() && !file.exists());
+
+        // New with unsaved work, "Save": the dialog answers later, then New goes ahead.
+        app.run(Act::New, 0.0);
+        app.fake_pick = vec![file.clone()];
+        app.resolve_pending(true, 0.0);
+        assert_eq!(
+            app.editor.scene().objects().len(),
+            1,
+            "nothing replaced before the save"
+        );
+        answer(&mut app);
+        assert!(file.exists(), "{}", app.status);
+        assert!(
+            app.editor.scene().objects().is_empty(),
+            "then the new project"
+        );
+
+        // Open through the dialog brings the cube back.
+        app.fake_pick = vec![file.clone()];
+        app.run(Act::Open, 0.0);
+        answer(&mut app);
+        assert_eq!(app.editor.scene().objects().len(), 1);
+
+        // Exporting a printer writes the file that was chosen.
+        let out = dir.join("printer.toml");
+        app.fake_pick = vec![out.clone()];
+        app.run(Act::ExportPrinter("elegoo/saturn-4-ultra".into()), 0.0);
+        answer(&mut app);
+        assert!(std::fs::read_to_string(&out)
+            .unwrap()
+            .contains("saturn-4-ultra"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The simulator follows the print: it shows the layers printed so far, restores the view

@@ -1257,6 +1257,17 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   what makes a failed print likely (too tall, broken meshes, islands, unreached points, traps,
   cups); if there is anything, a prompt shows it with "Slice anyway" and "Cancel". Printing is
   never refused. A clean plate slices at once.
+- **File dialogs never run on the UI thread** (`App::ask`, 2026-11-15, user-reported). A blocking
+  `rfd` dialog stops the event loop for as long as it is open, the window stops answering the
+  compositor, and the system offers to kill the app: true of every open, save and slice since
+  the first version. Every dialog now runs on its own thread; its answer comes back through a
+  channel as `Act::Picked(Asked, paths)` and is handled like any other action. One dialog at a
+  time. What this changes in the flows: slicing re-reads the job and the plate when the file is
+  chosen (`slice_to`), and "Save" from the unsaved-changes prompt remembers what it held back
+  (`after_save`) and carries on once the file is chosen, or drops it if the dialog is cancelled.
+  Never call `rfd` outside a closure passed to `ask`. Tests set `App::fake_pick` in place of a
+  dialog. Still on the UI thread: reading and parsing the chosen file (a very large STL or
+  project is a short hitch, not a dialog-long freeze).
 - **Simulator** (`sim`, tested; `Act::Simulate`, View menu and Export): the print played back
   layer by layer. Its clock is print time from `PrinterProfile::layer_seconds`, the same model as
   the estimate and the file, so bottom layers take their real share. In the 3D view the scene is
