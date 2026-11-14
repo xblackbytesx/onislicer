@@ -254,6 +254,71 @@ fn product_name(profile_name: &str) -> String {
     base.trim_end_matches("(custom)").trim().to_string()
 }
 
+/// The id of the user's own settings row for a bottle on a printer at a layer height.
+///
+/// Always longer than the bottle's own id, which is what keeps the bottle's id (the shortest id
+/// among its rows) from changing when the user saves a row.
+fn user_row_id(resin: &ProfileId, printer: &ProfileId, layer_height_um: u32) -> ProfileId {
+    let printer = crate::slugify(printer.0.rsplit('/').next().unwrap_or(&printer.0));
+    ProfileId(format!("{}/mine-{printer}-{layer_height_um}", resin.0))
+}
+
+impl crate::ProfileRegistry {
+    /// Save `settings` as **the user's own row** for this bottle on this printer, at the layer
+    /// height the settings carry. It takes over from whatever row was in use there (a user's row
+    /// beats a community one beats a bundled one) and leaves that row untouched, so removing it
+    /// brings the original back. Saving again replaces it. Returns the row's profile id.
+    pub fn set_user_row(
+        &mut self,
+        resin: &Resin,
+        printer: &ProfileId,
+        settings: PrintSettings,
+        provenance: Provenance,
+    ) -> Result<ProfileId, crate::ProfileError> {
+        let id = user_row_id(&resin.id, printer, settings.layer_height_um);
+        let invalid = |reason: String| crate::ProfileError::Invalid {
+            kind: "resin",
+            id: id.0.clone(),
+            reason,
+        };
+        settings.validate().map_err(invalid)?;
+        let mut profile = self
+            .resin(&resin.id.0)
+            .ok_or_else(|| crate::ProfileError::NotFound(resin.id.0.clone()))?
+            .clone();
+        let printer_name = self
+            .printer(&printer.0)
+            .map_or_else(|| printer.0.clone(), |p| p.meta.name.clone());
+        profile.meta.id = id.clone();
+        // " — " ends the product name (see `product_name`), so the bottle keeps its name.
+        profile.meta.name = format!(
+            "{} — {printer_name} · {} µm (yours)",
+            resin.name, settings.layer_height_um
+        );
+        profile.meta.short_name = Some(resin.short_name.clone());
+        profile.meta.source = ProfileSource::User;
+        profile.meta.author = String::new();
+        profile.meta.revision = 0;
+        profile.tuned_for = Some(printer.clone());
+        profile.provenance = provenance;
+        profile.base = settings;
+        self.upsert_resin(profile);
+        Ok(id)
+    }
+
+    /// Remove a row the user saved, so the row it stood in for is in use again. Returns false,
+    /// and removes nothing, for anything that is not the user's.
+    pub fn remove_user_row(&mut self, profile: &ProfileId) -> bool {
+        let users = self
+            .resin(&profile.0)
+            .is_some_and(|r| r.meta.source == ProfileSource::User);
+        if users {
+            self.remove_resin(&profile.0);
+        }
+        users
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +445,72 @@ mod tests {
         assert_eq!(r.nearest_layer_height("p", 50), Some(50));
         assert_eq!(r.nearest_layer_height("p", 35), Some(30));
         assert_eq!(r.nearest_layer_height("p", 45), Some(50));
+    }
+
+    /// The user's own row takes over on its printer only, the bottle keeps its identity, and
+    /// removing the row brings the original back.
+    #[test]
+    fn a_users_row_takes_over_and_can_be_taken_back() {
+        let mut reg = ProfileRegistry::with_bundled();
+        let printer = ProfileId::from("elegoo/saturn-4-ultra");
+        let grey = find(&reg.resins_by_bottle(), "elegoo/standard-grey").clone();
+        let original = grey.resolve(&printer.0, 50).unwrap().row.clone();
+        let mut mine = original.settings;
+        mine.exposure.normal_s += 0.4;
+
+        let id = reg
+            .set_user_row(&grey, &printer, mine, Provenance::Measured)
+            .unwrap();
+        let resins = reg.resins_by_bottle();
+        let after = find(&resins, "elegoo/standard-grey");
+        assert_eq!(after.name, grey.name);
+        assert_eq!(after.rows.len(), grey.rows.len() + 1);
+        let found = after.resolve(&printer.0, 50).unwrap();
+        assert_eq!(found.row.profile, id);
+        assert_eq!(found.row.source, ProfileSource::User);
+        assert_eq!(found.matched, RowMatch::Tuned);
+        assert_eq!(found.row.settings, mine);
+        assert!(!found.needs_test());
+        // Another printer, and another layer height, are as they were.
+        assert_eq!(
+            after.resolve("elegoo/mars-5-ultra", 50).unwrap().row,
+            grey.resolve("elegoo/mars-5-ultra", 50).unwrap().row
+        );
+        assert_eq!(
+            after.resolve(&printer.0, 35).unwrap().row,
+            grey.resolve(&printer.0, 35).unwrap().row
+        );
+        // It is what gets stored.
+        assert_eq!(reg.user_profiles().resins.len(), 1);
+
+        // Saving again replaces it; a new layer height is a new row and a new choice.
+        mine.exposure.normal_s += 0.1;
+        assert_eq!(
+            reg.set_user_row(&grey, &printer, mine, Provenance::Unknown)
+                .unwrap(),
+            id
+        );
+        let mut thin = mine;
+        thin.layer_height_um = 30;
+        reg.set_user_row(&grey, &printer, thin, Provenance::Unknown)
+            .unwrap();
+        let resins = reg.resins_by_bottle();
+        let after = find(&resins, "elegoo/standard-grey");
+        assert_eq!(after.layer_heights(), vec![30, 35, 50]);
+        assert!(after.resolve(&printer.0, 50).unwrap().needs_test());
+
+        // Nonsense is refused and changes nothing.
+        let mut bad = mine;
+        bad.exposure.normal_s = f32::NAN;
+        assert!(reg
+            .set_user_row(&grey, &printer, bad, Provenance::Unknown)
+            .is_err());
+
+        // Taking it back: the original row again. A bundled row cannot be removed this way.
+        assert!(reg.remove_user_row(&id));
+        assert!(!reg.remove_user_row(&original.profile));
+        let resins = reg.resins_by_bottle();
+        let after = find(&resins, "elegoo/standard-grey");
+        assert_eq!(after.resolve(&printer.0, 50).unwrap().row, &original);
     }
 }

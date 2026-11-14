@@ -204,6 +204,15 @@ pub fn job_bar(app: &mut App, ui: &mut egui::Ui) {
                         ui.label(RichText::new(e.to_string()).color(theme::WARN));
                     }
                 }
+                if ui
+                    .selectable_label(app.show_settings, "Settings…")
+                    .on_hover_text(
+                        "See and change the exposure, waits and other print settings in use",
+                    )
+                    .clicked()
+                {
+                    app.show_settings = !app.show_settings;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let p = app.plate();

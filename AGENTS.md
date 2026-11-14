@@ -1175,7 +1175,9 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
 
 - **Modules by concern**: `app` (state, the frame, actions), `panels` (everything but the 3D
   view), `view3d` (3D view and its input), `draw` (scene to draw list), `render` (wgpu), `camera`,
-  `pick`, `workers` (threads for `oni_scene::Work`), `theme` (every colour and the egui style).
+  `pick`, `workers` (threads for `oni_scene::Work`), `theme` (every colour and the egui style),
+  `gizmo`, `tools` (what a click means), `layers` (2D layer view), `settings` (print settings
+  editor).
 - **The UI never edits the document.** Panels and the viewport push `Act`s; the frame applies them
   in order after the UI is built. One path for every edit, and no borrows on the document while
   it is being drawn. A numeric drag pushes `Begin` / `Commit` around its commands, so it is one
@@ -1248,8 +1250,9 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   linked scale, auto-orient, repair, lock, rename, remove), Prepare (hollow, drain holes,
   generate/clear supports, manual supports with per-support strength and tip depth, raft and
   bracing settings), layer clip, 2D layer view, Export (job summary, print time, checks, slice to file), projects (open/save/recent, unsaved prompt),
-  undo/redo. Also infill and fix-from-issue. **Not yet**: simulator, profile management
-  (editing printers, resins and their settings rows), app settings.
+  undo/redo. Also infill, fix-from-issue and the print settings editor (see "Resins by bottle").
+  **Not yet**: simulator, adding or editing printers and bottles (name, density, price), profile
+  import and export, app settings.
 
 ## Resins by bottle (`oni-profiles::resin`, 2026-11)
 
@@ -1263,6 +1266,19 @@ optional printer, each with its own provenance and source.
   edited copy of a row replaces the one it was made from.
 - `Resolved::describe` gives the origin line (`Tuned for this printer · community-proven`).
 - `nearest_layer_height` keeps a layer height across printer and resin switches where it can.
+
+**A changed setting is the user's own row** (decided 2026-11-14, user; the alternative was the
+old app's duplicate-first "(custom)" forks). `ProfileRegistry::set_user_row(resin, printer,
+settings, provenance)` stores a `User` row for that bottle, **tuned for that printer**, at the layer
+height the settings carry; it outranks the row it was made from and leaves it untouched, and
+`remove_user_row` brings the original back. Saving at a layer height the bottle has none for is how
+a new layer height is started. The row's profile id is `<bottle id>/mine-<printer>-<um>`:
+deliberately longer than the bottle's id, because the bottle's id is the shortest id among its
+rows and must not change when a row is added (the job stores it). The row is unverified
+(`Provenance::Unknown`, so the job bar asks for a test) until the user marks it tested
+(`Measured`). In `oni-gui` this is the "Settings…" window (`settings.rs`, `Act::SaveSettings` /
+`ResetSettings`): every change saves at once, there is no separate save step. User rows persist in
+eframe storage under `user_profiles`, the same key and format the old app uses.
 
 **Staging.** The stored schema is still `ResinProfile` (one per combination), which the old app
 edits. `ProfileRegistry::resins_by_bottle()` builds the new model from it by grouping on

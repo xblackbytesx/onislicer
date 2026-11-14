@@ -14,6 +14,7 @@ mod layers;
 mod panels;
 mod pick;
 mod render;
+mod settings;
 mod theme;
 mod tools;
 mod view3d;

@@ -76,6 +76,11 @@ pub enum Act {
     SetTool(Tool),
     /// Move the cut (and the layer shown in the layer view) up or down by this many layers.
     StepLayer(i32),
+    /// Save these as the user's own settings for the resin, printer and layer height in use
+    /// (the layer height is the one the settings carry).
+    SaveSettings(oni_profiles::PrintSettings, oni_profiles::Provenance),
+    /// Remove the user's own settings in use, going back to the row they stood in for.
+    ResetSettings,
     /// Do the usual thing about the issue at this index: support an island, open a void.
     FixIssue(usize),
     /// Select the support whose contact is at this world point, in the selected object.
@@ -180,6 +185,10 @@ pub struct App {
     pub clip_mm: Option<f32>,
     /// Show one layer from above instead of the 3D view.
     pub view2d: bool,
+    /// The print settings editor is open.
+    pub show_settings: bool,
+    /// The layer height typed into "another layer height" in the settings editor.
+    pub new_layer_um: u32,
     pub layers: crate::layers::LayerView,
     /// Recently opened or saved projects, newest first.
     pub recent: Vec<PathBuf>,
@@ -199,6 +208,15 @@ impl App {
             cc.wgpu_render_state.as_ref().map(Renderer::new),
             move || ctx.request_repaint(),
         );
+        // The user's own profiles and settings rows, before the job that may point at them.
+        let stored = cc
+            .storage
+            .and_then(|s| eframe::get_value::<oni_profiles::ProfileFile>(s, "user_profiles"));
+        if let Some(file) = stored {
+            for rejected in app.reg.merge_file(file, oni_profiles::ProfileSource::User) {
+                log::warn!("skipping a stored user profile: {rejected}");
+            }
+        }
         // Pick up the printer, resin and layer height from the last session.
         let last: Option<(Option<String>, Option<String>, u32)> =
             cc.storage.and_then(|s| eframe::get_value(s, "job"));
@@ -259,6 +277,8 @@ impl App {
             drain_diameter_mm: 3.0,
             clip_mm: None,
             view2d: false,
+            show_settings: false,
+            new_layer_um: 30,
             layers: Default::default(),
             recent: Vec::new(),
             pending: None,
@@ -914,6 +934,51 @@ impl App {
                     self.fly_to(goal, now);
                 }
             }
+            Act::SaveSettings(settings, provenance) => {
+                let job = match self.job() {
+                    Ok(job) => job,
+                    Err(e) => return self.say(format!("No settings to change: {e}.")),
+                };
+                let was_mine = job.row.source == oni_profiles::ProfileSource::User;
+                let um = settings.layer_height_um;
+                match self
+                    .reg
+                    .set_user_row(&job.resin, &job.printer.meta.id, settings, provenance)
+                {
+                    Ok(_) => {
+                        // The job is found again from the changed library; a row at a new
+                        // layer height is also the one to use now.
+                        let change = if um == job.row.layer_height_um() {
+                            self.editor.refresh_job(&self.reg)
+                        } else {
+                            self.editor.set_layer_height(&self.reg, um)
+                        };
+                        if um != job.row.layer_height_um() {
+                            self.say(format!(
+                                "Started your settings for {} at {um} µm; adjust the exposure and test.",
+                                job.resin.name
+                            ));
+                        } else if !was_mine {
+                            self.say(format!(
+                                "Saved as your settings for {} on {}. The original is untouched.",
+                                job.resin.name, job.printer.meta.name
+                            ));
+                        } else if let Some(n) = change.notice {
+                            self.say(n);
+                        }
+                    }
+                    Err(e) => self.say(format!("Not saved: {e}.")),
+                }
+            }
+            Act::ResetSettings => {
+                let Ok(job) = self.job() else { return };
+                if self.reg.remove_user_row(&job.row.profile) {
+                    let change = self.editor.refresh_job(&self.reg);
+                    self.say(change.notice.unwrap_or_else(|| {
+                        "Removed your settings; the original ones are in use again.".into()
+                    }));
+                }
+            }
             Act::FixIssue(i) => {
                 let Some(issue) = self.issues().get(i).cloned() else {
                     return;
@@ -1149,6 +1214,7 @@ impl eframe::App for App {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         eframe::set_value(storage, "recent", &recent);
+        eframe::set_value(storage, "user_profiles", &self.reg.user_profiles());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1193,6 +1259,7 @@ impl eframe::App for App {
         if self.stage != Stage::Prepare {
             self.tool = Tool::Select;
         }
+        crate::settings::window(self, &ctx);
         crate::panels::unsaved_prompt(self, &ctx, now);
 
         crate::panels::menu_bar(self, ui);
@@ -1263,6 +1330,53 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("background work did not settle");
+    }
+
+    /// Changing a print setting saves the user's own row, which the job then uses; the original
+    /// is untouched and comes back on reset. A row at a new layer height becomes the one in use.
+    #[test]
+    fn changed_settings_are_the_users_own_and_can_be_taken_back() {
+        use oni_profiles::{ProfileSource, Provenance};
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        let original = app.job().unwrap();
+        assert_eq!(original.row.source, ProfileSource::Bundled);
+
+        let mut s = original.row.settings;
+        s.exposure.normal_s = 3.3;
+        app.run(Act::SaveSettings(s, Provenance::Unknown), 0.0);
+        let job = app.job().unwrap();
+        assert_eq!(job.row.source, ProfileSource::User);
+        assert_eq!(job.settings.exposure.normal_s, 3.3);
+        assert!(job.needs_test, "unverified until ticked as tested");
+        assert_eq!(job.resin.id, original.resin.id, "still the same bottle");
+        assert!(
+            app.status.starts_with("Saved as your settings"),
+            "{}",
+            app.status
+        );
+        app.run(Act::SaveSettings(s, Provenance::Measured), 0.0);
+        assert!(!app.job().unwrap().needs_test);
+        // On another printer the bottle is as it always was.
+        app.run(Act::SetPrinter(Some("elegoo/mars-5-ultra".into())), 0.0);
+        assert_ne!(app.job().unwrap().row.source, ProfileSource::User);
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+
+        // A new layer height, started from these.
+        let mut thin = s;
+        thin.layer_height_um = 30;
+        app.run(Act::SaveSettings(thin, Provenance::Unknown), 0.0);
+        assert_eq!(app.editor.job().layer_height_um, 30);
+        assert_eq!(app.job().unwrap().row.layer_height_um(), 30);
+        assert_eq!(app.reg.user_profiles().resins.len(), 2);
+
+        // Back to the original, at 50 µm.
+        app.run(Act::SetLayerHeight(50), 0.0);
+        app.run(Act::ResetSettings, 0.0);
+        let job = app.job().unwrap();
+        assert_eq!(job.row, original.row);
+        assert_eq!(app.reg.user_profiles().resins.len(), 1);
     }
 
     /// Fix on a resin trap drills a hole that really opens it: the trap is gone at the next check.

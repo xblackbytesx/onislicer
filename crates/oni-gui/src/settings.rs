@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The print settings in use, and the editor for them.
+//!
+//! The settings are found from printer, resin and layer height. Changing a number here does not
+//! touch the row it came from: it saves **the user's own row** for this bottle on this printer
+//! at this layer height, which is then the one found. "Back to the original" removes it again.
+
+use crate::app::{Act, App};
+use crate::theme::{self, form, icon, section};
+use egui::RichText;
+use oni_profiles::{PeelMode, PrintSettings, ProfileSource, Provenance};
+use oni_types::AntiAlias;
+
+fn seconds(ui: &mut egui::Ui, label: &str, hint: &str, v: &mut f32, max: f32) {
+    ui.label(label).on_hover_text(hint);
+    ui.add(
+        egui::DragValue::new(v)
+            .speed(0.02)
+            .range(0.0..=max)
+            .suffix(" s")
+            .max_decimals(2),
+    );
+    ui.end_row();
+}
+
+fn count(ui: &mut egui::Ui, label: &str, hint: &str, v: &mut u32, max: u32) {
+    ui.label(label).on_hover_text(hint);
+    ui.add(egui::DragValue::new(v).speed(0.1).range(0..=max));
+    ui.end_row();
+}
+
+fn waits(ui: &mut egui::Ui, before: &mut f32, after: &mut f32, light_off: &mut f32) {
+    seconds(
+        ui,
+        "Rest before lift",
+        "Pause after the exposure, before the plate moves, while the layer finishes curing.",
+        before,
+        60.0,
+    );
+    seconds(
+        ui,
+        "Rest after lift",
+        "Pause at the top of the lift, while resin flows back under the part.",
+        after,
+        60.0,
+    );
+    seconds(
+        ui,
+        "Light-off delay",
+        "Pause once the plate is back down, before the light comes on, while the resin settles.",
+        light_off,
+        60.0,
+    );
+}
+
+/// The window. Shown while `App::show_settings` is set.
+pub fn window(app: &mut App, ctx: &egui::Context) {
+    if !app.show_settings {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Print settings")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(360.0)
+        .show(ctx, |ui| body(app, ui));
+    app.show_settings = open;
+}
+
+fn body(app: &mut App, ui: &mut egui::Ui) {
+    let job = match app.job() {
+        Ok(job) => job,
+        Err(e) => {
+            ui.label(RichText::new(format!("Nothing to edit yet: {e}.")).color(theme::WARN));
+            return;
+        }
+    };
+    let mine = job.row.source == ProfileSource::User;
+    ui.label(RichText::new(format!("{} on {}", job.resin.name, job.printer.meta.name)).strong());
+    ui.label(format!(
+        "{} µm · {}",
+        job.row.layer_height_um(),
+        if mine {
+            format!("your settings · {}", job.row.provenance.label())
+        } else {
+            job.origin.clone()
+        }
+    ))
+    .on_hover_text(job.row.provenance.hint());
+    if !mine {
+        ui.label(
+            RichText::new(
+                "Change a value and it is saved as your own settings for this resin on this \
+                 printer. The original stays as it is.",
+            )
+            .weak()
+            .small(),
+        );
+    }
+
+    // The row as stored, not as this printer applies it (see the anti-aliasing note below).
+    let before: PrintSettings = job.row.settings;
+    let mut s = before;
+    let mut tested = mine && job.row.provenance == Provenance::Measured;
+    let was_tested = tested;
+
+    section(ui, "Exposure");
+    form(ui, "set-exposure", |ui| {
+        seconds(
+            ui,
+            "Normal exposure",
+            "How long each layer is lit. The number an exposure test is for.",
+            &mut s.exposure.normal_s,
+            120.0,
+        );
+        seconds(
+            ui,
+            "Bottom exposure",
+            "How long the first layers are lit, to make them hold on to the plate.",
+            &mut s.exposure.bottom_s,
+            300.0,
+        );
+        count(
+            ui,
+            "Bottom layers",
+            "How many layers get the bottom exposure.",
+            &mut s.bottom_layers,
+            50,
+        );
+        count(
+            ui,
+            "Transition layers",
+            "Layers after the bottom ones over which the exposure eases down to normal.",
+            &mut s.exposure.transition_layers,
+            50,
+        );
+    });
+
+    section(ui, "Waits");
+    form(ui, "set-waits", |ui| {
+        waits(
+            ui,
+            &mut s.lift.rest_before_lift_s,
+            &mut s.lift.rest_after_lift_s,
+            &mut s.exposure.light_off_delay_s,
+        );
+        ui.label("Bottom layers differ")
+            .on_hover_text("Give the bottom layers their own waits. Off: they wait like the rest.");
+        let mut own = s.bottom_waits.is_some();
+        ui.checkbox(&mut own, "");
+        ui.end_row();
+        match (own, s.bottom_waits.as_mut()) {
+            (true, Some(w)) => waits(
+                ui,
+                &mut w.rest_before_lift_s,
+                &mut w.rest_after_lift_s,
+                &mut w.light_off_delay_s,
+            ),
+            (true, None) => s.bottom_waits = Some(s.normal_waits()),
+            (false, _) => s.bottom_waits = None,
+        }
+    });
+
+    section(ui, "Lift");
+    if job.printer.peel == PeelMode::Tilt {
+        ui.label(
+            RichText::new(
+                "This printer releases the layer by tilting the vat; it has no lift to set.",
+            )
+            .weak(),
+        );
+    } else {
+        form(ui, "set-lift", |ui| {
+            let mm = |ui: &mut egui::Ui, label: &str, hint: &str, v: &mut f32, max, suffix| {
+                ui.label(label).on_hover_text(hint);
+                ui.add(
+                    egui::DragValue::new(v)
+                        .speed(0.1)
+                        .range(0.0..=max)
+                        .suffix(suffix)
+                        .max_decimals(1),
+                );
+                ui.end_row();
+            };
+            mm(
+                ui,
+                "Lift height",
+                "How far the plate rises to peel the layer off the film.",
+                &mut s.lift.lift_height_mm,
+                30.0,
+                " mm",
+            );
+            mm(
+                ui,
+                "Lift speed",
+                "Slower peels more gently and takes longer.",
+                &mut s.lift.lift_speed_mm_min,
+                600.0,
+                " mm/min",
+            );
+            mm(
+                ui,
+                "Retract speed",
+                "How fast the plate comes back down.",
+                &mut s.lift.retract_speed_mm_min,
+                600.0,
+                " mm/min",
+            );
+        });
+    }
+
+    section(ui, "Pixels");
+    form(ui, "set-pixels", |ui| {
+        ui.label("Anti-aliasing")
+            .on_hover_text("Grey pixels along edges, to soften the steps between pixels.");
+        let name = |a: AntiAlias| match a {
+            AntiAlias::None => "Off".to_owned(),
+            AntiAlias::Grayscale { samples } => format!("×{samples}"),
+        };
+        ui.add_enabled_ui(job.printer.supports_anti_aliasing, |ui| {
+            egui::ComboBox::from_id_salt("set-aa")
+                .selected_text(name(s.anti_alias))
+                .show_ui(ui, |ui| {
+                    let choices = [
+                        AntiAlias::None,
+                        AntiAlias::Grayscale { samples: 2 },
+                        AntiAlias::Grayscale { samples: 4 },
+                        AntiAlias::Grayscale { samples: 8 },
+                    ];
+                    for a in choices {
+                        ui.selectable_value(&mut s.anti_alias, a, name(a));
+                    }
+                });
+        })
+        .response
+        .on_disabled_hover_text(
+            "This printer's panel cannot show grey; anti-aliasing is off on it.",
+        );
+        ui.end_row();
+        for (axis, label) in ["Size correction X", "Size correction Y"]
+            .into_iter()
+            .enumerate()
+        {
+            ui.label(label).on_hover_text(
+                "Grows (positive) or shrinks (negative) everything that is lit, to cancel light \
+                 bleed. Holes that print too small want a negative value.",
+            );
+            ui.add(
+                egui::DragValue::new(&mut s.xy_compensation_mm[axis])
+                    .speed(0.002)
+                    .range(-0.3..=0.3)
+                    .suffix(" mm")
+                    .max_decimals(3),
+            );
+            ui.end_row();
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.checkbox(&mut tested, "Tested on my printer").on_hover_text(
+        "Tick once an exposure test confirms these values. Until then they are shown as unverified.",
+    );
+    if s != before || tested != was_tested {
+        let provenance = if tested {
+            Provenance::Measured
+        } else {
+            Provenance::Unknown
+        };
+        app.acts.push(Act::SaveSettings(s, provenance));
+    }
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Another layer height").on_hover_text(
+            "Start settings for a layer height this resin has none for, from these.",
+        );
+        ui.add(
+            egui::DragValue::new(&mut app.new_layer_um)
+                .range(10..=200)
+                .suffix(" µm"),
+        );
+        let exists = job.resin.layer_heights().contains(&app.new_layer_um);
+        if ui
+            .add_enabled(!exists, egui::Button::new(format!("{} Add", icon::ADD)))
+            .on_hover_text(
+                "Copies these settings to the new layer height. Exposure does not scale with \
+                 thickness in a simple way: adjust it and run a test.",
+            )
+            .clicked()
+        {
+            let mut copy = before;
+            copy.layer_height_um = app.new_layer_um;
+            app.acts.push(Act::SaveSettings(copy, Provenance::Unknown));
+        }
+    });
+    if mine
+        && ui
+            .button("Back to the original")
+            .on_hover_text("Remove your settings for this resin, printer and layer height")
+            .clicked()
+    {
+        app.acts.push(Act::ResetSettings);
+    }
+}
