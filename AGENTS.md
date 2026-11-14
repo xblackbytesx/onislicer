@@ -1234,13 +1234,22 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   (`Pending`, `App::resolve_pending`). Discard does not mark anything saved: if the file dialog
   that follows is cancelled, the work is still there and still unsaved.
 - **Recent projects** (8, newest first) are kept in eframe storage under `recent`.
+- **Fix from an issue** (`Act::FixIssue`, tested end to end): each Issues row has a Fix button.
+  An island or unreached point gets a hand-placed support on the surface nearest to it
+  (`pick::closest_on_surface`). A resin trap gets a drain hole and a suction cup a vent at its
+  top, found by `pick::way_out`: 128 evenly spread directions from the void, each followed to the
+  **last** surface it crosses, shortest wins. Following to the last surface is what makes it work
+  for a cavity that is part of the mesh, where the nearest surface is the cavity's own wall. Ways
+  out through the face on the plate are skipped; a vent only rises. The hole is
+  `DrainDepth::Fixed`, the full distance to the void. In the layer view, a click on a row goes to
+  the issue's layer and centres it, and issues on the shown layer are outlined.
+- **Infill** is a switch with cell and strut size under Hollow, shown once the object is hollow.
 - **Done so far**: Layout (add STL/3MF/shapes, drop files, arrange, gizmos, transform fields with
   linked scale, auto-orient, repair, lock, rename, remove), Prepare (hollow, drain holes,
   generate/clear supports, manual supports with per-support strength and tip depth, raft and
-  bracing settings), layer clip, 2D layer view, Export (job
-  summary, print time, checks, slice to file), projects (open/save/recent, unsaved prompt),
-  undo/redo. **Not yet**: simulator, profile management, settings, infill, fix-from-issue
-  buttons, issue markers in the layer view.
+  bracing settings), layer clip, 2D layer view, Export (job summary, print time, checks, slice to file), projects (open/save/recent, unsaved prompt),
+  undo/redo. Also infill and fix-from-issue. **Not yet**: simulator, profile management
+  (editing printers, resins and their settings rows), app settings.
 
 ## Resins by bottle (`oni-profiles::resin`, 2026-11)
 

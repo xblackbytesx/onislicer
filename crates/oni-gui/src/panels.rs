@@ -507,6 +507,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
     let id = o.id();
     let hollow = o.hollow_state();
     let wall = o.hollow_wall_mm();
+    let o_infill = o.infill();
     let cfg = *o.support_cfg();
     let (on, pending, built) = (
         o.supports_on(),
@@ -583,6 +584,51 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
+
+    if wall.is_some() {
+        let infill = o_infill;
+        let mut on = infill.is_some();
+        let mut v = infill.unwrap_or_default();
+        form(ui, "infill", |ui| {
+            ui.label("Infill").on_hover_text(
+                "A lattice of struts inside the cavity that braces the thin shell. It also raises \
+                 the area of every layer, and with it the peel force, so keep it sparse.",
+            );
+            ui.checkbox(&mut on, "");
+            ui.end_row();
+            if on {
+                number(
+                    ui,
+                    "Cell",
+                    "Distance between neighbouring struts.",
+                    &mut v.cell_mm,
+                    2.0..=30.0,
+                    " mm",
+                );
+                number(
+                    ui,
+                    "Strut",
+                    "Thickness of a strut.",
+                    &mut v.strut_mm,
+                    0.3..=5.0,
+                    " mm",
+                );
+                ui.label("");
+                ui.label(
+                    RichText::new(format!(
+                        "about {:.0}% of the cavity solid",
+                        v.solid_fraction() * 100.0
+                    ))
+                    .weak(),
+                );
+                ui.end_row();
+            }
+        });
+        let wanted = on.then_some(v);
+        if wanted != infill {
+            app.acts.push(Act::Cmd(Command::SetInfill(id, wanted)));
+        }
+    }
 
     section(ui, "Drain holes");
     form(ui, "drain", |ui| {
@@ -1287,13 +1333,14 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("issue-grid")
-                .num_columns(3)
+                .num_columns(4)
                 .striped(true)
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new("Type").weak());
                     ui.label(RichText::new("Layer").weak());
                     ui.label(RichText::new("Size").weak());
+                    ui.label("");
                     ui.end_row();
                     for (i, issue) in issues.iter().enumerate() {
                         let (name, color, layer, size) = match issue.kind {
@@ -1322,13 +1369,29 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                         let on = app.focused_issue == Some(i);
                         if ui
                             .selectable_label(on, RichText::new(name).color(color))
-                            .on_hover_text("Show in the 3D view")
+                            .on_hover_text("Show in the view")
                             .clicked()
                         {
                             app.acts.push(Act::FocusIssue(i));
                         }
                         ui.label(layer);
                         ui.label(size);
+                        let fix = match issue.kind {
+                            IssueKind::Island { .. } | IssueKind::Unreached => {
+                                "Add a support on the surface at this spot"
+                            }
+                            IssueKind::Trap { .. } => {
+                                "Drill a drain hole into it by the shortest way from outside, \
+                                 with the diameter set under Drain holes"
+                            }
+                            IssueKind::Cup { .. } => {
+                                "Drill a vent hole into the top of the pocket, \
+                                 with the diameter set under Drain holes"
+                            }
+                        };
+                        if ui.small_button("Fix").on_hover_text(fix).clicked() {
+                            app.acts.push(Act::FixIssue(i));
+                        }
                         ui.end_row();
                     }
                 });

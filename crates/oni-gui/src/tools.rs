@@ -67,6 +67,23 @@ pub fn drain_click(o: &Object, point: Vec3, normal: Vec3, diameter_mm: f32) -> C
     )
 }
 
+/// A hole from the open air into the void around world `target`: a drain for a resin trap, or,
+/// with `vent`, an air hole at the top of a suction cup. `None` when no way out was found.
+pub fn open_void(o: &Object, target: Vec3, vent: bool, diameter_mm: f32) -> Option<Command> {
+    let (exit, dir) = crate::pick::way_out(o, target, vent)?;
+    let inv = o.transform().inverse();
+    Some(Command::AddDrainHole(
+        o.id(),
+        DrainHoleLocal {
+            point: inv.transform_point3(exit),
+            dir: inv.transform_vector3(-dir).normalize_or_zero(),
+            radius_mm: diameter_mm * 0.5,
+            // All the way to the middle of the void, through every wall in between.
+            depth: DrainDepth::Fixed((exit - target).length()),
+        },
+    ))
+}
+
 /// What a click with the support tool did.
 pub enum SupportClick {
     /// It landed on an existing support: select it (its contact, world space).

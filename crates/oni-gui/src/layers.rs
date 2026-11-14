@@ -10,7 +10,7 @@
 //! The view is not mirrored: it shows the plate from above, like the 3D view, whatever the panel
 //! does optically.
 
-use crate::app::{Act, App};
+use crate::app::{Act, App, IssueKind};
 use crate::theme;
 use glam::Vec2;
 use oni_scene::{ObjectId, PrintKey};
@@ -361,6 +361,50 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         egui::Stroke::new(1.0, theme::LAYER_PLATE),
         egui::StrokeKind::Outside,
     );
+
+    // --- What the checks found on this layer ---
+    if count > 0 {
+        let z = (index as f32 + 0.5) * job.layer_height_um as f32 / 1000.0;
+        for (i, issue) in app.issues().iter().enumerate() {
+            let width = if app.focused_issue == Some(i) {
+                2.5
+            } else {
+                1.5
+            };
+            let near = |mm: f32| (issue.pos.z - z).abs() <= mm;
+            let at = to_screen(&view, issue.pos.truncate());
+            match (issue.kind, issue.bounds) {
+                (IssueKind::Island { layer: Some(l), .. }, _) if l == index => {
+                    painter.circle_stroke(at, 7.0, egui::Stroke::new(width, theme::DANGER));
+                }
+                (IssueKind::Island { layer: None, .. }, _) if near(0.3) => {
+                    painter.circle_stroke(at, 7.0, egui::Stroke::new(width, theme::DANGER));
+                }
+                (IssueKind::Unreached, _) if near(0.3) => {
+                    painter.circle_stroke(at, 7.0, egui::Stroke::new(width, theme::WARN));
+                }
+                (IssueKind::Trap { .. } | IssueKind::Cup { .. }, Some((lo, hi)))
+                    if z >= lo.z && z <= hi.z =>
+                {
+                    let color = match issue.kind {
+                        IssueKind::Trap { .. } => theme::DANGER,
+                        _ => theme::WARN,
+                    };
+                    let (a, b) = (
+                        to_screen(&view, lo.truncate()),
+                        to_screen(&view, hi.truncate()),
+                    );
+                    painter.rect_stroke(
+                        egui::Rect::from_min_max(egui::pos2(a.x, b.y), egui::pos2(b.x, a.y)),
+                        2.0,
+                        egui::Stroke::new(width, color),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 
     // --- Readout ---
     let lh_mm = job.layer_height_um as f32 / 1000.0;

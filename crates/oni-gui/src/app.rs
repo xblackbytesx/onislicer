@@ -76,6 +76,8 @@ pub enum Act {
     SetTool(Tool),
     /// Move the cut (and the layer shown in the layer view) up or down by this many layers.
     StepLayer(i32),
+    /// Do the usual thing about the issue at this index: support an island, open a void.
+    FixIssue(usize),
     /// Select the support whose contact is at this world point, in the selected object.
     SelectSupport(Option<Vec3>),
     RemoveSupport,
@@ -882,6 +884,17 @@ impl App {
                 if let Some(issue) = self.issues().get(i).cloned() {
                     self.focused_issue = Some(i);
                     self.editor.select(Some(issue.object));
+                    if self.view2d {
+                        // In the layer view: go to its layer and put it mid-screen.
+                        let lh = self.editor.job().layer_height_um as f32 / 1000.0;
+                        let z = match issue.kind {
+                            IssueKind::Island { layer: Some(l), .. } => (l + 1) as f32 * lh,
+                            _ => issue.pos.z,
+                        };
+                        self.clip_mm = Some(z.max(lh));
+                        self.layers.center_mm = issue.pos.truncate();
+                        self.layers.fit = false;
+                    }
                     // Look at it from outside the part: along the line from the object's centre
                     // through the issue, which is the one direction sure not to look through it.
                     let mut goal = self.cam;
@@ -899,6 +912,55 @@ impl App {
                     };
                     goal.distance = goal.distance.clamp(25.0, 70.0);
                     self.fly_to(goal, now);
+                }
+            }
+            Act::FixIssue(i) => {
+                let Some(issue) = self.issues().get(i).cloned() else {
+                    return;
+                };
+                let Some(o) = self.editor.scene().get(issue.object) else {
+                    return;
+                };
+                use crate::tools::SupportClick;
+                let (cmd, done, failed) = match issue.kind {
+                    IssueKind::Island { .. } | IssueKind::Unreached => (
+                        // The finding is a point in or near the model: the support goes on the
+                        // surface nearest to it.
+                        crate::pick::closest_on_surface(o, issue.pos).and_then(|p| {
+                            match crate::tools::support_click(o, p) {
+                                SupportClick::Add(cmd) => Some(cmd),
+                                SupportClick::Select(_) => None,
+                            }
+                        }),
+                        "Added a support there.",
+                        "There is already a support at that spot; try a heavier one or one beside it.",
+                    ),
+                    IssueKind::Trap { .. } => (
+                        crate::tools::open_void(o, issue.pos, false, self.drain_diameter_mm),
+                        "Drilled a drain hole into the trap.",
+                        "Found no way to drill into that trap; place a hole by hand.",
+                    ),
+                    IssueKind::Cup { .. } => {
+                        // Air has to get in at the top of the pocket.
+                        let top = issue
+                            .bounds
+                            .map_or(issue.pos, |(_, hi)| issue.pos.with_z(hi.z - 0.3));
+                        (
+                            crate::tools::open_void(o, top, true, self.drain_diameter_mm),
+                            "Drilled a vent hole at the top of the pocket.",
+                            "Found no way to vent that pocket from above; place a hole by hand.",
+                        )
+                    }
+                };
+                match cmd {
+                    Some(cmd) => {
+                        self.editor.select(Some(issue.object));
+                        self.apply(cmd);
+                        // The list is about to change under this index.
+                        self.focused_issue = None;
+                        self.say(done);
+                    }
+                    None => self.say(failed),
                 }
             }
             Act::View(preset) => {
@@ -1201,6 +1263,58 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("background work did not settle");
+    }
+
+    /// Fix on a resin trap drills a hole that really opens it: the trap is gone at the next check.
+    /// Fix on an island puts a support under it.
+    #[test]
+    fn fixing_an_issue_makes_it_go_away() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        let ball = app.editor.scene().objects()[0].id();
+        app.run(Act::Cmd(Command::SetHollow(ball, Some(2.0))), 0.0);
+        settle(&mut app);
+        let trap = |app: &App| {
+            app.issues()
+                .iter()
+                .position(|i| matches!(i.kind, IssueKind::Trap { .. }))
+        };
+        app.run(
+            Act::FixIssue(trap(&app).expect("a sealed sphere traps resin")),
+            0.0,
+        );
+        settle(&mut app);
+        let o = app.editor.scene().get(ball).unwrap();
+        assert_eq!(o.drain_holes().len(), 1);
+        assert!(o.world_drain_holes()[0].a.z > 1.0, "not through the plate");
+        assert_eq!(trap(&app), None, "{}", app.status);
+        // One undo takes the hole away again.
+        app.run(Act::Undo, 0.0);
+        assert!(app
+            .editor
+            .scene()
+            .get(ball)
+            .unwrap()
+            .drain_holes()
+            .is_empty());
+
+        // An island: a ball lifted off the plate with nothing under it but what Fix adds.
+        let mut p = app.editor.scene().get(ball).unwrap().placement();
+        p.pos_mm[2] = 6.0;
+        app.run(Act::Cmd(Command::SetPlacement(ball, p)), 0.0);
+        settle(&mut app);
+        let island = app
+            .issues()
+            .iter()
+            .position(|i| matches!(i.kind, IssueKind::Island { .. }))
+            .expect("a floating ball is an island");
+        app.run(Act::FixIssue(island), 0.0);
+        settle(&mut app);
+        let o = app.editor.scene().get(ball).unwrap();
+        assert_eq!(o.support_edits().added.len(), 1);
+        assert_eq!(o.supports().unwrap().structure.tips.len(), 1);
     }
 
     /// New with work on the plate waits for an answer; Cancel keeps the work, Discard goes ahead.
