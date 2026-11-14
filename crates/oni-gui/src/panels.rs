@@ -1101,6 +1101,38 @@ pub fn unsaved_prompt(app: &mut App, ctx: &egui::Context, now: f64) {
     }
 }
 
+/// What is wrong with the plate, before a slice: the user decides, but always sees it first.
+pub fn slice_prompt(app: &mut App, ctx: &egui::Context) {
+    let Some(concerns) = app.slice_concerns.clone() else {
+        return;
+    };
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::new("slice-concerns")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading("Before you slice");
+        for line in &concerns {
+            ui.label(RichText::new(format!("{} {line}", icon::WARN)).color(theme::WARN));
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Each one is listed under Issues, with a Fix where there is one.").weak(),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() {
+                answer = Some(Act::CancelSlice);
+            }
+            if ui.button("Slice anyway").clicked() {
+                answer = Some(Act::SliceAnyway);
+            }
+        });
+    });
+    if modal.should_close() {
+        answer = answer.or(Some(Act::CancelSlice));
+    }
+    app.acts.extend(answer);
+}
+
 fn duration(seconds: f32) -> String {
     let m = (seconds / 60.0).round() as u32;
     if m >= 60 {
@@ -1115,8 +1147,8 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
     let job = app.job();
     match &job {
         Ok(j) => {
-            let layers =
-                (app.plate_height_mm / (j.settings.layer_height_um as f32 / 1000.0)).ceil() as u32;
+            let (layers, seconds) = app.print_time(j);
+            let ml = app.volume_ml();
             form(ui, "job-summary", |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
                     ui.label(RichText::new(k).color(theme::MUTED));
@@ -1136,14 +1168,84 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
                     "Exposure",
                     format!("{:.2} s", j.settings.exposure.normal_s),
                 );
-                row(ui, "Format", j.format.display_name().to_string());
-                row(ui, "Layers", layers.to_string());
+            });
+            section(ui, "Estimate");
+            form(ui, "job-estimate", |ui| {
+                let row = |ui: &mut egui::Ui, k: &str, hint: &str, v: String| {
+                    ui.label(RichText::new(k).color(theme::MUTED))
+                        .on_hover_text(hint);
+                    ui.label(v);
+                    ui.end_row();
+                };
+                row(
+                    ui,
+                    "Resin",
+                    "Cured resin: the models less their cavities, plus infill, supports and rafts. \
+                     What drips off and stays in the vat is not counted.",
+                    format!("{ml:.1} ml"),
+                );
+                if j.resin.density_g_ml > 0.0 {
+                    row(
+                        ui,
+                        "Weight",
+                        "Volume times the resin's density.",
+                        format!("{:.0} g", ml * j.resin.density_g_ml),
+                    );
+                }
+                if j.resin.price_per_liter > 0.0 {
+                    row(
+                        ui,
+                        "Cost",
+                        "Volume times the resin's price per litre.",
+                        format!("{:.2}", ml / 1000.0 * j.resin.price_per_liter),
+                    );
+                }
+                row(ui, "Layers", "", layers.to_string());
                 row(
                     ui,
                     "Print time",
-                    duration(j.printer.estimated_print_seconds(&j.settings, layers)),
+                    "Exposure, waits and the printer's own motion for every layer.",
+                    duration(seconds),
                 );
             });
+            section(ui, "Output");
+            form(ui, "job-output", |ui| {
+                ui.label(RichText::new("Format").color(theme::MUTED))
+                    .on_hover_text(
+                        "The file format written. Newer ChiTu boards need the encrypted .ctb.",
+                    );
+                egui::ComboBox::from_id_salt("output-format")
+                    .selected_text(j.format.display_name())
+                    .show_ui(ui, |ui| {
+                        use oni_types::FormatId as F;
+                        for f in [F::Goo, F::Ctb, F::CtbEncrypted, F::NanoDlp, F::Svg] {
+                            let mut text = f.display_name().to_string();
+                            if f == j.printer.default_format {
+                                text += " (this printer's)";
+                            }
+                            if ui.selectable_label(f == j.format, text).clicked() && f != j.format {
+                                app.acts.push(Act::SetFormat(Some(f)));
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label(RichText::new("Name").color(theme::MUTED))
+                    .on_hover_text(
+                        "Start of the suggested file name. Printer, resin, layer height and print \
+                     time are added to it.",
+                    );
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.name_prefix)
+                        .hint_text(crate::app::DEFAULT_NAME_PREFIX)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.end_row();
+            });
+            ui.label(
+                RichText::new(format!("Saves as {}", app.output_name(j)))
+                    .weak()
+                    .small(),
+            );
             if j.needs_test {
                 ui.label(
                     RichText::new(format!(
@@ -1194,8 +1296,16 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
         if ui.button("Cancel").clicked() {
             app.acts.push(Act::CancelSlice);
         }
+    } else if app.slice_wanted {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(12.0));
+            ui.label("Finishing supports and checks, then slicing…");
+            if ui.button("Cancel").clicked() {
+                app.acts.push(Act::CancelSlice);
+            }
+        });
     } else {
-        let ready = job.is_ok() && !app.editor.scene().is_empty() && app.editor.is_settled();
+        let ready = job.is_ok() && !app.editor.scene().is_empty();
         let slice = egui::Button::new(RichText::new("Slice…").size(15.0).strong())
             .fill(theme::ACCENT.gamma_multiply(0.85))
             .min_size(egui::vec2(ui.available_width(), 34.0));

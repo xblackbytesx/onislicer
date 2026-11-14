@@ -1246,6 +1246,17 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   `DrainDepth::Fixed`, the full distance to the void. In the layer view, a click on a row goes to
   the issue's layer and centres it, and issues on the shown layer are outlined.
 - **Infill** is a switch with cell and strut size under Hollow, shown once the object is hollow.
+- **Export** shows the estimate (cured volume from `PositionedModel::cured_volume_mm3`, cached per
+  state of the plate in `App::volume_ml`; weight and cost when the resin has a density and a
+  price; layers and time from `App::print_time`), the output format (a choice equal to the
+  printer's own is stored as "no choice", so it follows a printer switch) and the name prefix
+  (kept in the project). The suggested file name is `app::output_name`: prefix, printer, resin,
+  layer height, print time.
+- **Slice never starts unseen** (`App::request_slice`): asked while supports, hollowing or checks
+  still run, it waits for them (`slice_wanted`; any edit withdraws it). Then `App::concerns` lists
+  what makes a failed print likely (too tall, broken meshes, islands, unreached points, traps,
+  cups); if there is anything, a prompt shows it with "Slice anyway" and "Cancel". Printing is
+  never refused. A clean plate slices at once.
 - **Done so far**: Layout (add STL/3MF/shapes, drop files, arrange, gizmos, transform fields with
   linked scale, auto-orient, repair, lock, rename, remove), Prepare (hollow, drain holes,
   generate/clear supports, manual supports with per-support strength and tip depth, raft and

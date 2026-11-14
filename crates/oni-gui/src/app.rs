@@ -81,6 +81,9 @@ pub enum Act {
     SaveSettings(oni_profiles::PrintSettings, oni_profiles::Provenance),
     /// Remove the user's own settings in use, going back to the row they stood in for.
     ResetSettings,
+    SetFormat(Option<oni_types::FormatId>),
+    /// The user has seen what is wrong with the plate and wants the file anyway.
+    SliceAnyway,
     /// Do the usual thing about the issue at this index: support an island, open a void.
     FixIssue(usize),
     /// Select the support whose contact is at this world point, in the selected object.
@@ -97,6 +100,51 @@ pub enum Act {
     /// Generate supports for an object, automatic ones included.
     Generate(ObjectId),
     Quit,
+}
+
+/// The start of a suggested file name when the user has typed none.
+pub const DEFAULT_NAME_PREFIX: &str = "plate-1";
+
+/// A duration for a file name: no spaces, minutes zero-padded so similar prints line up
+/// (`12h03m`, `45m`), and never `0m`.
+fn compact_duration(seconds: f32) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    let (h, m) = (s / 3600, (s % 3600) / 60);
+    if h > 0 {
+        format!("{h}h{m:02}m")
+    } else {
+        format!("{}m", m.max(1))
+    }
+}
+
+/// The suggested name of a sliced file: prefix, printer, resin, layer height and print time, so
+/// a file found months later still says what it is for. `plate-1_saturn4ultra12k_
+/// sunlu-abs-black_50um_12h03m.goo`. The prefix is typed by hand, so it is made path-safe.
+pub fn output_name(
+    prefix: &str,
+    printer: &str,
+    resin: &str,
+    layer_height_um: u32,
+    seconds: f32,
+    ext: &str,
+) -> String {
+    let prefix = oni_profiles::slugify(prefix);
+    let mut parts = vec![if prefix.is_empty() {
+        DEFAULT_NAME_PREFIX.to_string()
+    } else {
+        prefix
+    }];
+    parts.extend(
+        [printer, resin]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
+    parts.push(format!("{layer_height_um}um"));
+    if seconds >= 1.0 {
+        parts.push(compact_duration(seconds));
+    }
+    format!("{}.{ext}", parts.join("_"))
 }
 
 /// What the unsaved-changes prompt is holding back.
@@ -185,6 +233,15 @@ pub struct App {
     pub clip_mm: Option<f32>,
     /// Show one layer from above instead of the 3D view.
     pub view2d: bool,
+    /// The start of the suggested file name for a slice; kept in the project.
+    pub name_prefix: String,
+    /// Slice was asked for while supports, hollowing or checks were still running: it starts
+    /// when they are done.
+    pub slice_wanted: bool,
+    /// What is wrong with the plate, shown before slicing until the user decides.
+    pub slice_concerns: Option<Vec<String>>,
+    /// Cured volume of the plate (mm³) and what it was measured for.
+    volume: Option<(Vec<(ObjectId, oni_scene::PrintKey)>, f32)>,
     /// The print settings editor is open.
     pub show_settings: bool,
     /// The layer height typed into "another layer height" in the settings editor.
@@ -278,6 +335,10 @@ impl App {
             clip_mm: None,
             view2d: false,
             show_settings: false,
+            name_prefix: DEFAULT_NAME_PREFIX.to_string(),
+            slice_wanted: false,
+            slice_concerns: None,
+            volume: None,
             new_layer_um: 30,
             layers: Default::default(),
             recent: Vec::new(),
@@ -425,6 +486,8 @@ impl App {
     }
 
     fn apply(&mut self, cmd: Command) -> Option<ObjectId> {
+        // A slice that was waiting for the plate to settle was asked for before this edit.
+        self.slice_wanted = false;
         match self.editor.apply(cmd) {
             Ok(id) => id,
             Err(e) => {
@@ -505,6 +568,11 @@ impl App {
     fn open_project(&mut self, path: PathBuf) {
         match oni_project::load_path(&path) {
             Ok(project) => {
+                self.name_prefix = project
+                    .slice_name_prefix
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_NAME_PREFIX.to_string());
                 let job = oni_project::print_job(&project, &self.reg);
                 let ids = self
                     .editor
@@ -590,7 +658,11 @@ impl App {
             self.say("Still computing; save again in a moment so the supports are included.");
             return;
         }
-        let project = oni_project::project_from_scene(self.editor.scene(), &job, None);
+        let project = oni_project::project_from_scene(
+            self.editor.scene(),
+            &job,
+            Some(self.name_prefix.clone()),
+        );
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
                 self.editor.mark_saved();
@@ -602,7 +674,136 @@ impl App {
         }
     }
 
+    /// Cured resin on the plate in millilitres: models less their cavities, plus infill,
+    /// supports and rafts. Measured once per state of the plate.
+    pub fn volume_ml(&mut self) -> f32 {
+        let key: Vec<_> = self
+            .editor
+            .scene()
+            .objects()
+            .iter()
+            .map(|o| (o.id(), o.print_key()))
+            .collect();
+        if self.volume.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mm3 = self
+                .editor
+                .scene()
+                .objects()
+                .iter()
+                .map(|o| o.positioned_for_slice().cured_volume_mm3())
+                .sum();
+            self.volume = Some((key, mm3));
+        }
+        self.volume.as_ref().map_or(0.0, |(_, v)| v / 1000.0)
+    }
+
+    /// Layers and seconds of the print as the plate stands.
+    pub fn print_time(&self, job: &ResolvedJob) -> (u32, f32) {
+        let layers = crate::layers::layer_count(self.plate_height_mm, job.settings.layer_height_um);
+        (
+            layers,
+            job.printer.estimated_print_seconds(&job.settings, layers),
+        )
+    }
+
+    /// The name a slice would be saved under.
+    pub fn output_name(&self, job: &ResolvedJob) -> String {
+        output_name(
+            &self.name_prefix,
+            &job.printer.meta.short_name(),
+            &job.resin.short_name,
+            job.settings.layer_height_um,
+            self.print_time(job).1,
+            job.format.extension(),
+        )
+    }
+
+    /// Everything about the plate that makes a failed print likely, one line each. Slicing is
+    /// never refused over these, but never starts before the user has seen them.
+    pub fn concerns(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let issues = self.issues();
+        let count = |f: fn(&IssueKind) -> bool| issues.iter().filter(|i| f(&i.kind)).count();
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        if self.plate_height_mm > self.plate().z + 1e-3 {
+            out.push(format!(
+                "The plate is {:.1} mm tall; this printer builds {:.0} mm.",
+                self.plate_height_mm,
+                self.plate().z
+            ));
+        }
+        let broken = self
+            .editor
+            .scene()
+            .objects()
+            .iter()
+            .filter(|o| !o.asset().health.is_clean())
+            .count();
+        if broken > 0 {
+            out.push(format!(
+                "{} with holes or bad edges; it may slice wrong. Repair is in Layout.",
+                plural(broken, "model", "models")
+            ));
+        }
+        let n = count(|k| matches!(k, IssueKind::Island { .. }));
+        if n > 0 {
+            out.push(format!(
+                "{} that would print detached and fall into the vat.",
+                plural(n, "island", "islands")
+            ));
+        }
+        let n = count(|k| matches!(k, IssueKind::Unreached));
+        if n > 0 {
+            out.push(format!(
+                "{} the supports could not reach.",
+                plural(n, "point", "points")
+            ));
+        }
+        let n = count(|k| matches!(k, IssueKind::Trap { .. }));
+        if n > 0 {
+            out.push(format!(
+                "{}: sealed voids that keep liquid resin inside.",
+                plural(n, "resin trap", "resin traps")
+            ));
+        }
+        let n = count(|k| matches!(k, IssueKind::Cup { .. }));
+        if n > 0 {
+            out.push(format!(
+                "{}: pockets that pull against every peel.",
+                plural(n, "suction cup", "suction cups")
+            ));
+        }
+        out
+    }
+
+    /// Slice was asked for: wait for the plate to settle and be checked, show what is wrong
+    /// with it if anything is, and only then start.
+    fn request_slice(&mut self) {
+        if self.slice.is_some() {
+            return;
+        }
+        if let Err(e) = self.job() {
+            return self.say(format!("Cannot slice: {e}."));
+        }
+        if self.editor.scene().is_empty() {
+            return self.say("Nothing to slice: the plate is empty.");
+        }
+        if !(self.editor.is_settled() && self.editor.is_checked()) {
+            self.slice_wanted = true;
+            return self.say("Finishing supports and checks first; the slice starts after.");
+        }
+        self.slice_wanted = false;
+        let concerns = self.concerns();
+        if concerns.is_empty() {
+            self.start_slice();
+        } else {
+            self.slice_concerns = Some(concerns);
+        }
+    }
+
     fn start_slice(&mut self) {
+        self.slice_concerns = None;
         if self.slice.is_some() {
             return;
         }
@@ -617,12 +818,7 @@ impl App {
             return self.say("Still computing supports or hollowing; slice when it has finished.");
         }
         let ext = job.format.extension();
-        let name = format!(
-            "plate_{}_{}_{}um.{ext}",
-            job.printer.meta.short_name(),
-            job.resin.short_name,
-            job.settings.layer_height_um
-        );
+        let name = self.output_name(&job);
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(name)
             .add_filter(job.format.display_name(), &[ext])
@@ -854,6 +1050,7 @@ impl App {
                 }
                 // Keeps the printer and resin, as every slicer does.
                 self.editor.reset();
+                self.name_prefix = DEFAULT_NAME_PREFIX.to_string();
                 self.project_path = None;
                 self.focused_issue = None;
                 self.frame_plate();
@@ -1046,7 +1243,18 @@ impl App {
                 goal.frame(lo, hi, self.view_aspect);
                 self.fly_to(goal, now);
             }
-            Act::Slice => self.start_slice(),
+            Act::Slice => self.request_slice(),
+            Act::SliceAnyway => self.start_slice(),
+            Act::SetFormat(format) => {
+                // The printer's own format is "no choice made", so it follows a printer switch.
+                let printers = self.job().ok().map(|j| j.printer.default_format);
+                let change = self
+                    .editor
+                    .set_format(&self.reg, format.filter(|f| Some(*f) != printers));
+                if let Some(n) = change.notice {
+                    self.say(n);
+                }
+            }
             Act::OpenPath(path) => {
                 if self.may_replace_scene(Pending::OpenPath(path.clone())) {
                     self.open_project(path);
@@ -1120,6 +1328,8 @@ impl App {
                 };
             }
             Act::CancelSlice => {
+                self.slice_wanted = false;
+                self.slice_concerns = None;
                 if let Some(run) = &self.slice {
                     run.cancel.cancel();
                     self.say("Cancelling the slice…");
@@ -1229,6 +1439,9 @@ impl eframe::App for App {
             self.report(d);
         }
         self.poll_slice();
+        if self.slice_wanted && self.editor.is_settled() && self.editor.is_checked() {
+            self.request_slice();
+        }
         if self.animate_camera(now) || self.slice.is_some() {
             ctx.request_repaint();
         }
@@ -1260,6 +1473,7 @@ impl eframe::App for App {
             self.tool = Tool::Select;
         }
         crate::settings::window(self, &ctx);
+        crate::panels::slice_prompt(self, &ctx);
         crate::panels::unsaved_prompt(self, &ctx, now);
 
         crate::panels::menu_bar(self, ui);
@@ -1330,6 +1544,69 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("background work did not settle");
+    }
+
+    #[test]
+    fn output_names_say_what_the_file_is_for() {
+        assert_eq!(
+            output_name(
+                "Alien skull!",
+                "saturn4ultra12k",
+                "sunlu-abs-black",
+                50,
+                43_380.0,
+                "goo"
+            ),
+            "alien-skull_saturn4ultra12k_sunlu-abs-black_50um_12h03m.goo"
+        );
+        assert_eq!(
+            output_name("  ", "p", "", 35, 20.0, "ctb"),
+            "plate-1_p_35um_1m.ctb"
+        );
+        assert_eq!(
+            output_name("a/b", "p", "r", 35, 0.0, "goo"),
+            "a-b_p_r_35um.goo"
+        );
+    }
+
+    /// A clean plate has nothing to warn about; a sealed hollow ball that is too tall for the
+    /// printer has two things, and asking to slice shows them instead of starting.
+    #[test]
+    fn slicing_a_plate_with_problems_asks_first() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        assert!(app.concerns().is_empty(), "{:?}", app.concerns());
+        let ml = app.volume_ml();
+        assert!((ml - 8.0).abs() < 0.05, "a 20 mm cube is 8 ml, got {ml}");
+        let job = app.job().unwrap();
+        let (layers, seconds) = app.print_time(&job);
+        assert_eq!(layers, 400);
+        assert!(seconds > 600.0);
+        assert!(app
+            .output_name(&job)
+            .starts_with("plate-1_saturn4ultra12k_elegoo-standard-grey_50um_"));
+
+        let cube = app.editor.scene().objects()[0].id();
+        app.run(Act::Cmd(Command::SetHollow(cube, Some(2.0))), 0.0);
+        // Asked while hollowing and checks still run: it waits, then shows what it found.
+        app.run(Act::Slice, 0.0);
+        assert!(app.slice_wanted && app.slice_concerns.is_none());
+        settle(&mut app);
+        // Taller than the printer builds (set directly: a real 230 mm part is slow to check).
+        app.plate_height_mm = 230.0;
+        app.request_slice();
+        let shown = app
+            .slice_concerns
+            .clone()
+            .expect("problems are shown first");
+        assert!(shown.iter().any(|l| l.contains("tall")), "{shown:?}");
+        assert!(shown.iter().any(|l| l.contains("resin trap")), "{shown:?}");
+        assert!(app.slice.is_none(), "nothing started");
+        app.run(Act::CancelSlice, 0.0);
+        assert!(app.slice_concerns.is_none());
     }
 
     /// Changing a print setting saves the user's own row, which the job then uses; the original

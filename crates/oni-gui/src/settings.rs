@@ -29,28 +29,43 @@ fn count(ui: &mut egui::Ui, label: &str, hint: &str, v: &mut u32, max: u32) {
     ui.end_row();
 }
 
-fn waits(ui: &mut egui::Ui, before: &mut f32, after: &mut f32, light_off: &mut f32) {
+/// The three waits of a layer, named by when they happen and in that order, so the names hold
+/// whether the printer peels by lifting the plate or by tilting the vat.
+fn waits(ui: &mut egui::Ui, tilt: bool, before: &mut f32, after: &mut f32, light_off: &mut f32) {
     seconds(
         ui,
-        "Rest before lift",
-        "Pause after the exposure, before the plate moves, while the layer finishes curing.",
-        before,
-        60.0,
-    );
-    seconds(
-        ui,
-        "Rest after lift",
-        "Pause at the top of the lift, while resin flows back under the part.",
-        after,
-        60.0,
-    );
-    seconds(
-        ui,
-        "Light-off delay",
-        "Pause once the plate is back down, before the light comes on, while the resin settles.",
+        "Wait before exposure",
+        "Pause before the light comes on, while the resin settles under the part. \
+         Other slicers call this light-off delay or rest after retract.",
         light_off,
         60.0,
     );
+    seconds(
+        ui,
+        "Wait after exposure",
+        "Pause after the light goes off, before the layer is peeled, while it finishes curing. \
+         Other slicers call this rest before lift.",
+        before,
+        60.0,
+    );
+    if tilt {
+        seconds(
+            ui,
+            "Wait after tilt",
+            "Pause once the vat has tilted and the layer has come free, before it levels again. \
+             Other slicers call this rest after lift.",
+            after,
+            60.0,
+        );
+    } else {
+        seconds(
+            ui,
+            "Wait after lift",
+            "Pause at the top of the lift, while resin flows back under the part.",
+            after,
+            60.0,
+        );
+    }
 }
 
 /// The window. Shown while `App::show_settings` is set.
@@ -137,10 +152,12 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
         );
     });
 
+    let tilt = job.printer.peel == PeelMode::Tilt;
     section(ui, "Waits");
     form(ui, "set-waits", |ui| {
         waits(
             ui,
+            tilt,
             &mut s.lift.rest_before_lift_s,
             &mut s.lift.rest_after_lift_s,
             &mut s.exposure.light_off_delay_s,
@@ -153,6 +170,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
         match (own, s.bottom_waits.as_mut()) {
             (true, Some(w)) => waits(
                 ui,
+                tilt,
                 &mut w.rest_before_lift_s,
                 &mut w.rest_after_lift_s,
                 &mut w.light_off_delay_s,
@@ -163,7 +181,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     });
 
     section(ui, "Lift");
-    if job.printer.peel == PeelMode::Tilt {
+    if tilt {
         ui.label(
             RichText::new(
                 "This printer releases the layer by tilting the vat; it has no lift to set.",
