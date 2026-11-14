@@ -11,6 +11,7 @@ mod camera;
 mod draw;
 mod gizmo;
 mod layers;
+mod library;
 mod panels;
 mod pick;
 mod render;

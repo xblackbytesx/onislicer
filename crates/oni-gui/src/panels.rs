@@ -213,6 +213,13 @@ pub fn job_bar(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.show_settings = !app.show_settings;
                 }
+                if ui
+                    .selectable_label(app.library.open, "Library…")
+                    .on_hover_text("Printers and resins: prices, your own resins and printers, import and export")
+                    .clicked()
+                {
+                    app.library.open = !app.library.open;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let p = app.plate();

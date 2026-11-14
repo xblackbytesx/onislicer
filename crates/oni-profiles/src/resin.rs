@@ -170,6 +170,11 @@ impl Resin {
     }
 
     /// The row stored as `profile`, if it belongs to this resin.
+    /// True for a bottle the user made: every row is theirs, so there is no original under it.
+    pub fn is_users(&self) -> bool {
+        self.rows.iter().all(|r| r.source == ProfileSource::User)
+    }
+
     pub fn row_for_profile(&self, profile: &str) -> Option<&SettingsRow> {
         self.rows.iter().find(|r| r.profile.0 == profile)
     }
@@ -282,6 +287,21 @@ impl crate::ProfileRegistry {
             reason,
         };
         settings.validate().map_err(invalid)?;
+        // A row that is already the user's, and already the one in use here, is changed where it
+        // is: a bottle the user made has no original underneath to keep.
+        let in_use = resin
+            .resolve(&printer.0, settings.layer_height_um)
+            .filter(|f| f.row.source == ProfileSource::User)
+            .filter(|f| !matches!(f.matched, RowMatch::Borrowed(_)))
+            .and_then(|f| self.resin(&f.row.profile.0))
+            .cloned();
+        if let Some(mut profile) = in_use {
+            profile.provenance = provenance;
+            profile.base = settings;
+            let id = profile.meta.id.clone();
+            self.upsert_resin(profile);
+            return Ok(id);
+        }
         let mut profile = self
             .resin(&resin.id.0)
             .ok_or_else(|| crate::ProfileError::NotFound(resin.id.0.clone()))?
@@ -316,6 +336,197 @@ impl crate::ProfileRegistry {
             self.remove_resin(&profile.0);
         }
         users
+    }
+
+    /// Add a bottle of the user's own, named `name`, with a copy of `template`'s settings (for
+    /// `printer`, at each layer height the template has) as its starting rows. The rows are
+    /// generic and unverified: nobody has printed this resin with them yet. Returns its id.
+    pub fn add_bottle(
+        &mut self,
+        name: &str,
+        vendor: &str,
+        template: &Resin,
+        printer: &str,
+    ) -> Result<ProfileId, crate::ProfileError> {
+        let name = name.trim();
+        let slug = crate::slugify(name);
+        let invalid = |reason: &str| crate::ProfileError::Invalid {
+            kind: "resin",
+            id: slug.clone(),
+            reason: reason.to_string(),
+        };
+        if slug.is_empty() {
+            return Err(invalid("a resin needs a name"));
+        }
+        // Unique among bottles: the short name is what groups rows into a bottle.
+        let taken: Vec<String> = self.resins().map(|r| r.meta.short_name()).collect();
+        let short = (1..)
+            .map(|n| {
+                if n == 1 {
+                    slug.clone()
+                } else {
+                    format!("{slug}-{n}")
+                }
+            })
+            .find(|s| !taken.contains(s))
+            .expect("an unbounded range");
+        let head = self
+            .resin(&template.id.0)
+            .ok_or_else(|| crate::ProfileError::NotFound(template.id.0.clone()))?
+            .clone();
+        let id = ProfileId(format!("user/{short}"));
+        for (i, um) in template.layer_heights().into_iter().enumerate() {
+            let Some(found) = template.resolve(printer, um) else {
+                continue;
+            };
+            let mut p = head.clone();
+            // The first row carries the bottle's id; the others are longer, so it stays the head.
+            p.meta.id = if i == 0 {
+                id.clone()
+            } else {
+                ProfileId(format!("{}/{um}", id.0))
+            };
+            p.meta.name = format!("{name} — {um} µm");
+            p.meta.short_name = Some(short.clone());
+            p.meta.source = ProfileSource::User;
+            p.meta.author = String::new();
+            p.meta.revision = 0;
+            p.vendor = vendor.trim().to_string();
+            p.tuned_for = None;
+            p.provenance = Provenance::Unknown;
+            p.density_g_ml = template.density_g_ml;
+            p.price_per_liter = 0.0;
+            p.base = found.row.settings;
+            self.upsert_resin(p);
+        }
+        if self.resin(&id.0).is_none() {
+            return Err(invalid("the template has no settings to start from"));
+        }
+        Ok(id)
+    }
+
+    /// Remove a bottle the user made, rows and details. Refused (false) while any of its rows
+    /// is not the user's: a bundled bottle cannot be deleted, only its user rows taken back.
+    pub fn remove_bottle(&mut self, resin: &Resin) -> bool {
+        let mine = !resin.rows.is_empty() && resin.is_users();
+        if mine {
+            for row in &resin.rows {
+                self.remove_resin(&row.profile.0);
+            }
+            self.set_bottle_details(crate::BottleDetails {
+                short_name: resin.short_name.clone(),
+                ..Default::default()
+            });
+        }
+        mine
+    }
+
+    /// A bottle as a file others can import: its rows and the user's details for it.
+    pub fn export_bottle(&self, resin: &Resin) -> Result<String, crate::ProfileError> {
+        let file = crate::ProfileFile {
+            resins: resin
+                .rows
+                .iter()
+                .filter_map(|r| self.resin(&r.profile.0).cloned())
+                .collect(),
+            bottles: self
+                .bottle_details(&resin.short_name)
+                .cloned()
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        toml::to_string_pretty(&file).map_err(|e| crate::ProfileError::Serialize(e.to_string()))
+    }
+
+    /// The printer as it was shipped, when the one in the registry is the user's changed copy.
+    pub fn original_printer(&self, id: &str) -> Option<crate::PrinterProfile> {
+        let changed = self
+            .printer(id)
+            .is_some_and(|p| p.meta.source == ProfileSource::User);
+        // Asked every frame by the library window: parse the bundled profiles once.
+        static BUNDLED: std::sync::OnceLock<crate::ProfileRegistry> = std::sync::OnceLock::new();
+        changed
+            .then(|| BUNDLED.get_or_init(Self::with_bundled).printer(id).cloned())
+            .flatten()
+    }
+
+    /// Save a printer as the user's. Under the id of a bundled printer it stands in for that one
+    /// (see [`Self::reset_printer`]); under a new id it is a printer of the user's own.
+    pub fn save_user_printer(
+        &mut self,
+        mut printer: crate::PrinterProfile,
+    ) -> Result<(), crate::ProfileError> {
+        printer
+            .validate()
+            .map_err(|reason| crate::ProfileError::Invalid {
+                kind: "printer",
+                id: printer.meta.id.0.clone(),
+                reason,
+            })?;
+        printer.meta.source = ProfileSource::User;
+        self.upsert_printer(printer);
+        Ok(())
+    }
+
+    /// Undo the user's changes to a bundled printer. False when there is no original to go
+    /// back to.
+    pub fn reset_printer(&mut self, id: &str) -> bool {
+        match self.original_printer(id) {
+            Some(original) => {
+                self.upsert_printer(original);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Add a printer of the user's own as a copy of `template` under a new name. Returns its id.
+    pub fn add_printer_like(
+        &mut self,
+        template: &crate::PrinterProfile,
+        name: &str,
+    ) -> Result<ProfileId, crate::ProfileError> {
+        let name = name.trim();
+        let slug = crate::slugify(name);
+        if slug.is_empty() {
+            return Err(crate::ProfileError::Invalid {
+                kind: "printer",
+                id: slug,
+                reason: "a printer needs a name".to_string(),
+            });
+        }
+        let id = (1..)
+            .map(|n| {
+                if n == 1 {
+                    format!("user/{slug}")
+                } else {
+                    format!("user/{slug}-{n}")
+                }
+            })
+            .find(|id| self.printer(id).is_none())
+            .expect("an unbounded range");
+        let mut p = template.clone();
+        p.meta.id = ProfileId(id.clone());
+        p.meta.name = name.to_string();
+        p.meta.short_name = None;
+        p.meta.author = String::new();
+        p.meta.revision = 0;
+        self.save_user_printer(p)?;
+        Ok(ProfileId(id))
+    }
+
+    /// Remove a printer of the user's own. Refused (false) for a bundled printer and for the
+    /// user's changed copy of one, which is reset instead.
+    pub fn remove_user_printer(&mut self, id: &str) -> bool {
+        let mine = self
+            .printer(id)
+            .is_some_and(|p| p.meta.source == ProfileSource::User)
+            && self.original_printer(id).is_none();
+        if mine {
+            self.remove_printer(id);
+        }
+        mine
     }
 }
 
@@ -512,5 +723,130 @@ mod tests {
         let resins = reg.resins_by_bottle();
         let after = find(&resins, "elegoo/standard-grey");
         assert_eq!(after.resolve(&printer.0, 50).unwrap().row, &original);
+    }
+
+    /// A bottle of the user's own: starts from a template's settings, generic and unverified;
+    /// its settings are changed in place; details can be set on any bottle; it exports and
+    /// imports whole, and can be deleted where a bundled one cannot.
+    #[test]
+    fn a_users_own_bottle_and_bottle_details() {
+        let mut reg = ProfileRegistry::with_bundled();
+        let printer = ProfileId::from("elegoo/saturn-4-ultra");
+        let grey = find(&reg.resins_by_bottle(), "elegoo/standard-grey").clone();
+        let id = reg
+            .add_bottle("Acme Tough Clear", "Acme", &grey, &printer.0)
+            .unwrap();
+        assert_eq!(id.0, "user/acme-tough-clear");
+        let mine = find(&reg.resins_by_bottle(), &id.0).clone();
+        assert_eq!(
+            (mine.name.as_str(), mine.vendor.as_str()),
+            ("Acme Tough Clear", "Acme")
+        );
+        assert_eq!(mine.layer_heights(), grey.layer_heights());
+        assert!(mine.is_users() && !grey.is_users());
+        let found = mine.resolve(&printer.0, 50).unwrap();
+        assert_eq!(found.matched, RowMatch::Generic);
+        assert!(found.needs_test());
+        assert_eq!(
+            found.row.settings,
+            grey.resolve(&printer.0, 50).unwrap().row.settings
+        );
+        // A second bottle of the same name is a second bottle.
+        let twin = reg
+            .add_bottle("Acme Tough Clear", "Acme", &grey, &printer.0)
+            .unwrap();
+        assert_eq!(twin.0, "user/acme-tough-clear-2");
+        assert!(reg.add_bottle("  ", "", &grey, &printer.0).is_err());
+
+        // Its settings are changed where they are: no second row appears.
+        let mut s = found.row.settings;
+        s.exposure.normal_s = 4.5;
+        let row = reg
+            .set_user_row(&mine, &printer, s, Provenance::Measured)
+            .unwrap();
+        assert_eq!(row, found.row.profile, "the row that was in use");
+        let mine = find(&reg.resins_by_bottle(), &id.0).clone();
+        assert_eq!(mine.rows.len(), 2);
+        assert_eq!(
+            mine.resolve("elegoo/mars-5-ultra", 50)
+                .unwrap()
+                .row
+                .settings,
+            s
+        );
+
+        // Details: a price on a bundled bottle, a new name on the user's.
+        reg.set_bottle_details(crate::BottleDetails {
+            short_name: grey.short_name.clone(),
+            price_per_liter: 32.5,
+            ..Default::default()
+        });
+        reg.set_bottle_details(crate::BottleDetails {
+            short_name: mine.short_name.clone(),
+            name: Some("Acme Tough".into()),
+            density_g_ml: 1.18,
+            ..Default::default()
+        });
+        let resins = reg.resins_by_bottle();
+        let g = find(&resins, "elegoo/standard-grey");
+        assert_eq!(g.price_per_liter, 32.5);
+        assert_eq!(
+            g.density_g_ml, grey.density_g_ml,
+            "left as the profile says"
+        );
+        assert_eq!(g.rows, grey.rows, "the profiles are untouched");
+        let m = find(&resins, &id.0).clone();
+        assert_eq!((m.name.as_str(), m.density_g_ml), ("Acme Tough", 1.18));
+
+        // Stored and brought back whole; the file is also what import takes.
+        let stored = toml::to_string(&reg.user_profiles()).unwrap();
+        let mut again = ProfileRegistry::with_bundled();
+        again.import_str(&stored, ProfileSource::User).unwrap();
+        assert_eq!(again.resins_by_bottle(), reg.resins_by_bottle());
+        let mut third = ProfileRegistry::with_bundled();
+        third
+            .import_str(&reg.export_bottle(&m).unwrap(), ProfileSource::User)
+            .unwrap();
+        assert_eq!(find(&third.resins_by_bottle(), &id.0), &m);
+
+        // Only the user's own bottle can be deleted; clearing details removes them.
+        assert!(!reg.remove_bottle(g));
+        assert!(reg.remove_bottle(&m));
+        assert!(reg.resins_by_bottle().iter().all(|r| r.id != id));
+        assert!(reg.bottle_details(&m.short_name).is_none());
+    }
+
+    /// A changed bundled printer is the user's copy under the same id and can be put back; a
+    /// printer of the user's own gets its own id and can be removed.
+    #[test]
+    fn printers_can_be_changed_added_and_put_back() {
+        let mut reg = ProfileRegistry::with_bundled();
+        let id = "elegoo/mars-5-ultra";
+        let original = reg.printer(id).unwrap().clone();
+        assert!(reg.original_printer(id).is_none(), "nothing changed yet");
+        let mut p = original.clone();
+        p.peel = crate::PeelMode::Tilt;
+        p.peel_cycle_s = 2.5;
+        reg.save_user_printer(p).unwrap();
+        assert_eq!(reg.printer(id).unwrap().peel, crate::PeelMode::Tilt);
+        assert_eq!(reg.original_printer(id).as_ref(), Some(&original));
+        assert_eq!(reg.user_profiles().printers.len(), 1);
+        assert!(
+            !reg.remove_user_printer(id),
+            "a changed bundled printer is reset, not removed"
+        );
+        assert!(reg.reset_printer(id));
+        assert_eq!(reg.printer(id), Some(&original));
+        assert!(reg.user_profiles().printers.is_empty());
+
+        let own = reg.add_printer_like(&original, "My Mars").unwrap();
+        assert_eq!(own.0, "user/my-mars");
+        assert_eq!(reg.printer(&own.0).unwrap().meta.name, "My Mars");
+        let mut bad = reg.printer(&own.0).unwrap().clone();
+        bad.pixel_size_um = [0.0, 0.0];
+        assert!(reg.save_user_printer(bad).is_err());
+        assert!(!reg.reset_printer(&own.0));
+        assert!(reg.remove_user_printer(&own.0));
+        assert!(reg.printer(&own.0).is_none());
     }
 }

@@ -644,6 +644,57 @@ pub struct ProfileFile {
     pub resins: Vec<ResinProfile>,
     #[serde(default)]
     pub prints: Vec<PrintProfile>,
+    /// The user's own details for resin bottles (see [`BottleDetails`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bottles: Vec<BottleDetails>,
+}
+
+/// What the user has set about a resin **bottle**, whichever settings rows it has: its name and
+/// vendor as they want them shown, its density and what they pay for it. Keyed by the bottle's
+/// `short_name`. An unset field leaves what the profiles say. This is how a bundled resin gets a
+/// price without its profiles being copied or changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BottleDetails {
+    pub short_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// g/ml; 0 = not set.
+    #[serde(default)]
+    pub density_g_ml: f32,
+    /// Per litre, in the user's currency; 0 = not set.
+    #[serde(default)]
+    pub price_per_liter: f32,
+}
+
+impl BottleDetails {
+    /// Values that are finite and not negative, names trimmed; an empty name is no name.
+    pub fn sanitized(mut self) -> Self {
+        let ok = |v: f32| {
+            if v.is_finite() && v > 0.0 {
+                v.min(1.0e6)
+            } else {
+                0.0
+            }
+        };
+        self.density_g_ml = ok(self.density_g_ml).min(20.0);
+        self.price_per_liter = ok(self.price_per_liter);
+        let text = |s: Option<String>| {
+            s.map(|s| s.trim().chars().take(120).collect::<String>())
+                .filter(|s| !s.is_empty())
+        };
+        self.name = text(self.name);
+        self.vendor = text(self.vendor);
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.vendor.is_none()
+            && self.density_g_ml == 0.0
+            && self.price_per_liter == 0.0
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -709,6 +760,8 @@ pub struct ProfileRegistry {
     printers: BTreeMap<String, PrinterProfile>,
     resins: BTreeMap<String, ResinProfile>,
     prints: BTreeMap<String, PrintProfile>,
+    /// The user's details per bottle, by `short_name`.
+    bottles: BTreeMap<String, BottleDetails>,
 }
 
 impl ProfileRegistry {
@@ -747,6 +800,9 @@ impl ProfileRegistry {
         for mut pr in file.prints.drain(..) {
             pr.meta.source = source;
             self.insert_print(pr);
+        }
+        for b in file.bottles.drain(..) {
+            self.set_bottle_details(b);
         }
         rejected
     }
@@ -844,7 +900,23 @@ impl ProfileRegistry {
                 .filter(|p| is_user(p.meta.source))
                 .cloned()
                 .collect(),
+            bottles: self.bottles.values().cloned().collect(),
         }
+    }
+
+    /// Set the user's details for a bottle; details with nothing set remove the entry.
+    pub fn set_bottle_details(&mut self, details: BottleDetails) {
+        let details = details.sanitized();
+        if details.is_empty() {
+            self.bottles.remove(&details.short_name);
+        } else {
+            self.bottles.insert(details.short_name.clone(), details);
+        }
+    }
+
+    /// The user's details for a bottle, if any were set.
+    pub fn bottle_details(&self, short_name: &str) -> Option<&BottleDetails> {
+        self.bottles.get(short_name)
     }
 
     /// Export a single resin profile as TOML (mirrors [`Self::export_printer`]).
@@ -883,7 +955,26 @@ impl ProfileRegistry {
     /// The resins grouped by bottle, each with its table of settings rows (see [`resin`]). Built
     /// from the stored profiles on each call; a few dozen entries, so there is nothing to cache.
     pub fn resins_by_bottle(&self) -> Vec<Resin> {
-        resins_from_profiles(self.resins.values())
+        let mut resins = resins_from_profiles(self.resins.values());
+        for r in &mut resins {
+            let Some(d) = self.bottles.get(&r.short_name) else {
+                continue;
+            };
+            if let Some(name) = &d.name {
+                r.name = name.clone();
+            }
+            if let Some(vendor) = &d.vendor {
+                r.vendor = vendor.clone();
+            }
+            if d.density_g_ml > 0.0 {
+                r.density_g_ml = d.density_g_ml;
+            }
+            if d.price_per_liter > 0.0 {
+                r.price_per_liter = d.price_per_liter;
+            }
+        }
+        resins.sort_by(|a, b| (&a.vendor, &a.name).cmp(&(&b.vendor, &b.name)));
+        resins
     }
 
     /// Whether `resin` should appear for `printer_id`: a generic resin (`tuned_for` is `None`), an exact

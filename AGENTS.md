@@ -1177,7 +1177,7 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   view), `view3d` (3D view and its input), `draw` (scene to draw list), `render` (wgpu), `camera`,
   `pick`, `workers` (threads for `oni_scene::Work`), `theme` (every colour and the egui style),
   `gizmo`, `tools` (what a click means), `layers` (2D layer view), `settings` (print settings
-  editor).
+  editor), `library` (printers and resins).
 - **The UI never edits the document.** Panels and the viewport push `Act`s; the frame applies them
   in order after the UI is built. One path for every edit, and no borrows on the document while
   it is being drawn. A numeric drag pushes `Begin` / `Commit` around its commands, so it is one
@@ -1262,8 +1262,8 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   generate/clear supports, manual supports with per-support strength and tip depth, raft and
   bracing settings), layer clip, 2D layer view, Export (job summary, print time, checks, slice to file), projects (open/save/recent, unsaved prompt),
   undo/redo. Also infill, fix-from-issue and the print settings editor (see "Resins by bottle").
-  **Not yet**: simulator, adding or editing printers and bottles (name, density, price), profile
-  import and export, app settings.
+  The library window covers printers, bottles, import and export. **Not yet**: simulator, app
+  settings.
 
 ## Resins by bottle (`oni-profiles::resin`, 2026-11)
 
@@ -1290,6 +1290,30 @@ rows and must not change when a row is added (the job stores it). The row is unv
 (`Measured`). In `oni-gui` this is the "Settings…" window (`settings.rs`, `Act::SaveSettings` /
 `ResetSettings`): every change saves at once, there is no separate save step. User rows persist in
 eframe storage under `user_profiles`, the same key and format the old app uses.
+
+**The library is extended, never edited** (2026-11-14). Three mechanisms, one rule: nothing
+shipped with the app is changed, and everything the user adds can be taken back.
+
+- **`BottleDetails`** (`ProfileFile::bottles`, by `short_name`): the user's name, vendor, density
+  and price for a bottle, applied on top of the profiles in `resins_by_bottle`. This is how a
+  bundled resin gets a price. An entry with nothing set is removed.
+- **A bottle of the user's own** (`add_bottle`): starts as a copy of a listed resin's settings for
+  the job's printer at each of its layer heights, **generic and unverified**. Its first row
+  carries the bottle id `user/<slug>`, the others `user/<slug>/<um>` (longer, so the first stays
+  the head). On such a bottle `set_user_row` changes the row in use **in place**: there is no
+  original underneath to keep, so no second row is stacked. `remove_bottle` only takes a bottle
+  whose rows are all the user's.
+- **Printers**: `save_user_printer` under a bundled id is the user's copy standing in for it
+  (`original_printer` finds the shipped one, `reset_printer` puts it back); `add_printer_like`
+  makes one of the user's own under `user/<slug>`, which `remove_user_printer` takes. The build
+  area is always derived from resolution times pixel size in the editor.
+- `export_bottle` / `export_printer` write a `ProfileFile` as TOML; `import_str` takes one in as
+  the user's, all or nothing.
+
+In `oni-gui` this is the "Library…" window (`library.rs`): Resins and Printers tabs, a list and
+the details of the pick. `App::library_changed` re-lists the bottles and re-finds the job after
+every change, and un-chooses a printer or resin that no longer exists. The old app's "owned
+subset" of the catalog is not carried over: the pickers list everything.
 
 **Staging.** The stored schema is still `ResinProfile` (one per combination), which the old app
 edits. `ProfileRegistry::resins_by_bottle()` builds the new model from it by grouping on

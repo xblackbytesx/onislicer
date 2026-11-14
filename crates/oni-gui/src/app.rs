@@ -82,6 +82,25 @@ pub enum Act {
     /// Remove the user's own settings in use, going back to the row they stood in for.
     ResetSettings,
     SetFormat(Option<oni_types::FormatId>),
+    /// The user's name, vendor, density and price for a resin bottle.
+    SetBottleDetails(oni_profiles::BottleDetails),
+    /// A resin of the user's own, starting from the settings of `template`.
+    AddBottle {
+        name: String,
+        template: ProfileId,
+    },
+    RemoveBottle(ProfileId),
+    ExportBottle(ProfileId),
+    /// Save a printer as the user's: a changed bundled one, or one of their own.
+    SavePrinter(Box<oni_profiles::PrinterProfile>),
+    ResetPrinter(ProfileId),
+    AddPrinter {
+        name: String,
+        template: ProfileId,
+    },
+    RemovePrinter(ProfileId),
+    ExportPrinter(ProfileId),
+    ImportProfiles,
     /// The user has seen what is wrong with the plate and wants the file anyway.
     SliceAnyway,
     /// Do the usual thing about the issue at this index: support an island, open a void.
@@ -242,6 +261,7 @@ pub struct App {
     pub slice_concerns: Option<Vec<String>>,
     /// Cured volume of the plate (mm³) and what it was measured for.
     volume: Option<(Vec<(ObjectId, oni_scene::PrintKey)>, f32)>,
+    pub library: crate::library::Library,
     /// The print settings editor is open.
     pub show_settings: bool,
     /// The layer height typed into "another layer height" in the settings editor.
@@ -273,6 +293,7 @@ impl App {
             for rejected in app.reg.merge_file(file, oni_profiles::ProfileSource::User) {
                 log::warn!("skipping a stored user profile: {rejected}");
             }
+            app.bottles = app.reg.resins_by_bottle();
         }
         // Pick up the printer, resin and layer height from the last session.
         let last: Option<(Option<String>, Option<String>, u32)> =
@@ -335,6 +356,7 @@ impl App {
             clip_mm: None,
             view2d: false,
             show_settings: false,
+            library: Default::default(),
             name_prefix: DEFAULT_NAME_PREFIX.to_string(),
             slice_wanted: false,
             slice_concerns: None,
@@ -671,6 +693,69 @@ impl App {
                 self.project_path = Some(path);
             }
             Err(e) => self.say(format!("Could not save: {e}.")),
+        }
+    }
+
+    /// The profile library changed: list the bottles again and find the job's settings again.
+    /// Returns what the job has to say about it, if anything.
+    fn library_changed(&mut self) -> Option<String> {
+        self.bottles = self.reg.resins_by_bottle();
+        let job = self.editor.job().clone();
+        // A printer or resin that is gone is no longer chosen.
+        if job
+            .printer
+            .as_ref()
+            .is_some_and(|id| self.reg.printer(&id.0).is_none())
+        {
+            self.editor.set_printer(&self.reg, None);
+        }
+        if job
+            .resin
+            .as_ref()
+            .is_some_and(|id| !self.bottles.iter().any(|r| r.id == *id))
+        {
+            self.editor.set_resin(&self.reg, None);
+        }
+        self.editor.refresh_job(&self.reg).notice
+    }
+
+    fn bottle(&self, id: &ProfileId) -> Option<Resin> {
+        self.bottles.iter().find(|r| r.id == *id).cloned()
+    }
+
+    /// Write `text` to a file the user picks.
+    fn export_text(&mut self, name: &str, text: Result<String, oni_profiles::ProfileError>) {
+        let text = match text {
+            Ok(t) => t,
+            Err(e) => return self.say(format!("Could not export: {e}.")),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{name}.toml"))
+            .add_filter("OniSlicer profiles", &["toml"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, text) {
+            Ok(()) => self.say(format!("Exported {}.", path.display())),
+            Err(e) => self.say(format!("Could not write {}: {e}.", path.display())),
+        }
+    }
+
+    /// Take in a profile file's printers and resins as the user's. All or nothing.
+    pub fn import_profiles(&mut self, toml: &str) {
+        let before = (self.reg.printers().count(), self.reg.resins().count());
+        match self.reg.import_str(toml, oni_profiles::ProfileSource::User) {
+            Ok(()) => {
+                self.library_changed();
+                let after = (self.reg.printers().count(), self.reg.resins().count());
+                self.say(format!(
+                    "Imported: {} new printer(s), {} new settings row(s); the rest replaced what was there.",
+                    after.0 - before.0,
+                    after.1 - before.1
+                ));
+            }
+            Err(e) => self.say(format!("Nothing imported: {e}.")),
         }
     }
 
@@ -1131,6 +1216,114 @@ impl App {
                     self.fly_to(goal, now);
                 }
             }
+            Act::SetBottleDetails(details) => {
+                self.reg.set_bottle_details(details);
+                self.library_changed();
+            }
+            Act::AddBottle { name, template } => {
+                let Some(template) = self.bottle(&template) else {
+                    return;
+                };
+                let printer = self
+                    .editor
+                    .job()
+                    .printer
+                    .clone()
+                    .unwrap_or(ProfileId(String::new()));
+                // The bottle's label usually starts with who makes it.
+                let vendor = name.split_whitespace().next().unwrap_or("").to_owned();
+                match self.reg.add_bottle(&name, &vendor, &template, &printer.0) {
+                    Ok(id) => {
+                        self.library_changed();
+                        self.library.resin = Some(id.clone());
+                        self.run(Act::SetResin(Some(id)), now);
+                        self.say(format!(
+                            "Added {name} with {}'s settings as a start. Run an exposure test.",
+                            template.name
+                        ));
+                    }
+                    Err(e) => self.say(format!("Not added: {e}.")),
+                }
+            }
+            Act::RemoveBottle(id) => {
+                let Some(resin) = self.bottle(&id) else {
+                    return;
+                };
+                if self.reg.remove_bottle(&resin) {
+                    self.library_changed();
+                    self.say(format!("Removed {}.", resin.name));
+                }
+            }
+            Act::ExportBottle(id) => {
+                let Some(resin) = self.bottle(&id) else {
+                    return;
+                };
+                let text = self.reg.export_bottle(&resin);
+                self.export_text(&resin.short_name, text);
+            }
+            Act::SavePrinter(printer) => {
+                let in_use = self.editor.job().printer.as_ref() == Some(&printer.meta.id);
+                match self.reg.save_user_printer(*printer) {
+                    Ok(()) => {
+                        let notice = self.library_changed();
+                        if in_use {
+                            self.frame_plate();
+                        }
+                        if let Some(n) = notice {
+                            self.say(n);
+                        }
+                    }
+                    Err(e) => self.say(format!("Not saved: {e}.")),
+                }
+            }
+            Act::ResetPrinter(id) => {
+                if self.reg.reset_printer(&id.0) {
+                    self.library_changed();
+                    self.frame_plate();
+                    self.say("The printer is as shipped again.");
+                }
+            }
+            Act::AddPrinter { name, template } => {
+                let Some(template) = self.reg.printer(&template.0).cloned() else {
+                    return;
+                };
+                match self.reg.add_printer_like(&template, &name) {
+                    Ok(id) => {
+                        self.library_changed();
+                        self.library.printer = Some(id);
+                        self.say(format!("Added {name} as a copy of {}.", template.meta.name));
+                    }
+                    Err(e) => self.say(format!("Not added: {e}.")),
+                }
+            }
+            Act::RemovePrinter(id) => {
+                if self.reg.remove_user_printer(&id.0) {
+                    self.library_changed();
+                    self.frame_plate();
+                    self.say("Removed the printer.");
+                }
+            }
+            Act::ExportPrinter(id) => {
+                let name = self
+                    .reg
+                    .printer(&id.0)
+                    .map(|p| p.meta.short_name())
+                    .unwrap_or_default();
+                let text = self.reg.export_printer(&id.0);
+                self.export_text(&name, text);
+            }
+            Act::ImportProfiles => {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("OniSlicer profiles", &["toml"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => self.import_profiles(&text),
+                    Err(e) => self.say(format!("Could not read {}: {e}.", path.display())),
+                }
+            }
             Act::SaveSettings(settings, provenance) => {
                 let job = match self.job() {
                     Ok(job) => job,
@@ -1145,6 +1338,7 @@ impl App {
                     Ok(_) => {
                         // The job is found again from the changed library; a row at a new
                         // layer height is also the one to use now.
+                        self.bottles = self.reg.resins_by_bottle();
                         let change = if um == job.row.layer_height_um() {
                             self.editor.refresh_job(&self.reg)
                         } else {
@@ -1170,8 +1364,8 @@ impl App {
             Act::ResetSettings => {
                 let Ok(job) = self.job() else { return };
                 if self.reg.remove_user_row(&job.row.profile) {
-                    let change = self.editor.refresh_job(&self.reg);
-                    self.say(change.notice.unwrap_or_else(|| {
+                    let notice = self.library_changed();
+                    self.say(notice.unwrap_or_else(|| {
                         "Removed your settings; the original ones are in use again.".into()
                     }));
                 }
@@ -1473,6 +1667,7 @@ impl eframe::App for App {
             self.tool = Tool::Select;
         }
         crate::settings::window(self, &ctx);
+        crate::library::window(self, &ctx);
         crate::panels::slice_prompt(self, &ctx);
         crate::panels::unsaved_prompt(self, &ctx, now);
 
@@ -1607,6 +1802,85 @@ mod tests {
         assert!(app.slice.is_none(), "nothing started");
         app.run(Act::CancelSlice, 0.0);
         assert!(app.slice_concerns.is_none());
+    }
+
+    /// The library, end to end: a price on a bundled bottle reaches the job, a resin of the
+    /// user's own becomes the job's resin and leaves it when deleted, a changed printer changes
+    /// the plate and can be put back, and an exported bottle imports elsewhere.
+    #[test]
+    fn the_library_can_be_extended_and_put_back() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/mars-5-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        let short = app.job().unwrap().resin.short_name.clone();
+        app.run(
+            Act::SetBottleDetails(oni_profiles::BottleDetails {
+                short_name: short,
+                price_per_liter: 30.0,
+                ..Default::default()
+            }),
+            0.0,
+        );
+        assert_eq!(app.job().unwrap().resin.price_per_liter, 30.0);
+
+        app.run(
+            Act::AddBottle {
+                name: "Acme Tough Clear".into(),
+                template: "elegoo/standard-grey".into(),
+            },
+            0.0,
+        );
+        let job = app.job().unwrap();
+        assert_eq!(job.resin.name, "Acme Tough Clear");
+        assert_eq!(job.resin.vendor, "Acme");
+        assert!(job.needs_test);
+        let mine = job.resin.clone();
+        let exported = app.reg.export_bottle(&mine).unwrap();
+        // Its settings change in place.
+        let mut s = job.row.settings;
+        s.exposure.normal_s = 5.0;
+        app.run(
+            Act::SaveSettings(s, oni_profiles::Provenance::Measured),
+            0.0,
+        );
+        assert_eq!(app.job().unwrap().resin.rows.len(), mine.rows.len());
+        app.run(Act::RemoveBottle(mine.id.clone()), 0.0);
+        assert!(
+            app.editor.job().resin.is_none(),
+            "a deleted resin is no longer chosen"
+        );
+        assert!(app.bottles.iter().all(|r| r.id != mine.id));
+        // Someone else's export brings it back.
+        app.import_profiles(&exported);
+        assert!(
+            app.bottles.iter().any(|r| r.id == mine.id),
+            "{}",
+            app.status
+        );
+        app.import_profiles("printers = 3");
+        assert!(app.status.starts_with("Nothing imported"), "{}", app.status);
+
+        // A changed printer: the plate follows, and goes back.
+        let before = app.plate();
+        let mut p = app.reg.printer("elegoo/mars-5-ultra").unwrap().clone();
+        p.build_volume_mm[2] += 40.0;
+        p.peel = oni_profiles::PeelMode::Tilt;
+        app.run(Act::SavePrinter(Box::new(p)), 0.0);
+        assert_eq!(app.plate().z, before.z + 40.0);
+        app.run(Act::ResetPrinter("elegoo/mars-5-ultra".into()), 0.0);
+        assert_eq!(app.plate(), before);
+        // A printer of the user's own, used and then removed.
+        app.run(
+            Act::AddPrinter {
+                name: "Shed printer".into(),
+                template: "elegoo/mars-5-ultra".into(),
+            },
+            0.0,
+        );
+        let own = app.library.printer.clone().unwrap();
+        app.run(Act::SetPrinter(Some(own.clone())), 0.0);
+        app.run(Act::RemovePrinter(own), 0.0);
+        assert!(app.editor.job().printer.is_none());
     }
 
     /// Changing a print setting saves the user's own row, which the job then uses; the original

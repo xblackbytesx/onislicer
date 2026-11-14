@@ -312,11 +312,27 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
             app.acts.push(Act::SaveSettings(copy, Provenance::Unknown));
         }
     });
+    // Under a row of the user's on a shipped resin lies the original; a resin of the user's
+    // own has nothing underneath, so there a row can only be removed while another remains.
+    let has_original = job
+        .resin
+        .rows
+        .iter()
+        .any(|r| r.source != ProfileSource::User);
+    let (label, hint) = if has_original {
+        (
+            "Back to the original",
+            "Remove your settings for this resin, printer and layer height",
+        )
+    } else {
+        (
+            "Remove this layer height",
+            "Remove these settings; the resin keeps its other layer heights",
+        )
+    };
     if mine
-        && ui
-            .button("Back to the original")
-            .on_hover_text("Remove your settings for this resin, printer and layer height")
-            .clicked()
+        && (has_original || job.resin.rows.len() > 1)
+        && ui.button(label).on_hover_text(hint).clicked()
     {
         app.acts.push(Act::ResetSettings);
     }
