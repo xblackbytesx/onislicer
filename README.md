@@ -68,6 +68,8 @@ make test
 oni slice model.stl --printer elegoo/saturn-3-ultra --layer-height 50 -o model.goo
 oni slice model.stl --format svg -o model.svg     # inspect cross-sections
 oni profiles list                                  # show bundled printers/resins
+oni inspect print.goo                              # settings, layer table, supports, islands, integrity
+oni inspect ours.goo --compare lychee.goo          # the same model from two slicers, side by side
 ```
 
 ## Contributing

@@ -17,7 +17,8 @@ pub mod support;
 pub use glam::{Mat4, Quat, Vec2, Vec3};
 pub use mesh::{Aabb, Mesh, Triangle};
 pub use model::{
-    place_on_plate, placement_transform, DrainHole, Infill, InfillPattern, PositionedModel,
+    place_on_plate, placement_transform, DrainHole, FillRule, Infill, InfillPattern,
+    PositionedModel,
 };
 pub use orient::{best_orientation, OrientQuality, OrientResult};
 pub use primitive::Primitive;

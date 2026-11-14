@@ -36,6 +36,9 @@ use std::io::Write;
 const MAGIC_CBT_ENCRYPTED: u32 = 0x12FD_0107;
 const VERSION: u32 = 4;
 const FILE_HEADER_SIZE: usize = 48;
+/// `PerLayerSettings` value that makes the board read each layer's own `LayerDef` (exposure, waits,
+/// lift) instead of only the global block; 0 means global settings only. Value per UVtools' reader.
+const PER_LAYER_SETTINGS_ON: u8 = 0x40;
 const SETTINGS_SIZE: usize = 288;
 const LAYER_DEF_SIZE: usize = 88;
 const LAYER_POINTER_SIZE: usize = 16;
@@ -67,7 +70,9 @@ const AES_IV: [u8; 16] = [
 struct EncLayer {
     z_mm: f32,
     exposure_s: f32,
-    light_off_s: f32,
+    /// The waits this layer performs (bottom or normal set); written into its LayerDef in whichever
+    /// timing mode the file uses (see [`Timing`]).
+    waits: oni_profiles::Waits,
     /// RLE bytes, already XOR-scrambled for this layer index.
     rle: Vec<u8>,
 }
@@ -116,12 +121,11 @@ impl FormatWriter for CtbEncryptedWriter {
         layer_rle_crypt(LAYER_XOR_KEY, layer.index, &mut rle);
         self.layers.push(EncLayer {
             z_mm: layer.z_um as f32 / 1000.0,
-            // Kept consistent with the time estimate and the plain CTB table. Note the settings
-            // block writes `PerLayerSettings = 0` and `TransitionLayerCount = 0`, so the board uses
-            // the global exposures and ignores these; giving this container a real ramp means
-            // setting one of those fields, which wants a hardware check first.
+            // The board executes this table (`PerLayerSettings = 0x40`), so the transition ramp
+            // lives here, exactly as in plain CTB and `.goo`. `TransitionLayerCount` stays 0 so a
+            // firmware can never ramp a second time on top of it.
             exposure_s: s.layer_exposure_seconds(layer.index),
-            light_off_s: s.exposure.light_off_delay_s,
+            waits: s.waits_for_layer(layer.index),
             rle,
         });
         Ok(())
@@ -134,6 +138,25 @@ impl FormatWriter for CtbEncryptedWriter {
         let s = &meta.settings;
         let (bx, by, bz) = p.build_size();
         let n = layers.len();
+        let timing = Timing::for_settings(s);
+        // The normal-layer waits for the global block (the per-layer records carry each layer's own).
+        let w = s.normal_waits();
+        let (light_off, bottom_light_off, rest_before, rest_after, rest_retract) = match timing {
+            Timing::LightOff => (
+                w.light_off_delay_s,
+                s.bottom_layer_waits().light_off_delay_s,
+                0.0,
+                0.0,
+                0.0,
+            ),
+            Timing::Waits => (
+                0.0,
+                0.0,
+                w.rest_before_lift_s,
+                w.rest_after_lift_s,
+                w.light_off_delay_s,
+            ),
+        };
 
         let large = encode_rle15_solid(LARGE_PREVIEW.0, LARGE_PREVIEW.1);
         let small = encode_rle15_solid(SMALL_PREVIEW.0, SMALL_PREVIEW.1);
@@ -196,14 +219,16 @@ impl FormatWriter for CtbEncryptedWriter {
         f32(&mut set, meta.layer_height_um as f32 / 1000.0);
         f32(&mut set, s.exposure.normal_s);
         f32(&mut set, s.exposure.bottom_s);
-        f32(&mut set, s.exposure.light_off_delay_s);
+        f32(&mut set, light_off); // LightOffDelay (0 in wait-time mode)
         u32(&mut set, s.bottom_layers);
         u32(&mut set, meta.resolution.x);
         u32(&mut set, meta.resolution.y);
         u32(&mut set, n as u32);
         u32(&mut set, off_large as u32);
         u32(&mut set, off_small as u32);
-        u32(&mut set, 0); // PrintTime
+        // With per-layer settings on, the board runs exactly the model's per-layer exposures and
+        // waits, so the header time is the plain estimate.
+        u32(&mut set, crate::ctb::print_time_s(&meta, s, n)); // PrintTime (seconds)
         u32(&mut set, 0); // ProjectorType (0 = normal; rasterizer already orients — see module doc)
         let lh = s.lift.lift_height_mm;
         let ls = s.lift.lift_speed_mm_min;
@@ -216,7 +241,7 @@ impl FormatWriter for CtbEncryptedWriter {
         f32(&mut set, 0.0); // MaterialMilliliters
         f32(&mut set, 0.0); // MaterialGrams
         f32(&mut set, 0.0); // MaterialCost
-        f32(&mut set, s.exposure.light_off_delay_s); // BottomLightOffDelay
+        f32(&mut set, bottom_light_off); // BottomLightOffDelay (0 in wait-time mode)
         u32(&mut set, 1); // Unknown3
         u16(&mut set, 255); // LightPWM
         u16(&mut set, 255); // BottomLightPWM
@@ -227,16 +252,18 @@ impl FormatWriter for CtbEncryptedWriter {
         f32(&mut set, 0.0); // LiftSpeed2
         f32(&mut set, 0.0); // RetractHeight2
         f32(&mut set, 0.0); // RetractSpeed2
-        f32(&mut set, 0.0); // RestTimeAfterLift
+        f32(&mut set, rest_after); // RestTimeAfterLift
         u32(&mut set, off_machine as u32);
         u32(&mut set, machine.len() as u32);
         set.push(0x0F); // AntiAliasFlag
         u16(&mut set, 0); // Padding
-        set.push(0); // PerLayerSettings (0 = global settings, printer ignores per-layer)
+                          // Per-layer settings ON: the board reads exposure, light-off/rests and lift from each
+                          // LayerDef, which is what carries the transition ramp and the bottom-layer waits.
+        set.push(PER_LAYER_SETTINGS_ON); // PerLayerSettings
         u32(&mut set, 0); // ModifiedTimestampMinutes (fixed → deterministic output)
         u32(&mut set, 1); // AntiAliasLevel (grey RLE carries AA inherently)
-        f32(&mut set, 0.0); // RestTimeAfterRetract
-        f32(&mut set, 0.0); // RestTimeAfterLift2
+        f32(&mut set, rest_retract); // RestTimeAfterRetract = the settle before curing
+        f32(&mut set, rest_after); // RestTimeAfterLift2
         u32(&mut set, 0); // TransitionLayerCount
         f32(&mut set, rs); // BottomRetractSpeed
         f32(&mut set, 0.0); // BottomRetractSpeed2
@@ -244,9 +271,9 @@ impl FormatWriter for CtbEncryptedWriter {
         f32(&mut set, 4.0); // Four1
         u32(&mut set, 0); // Padding2
         f32(&mut set, 4.0); // Four2
-        f32(&mut set, 0.0); // RestTimeAfterRetract2
-        f32(&mut set, 0.0); // RestTimeAfterLift3
-        f32(&mut set, 0.0); // RestTimeBeforeLift
+        f32(&mut set, rest_retract); // RestTimeAfterRetract2
+        f32(&mut set, rest_after); // RestTimeAfterLift3
+        f32(&mut set, rest_before); // RestTimeBeforeLift
         f32(&mut set, 0.0); // BottomRetractHeight2
         u32(&mut set, 0); // Unknown6
         u32(&mut set, 0); // Unknown7
@@ -295,7 +322,8 @@ impl FormatWriter for CtbEncryptedWriter {
             u32(&mut buf, LAYER_DEF_SIZE as u32); // TableSize
             f32(&mut buf, l.z_mm);
             f32(&mut buf, l.exposure_s);
-            f32(&mut buf, l.light_off_s);
+            // LightOffDelay, or 0 in wait-time mode (the rests below carry the settle instead).
+            f32(&mut buf, timing.layer_light_off(&l.waits));
             u32(&mut buf, data_pos[i] as u32); // LayerDataOffset
             u32(&mut buf, 0); // PageNumber
             u32(&mut buf, l.rle.len() as u32); // DataLength
@@ -309,9 +337,10 @@ impl FormatWriter for CtbEncryptedWriter {
             f32(&mut buf, rs); // RetractSpeed
             f32(&mut buf, 0.0); // RetractHeight2
             f32(&mut buf, 0.0); // RetractSpeed2
-            f32(&mut buf, 0.0); // RestTimeBeforeLift
-            f32(&mut buf, 0.0); // RestTimeAfterLift
-            f32(&mut buf, 0.0); // RestTimeAfterRetract
+            let r = timing.layer_rests(&l.waits);
+            f32(&mut buf, r[0]); // RestTimeBeforeLift
+            f32(&mut buf, r[1]); // RestTimeAfterLift
+            f32(&mut buf, r[2]); // RestTimeAfterRetract
             f32(&mut buf, 255.0); // LightPWM
             u32(&mut buf, 0); // Unknown6
             debug_assert_eq!(buf.len(), LAYER_DEF_SIZE);
@@ -329,6 +358,55 @@ impl FormatWriter for CtbEncryptedWriter {
         debug_assert_eq!(pos + buf.len(), total);
         out.write_all(&buf)?;
         Ok(())
+    }
+}
+
+/// How the file times each layer. The container has two **mutually exclusive** modes (setting a
+/// value in one zeroes the other, per UVtools' reading of the format):
+///
+/// - **light-off**: `LightOffDelay` / `BottomLightOffDelay` and no rests. Used whenever the profile
+///   has no rests (the light-off fields alone can carry its timing).
+/// - **wait-time**: `RestTimeBeforeLift`, `RestTimeAfterLift` (`…2`, `…3`) and `RestTimeAfterRetract`
+///   (`…2`, the settle before curing, i.e. our light-off delay), with both light-off fields 0. Used
+///   as soon as any rest is set, since light-off mode can't express them.
+///
+/// The global block has one set of rests and no bottom set; the normal waits go there, and each
+/// `LayerDef` carries its own layer's waits (bottom set included), which the board uses because
+/// `PerLayerSettings` is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timing {
+    LightOff,
+    Waits,
+}
+
+impl Timing {
+    fn for_settings(s: &oni_profiles::PrintSettings) -> Self {
+        let rests =
+            |w: oni_profiles::Waits| w.rest_before_lift_s > 0.0 || w.rest_after_lift_s > 0.0;
+        if rests(s.normal_waits()) || rests(s.bottom_layer_waits()) {
+            Timing::Waits
+        } else {
+            Timing::LightOff
+        }
+    }
+
+    fn layer_light_off(self, w: &oni_profiles::Waits) -> f32 {
+        match self {
+            Timing::LightOff => w.light_off_delay_s,
+            Timing::Waits => 0.0,
+        }
+    }
+
+    /// `[RestTimeBeforeLift, RestTimeAfterLift, RestTimeAfterRetract]` for a LayerDef.
+    fn layer_rests(self, w: &oni_profiles::Waits) -> [f32; 3] {
+        match self {
+            Timing::LightOff => [0.0; 3],
+            Timing::Waits => [
+                w.rest_before_lift_s,
+                w.rest_after_lift_s,
+                w.light_off_delay_s,
+            ],
+        }
     }
 }
 
@@ -619,6 +697,192 @@ mod tests {
         let mut buf = [0u8; 4];
         layer_rle_crypt(LAYER_XOR_KEY, 0, &mut buf);
         assert_eq!(buf, expect, "first 4 keystream bytes must equal key0 LE");
+    }
+
+    /// Write a small file and return the decrypted settings block plus the whole file.
+    fn write_and_decrypt(settings: oni_profiles::PrintSettings) -> (Vec<u8>, Vec<u8>) {
+        use cbc::cipher::{block_padding::NoPadding, BlockModeDecrypt, KeyIvInit};
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let printer = reg.printers().next().unwrap().clone();
+        let meta = crate::PrintArtifactMeta {
+            resolution: oni_types::Resolution::new(8, 8),
+            pixel_size_um: printer.pixel_size(),
+            printer,
+            settings,
+            layer_height_um: 50,
+            layer_count: 12,
+            volume_mm3: 0.0,
+            weight_g: 0.0,
+            cost: 0.0,
+            previews: Vec::new(),
+        };
+        let mut w = CtbEncryptedWriter::new();
+        let mut out = Vec::new();
+        w.begin(&meta, &mut out).unwrap();
+        for index in 0..12 {
+            let layer = SlicedLayer {
+                index,
+                z_um: (index + 1) * 50,
+                bitmap: oni_slice::LayerBitmap::new(8, 8),
+            };
+            w.write_layer(&layer, &mut out).unwrap();
+        }
+        w.finish(&mut out).unwrap();
+        let ct = &out[FILE_HEADER_SIZE..FILE_HEADER_SIZE + SETTINGS_SIZE];
+        let set = cbc::Decryptor::<aes::Aes256>::new(&AES_KEY.into(), &AES_IV.into())
+            .decrypt_padded_vec::<NoPadding>(ct)
+            .unwrap();
+        (set, out)
+    }
+
+    fn rd_f32(b: &[u8], at: usize) -> f32 {
+        f32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    /// Settings-block byte offsets, following the field order the writer emits.
+    const RES_X: usize = 56;
+    const LIGHT_OFF: usize = 48;
+    const BOTTOM_LIGHT_OFF: usize = 116;
+    const REST_AFTER_LIFT: usize = 156;
+    const REST_AFTER_RETRACT: usize = 180;
+    const REST_AFTER_LIFT2: usize = 184;
+    const REST_AFTER_RETRACT2: usize = 216;
+    const REST_AFTER_LIFT3: usize = 220;
+    const REST_BEFORE_LIFT: usize = 224;
+    const PRINT_TIME: usize = 76;
+    const PER_LAYER: usize = 171;
+    const TRANSITION_COUNT: usize = 188;
+
+    fn base_settings() -> oni_profiles::PrintSettings {
+        let mut s = oni_profiles::ProfileRegistry::with_bundled()
+            .resins()
+            .next()
+            .unwrap()
+            .base;
+        s.bottom_layers = 3;
+        s.exposure.light_off_delay_s = 1.0;
+        s.lift.rest_before_lift_s = 0.0;
+        s.lift.rest_after_lift_s = 0.0;
+        s.bottom_waits = None;
+        s
+    }
+
+    /// No rests: light-off mode (rest slots all zero).
+    #[test]
+    fn profiles_without_rests_keep_light_off_mode() {
+        let mut s = base_settings();
+        s.bottom_waits = Some(oni_profiles::Waits {
+            rest_before_lift_s: 0.0,
+            rest_after_lift_s: 0.0,
+            light_off_delay_s: 4.0,
+        });
+        let (set, _) = write_and_decrypt(s);
+        assert_eq!(
+            u32::from_le_bytes(set[RES_X..RES_X + 4].try_into().unwrap()),
+            8
+        );
+        assert_eq!(rd_f32(&set, LIGHT_OFF), 1.0);
+        assert_eq!(rd_f32(&set, BOTTOM_LIGHT_OFF), 4.0);
+        for at in [
+            REST_AFTER_LIFT,
+            REST_AFTER_RETRACT,
+            REST_AFTER_LIFT2,
+            REST_AFTER_RETRACT2,
+            REST_AFTER_LIFT3,
+            REST_BEFORE_LIFT,
+        ] {
+            assert_eq!(rd_f32(&set, at), 0.0, "offset {at}");
+        }
+    }
+
+    /// Rests switch the file to wait-time mode: the rest slots carry the normal waits (the settle
+    /// before curing in both after-retract slots), both light-off fields are 0, and every LayerDef
+    /// carries that layer's own waits, bottom set included.
+    #[test]
+    fn rests_are_written_in_wait_time_mode() {
+        let mut s = base_settings();
+        s.lift.rest_before_lift_s = 0.5;
+        s.lift.rest_after_lift_s = 0.25;
+        s.bottom_waits = Some(oni_profiles::Waits {
+            rest_before_lift_s: 3.0,
+            rest_after_lift_s: 0.0,
+            light_off_delay_s: 3.0,
+        });
+        let (set, out) = write_and_decrypt(s);
+        assert_eq!(rd_f32(&set, LIGHT_OFF), 0.0);
+        assert_eq!(rd_f32(&set, BOTTOM_LIGHT_OFF), 0.0);
+        assert_eq!(rd_f32(&set, REST_BEFORE_LIFT), 0.5);
+        for at in [REST_AFTER_LIFT, REST_AFTER_LIFT2, REST_AFTER_LIFT3] {
+            assert_eq!(rd_f32(&set, at), 0.25, "offset {at}");
+        }
+        for at in [REST_AFTER_RETRACT, REST_AFTER_RETRACT2] {
+            assert_eq!(rd_f32(&set, at), 1.0, "offset {at}");
+        }
+
+        // LayerDefs: TableSize u32, z, exposure, LightOffDelay, then after 6 u32/f32 fields and the
+        // lift block (7 f32), RestTimeBeforeLift / AfterLift / AfterRetract at +68 / +72 / +76.
+        let pointers = u32::from_le_bytes(set[8..12].try_into().unwrap()) as usize;
+        let def_at = |i: usize| {
+            u32::from_le_bytes(
+                out[pointers + i * 16..pointers + i * 16 + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize
+        };
+        let def = |i: usize| {
+            let d = def_at(i);
+            [
+                rd_f32(&out, d + 12),
+                rd_f32(&out, d + 68),
+                rd_f32(&out, d + 72),
+                rd_f32(&out, d + 76),
+            ]
+        };
+        for i in 0..3 {
+            assert_eq!(def(i), [0.0, 3.0, 0.0, 3.0], "bottom layer {i}");
+        }
+        for i in [3, 8, 11] {
+            assert_eq!(def(i), [0.0, 0.5, 0.25, 1.0], "layer {i}");
+        }
+    }
+
+    /// Per-layer settings are on and the header's transition count stays 0 (the table carries the
+    /// ramp), so the header time is the plain estimate: ramp, bottom waits and rests included.
+    #[test]
+    fn per_layer_settings_are_on_and_the_time_is_the_full_estimate() {
+        let mut s = base_settings();
+        s.exposure.transition_layers = 4;
+        s.lift.rest_before_lift_s = 0.5;
+        s.bottom_waits = Some(oni_profiles::Waits {
+            rest_before_lift_s: 3.0,
+            rest_after_lift_s: 0.0,
+            light_off_delay_s: 3.0,
+        });
+        let (set, _) = write_and_decrypt(s);
+        assert_eq!(set[PER_LAYER], PER_LAYER_SETTINGS_ON);
+        let rd_u32 = |at: usize| u32::from_le_bytes(set[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            rd_u32(TRANSITION_COUNT),
+            0,
+            "the ramp lives in the table only"
+        );
+        let printer = oni_profiles::ProfileRegistry::with_bundled()
+            .printers()
+            .next()
+            .unwrap()
+            .clone();
+        let expected = printer.estimated_print_seconds(&s, 12).round() as u32;
+        assert_eq!(rd_u32(PRINT_TIME), expected);
+
+        // Only bottom rests set: still wait-time mode, since light-off mode can't express them.
+        let mut only_bottom = base_settings();
+        only_bottom.bottom_waits = Some(oni_profiles::Waits {
+            rest_before_lift_s: 2.0,
+            rest_after_lift_s: 0.0,
+            light_off_delay_s: 1.0,
+        });
+        assert_eq!(Timing::for_settings(&only_bottom), Timing::Waits);
+        assert_eq!(Timing::for_settings(&base_settings()), Timing::LightOff);
     }
 
     #[test]

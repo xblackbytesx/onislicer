@@ -11,6 +11,7 @@
 pub mod ctb;
 pub mod ctb_encrypted;
 pub mod goo;
+pub mod goo_read;
 pub mod nanodlp;
 pub mod svg;
 mod zipstream;

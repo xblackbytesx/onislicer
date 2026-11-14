@@ -241,7 +241,21 @@ pub fn analyze_with_defects(mesh: &Mesh) -> (MeshHealth, DefectEdges) {
     h.holes = boundary_loops(&good, &edges).len();
     h.shells = count_shells(good.len(), &edges);
     h.inconsistent_winding = winding_inconsistent(&good, &edges);
+    // The slicer picks its fill rule from this same answer; hand it over while it is free.
+    mesh.seed_consistently_wound(!h.inconsistent_winding);
     (h, d)
+}
+
+/// Whether no two neighbouring faces of `mesh` disagree about which side is outside. The same
+/// test as [`MeshHealth::inconsistent_winding`], without the rest of the analysis; reached through
+/// the cached [`Mesh::is_consistently_wound`].
+pub(crate) fn consistently_wound(mesh: &Mesh) -> bool {
+    if mesh.triangles.is_empty() {
+        return true;
+    }
+    let (positions, faces, _) = weld(mesh, weld_tol(mesh));
+    let good = classify_faces(&faces, &positions).kept;
+    !winding_inconsistent(&good, &edge_faces(&good))
 }
 
 /// The edge `p→q` as an overlay segment, lifted off the surface along the (normalized) average of

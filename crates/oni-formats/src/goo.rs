@@ -10,8 +10,9 @@
 //!   1. `header_is_exact_size` — the serialized header must be exactly `HEADER_SIZE` (195,477)
 //!      bytes; any wrong field size breaks this immediately.
 //!   2. `goo_layer_roundtrips` — our own decoder reproduces the pixels we encoded.
-//!   3. `rle_matches_reference` (behind `--features goo-reference`) — byte-for-byte diff of our
-//!      RLE against the `goo` crate.
+//!   3. `rle_matches_reference` (behind `--features goo-reference`): byte-for-byte diff of our
+//!      RLE against the `goo` crate, anti-aliased gradients included (we emit the same
+//!      diff-from-previous chunks it does).
 //!
 //! **Validated against Elegoo's own `ROOK.goo`** (Saturn 4 Ultra 12K, 2026-07) — reading the vendor's
 //! file byte-for-byte settled every field that had been guesswork, and corrected four:
@@ -181,19 +182,13 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     // than double-counted: the light-off delay *is* the pause before the next cure.
     boolb(out, true)?; // exposure_delay_mode
     f32be(out, 0.0)?; // turn_off_time — superseded by the waits below
-    let (before, after_lift, before_cure) = (
-        s.lift.rest_before_lift_s,
-        s.lift.rest_after_lift_s,
-        s.exposure.light_off_delay_s,
-    );
-    // bottom before/after lift, after retract
-    f32be(out, before)?;
-    f32be(out, after_lift)?;
-    f32be(out, before_cure)?;
-    // normal before/after lift, after retract
-    f32be(out, before)?;
-    f32be(out, after_lift)?;
-    f32be(out, before_cure)?;
+                      // The bottom set is its own slots (both vendor slicers fill them separately); the per-layer
+                      // table below then repeats whichever set each layer uses.
+    for w in [s.bottom_layer_waits(), s.normal_waits()] {
+        f32be(out, w.rest_before_lift_s)?; // before lift
+        f32be(out, w.rest_after_lift_s)?; // after lift
+        f32be(out, w.light_off_delay_s)?; // after retract = the settle before curing
+    }
     f32be(out, s.exposure.bottom_s)?;
     u32be(out, s.bottom_layers)?;
     // lift/retract distance+speed (bottom, then normal); we don't model bottom-specific motion yet
@@ -265,6 +260,9 @@ fn write_layer_content(
     // silently delivered no transition at all: a 12× exposure cliff right above the bottom layers,
     // which is exactly the discontinuity transition layers exist to prevent.
     let exposure = s.layer_exposure_seconds(layer.index);
+    // Bottom layers carry the bottom waits, every other layer the normal ones (transition layers
+    // included), exactly as in `ROOK.goo` and in Lychee's output for the same printer.
+    let waits = s.waits_for_layer(layer.index);
     let z = layer.z_um as f32 / 1000.0;
     let (lift_dist, lift_speed, retract_speed) =
         peel_motion(&meta.printer, s, meta.layer_height_um);
@@ -274,9 +272,9 @@ fn write_layer_content(
     f32be(out, z)?; // layer_position_z
     f32be(out, exposure)?;
     f32be(out, 0.0)?; // layer_off_time — the waits below carry it (see the header's delay mode)
-    f32be(out, s.lift.rest_before_lift_s)?; // before_lift_time
-    f32be(out, s.lift.rest_after_lift_s)?; // after_lift_time
-    f32be(out, s.exposure.light_off_delay_s)?; // after_retract_time = the settle before curing
+    f32be(out, waits.rest_before_lift_s)?; // before_lift_time
+    f32be(out, waits.rest_after_lift_s)?; // after_lift_time
+    f32be(out, waits.light_off_delay_s)?; // after_retract_time = the settle before curing
     f32be(out, lift_dist)?; // lift_distance
     f32be(out, lift_speed)?; // lift_speed
     f32be(out, 0.0)?; // second_lift_distance
@@ -312,15 +310,22 @@ fn layer_checksum(data: &[u8]) -> u8 {
 fn encode_layer(pixels: &[u8]) -> Vec<u8> {
     // Pre-size to skip the first reallocations: most layers' RLE fits in a few KiB; noisy ones grow.
     let mut out = Vec::with_capacity(8 * 1024);
+    let mut last = 0u8; // value of the previous chunk, what a diff chunk is relative to
     for run in runs(pixels) {
-        // A token's length field is 28 bits. Today's largest panels (~94 Mpx) can't produce a
-        // longer run, but splitting keeps a bigger panel valid instead of silently truncating it.
-        let mut left = run.len;
-        while left > 0 {
-            let n = left.min(MAX_RUN);
-            encode_run(&mut out, run.value, n);
-            left -= n;
+        let diff = i16::from(run.value) - i16::from(last);
+        if run.value != 0x00 && run.value != 0xFF && !out.is_empty() && diff.abs() <= 15 {
+            encode_diff_run(&mut out, diff, run.len);
+        } else {
+            // A token's length field is 28 bits. Today's largest panels (~94 Mpx) can't produce a
+            // longer run, but splitting keeps a bigger panel valid instead of silently truncating.
+            let mut left = run.len;
+            while left > 0 {
+                let n = left.min(MAX_RUN);
+                encode_run(&mut out, run.value, n);
+                left -= n;
+            }
         }
+        last = run.value;
     }
     out
 }
@@ -328,10 +333,34 @@ fn encode_layer(pixels: &[u8]) -> Vec<u8> {
 /// Longest run one GOO token can carry: `low4` plus up to three extra bytes = 28 bits.
 const MAX_RUN: u32 = (1 << 28) - 1;
 
+/// Encode a grey run as **diff-from-previous** chunks (tag `0b10`), the spec's compact form for the
+/// small steps an anti-aliased edge is made of: `[10][sign][len follows][|diff|:4]`, then one length
+/// byte unless the chunk is a single pixel. A chunk holds at most 255 pixels, so a longer run
+/// continues with chunks of diff 0 (the value no longer changes). This is exactly what the MIT
+/// reference encoder emits (`rle_matches_reference` diffs us against it), and the reason
+/// anti-aliased layers used to come out larger: each grey step cost 2-5 bytes as an explicit value.
+fn encode_diff_run(out: &mut Vec<u8>, mut diff: i16, len: u32) {
+    debug_assert!(len >= 1 && diff.abs() <= 15);
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(255);
+        out.push(
+            (0b10 << 6)
+                | (u8::from(diff < 0) << 5)
+                | (u8::from(n != 1) << 4)
+                | diff.unsigned_abs() as u8,
+        );
+        if n != 1 {
+            out.push(n as u8);
+        }
+        left -= n;
+        diff = 0;
+    }
+}
+
 /// Encode one run. Control byte `[tag:2][nlen:2][low4:4]`:
-/// tag 0b00 = 0x00 (black), 0b11 = 0xFF (white), 0b01 = explicit grey (value byte follows).
-/// (0b10 = "diff from previous" exists in the spec but we never emit it — emitting only
-/// black/white/grey is always valid.) The run length is stored RAW (not len-1):
+/// tag 0b00 = 0x00 (black), 0b11 = 0xFF (white), 0b01 = explicit grey (value byte follows);
+/// 0b10 (diff from previous) is [`encode_diff_run`]. The run length is stored RAW (not len-1):
 /// `len = low4 | (extra << 4)`, with `extra` the following 0..3 bytes big-endian.
 fn encode_run(out: &mut Vec<u8>, value: u8, len: u32) {
     debug_assert!(len >= 1);
@@ -360,27 +389,40 @@ fn encode_run(out: &mut Vec<u8>, value: u8, len: u32) {
     }
 }
 
-/// Decode a GOO RLE stream (handles the tags we emit; tolerates the grey tag's value byte).
+/// Decode a GOO RLE stream (all four chunk types).
 #[cfg(test)]
 fn decode_layer(data: &[u8], capacity: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(capacity);
+    let mut last = 0u8;
     let mut i = 0;
     while i < data.len() {
         let ctrl = data[i];
         i += 1;
         let tag = ctrl >> 6;
+        if tag == 0b10 {
+            let len = if ctrl & 0x10 != 0 {
+                i += 1;
+                data[i - 1] as usize
+            } else {
+                1
+            };
+            let d = ctrl & 0x0F;
+            last = if ctrl & 0x20 != 0 { last - d } else { last + d };
+            out.resize(out.len() + len, last);
+            continue;
+        }
         let nlen = ((ctrl >> 4) & 0x03) as usize;
         let low4 = (ctrl & 0x0F) as u32;
         let value = match tag {
             0b00 => 0x00,
             0b11 => 0xFF,
-            0b01 => {
+            _ => {
                 let v = data[i];
                 i += 1;
                 v
             }
-            _ => panic!("unexpected diff tag in our own output"),
         };
+        last = value;
         let mut extra = 0u32;
         for _ in 0..nlen {
             extra = (extra << 8) | data[i] as u32;
@@ -420,6 +462,7 @@ mod tests {
                 rest_before_lift_s: 0.0,
                 rest_after_lift_s: 0.5,
             },
+            bottom_waits: None,
         };
         PrintArtifactMeta {
             resolution: printer.resolution,
@@ -557,18 +600,70 @@ mod tests {
         for i in 0..5 {
             assert!((exposure_at(i) - 30.0).abs() < 1e-4, "bottom layer {i}");
         }
-        // Three transition layers stepping 1/4, 2/4, 3/4 of the way from 30 s toward 2.5 s.
+        // Three transition layers stepping 1/3, 2/3, 3/3 of the way from 30 s to 2.5 s (Lychee's
+        // ramp: the last transition layer is the first at normal exposure).
         let ramp: Vec<f32> = (5..8).map(exposure_at).collect();
         assert!(
             ramp.windows(2).all(|w| w[1] < w[0]),
             "must descend: {ramp:?}"
         );
         assert!(
-            ramp[0] < 30.0 && ramp[2] > 2.5,
-            "strictly between: {ramp:?}"
+            ramp[0] < 30.0 && ramp[1] > 2.5 && (ramp[2] - 2.5).abs() < 1e-4,
+            "lands on normal: {ramp:?}"
         );
         assert!((exposure_at(8) - 2.5).abs() < 1e-4, "then normal");
         assert!((exposure_at(19) - 2.5).abs() < 1e-4);
+    }
+
+    /// Bottom layers get their own waits in the header's bottom slots **and** in their per-layer
+    /// records; transition and normal layers keep the normal waits. Numbers from the Lychee
+    /// community profile (`feedback-data/Cali-Dragon_v1.goo`): 3 / 0 / 3 s bottom, 0.5 / 0 / 1 s.
+    #[test]
+    fn bottom_layers_carry_their_own_waits() {
+        let mut meta = sample_meta(20); // 5 bottom layers, 3 transition
+        meta.settings.lift.rest_before_lift_s = 0.5;
+        meta.settings.lift.rest_after_lift_s = 0.0;
+        meta.settings.exposure.light_off_delay_s = 1.0;
+        meta.settings.bottom_waits = Some(oni_profiles::Waits {
+            rest_before_lift_s: 3.0,
+            rest_after_lift_s: 0.0,
+            light_off_delay_s: 3.0,
+        });
+
+        let mut header = Vec::new();
+        write_header(&meta, &mut header).unwrap();
+        // After the identity strings, three u16 levels and both previews + delimiters come
+        // layer_count, resolution, mirror flags, build size, layer height, exposure, the delay
+        // mode and turn_off_time; then bottom (before lift, after lift, after retract), then normal.
+        let previews = (116 * 116 + 290 * 290) * 2 + 2 * 2;
+        let waits_at =
+            4 + 8 + 32 + 24 + 24 + 32 * 3 + 6 + previews + 4 + 4 + 2 + 12 + 4 + 4 + 1 + 4;
+        let f = |at: usize| f32::from_be_bytes(header[at..at + 4].try_into().unwrap());
+        let slots: Vec<f32> = (0..6).map(|k| f(waits_at + 4 * k)).collect();
+        assert_eq!(
+            slots,
+            [3.0, 0.0, 3.0, 0.5, 0.0, 1.0],
+            "bottom set, then normal"
+        );
+
+        let waits_of = |index: u32| {
+            let mut buf = Vec::new();
+            let layer = SlicedLayer {
+                index,
+                z_um: (index + 1) * 50,
+                bitmap: LayerBitmap::new(8, 8),
+            };
+            write_layer_content(&meta, &layer, &mut buf).unwrap();
+            // u16 pause, f32 pause_z, z, exposure, off_time, then before/after lift, after retract.
+            let g = |at: usize| f32::from_be_bytes(buf[at..at + 4].try_into().unwrap());
+            [g(18), g(22), g(26)]
+        };
+        for i in 0..5 {
+            assert_eq!(waits_of(i), [3.0, 0.0, 3.0], "bottom layer {i}");
+        }
+        for i in [5, 7, 8, 19] {
+            assert_eq!(waits_of(i), [0.5, 0.0, 1.0], "layer {i}: transition/normal");
+        }
     }
 
     fn roundtrip(pixels: &[u8]) {
@@ -577,9 +672,55 @@ mod tests {
         assert_eq!(dec, pixels);
     }
 
+    /// A 96×96 disc with 4×4-supersampled coverage: grey edges exactly like an anti-aliased slice.
+    fn anti_aliased_rows() -> Vec<u8> {
+        let (w, r, c) = (96usize, 37.3f32, 48.0f32);
+        let mut px = vec![0u8; w * w];
+        for y in 0..w {
+            for x in 0..w {
+                let mut hit = 0u32;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let fx = x as f32 + (sx as f32 + 0.5) / 4.0 - c;
+                        let fy = y as f32 + (sy as f32 + 0.5) / 4.0 - c;
+                        hit += u32::from(fx * fx + fy * fy <= r * r);
+                    }
+                }
+                px[y * w + x] = (hit * 255 / 16) as u8;
+            }
+        }
+        px
+    }
+
+    /// Diff chunks must decode to exactly what was encoded, and make anti-aliased layers smaller
+    /// than spelling every grey out explicitly (the encoder's previous behaviour).
+    #[test]
+    fn anti_aliased_layers_use_diff_chunks() {
+        let px = anti_aliased_rows();
+        roundtrip(&px);
+        let enc = encode_layer(&px);
+        assert!(enc.iter().any(|b| b >> 6 == 0b10), "diff chunks present");
+        let mut explicit = Vec::new();
+        for run in runs(&px) {
+            encode_run(&mut explicit, run.value, run.len);
+        }
+        assert!(
+            enc.len() < explicit.len(),
+            "diff encoding {} bytes vs explicit grey {}",
+            enc.len(),
+            explicit.len()
+        );
+        // A bilevel layer has no greys, so its encoding is unchanged.
+        let bilevel: Vec<u8> = px.iter().map(|&v| if v >= 128 { 255 } else { 0 }).collect();
+        assert!(encode_layer(&bilevel).iter().all(|b| b >> 6 != 0b10));
+    }
+
     #[test]
     fn goo_layer_roundtrips() {
         roundtrip(&[]);
+        roundtrip(&[10, 10, 20, 0, 5, 200, 190, 190, 255, 250]);
+        roundtrip(&[vec![0u8; 3], vec![12u8; 700], vec![0u8; 3]].concat());
+        roundtrip(&(0..=255u8).chain((0..=255u8).rev()).collect::<Vec<_>>());
         roundtrip(&[0, 0, 0, 255, 255, 128, 0]);
         roundtrip(&[255; 100]);
         roundtrip(&(0..=255u8).collect::<Vec<_>>());
@@ -613,14 +754,10 @@ mod tests {
         assert!(buf.ends_with(ENDING_STRING));
     }
 
-    // Byte-for-byte diff of our RLE against the MIT `goo` crate, for the encodings we emit:
-    // black runs, white runs, and constant grey runs. Run with:
+    // Byte-for-byte diff of our RLE against the MIT `goo` crate: black, white, constant grey and
+    // anti-aliased gradients (diff-from-previous chunks, including the 255-pixel split and the
+    // never-diff-on-the-first-chunk rule). Run with:
     //   cargo test -p oni-formats --features goo-reference   (or `make test-goo`)
-    //
-    // We deliberately do NOT emit the optional "diff-from-previous" chunk (tag 0b10) that the
-    // reference uses to compress smooth grey GRADIENTS, so those would differ byte-wise while
-    // staying valid GOO. Gradient *validity* is covered by `goo_layer_roundtrips`. Adding
-    // diff-compression (smaller anti-aliased files + full byte-identity) is a planned optimization.
     #[cfg(feature = "goo-reference")]
     #[test]
     fn rle_matches_reference() {
@@ -631,9 +768,14 @@ mod tests {
             vec![200u8; 5000],                  // constant grey, multi-byte length
             {
                 let mut v = vec![0u8; 5000];
-                v.extend(std::iter::repeat(255u8).take(70_000));
+                v.extend(std::iter::repeat_n(255u8, 70_000));
                 v
             }, // big bilevel
+            anti_aliased_rows(),
+            vec![10, 10, 20, 0, 5, 200, 190, 190, 255, 250], // diffs, signs, breaks on 0/255
+            [vec![0u8; 3], vec![12u8; 700], vec![0u8; 3]].concat(), // diff run > 255 splits
+            vec![7u8; 40],                                   // a grey first chunk is never a diff
+            (0..=255u8).chain((0..=255u8).rev()).collect(),  // every step size
         ];
         for pixels in cases {
             let ours = encode_layer(&pixels);

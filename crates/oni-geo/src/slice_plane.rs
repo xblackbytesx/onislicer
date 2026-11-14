@@ -19,6 +19,14 @@ pub struct Segment2 {
 /// Returns the `(x, y)` segment where the triangle surface crosses the plane, or `None` when
 /// the triangle does not cross it (or only touches it).
 ///
+/// **The segment is oriented by the triangle's winding**: `a` lies on the edge that leaves the
+/// upper side of the plane (above → below, walking the vertices in order) and `b` on the edge that
+/// comes back up. That direction is a fixed rotation of the face normal's XY projection, so every
+/// triangle of a consistently wound surface yields segments running the same way around the
+/// cross-section contour. A winding-number fill depends on this; an even-odd fill ignores it.
+/// Decided from the vertex order alone, never from a computed normal, so a sliver whose normal is
+/// numerically noise still gets the right direction.
+///
 /// Convention: a vertex with `d == 0` is treated as *below* the plane, which keeps the
 /// even-odd fill consistent in general position. Callers sample at mid-layer `z` to make exact
 /// vertex hits rare. (Robust handling of coplanar faces / shared-vertex touches is a documented
@@ -31,8 +39,10 @@ pub fn intersect_triangle_z(v: &[Vec3; 3], plane_z: f32) -> Option<Segment2> {
         return None;
     }
 
-    let mut pts: [Vec2; 2] = [Vec2::ZERO; 2];
-    let mut n = 0;
+    // A triangle that straddles the plane has exactly one edge going down through it and one
+    // coming back up (the third stays on one side).
+    let mut down: Option<Vec2> = None;
+    let mut up: Option<Vec2> = None;
 
     for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
         let above_i = d[i] > 0.0;
@@ -41,21 +51,19 @@ pub fn intersect_triangle_z(v: &[Vec3; 3], plane_z: f32) -> Option<Segment2> {
             // Edge crosses the plane.
             let t = d[i] / (d[i] - d[j]);
             let p = v[i].lerp(v[j], t);
-            if n < 2 {
-                pts[n] = Vec2::new(p.x, p.y);
+            let p = Vec2::new(p.x, p.y);
+            if above_i {
+                down = Some(p);
+            } else {
+                up = Some(p);
             }
-            n += 1;
         }
     }
 
-    if n == 2 {
-        Some(Segment2 {
-            a: pts[0],
-            b: pts[1],
-        })
-    } else {
-        // Degenerate (touch / coplanar) — ignore for now.
-        None
+    match (down, up) {
+        (Some(a), Some(b)) => Some(Segment2 { a, b }),
+        // Unreachable after the quick reject above; kept so a NaN vertex yields no segment.
+        _ => None,
     }
 }
 
@@ -77,6 +85,27 @@ mod tests {
             assert!(p.x >= -0.01 && p.x <= 1.01);
             assert!(p.y >= -0.01 && p.y <= 1.01);
         }
+    }
+
+    /// The segment direction must follow the winding: reversing a triangle reverses its segment,
+    /// and rotating which vertex comes first does not change it. The winding-number fill in
+    /// `oni-slice` reads the crossing direction straight off this.
+    #[test]
+    fn segment_direction_follows_the_winding() {
+        let v = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 1.0),
+        ];
+        let seg = intersect_triangle_z(&v, 0.5).unwrap();
+        for rot in 1..3 {
+            let r = [v[rot], v[(rot + 1) % 3], v[(rot + 2) % 3]];
+            let s = intersect_triangle_z(&r, 0.5).unwrap();
+            assert!((s.a - seg.a).length() < 1e-6 && (s.b - seg.b).length() < 1e-6);
+        }
+        let flipped = [v[0], v[2], v[1]];
+        let s = intersect_triangle_z(&flipped, 0.5).unwrap();
+        assert!((s.a - seg.b).length() < 1e-6 && (s.b - seg.a).length() < 1e-6);
     }
 
     #[test]

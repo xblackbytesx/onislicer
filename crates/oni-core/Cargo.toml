@@ -15,8 +15,9 @@ oni-profiles = { workspace = true }
 oni-formats = { workspace = true }
 glam = { workspace = true }
 thiserror = { workspace = true }
+rayon = { workspace = true, optional = true }
 
 [features]
 default = []
-# Forward per-layer parallelism to the slicing engine.
-parallel = ["oni-slice/parallel"]
+# Per-layer parallelism: the slicing engine, and decoding layers in `inspect`.
+parallel = ["oni-slice/parallel", "dep:rayon"]

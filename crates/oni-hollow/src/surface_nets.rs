@@ -2,7 +2,7 @@
 //! Naive **Surface Nets**: extract the `g = 0` isosurface of the field `g = interior_distance - wall`
 //! as a watertight triangle mesh (the inner shell). One vertex per sign-change cell (at the averaged
 //! edge zero-crossings); quads bridge the four cells around each sign-change grid edge. Far less code
-//! than marching cubes and no lookup tables. Winding is irrelevant to the even-odd slicer; we orient
+//! than marching cubes and no lookup tables. The slicer carves the shell by parity, so its winding does not matter there; we orient
 //! quads toward the cavity so 3D-view shading is sane.
 //!
 //! Sign convention: `g > 0` = deep interior (cavity), `g < 0` = wall or outside. The outer surface is

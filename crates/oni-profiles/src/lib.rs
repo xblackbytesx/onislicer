@@ -245,6 +245,41 @@ pub struct LiftSettings {
     pub rest_after_lift_s: f32,
 }
 
+/// The three waits in one layer cycle, in the order the machine performs them. All seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waits {
+    /// Pause after exposure, before the peel starts.
+    #[serde(default)]
+    pub rest_before_lift_s: f32,
+    /// Pause at the top of the peel, before the plate returns.
+    #[serde(default)]
+    pub rest_after_lift_s: f32,
+    /// Settle after the plate is back in position, before the next layer cures.
+    #[serde(default)]
+    pub light_off_delay_s: f32,
+}
+
+impl Waits {
+    pub fn total(&self) -> f32 {
+        self.rest_before_lift_s + self.rest_after_lift_s + self.light_off_delay_s
+    }
+
+    fn validate(&self, which: &str) -> Result<(), String> {
+        for (name, v) in [
+            ("rest before lift", self.rest_before_lift_s),
+            ("rest after lift", self.rest_after_lift_s),
+            ("light-off delay", self.light_off_delay_s),
+        ] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(format!(
+                    "{which} {name} must be a non-negative number, got {v}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The concrete knobs the slicer + encoder consume.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrintSettings {
@@ -267,10 +302,23 @@ pub struct PrintSettings {
     /// per-printer values either way.)
     #[serde(default)]
     pub xy_compensation_mm: [f32; 2],
+    /// Waits for the **bottom (burn-in) layers**, when they differ from the normal ones; `None` =
+    /// the bottom layers wait like every other layer (what every profile written before this field
+    /// means, so they load unchanged, and an absent value stays absent on export).
+    ///
+    /// The settle before each burn-in exposure is what lets resin flow back under a large, flat
+    /// first layer, so it drives plate adhesion. Both vendor slicers carry it separately in `.goo`:
+    /// Elegoo's own `ROOK.goo` (CHITUBOX) settles 0.5 s on bottom layers and 1.0 s after, and the
+    /// Lychee community profile for SUNLU ABS-Like at 35 µm rests 3 s before lift and 3 s before
+    /// cure on its bottom layers against 0.5 / 1.0 s normally. Applies to the `bottom_layers` only:
+    /// in both vendor files the transition layers already use the normal waits (only their
+    /// exposure ramps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_waits: Option<Waits>,
 }
 
 /// **The print-time model**, split the way the machine is: the **resin** owns exposure, the
-/// **printer** owns motion (see [`PrinterProfile::layer_motion_seconds`]). One implementation, three
+/// **printer** owns motion (see [`PrinterProfile::layer_peel_seconds`]). One implementation, three
 /// consumers — the app's pre-slice estimate, the simulator's per-layer clock, and the `printing_time`
 /// written into the output file — because a machine's own display disagreeing with the number the
 /// app quoted is exactly the kind of small lie that erodes trust in every other estimate.
@@ -305,16 +353,17 @@ impl PrintSettings {
         for (name, v) in [
             ("normal exposure", e.normal_s),
             ("bottom exposure", e.bottom_s),
-            ("light-off delay", e.light_off_delay_s),
             ("lift height", l.lift_height_mm),
             ("lift speed", l.lift_speed_mm_min),
             ("retract speed", l.retract_speed_mm_min),
-            ("rest before lift", l.rest_before_lift_s),
-            ("rest after lift", l.rest_after_lift_s),
         ] {
             if !(v.is_finite() && v >= 0.0) {
                 return Err(format!("{name} must be a non-negative number, got {v}"));
             }
+        }
+        self.normal_waits().validate("normal")?;
+        if let Some(w) = self.bottom_waits {
+            w.validate("bottom")?;
         }
         for v in self.xy_compensation_mm {
             if !(v.is_finite() && v.abs() <= 2.0) {
@@ -324,17 +373,47 @@ impl PrintSettings {
         Ok(())
     }
 
-    /// The waits that happen regardless of how the machine peels: the two rests and the light-off
-    /// delay. Kept apart from the peel motion, which belongs to the printer.
-    pub fn layer_wait_seconds(&self) -> f32 {
-        self.lift.rest_before_lift_s + self.lift.rest_after_lift_s + self.exposure.light_off_delay_s
+    /// The waits of a normal layer (the two rests and the light-off delay).
+    pub fn normal_waits(&self) -> Waits {
+        Waits {
+            rest_before_lift_s: self.lift.rest_before_lift_s,
+            rest_after_lift_s: self.lift.rest_after_lift_s,
+            light_off_delay_s: self.exposure.light_off_delay_s,
+        }
+    }
+
+    /// The waits of a bottom layer: [`Self::bottom_waits`] if set, else the normal ones.
+    pub fn bottom_layer_waits(&self) -> Waits {
+        self.bottom_waits.unwrap_or_else(|| self.normal_waits())
+    }
+
+    /// The waits layer `index` performs: bottom layers get [`Self::bottom_layer_waits`], every
+    /// other layer (transition layers included, as in both vendor slicers) the normal ones. The one
+    /// source for the file's per-layer table, its header, the time estimate and the simulator.
+    pub fn waits_for_layer(&self, index: u32) -> Waits {
+        if index < self.bottom_layers {
+            self.bottom_layer_waits()
+        } else {
+            self.normal_waits()
+        }
+    }
+
+    /// Total wait time of layer `index`: what happens regardless of how the machine peels. Kept
+    /// apart from the peel motion, which belongs to the printer.
+    pub fn layer_wait_seconds(&self, index: u32) -> f32 {
+        self.waits_for_layer(index).total()
     }
 
     /// Exposure (seconds) for layer `index`: the first `bottom_layers` get `bottom_s`, the next
-    /// `transition_layers` ramp linearly toward `normal_s`, and the rest get `normal_s`.
+    /// `transition_layers` ramp linearly down to `normal_s`, and the rest get `normal_s`.
     ///
-    /// The ramp never reaches `normal_s` — with `t` transition layers the k-th steps
-    /// `k/(t+1)` of the way — so the first true normal layer is the first one exposed at `normal_s`.
+    /// **Lychee's ramp**: with `t` transition layers the k-th (k = 1..t) steps `k/t` of the way, so
+    /// the last transition layer lands exactly on `normal_s`. Read from a `.goo` Lychee exported for
+    /// the Saturn 4 Ultra (`feedback-data/Cali-Dragon_v1.goo`: 30 s bottom, 2.1 s normal, 6
+    /// transition layers → 25.35, 20.70, 16.05, 11.40, 6.75, 2.1). Matched rather than our older
+    /// `k/(t+1)` (one layer longer) because the community profiles we bundle were tuned in Lychee,
+    /// so their `transition_layers` means this. CHITUBOX ramps differently again (smaller steps, then
+    /// a jump to normal; see `ROOK.goo`).
     pub fn layer_exposure_seconds(&self, index: u32) -> f32 {
         let bottom = self.bottom_layers;
         let trans = self.exposure.transition_layers;
@@ -342,7 +421,7 @@ impl PrintSettings {
             return self.exposure.bottom_s;
         }
         if trans > 0 && index < bottom + trans {
-            let k = (index - bottom + 1) as f32 / (trans + 1) as f32;
+            let k = (index - bottom + 1) as f32 / trans as f32;
             return self.exposure.bottom_s + (self.exposure.normal_s - self.exposure.bottom_s) * k;
         }
         self.exposure.normal_s
@@ -370,6 +449,13 @@ pub struct PrinterProfile {
     /// Irrelevant for [`PeelMode::Lift`], which derives its motion time from the lift settings.
     #[serde(default)]
     pub peel_cycle_s: f32,
+    /// Whether the panel can expose **grey** (anti-aliased) pixels. Hardware, so it lives here
+    /// rather than on the resin: when `false`, every slice for this printer is written black and
+    /// white whatever the resin's `anti_alias` says (see [`Self::effective_settings`]), so a file can
+    /// never carry grey pixels the machine would ignore or misread. Absent = `true` (every profile
+    /// written before this field), and `true` is not written on export.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub supports_anti_aliasing: bool,
     pub default_format: FormatId,
 }
 
@@ -395,7 +481,26 @@ pub enum PeelMode {
     Tilt,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 impl PrinterProfile {
+    /// The settings a slice for this printer actually uses: the resin's, with anti-aliasing forced
+    /// off on a panel that can't show grey. The single place this is decided, so the slicer, the
+    /// file header and the preview can never disagree about it.
+    pub fn effective_settings(&self, s: &PrintSettings) -> PrintSettings {
+        let mut s = *s;
+        if !self.supports_anti_aliasing {
+            s.anti_alias = oni_types::AntiAlias::None;
+        }
+        s
+    }
+
     /// Largest panel axis accepted (px). The biggest shipping panels are ~15K wide; this leaves
     /// headroom while keeping one layer bitmap within reason (an unchecked `u32` pair asks for
     /// up to 16 EB, and `.goo` stores each axis in 16 bits anyway).
@@ -433,8 +538,9 @@ impl PrinterProfile {
         Ok(())
     }
 
-    /// Per-layer motion time (seconds) for **this machine**, reading the resin's lift numbers only
-    /// when the machine actually performs a lift.
+    /// Per-layer **peel** time (seconds) for **this machine**, reading the resin's lift numbers only
+    /// when the machine actually performs a lift. The waits are separate (they depend on the layer,
+    /// see [`PrintSettings::waits_for_layer`]).
     ///
     /// The printer owns this, not the resin, because the *mechanism* is hardware: a resin can tune a
     /// lift cycle but it cannot decide whether one happens. Charging a tilt-release machine for
@@ -442,8 +548,8 @@ impl PrinterProfile {
     ///
     /// A zero or negative speed contributes no time rather than an infinity — a bad profile should
     /// skew an estimate, never poison it with `inf`/`NaN`.
-    pub fn layer_motion_seconds(&self, settings: &PrintSettings) -> f32 {
-        let peel = match self.peel {
+    pub fn layer_peel_seconds(&self, settings: &PrintSettings) -> f32 {
+        match self.peel {
             PeelMode::Tilt => self.peel_cycle_s.max(0.0),
             PeelMode::Lift => {
                 let per_mm = |speed_mm_min: f32| {
@@ -457,23 +563,20 @@ impl PrinterProfile {
                 lift.lift_height_mm * per_mm(lift.lift_speed_mm_min)
                     + lift.lift_height_mm * per_mm(lift.retract_speed_mm_min)
             }
-        };
-        peel + settings.layer_wait_seconds()
+        }
     }
 
-    /// Wall-clock duration of layer `index` — the resin's exposure plus this machine's motion.
+    /// Wall-clock duration of layer `index`: the resin's exposure and waits plus this machine's peel.
     pub fn layer_seconds(&self, settings: &PrintSettings, index: u32) -> f32 {
-        settings.layer_exposure_seconds(index) + self.layer_motion_seconds(settings)
+        settings.layer_exposure_seconds(index)
+            + settings.layer_wait_seconds(index)
+            + self.layer_peel_seconds(settings)
     }
 
-    /// Estimated total print time (seconds) for a job of `layers` layers.
+    /// Estimated total print time (seconds) for a job of `layers` layers: exactly the sum of
+    /// [`Self::layer_seconds`], which is what the simulator clocks one layer at a time.
     pub fn estimated_print_seconds(&self, settings: &PrintSettings, layers: u32) -> f32 {
-        // Motion is constant per layer, so only the exposures need summing.
-        let motion = self.layer_motion_seconds(settings) * layers as f32;
-        (0..layers)
-            .map(|i| settings.layer_exposure_seconds(i))
-            .sum::<f32>()
-            + motion
+        (0..layers).map(|i| self.layer_seconds(settings, i)).sum()
     }
 
     pub fn pixel_size(&self) -> (f32, f32) {
@@ -853,6 +956,7 @@ mod tests {
                 rest_before_lift_s: 1.0,
                 rest_after_lift_s: 1.5,
             },
+            bottom_waits: None,
         }
     }
 
@@ -877,8 +981,127 @@ mod tests {
     #[test]
     fn layer_motion_is_lift_plus_retract_plus_rests() {
         let s = timing_settings();
-        // 6 s up + 6 s down + 1.0 before + 1.5 after + 0.5 light-off.
-        assert!((lift_printer().layer_motion_seconds(&s) - 15.0).abs() < 1e-4);
+        // 6 s up + 6 s down, then 1.0 before + 1.5 after + 0.5 light-off of waits.
+        assert!((lift_printer().layer_peel_seconds(&s) - 12.0).abs() < 1e-4);
+        assert!((s.layer_wait_seconds(10) - 3.0).abs() < 1e-4);
+    }
+
+    /// Bottom waits apply to the bottom layers only; transition and normal layers wait normally,
+    /// matching both vendor files. Unset, the bottom layers wait like the rest.
+    #[test]
+    fn bottom_waits_apply_to_the_bottom_layers_only() {
+        let mut s = timing_settings(); // 3 bottom layers, 2 transition layers
+        assert_eq!(
+            s.waits_for_layer(0),
+            s.normal_waits(),
+            "unset = same as normal"
+        );
+        let burn_in = Waits {
+            rest_before_lift_s: 3.0,
+            rest_after_lift_s: 0.0,
+            light_off_delay_s: 3.0,
+        };
+        s.bottom_waits = Some(burn_in);
+        for i in 0..3 {
+            assert_eq!(s.waits_for_layer(i), burn_in, "bottom layer {i}");
+        }
+        for i in [3, 4, 5, 500] {
+            assert_eq!(s.waits_for_layer(i), s.normal_waits(), "layer {i}");
+        }
+        // The estimate charges the difference on exactly the bottom layers: 3 × (6 − 3) s more.
+        let p = lift_printer();
+        let mut plain = s;
+        plain.bottom_waits = None;
+        let extra = p.estimated_print_seconds(&s, 100) - p.estimated_print_seconds(&plain, 100);
+        assert!((extra - 9.0).abs() < 1e-3, "got {extra}");
+    }
+
+    /// The SUNLU 35 µm Saturn 4 Ultra profile carries the bottom waits read from the Lychee file
+    /// exported with it; the 50 µm one carries the same values over (no file behind it).
+    #[test]
+    fn the_community_35um_profile_has_its_bottom_waits() {
+        let reg = ProfileRegistry::with_bundled();
+        let r = reg.resin("sunlu/abs-like-black-saturn4ultra-35").unwrap();
+        assert_eq!(
+            r.base.bottom_waits,
+            Some(Waits {
+                rest_before_lift_s: 3.0,
+                rest_after_lift_s: 0.0,
+                light_off_delay_s: 3.0,
+            })
+        );
+        let fifty = reg.resin("sunlu/abs-like-black-saturn4ultra-50").unwrap();
+        assert_eq!(
+            fifty.base.bottom_waits, r.base.bottom_waits,
+            "carried over from 35 µm"
+        );
+    }
+
+    /// The exact table Lychee wrote for the SUNLU 35 µm Saturn 4 Ultra profile.
+    #[test]
+    fn transition_ramp_matches_lychee() {
+        let reg = ProfileRegistry::with_bundled();
+        let s = reg
+            .resin("sunlu/abs-like-black-saturn4ultra-35")
+            .unwrap()
+            .base;
+        let lychee = [
+            30.0, 30.0, 30.0, 30.0, 30.0, 25.35, 20.7, 16.05, 11.4, 6.75, 2.1, 2.1,
+        ];
+        for (i, want) in lychee.iter().enumerate() {
+            let got = s.layer_exposure_seconds(i as u32);
+            assert!(
+                (got - want).abs() < 1e-3,
+                "layer {i}: {got} vs Lychee's {want}"
+            );
+        }
+    }
+
+    /// The Saturn 4 series is marked as not supporting anti-aliasing, and a slice for it drops the
+    /// resin's anti-aliasing; other printers keep it.
+    #[test]
+    fn saturn_4_series_slices_without_anti_aliasing() {
+        let reg = ProfileRegistry::with_bundled();
+        let mut s = reg.resins().next().unwrap().base;
+        s.anti_alias = oni_types::AntiAlias::Grayscale { samples: 4 };
+        for id in [
+            "elegoo/saturn-4",
+            "elegoo/saturn-4-ultra",
+            "elegoo/saturn-4-ultra-16k",
+        ] {
+            let p = reg.printer(id).unwrap();
+            assert!(!p.supports_anti_aliasing, "{id}");
+            assert_eq!(
+                p.effective_settings(&s).anti_alias,
+                oni_types::AntiAlias::None
+            );
+        }
+        let other = reg.printer("elegoo/saturn-3-ultra").unwrap();
+        assert!(other.supports_anti_aliasing);
+        assert_eq!(other.effective_settings(&s), s);
+        // `true` is the default and is not written; `false` round-trips.
+        let toml_other = toml::to_string(other).unwrap();
+        assert!(!toml_other.contains("supports_anti_aliasing"));
+        let s4 = reg.printer("elegoo/saturn-4-ultra").unwrap();
+        let back: PrinterProfile = toml::from_str(&toml::to_string(s4).unwrap()).unwrap();
+        assert!(!back.supports_anti_aliasing);
+    }
+
+    /// Absent stays absent on export (no churn in shared profiles); present round-trips; garbage
+    /// is refused.
+    #[test]
+    fn bottom_waits_serialize_only_when_set() {
+        let mut s = timing_settings();
+        assert!(!toml::to_string(&s).unwrap().contains("bottom_waits"));
+        s.bottom_waits = Some(Waits {
+            rest_before_lift_s: 3.0,
+            rest_after_lift_s: 0.0,
+            light_off_delay_s: 3.0,
+        });
+        let back: PrintSettings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        s.bottom_waits.as_mut().unwrap().light_off_delay_s = -1.0;
+        assert!(s.validate().is_err());
     }
 
     /// **A tilt-release machine must not be charged for a lift it never performs.** Established from
@@ -889,19 +1112,16 @@ mod tests {
     fn a_tilt_printer_charges_its_peel_cycle_not_the_resins_lift() {
         let s = timing_settings();
         let tilt = tilt_printer();
-        let motion = tilt.layer_motion_seconds(&s);
-        // Only the peel cycle + the 3 s of waits — none of the 12 s of Z travel.
+        let motion = tilt.layer_peel_seconds(&s);
+        // Only the peel cycle, none of the 12 s of Z travel.
+        assert!((motion - tilt.peel_cycle_s).abs() < 1e-4, "got {motion}");
         assert!(
-            (motion - (tilt.peel_cycle_s + 3.0)).abs() < 1e-4,
-            "got {motion}"
-        );
-        assert!(
-            motion < lift_printer().layer_motion_seconds(&s),
+            motion < lift_printer().layer_peel_seconds(&s),
             "tilt must be cheaper than hauling the plate 6 mm and back"
         );
     }
 
-    /// Bottom layers, then a ramp that approaches but never reaches `normal_s`, then normal.
+    /// Bottom layers, then a ramp whose last step lands on `normal_s`, then normal.
     #[test]
     fn exposure_ramps_through_the_transition_layers() {
         let s = timing_settings();
@@ -911,9 +1131,9 @@ mod tests {
                 "layer {i}"
             );
         }
-        // 2 transition layers step 1/3 and 2/3 of the way from 20 s to 2 s.
-        assert!((s.layer_exposure_seconds(3) - 14.0).abs() < 1e-4);
-        assert!((s.layer_exposure_seconds(4) - 8.0).abs() < 1e-4);
+        // 2 transition layers step 1/2 and 2/2 of the way from 20 s to 2 s.
+        assert!((s.layer_exposure_seconds(3) - 11.0).abs() < 1e-4);
+        assert!((s.layer_exposure_seconds(4) - 2.0).abs() < 1e-4);
         assert!((s.layer_exposure_seconds(5) - 2.0).abs() < 1e-4);
         assert!((s.layer_exposure_seconds(9_999) - 2.0).abs() < 1e-4);
     }
@@ -923,8 +1143,8 @@ mod tests {
         let s = timing_settings();
         let p = lift_printer();
         assert_eq!(p.estimated_print_seconds(&s, 0), 0.0, "no layers, no time");
-        // 3×20 + 14 + 8 + 2 = 84 s of exposure over 6 layers, plus 6×15 s of motion.
-        assert!((p.estimated_print_seconds(&s, 6) - (84.0 + 90.0)).abs() < 1e-3);
+        // 3×20 + 11 + 2 + 2 = 75 s of exposure over 6 layers, plus 6×15 s of motion.
+        assert!((p.estimated_print_seconds(&s, 6) - (75.0 + 90.0)).abs() < 1e-3);
         // The whole-job number must equal summing the per-layer durations, since the simulator
         // clocks layers one at a time while the estimate quotes the total.
         let summed: f32 = (0..250).map(|i| p.layer_seconds(&s, i)).sum();
@@ -940,8 +1160,8 @@ mod tests {
         let p = lift_printer();
         let t = p.estimated_print_seconds(&s, 100);
         assert!(t.is_finite(), "got {t}");
-        // Only the rests + light-off (3 s) remain of the motion term.
-        assert!((p.layer_motion_seconds(&s) - 3.0).abs() < 1e-4);
+        // No peel time at all; only the rests + light-off (3 s) remain per layer.
+        assert!(p.layer_peel_seconds(&s).abs() < 1e-4);
     }
 
     /// Verified against Elegoo's own `ROOK.goo`: the Saturn 4 Ultras mirror in X and peel by tilting.

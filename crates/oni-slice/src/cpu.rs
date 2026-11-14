@@ -7,43 +7,106 @@ use crate::bitmap::LayerBitmap;
 use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
 use crate::timings::SliceTimings;
 use glam::{Vec2, Vec3};
-use oni_geo::{intersect_triangle_z, PositionedModel};
+use oni_geo::{intersect_triangle_z, FillRule, PositionedModel};
 use oni_types::AntiAlias;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// One non-horizontal edge of a cross-section, in pixel space, oriented bottom-to-top.
+/// One non-horizontal edge of a cross-section, in pixel space, stored bottom-to-top.
 struct Edge {
     y_lo: f32,
     y_hi: f32,
     x_lo: f32,
     dxdy: f32,
+    /// What crossing this edge does to the scanline's state: see [`Crossing::step`].
+    step: i8,
 }
 
 impl Edge {
-    fn new(a: Vec2, b: Vec2) -> Option<Edge> {
+    /// `a → b` is the segment as [`intersect_triangle_z`] oriented it (by the face's winding), so
+    /// whether it runs up or down the image says whether a scanline enters or leaves the surface
+    /// here. `carve` marks an edge of the hollow shell.
+    fn new(a: Vec2, b: Vec2, carve: bool) -> Option<Edge> {
         let (lo, hi) = if a.y <= b.y { (a, b) } else { (b, a) };
         let dy = hi.y - lo.y;
         if dy.abs() < 1e-9 {
             return None; // horizontal: contributes nothing to scanline crossings
         }
+        let step = if carve {
+            Crossing::CARVE
+        } else if a.y <= b.y {
+            1
+        } else {
+            -1
+        };
         Some(Edge {
             y_lo: lo.y,
             y_hi: hi.y,
             x_lo: lo.x,
             dxdy: (hi.x - lo.x) / dy,
+            step,
         })
     }
 }
 
-/// One even-odd fill region: a set of world-space triangles with its Z extent (for per-layer
-/// culling). Group 0 is the model + hollow shell; each realized support solid is its own group, so
-/// overlapping solids OR together instead of XOR-cancelling (see
-/// [`PositionedModel::slice_groups`]).
+/// Where a scanline crosses one edge.
+#[derive(Clone, Copy)]
+struct Crossing {
+    x: f32,
+    /// `+1` / `-1`: a body edge, signed by the direction the surface runs (the winding-number
+    /// contribution). [`Crossing::CARVE`]: an edge of the hollow shell, which toggles "inside the
+    /// cavity" instead.
+    step: i8,
+}
+
+impl Crossing {
+    const CARVE: i8 = 0;
+}
+
+/// One fill region: a set of world-space triangles with its Z extent (for per-layer culling).
+///
+/// Region 0 is the model: its own mesh, filled by `rule`, with the hollow shell (triangles from
+/// `carve_from` on) cut back out of it. Each realized support solid is a further region. Regions
+/// are **ORed** together, so anything that overlaps across regions unions.
+///
+/// Within the model, what unions depends on the rule (see [`PositionedModel::body_fill_rule`]):
+/// by winding number, shells that overlap or nest inside one mesh stay solid; even-odd, the
+/// fallback for a mesh whose faces disagree about which side is outside, cancels them.
+///
+/// The shell is cut out by its **own** parity, whatever the body's rule and independent of the
+/// body's winding number. Adding its winding to the body's would leave the cavity filled wherever
+/// two body shells overlap (2 - 1 is still non-zero), and parity does not care which way the
+/// shell happens to be wound.
 struct TriGroup {
     tris: Vec<[Vec3; 3]>,
+    /// Index of the first hollow-shell triangle; `tris.len()` when there is no shell.
+    carve_from: usize,
+    rule: FillRule,
     z_min: f32,
     z_max: f32,
+}
+
+impl TriGroup {
+    /// `None` when there is nothing to fill.
+    fn new(tris: Vec<[Vec3; 3]>, carve_from: usize, rule: FillRule) -> Option<Self> {
+        if tris.is_empty() {
+            return None;
+        }
+        let (mut z_min, mut z_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for t in &tris {
+            for v in t {
+                z_min = z_min.min(v.z);
+                z_max = z_max.max(v.z);
+            }
+        }
+        Some(Self {
+            tris,
+            carve_from,
+            rule,
+            z_min,
+            z_max,
+        })
+    }
 }
 
 /// CPU slicer holding world-space triangle groups baked once from a [`PositionedModel`].
@@ -62,68 +125,41 @@ pub struct CpuSlicer {
 
 impl CpuSlicer {
     pub fn new(model: &PositionedModel) -> Self {
-        let mut z_min = f32::INFINITY;
-        let mut z_max = f32::NEG_INFINITY;
-        let mut any = false;
-        let groups: Vec<TriGroup> = model
-            .slice_groups()
+        // The model: its own mesh, then the hollow shell that is cut back out of it.
+        let mut body = model.outer_world_triangles();
+        let carve_from = body.len();
+        body.extend(model.shell_world_triangles());
+        let mut groups: Vec<TriGroup> = TriGroup::new(body, carve_from, model.body_fill_rule())
             .into_iter()
-            .filter(|tris| !tris.is_empty())
-            .map(|tris| {
-                let mut g_min = f32::INFINITY;
-                let mut g_max = f32::NEG_INFINITY;
-                for t in &tris {
-                    for v in t {
-                        g_min = g_min.min(v.z);
-                        g_max = g_max.max(v.z);
-                    }
-                }
-                any = true;
-                z_min = z_min.min(g_min);
-                z_max = z_max.max(g_max);
-                TriGroup {
-                    tris,
-                    z_min: g_min,
-                    z_max: g_max,
-                }
-            })
             .collect();
-        if !any {
-            z_min = 0.0;
-            z_max = 0.0;
+        // Support solids are surfaces we generate, each a clean closed manifold with no
+        // self-overlap, so the orientation-free rule is exact for them.
+        groups.extend(
+            model
+                .support_solid_triangles()
+                .into_iter()
+                .filter_map(|tris| {
+                    let n = tris.len();
+                    TriGroup::new(tris, n, FillRule::EvenOdd)
+                }),
+        );
+        let (mut z_min, mut z_max) = (0.0, 0.0);
+        if !groups.is_empty() {
+            z_min = groups.iter().map(|g| g.z_min).fold(f32::INFINITY, f32::min);
+            z_max = groups
+                .iter()
+                .map(|g| g.z_max)
+                .fold(f32::NEG_INFINITY, f32::max);
         }
         // Bake the shell separately when there's a lattice to put in it. The inverse transform comes
         // along because the lattice is evaluated in the model's **own** frame — otherwise moving or
         // rotating the object would slide the infill through it.
         let cavity = match (model.infill, model.hollow_shell.as_ref()) {
             (Some(infill), Some(shell)) if !shell.is_empty() => {
-                let tris: Vec<[Vec3; 3]> = shell
-                    .triangles
-                    .iter()
-                    .map(|t| {
-                        [
-                            model.transform.transform_point3(t.vertices[0]),
-                            model.transform.transform_point3(t.vertices[1]),
-                            model.transform.transform_point3(t.vertices[2]),
-                        ]
-                    })
-                    .collect();
-                let (mut g_min, mut g_max) = (f32::INFINITY, f32::NEG_INFINITY);
-                for t in &tris {
-                    for v in t {
-                        g_min = g_min.min(v.z);
-                        g_max = g_max.max(v.z);
-                    }
-                }
-                Some((
-                    TriGroup {
-                        tris,
-                        z_min: g_min,
-                        z_max: g_max,
-                    },
-                    infill,
-                    model.transform.inverse(),
-                ))
+                let tris = model.shell_world_triangles();
+                let n = tris.len();
+                TriGroup::new(tris, n, FillRule::EvenOdd)
+                    .map(|g| (g, infill, model.transform.inverse()))
             }
             _ => None,
         };
@@ -162,10 +198,10 @@ impl CpuSlicer {
         // Buffers reused across groups (a supported model can have many small solid groups).
         let mut edges: Vec<Edge> = Vec::new();
         let mut active: Vec<usize> = Vec::new();
-        let mut xs: Vec<f32> = Vec::new();
+        let mut xs: Vec<Crossing> = Vec::new();
         let mut cov = vec![0f32; w];
 
-        // Each group is an independent even-odd region, ORed into the layer (pixel max — the same
+        // Each group is an independent fill region, ORed into the layer (pixel max — the same
         // composite `MultiSlicer` uses across objects). That's what makes overlapping support
         // solids union into solid material; a single even-odd pass over everything would XOR the
         // overlaps into hollow voids.
@@ -195,7 +231,7 @@ impl CpuSlicer {
             // the fill.
             let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
             let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-            for tri in &group.tris {
+            for (ti, tri) in group.tris.iter().enumerate() {
                 let zmin = tri[0].z.min(tri[1].z).min(tri[2].z);
                 let zmax = tri[0].z.max(tri[1].z).max(tri[2].z);
                 if plane_z < zmin || plane_z > zmax {
@@ -208,7 +244,7 @@ impl CpuSlicer {
                     max_x = max_x.max(a.x).max(b.x);
                     min_y = min_y.min(a.y).min(b.y);
                     max_y = max_y.max(a.y).max(b.y);
-                    if let Some(e) = Edge::new(a, b) {
+                    if let Some(e) = Edge::new(a, b, ti >= group.carve_from) {
                         edges.push(e);
                     }
                 }
@@ -252,14 +288,36 @@ impl CpuSlicer {
                     xs.clear();
                     for &e in &active {
                         let ed = &edges[e];
-                        xs.push(ed.x_lo + (scan_y - ed.y_lo) * ed.dxdy);
+                        xs.push(Crossing {
+                            x: ed.x_lo + (scan_y - ed.y_lo) * ed.dxdy,
+                            step: ed.step,
+                        });
                     }
-                    xs.sort_by(f32::total_cmp);
-                    // Even-odd fill between crossing pairs (within this group only).
-                    let mut i = 0;
-                    while i + 1 < xs.len() {
-                        add_span_coverage(&mut cov, xs[i], xs[i + 1], inv_f, w);
-                        i += 2;
+                    xs.sort_by(|a, b| a.x.total_cmp(&b.x));
+                    // Walk the crossings left to right, tracking the body's winding number (or
+                    // just its parity, under the even-odd rule) and whether we are inside the
+                    // hollow shell; emit a span for each stretch that is body and not cavity.
+                    // Nothing is filled past the last crossing, so an open or damaged surface
+                    // can at worst mis-fill between two of its own edges, never across the plate.
+                    let (mut winding, mut in_cavity, mut solid) = (0i32, false, false);
+                    let mut span_start = 0.0f32;
+                    for c in &xs {
+                        if c.step == Crossing::CARVE {
+                            in_cavity = !in_cavity;
+                        } else {
+                            winding += c.step as i32;
+                        }
+                        let body = match group.rule {
+                            FillRule::NonZero => winding != 0,
+                            FillRule::EvenOdd => winding & 1 != 0,
+                        };
+                        let now = body && !in_cavity;
+                        if now && !solid {
+                            span_start = c.x;
+                        } else if solid && !now {
+                            add_span_coverage(&mut cov, span_start, c.x, inv_f, w);
+                        }
+                        solid = now;
                     }
                 }
 
@@ -489,6 +547,158 @@ mod tests {
         // Layer index 50 -> z ~5mm, above the 1mm box: blank.
         let layer = slicer.slice_layer(50, &p).unwrap();
         assert!(layer.bitmap.is_blank());
+    }
+
+    /// `m` moved by `(x, y, z)`.
+    fn moved(m: &Mesh, x: f32, y: f32, z: f32) -> Mesh {
+        m.transformed(&oni_geo::Mat4::from_translation(Vec3::new(x, y, z)))
+    }
+
+    /// Several meshes concatenated into one triangle soup, as a single STL would hold them.
+    fn soup(parts: &[Mesh]) -> Mesh {
+        Mesh::new(
+            parts
+                .iter()
+                .flat_map(|m| m.triangles.iter().copied())
+                .collect(),
+        )
+    }
+
+    /// `m` with every face reversed.
+    fn inside_out(m: &Mesh) -> Mesh {
+        Mesh::new(
+            m.triangles
+                .iter()
+                .map(|t| Triangle::new(t.vertices[0], t.vertices[2], t.vertices[1]))
+                .collect(),
+        )
+    }
+
+    /// Lit pixels and the middle row of layer `z_index`, at 0.1 mm pixels on a 30 x 20 mm plate.
+    fn mid_row(mesh: Mesh, z_index: u32) -> (usize, Vec<u8>) {
+        let p = SliceParams {
+            resolution: Resolution::new(300, 200),
+            ..params(1, 100.0)
+        };
+        let layer = CpuSlicer::new(&PositionedModel::new(mesh))
+            .slice_layer(z_index, &p)
+            .unwrap();
+        let row = (0..300).map(|x| layer.bitmap.get(x, 100)).collect();
+        (layer.bitmap.lit_pixels(), row)
+    }
+
+    /// The bug this rule exists for: two shells of one mesh that overlap must print as their
+    /// union. Kitbashed models and pre-supported files are full of these, and an even-odd fill
+    /// printed every overlap as a void.
+    #[test]
+    fn overlapping_shells_in_one_mesh_union() {
+        let cube = box_mesh(10.0, 10.0, 10.0);
+        let mesh = soup(&[moved(&cube, 5.0, 5.0, 0.0), moved(&cube, 10.0, 5.0, 0.0)]);
+        assert!(mesh.is_consistently_wound());
+        let (lit, row) = mid_row(mesh, 50);
+        assert_eq!(row[75], 255, "first cube alone");
+        assert_eq!(row[125], 255, "the overlap must stay solid");
+        assert_eq!(row[175], 255, "second cube alone");
+        assert_eq!(row[25], 0, "left of both");
+        assert_eq!(row[225], 0, "right of both");
+        assert_eq!(lit, 150 * 100, "exactly the union's footprint");
+    }
+
+    /// A solid sitting wholly inside another (an eyeball in a head) is still solid, and so is a
+    /// shell that appears twice.
+    #[test]
+    fn nested_and_duplicated_shells_stay_solid() {
+        let outer = moved(&box_mesh(10.0, 10.0, 10.0), 5.0, 5.0, 0.0);
+        let inner = moved(&box_mesh(4.0, 4.0, 4.0), 8.0, 8.0, 3.0);
+        let (lit, row) = mid_row(soup(&[outer.clone(), inner]), 50);
+        assert_eq!(row[100], 255, "inside the nested solid");
+        assert_eq!(lit, 100 * 100);
+
+        let (lit, _) = mid_row(soup(&[outer.clone(), outer]), 50);
+        assert_eq!(lit, 100 * 100, "a doubled shell must not cancel itself");
+    }
+
+    /// A cavity modelled into the mesh, with its walls facing into the void as a correct export
+    /// has them, stays empty: the winding numbers cancel there.
+    #[test]
+    fn a_modelled_cavity_stays_empty() {
+        let outer = moved(&box_mesh(10.0, 10.0, 10.0), 5.0, 5.0, 0.0);
+        let void = inside_out(&moved(&box_mesh(4.0, 4.0, 4.0), 8.0, 8.0, 3.0));
+        let mesh = soup(&[outer, void]);
+        assert!(mesh.is_consistently_wound());
+        let (lit, row) = mid_row(mesh, 50);
+        assert_eq!(row[100], 0, "the cavity");
+        assert_eq!(row[60], 255, "the wall");
+        assert_eq!(lit, 100 * 100 - 40 * 40);
+    }
+
+    /// A mesh exported entirely inside out has winding -1 everywhere inside: still solid.
+    #[test]
+    fn an_inside_out_mesh_still_fills() {
+        let mesh = inside_out(&moved(&box_mesh(10.0, 10.0, 10.0), 5.0, 5.0, 0.0));
+        assert!(mesh.is_consistently_wound());
+        assert_eq!(mid_row(mesh, 50).0, 100 * 100);
+    }
+
+    /// The hollow shell carves its cavity out of the body even where the body's winding number is
+    /// 2. Summing the shell's winding into the body's would leave 2 - 1 = 1 there: a "hollowed"
+    /// model printed solid exactly where its parts overlap.
+    #[test]
+    fn the_hollow_shell_carves_through_overlapping_body_shells() {
+        let cube = box_mesh(10.0, 10.0, 10.0);
+        let body = soup(&[moved(&cube, 5.0, 5.0, 0.0), moved(&cube, 10.0, 5.0, 0.0)]);
+        // A cavity spanning x 7..18: it runs through the single, the doubled and the single part.
+        let shell = moved(&box_mesh(11.0, 6.0, 6.0), 7.0, 7.0, 2.0);
+        let p = SliceParams {
+            resolution: Resolution::new(300, 200),
+            ..params(1, 100.0)
+        };
+        // Whichever way the shell is wound, and whichever rule the body gets.
+        for shell in [shell.clone(), inside_out(&shell)] {
+            let mut pm = PositionedModel::new(body.clone());
+            pm.hollow_shell = Some(shell.into());
+            let layer = CpuSlicer::new(&pm).slice_layer(50, &p).unwrap();
+            for x in [80, 125, 170] {
+                assert_eq!(layer.bitmap.get(x, 100), 0, "cavity at x = {x}");
+            }
+            assert_eq!(layer.bitmap.get(60, 100), 255, "wall");
+            assert_eq!(layer.bitmap.lit_pixels(), 150 * 100 - 110 * 60);
+        }
+    }
+
+    /// A mesh with a flipped face has no trustworthy winding number: counted by sign, the row
+    /// through the flipped face leaves the first box at +2 and bridges the gap to the second.
+    /// Such a mesh is filled even-odd instead, which is what it always got.
+    #[test]
+    fn a_mesh_with_a_flipped_face_falls_back_to_even_odd() {
+        let mut a = moved(&box_mesh(4.0, 10.0, 10.0), 5.0, 5.0, 0.0);
+        let b = moved(&box_mesh(4.0, 10.0, 10.0), 15.0, 5.0, 0.0);
+        // Reverse both triangles of the first box's +X face (the one facing the second box).
+        let face: Vec<usize> = (0..a.triangles.len())
+            .filter(|&i| a.triangles[i].vertices.iter().all(|v| v.x > 8.9))
+            .collect();
+        assert_eq!(face.len(), 2);
+        let mut tris = a.triangles.clone();
+        for i in face {
+            let v = tris[i].vertices;
+            tris[i] = Triangle::new(v[0], v[2], v[1]);
+        }
+        a = Mesh::new(tris);
+        let mesh = soup(&[a, b]);
+        assert!(!mesh.is_consistently_wound());
+        let p = SliceParams {
+            resolution: Resolution::new(300, 200),
+            ..params(1, 100.0)
+        };
+        let pm = PositionedModel::new(mesh);
+        assert_eq!(pm.body_fill_rule(), FillRule::EvenOdd);
+        let layer = CpuSlicer::new(&pm).slice_layer(50, &p).unwrap();
+        assert_eq!(layer.bitmap.get(70, 100), 255, "first box");
+        assert_eq!(layer.bitmap.get(170, 100), 255, "second box");
+        for y in 0..200 {
+            assert_eq!(layer.bitmap.get(120, y), 0, "gap bridged on row {y}");
+        }
+        assert_eq!(layer.bitmap.lit_pixels(), 2 * 40 * 100);
     }
 
     #[test]

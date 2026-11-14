@@ -9,7 +9,7 @@
 //! pillar tube, an angled tip cone dipping into the column) XOR-cancels where pieces overlap and
 //! prints *hollow*. Overlaps **between** solids (a brace crossing a pillar, feet standing in the
 //! raft, the tip penetrating the model) are fine — each solid is its own fill region and the layer
-//! compositor ORs them (see `PositionedModel::slice_groups`).
+//! compositor ORs them (see `PositionedModel::support_solid_triangles`).
 
 use glam::{Quat, Vec3};
 use oni_geo::support::{Bridge, Pillar, SupportConfig, SupportTip};
@@ -33,7 +33,7 @@ const TIP_APEX_R_MM: f32 = 0.02;
 /// per-tip columns **in tip order** — a degenerate column stays as an *empty* mesh at its index
 /// rather than being dropped, so `solids[i] ↔ tips[i]` holds exactly — followed by any unpaired
 /// pillars, then one solid per bridge (`realize` appends raft pieces after). Downstream consumers
-/// skip empty meshes on their own (`slice_groups`/`CpuSlicer` filter; the scene draws nothing).
+/// skip empty meshes on their own (`support_solid_triangles`/`CpuSlicer` filter; the scene draws nothing).
 pub fn tessellate(
     tips: &[SupportTip],
     pillars: &[Pillar],

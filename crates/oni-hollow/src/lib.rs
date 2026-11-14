@@ -4,8 +4,9 @@
 //! Offsets an **inner shell** inward from the surface by a uniform `wall_mm`, so the print is a shell.
 //! Pipeline: slice-based **voxelization** (robust on bad meshes) → interior **distance transform** →
 //! **surface-nets** isosurface at `interior_distance = wall`. The result is just *more triangles*: the
-//! even-odd, winding-independent slicer fills the wall solid and leaves the cavity empty with **no
-//! slicer changes**. The outer mesh is never touched — only the hidden inner shell comes from voxels.
+//! slicer cuts the shell's interior out of the body by the shell's own parity, whichever way the
+//! shell is wound, so the wall prints solid and the cavity empty. The outer mesh is never touched —
+//! only the hidden inner shell comes from voxels.
 //!
 //! **Resolution is deterministic + device-independent**: the voxel `cell` is a pure function of
 //! `(model size, wall)` with fixed caps compiled in — the *same* input yields the *same* geometry on

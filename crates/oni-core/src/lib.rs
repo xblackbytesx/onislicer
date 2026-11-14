@@ -15,6 +15,8 @@ use oni_slice::{
 use oni_types::FormatId;
 use std::io::Write;
 
+pub mod inspect;
+
 // Re-export the bits shells need so they can depend on `oni-core` alone.
 pub use oni_slice::{CancelToken, PrintIsland, SliceSummary};
 
@@ -82,7 +84,10 @@ pub fn prepare_model(model: &mut PositionedModel, printer: &PrinterProfile) {
 }
 
 /// Translate a printer + print settings into slicer parameters.
+/// Slice parameters for `printer` + `settings`, after the printer has had its say
+/// ([`PrinterProfile::effective_settings`]: no anti-aliasing on a panel that can't show grey).
 pub fn build_params(printer: &PrinterProfile, settings: &PrintSettings) -> SliceParams {
+    let settings = &printer.effective_settings(settings);
     SliceParams {
         resolution: printer.resolution,
         pixel_size_um: printer.pixel_size(),
@@ -111,7 +116,11 @@ pub fn slice_to_writer(
         .validate()
         .and_then(|()| cfg.settings.validate())
         .map_err(CoreError::InvalidProfile)?;
-    let params = build_params(&cfg.printer, &cfg.settings);
+    // What this printer will actually run: the rasterizer, the file header and the time estimate
+    // all read these, so a printer without grey levels gets black-and-white layers *and* a header
+    // that says so.
+    let settings = cfg.printer.effective_settings(&cfg.settings);
+    let params = build_params(&cfg.printer, &settings);
     let t_build = std::time::Instant::now();
     let slicer = MultiSlicer::new(models);
     let build_ns = t_build.elapsed().as_nanos() as u64;
@@ -127,10 +136,10 @@ pub fn slice_to_writer(
     let volume_ml = volume_mm3 / 1000.0;
     let meta = PrintArtifactMeta {
         printer: cfg.printer.clone(),
-        settings: cfg.settings,
+        settings,
         resolution: cfg.printer.resolution,
         pixel_size_um: cfg.printer.pixel_size(),
-        layer_height_um: cfg.settings.layer_height_um,
+        layer_height_um: settings.layer_height_um,
         layer_count: 0, // filled in by the sink once the driver knows it
         volume_mm3,
         weight_g: volume_ml * cfg.density_g_ml,
@@ -268,6 +277,7 @@ pub fn default_settings() -> PrintSettings {
             rest_before_lift_s: 0.0,
             rest_after_lift_s: 0.5,
         },
+        bottom_waits: None,
     }
 }
 
@@ -314,6 +324,45 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A printer without anti-aliasing gets binary layers and a `.goo` header saying AA is off,
+    /// even when the resin asks for it.
+    #[test]
+    fn printers_without_anti_aliasing_slice_binary() {
+        use oni_geo::{Mesh, Triangle, Vec3};
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let mut printer = reg.printer("elegoo/saturn-4-ultra").unwrap().clone();
+        // Same plate at a tenth of the resolution: the property under test doesn't need 59 Mpx.
+        printer.resolution = oni_types::Resolution::new(1152, 512);
+        printer.pixel_size_um = [190.0, 240.0];
+        let mut settings = default_settings();
+        settings.anti_alias = oni_types::AntiAlias::Grayscale { samples: 4 };
+        // A sloped triangle (prism-free, but enough to put partial-coverage edges in the layers).
+        let tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+            Triangle::new(Vec3::from(a), Vec3::from(b), Vec3::from(c))
+        };
+        let mesh = Mesh::new(vec![
+            tri([10.0, 10.0, 0.0], [30.3, 10.0, 0.0], [10.0, 30.7, 0.0]),
+            tri([10.0, 10.0, 0.0], [10.0, 30.7, 0.0], [10.0, 10.0, 2.0]),
+            tri([10.0, 10.0, 0.0], [10.0, 10.0, 2.0], [30.3, 10.0, 0.0]),
+            tri([30.3, 10.0, 0.0], [10.0, 10.0, 2.0], [10.0, 30.7, 0.0]),
+        ]);
+        let params = build_params(&printer, &settings);
+        assert_eq!(params.antialias, oni_types::AntiAlias::None);
+        let cfg = JobConfig::new(printer, settings);
+        let mut out = Vec::new();
+        slice_to_writer(
+            &[PositionedModel::new(mesh)],
+            &cfg,
+            &mut out,
+            &CancelToken::new(),
+            &|_, _| {},
+        )
+        .unwrap();
+        // `.goo` header: the anti-aliasing level is the first u16 after the identity strings.
+        let aa_at = 4 + 8 + 32 + 24 + 24 + 32 * 3;
+        assert_eq!(u16::from_be_bytes([out[aa_at], out[aa_at + 1]]), 0);
     }
 
     /// An invalid printer is refused before anything is sliced or written.

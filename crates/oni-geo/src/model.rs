@@ -106,6 +106,17 @@ impl Infill {
 /// whole-scene snapshots; owning the triangle data would deep-copy every mesh each time (hundreds
 /// of MB per copy on a detailed sculpt). Anything that does need to change geometry builds a new
 /// mesh, or goes through `Arc::make_mut`, which copies only when the data is actually shared.
+/// How a closed surface's cross-section is turned into filled area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillRule {
+    /// Solid wherever the winding number is non-zero: overlapping and nested shells union. Needs a
+    /// consistently wound surface.
+    NonZero,
+    /// Solid wherever a ray crosses the surface an odd number of times: needs no orientation, but
+    /// overlapping shells cancel each other out.
+    EvenOdd,
+}
+
 #[derive(Debug, Clone)]
 pub struct PositionedModel {
     pub mesh: Arc<Mesh>,
@@ -189,8 +200,8 @@ impl PositionedModel {
 
     /// Bake world-space triangles (transform applied once): the base mesh + hollow shell
     /// (transformed) + every realized support solid (already world-space). One flat soup — right
-    /// for the viewport/AABB/picking; the slicer uses [`slice_groups`](Self::slice_groups) instead
-    /// so overlapping solids union rather than XOR under even-odd fill.
+    /// for the viewport/AABB/picking; the slicer takes the body, shell and support solids
+    /// separately instead, so overlapping solids union rather than cancel.
     pub fn world_triangles(&self) -> Vec<[Vec3; 3]> {
         let mut tris = self.base_world_triangles();
         if let Some(sup) = self.supports.as_ref() {
@@ -220,8 +231,7 @@ impl PositionedModel {
             .collect()
     }
 
-    /// The base mesh + hollow inner shell in world space (no supports). They stay one group: the
-    /// nested shell must cut the cavity out of the body via even-odd fill.
+    /// The base mesh + hollow inner shell in world space (no supports).
     fn base_world_triangles(&self) -> Vec<[Vec3; 3]> {
         let xf = |t: &crate::Triangle| {
             [
@@ -237,22 +247,54 @@ impl PositionedModel {
         tris
     }
 
-    /// Triangle groups for slicing. Group 0 = model + hollow shell (one even-odd region — imported
-    /// meshes can't guarantee winding, and the nested shell relies on even-odd to carve the
-    /// cavity); every realized support solid follows as its own region. The slicer fills each
-    /// group even-odd and **ORs** the results, so the supports' deliberate overlaps — tip
-    /// penetration into the model, embedded on-model bases, feet standing in the raft — union into
-    /// solid material instead of XOR-cancelling into hollow voids.
-    pub fn slice_groups(&self) -> Vec<Vec<[Vec3; 3]>> {
-        let mut groups = vec![self.base_world_triangles()];
-        if let Some(sup) = self.supports.as_ref() {
-            for m in &sup.solids {
-                if !m.is_empty() {
-                    groups.push(m.triangles.iter().map(|t| t.vertices).collect());
-                }
-            }
+    /// The hollow inner shell alone in world space; empty when the model is not hollowed.
+    pub fn shell_world_triangles(&self) -> Vec<[Vec3; 3]> {
+        let Some(shell) = self.hollow_shell.as_ref() else {
+            return Vec::new();
+        };
+        shell
+            .triangles
+            .iter()
+            .map(|t| {
+                [
+                    self.transform.transform_point3(t.vertices[0]),
+                    self.transform.transform_point3(t.vertices[1]),
+                    self.transform.transform_point3(t.vertices[2]),
+                ]
+            })
+            .collect()
+    }
+
+    /// How the slicer must fill the model's own mesh ([`outer_world_triangles`](Self::outer_world_triangles)).
+    ///
+    /// A consistently wound mesh is filled by **winding number**: a point is solid when the
+    /// surfaces around it do not cancel out, so shells that overlap or nest (kitbashed parts, an
+    /// eye inside a head, supports baked into a pre-supported file) union into solid material,
+    /// while a cavity modelled with inward-facing walls still comes out empty. A mesh with flipped
+    /// faces has no meaningful winding number, so it is filled **even-odd**, which ignores
+    /// orientation; there overlapping shells cancel into voids, and repairing the mesh (which
+    /// unifies the winding) is what restores the union.
+    pub fn body_fill_rule(&self) -> FillRule {
+        if self.mesh.is_consistently_wound() {
+            FillRule::NonZero
+        } else {
+            FillRule::EvenOdd
         }
-        groups
+    }
+
+    /// Every realized support solid in world space, one triangle list per solid. The slicer fills
+    /// each as its own region and **ORs** the results with the model, so the supports' deliberate
+    /// overlaps (tip penetration into the model, embedded on-model bases, feet standing in the
+    /// raft) union into solid material instead of cancelling into voids.
+    pub fn support_solid_triangles(&self) -> Vec<Vec<[Vec3; 3]>> {
+        let Some(sup) = self.supports.as_ref() else {
+            return Vec::new();
+        };
+        sup.solids
+            .iter()
+            .filter(|m| !m.is_empty())
+            .map(|m| m.triangles.iter().map(|t| t.vertices).collect())
+            .collect()
     }
 
     /// Cured-resin volume in mm³: the model's solid volume **minus** any hollow cavity, **plus**
@@ -263,8 +305,9 @@ impl PositionedModel {
     /// any affine transform, which handles per-axis scale without needing to know the factors. The
     /// support solids are already world-space, so they're summed as-is.
     ///
-    /// Absolute values throughout: an imported STL's winding can't be trusted, and the slicer fills
-    /// even-odd regardless, so the sign carries no meaning here.
+    /// Absolute values throughout: an imported STL may be wound inside out as a whole, which the
+    /// slicer fills all the same. Shells that overlap inside one mesh are counted twice here,
+    /// while the slicer prints their union once, so the figure runs high for such a mesh.
     pub fn cured_volume_mm3(&self) -> f32 {
         let scale = self.transform.determinant().abs();
         let solid = self.mesh.signed_volume().abs() * scale;

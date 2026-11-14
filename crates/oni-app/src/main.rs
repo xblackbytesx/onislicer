@@ -245,6 +245,17 @@ struct DragLayer {
     t0: Mat4,
 }
 
+/// Something that replaces the whole scene, and so asks about unsaved changes first.
+#[derive(Clone, Debug, PartialEq)]
+enum SceneAction {
+    /// File ▸ New project.
+    New,
+    /// File ▸ Open project… (the file picker comes *after* the question, as in other apps).
+    Open,
+    /// A specific project: Open recent, or the resume banner.
+    OpenPath(PathBuf),
+}
+
 /// What a viewport drag is currently doing.
 #[derive(Clone, Copy)]
 enum DragMode {
@@ -1252,6 +1263,11 @@ struct App {
     /// After a project open, the baseline is reseeded once the async re-hollows finish, so their arrival
     /// isn't mistaken for an undoable edit.
     history_seed_pending: bool,
+    /// `scene_signature` when the scene last matched what's on disk (saved, opened, or a fresh
+    /// project). A different signature = unsaved changes, which New project asks about first.
+    saved_sig: u64,
+    /// An action that replaces the scene, waiting on the "unsaved changes" dialog.
+    pending_scene_action: Option<SceneAction>,
 }
 
 impl App {
@@ -1384,6 +1400,8 @@ impl App {
             history_baseline: SceneSnapshot::default(),
             history_baseline_sig: 0,
             history_seed_pending: false,
+            saved_sig: 0,
+            pending_scene_action: None,
         };
         // Narrow the full catalog lists (built above) down to the owned library.
         app.refresh_profile_lists(None, None);
@@ -1392,6 +1410,7 @@ impl App {
         // Seed the history baseline with the initial (empty) scene so the first edit is undoable.
         app.history_baseline = app.scene_snapshot();
         app.history_baseline_sig = app.scene_signature();
+        app.saved_sig = app.history_baseline_sig;
         app
     }
 
@@ -1610,6 +1629,8 @@ impl App {
                 self.history_baseline = self.scene_snapshot();
                 self.history_baseline_sig = sig;
                 self.history_seed_pending = false;
+                // The fully restored scene is what's on disk, re-hollows included.
+                self.saved_sig = sig;
             } else {
                 ctx.request_repaint_after(POLL_INTERVAL);
             }
@@ -3174,7 +3195,9 @@ impl App {
         let lift_height = s.lift.lift_height_mm;
         let lift_up = lift_height * per_min(s.lift.lift_speed_mm_min);
         let lift_down = lift_height * per_min(s.lift.retract_speed_mm_min);
-        let expo_hold = (cycle - lift_up - lift_down - s.lift.rest_after_lift_s).max(0.0);
+        // The rest at the top of the peel is per layer (bottom layers can wait differently).
+        let rest_at_top = s.waits_for_layer(k as u32).rest_after_lift_s;
+        let expo_hold = (cycle - lift_up - lift_down - rest_at_top).max(0.0);
         let tl = (self.sim_elapsed_s - start).clamp(0.0, cycle);
         let peel = if tl < expo_hold {
             0.0
@@ -4527,6 +4550,131 @@ impl App {
         }
     }
 
+    /// The scene has changes that aren't saved anywhere. An empty plate never counts: there is
+    /// nothing to lose.
+    fn has_unsaved_changes(&self) -> bool {
+        !self.objects.is_empty() && self.scene_signature() != self.saved_sig
+    }
+
+    /// Entry point for everything that replaces the scene (New, Open, Open recent, the resume
+    /// banner): asks Save / Discard / Cancel first when there are unsaved changes.
+    fn request_scene_action(&mut self, action: SceneAction) {
+        if action == SceneAction::New && self.slice_job.is_some() {
+            self.status =
+                "A slice is still running; wait for it (or cancel it), then start a new project."
+                    .to_string();
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.pending_scene_action = Some(action);
+        } else {
+            self.perform_scene_action(action);
+        }
+    }
+
+    fn perform_scene_action(&mut self, action: SceneAction) {
+        match action {
+            SceneAction::New => self.new_project(),
+            SceneAction::Open => self.open_project(),
+            SceneAction::OpenPath(path) => {
+                self.resume_offer = None;
+                self.load_project_from(path);
+            }
+        }
+    }
+
+    /// Start an empty project: clear the plate and every per-scene state, forget the file on disk
+    /// (so Save asks where), and keep the printer and resin selection, like the other slicers do.
+    /// Background work for the old scene is abandoned so none of it can land on the new one.
+    fn new_project(&mut self) {
+        if self.sim_active {
+            self.exit_simulator();
+        }
+        self.hollow_queue.clear();
+        self.hollow_active = None;
+        self.support_gen_queue.clear();
+        self.support_gen_active = None;
+        self.support_regen_at = None;
+        self.preflight_job = None;
+        self.pending_slice = false;
+        self.show_preflight_gate = false;
+        self.preflight_issues.clear();
+        self.objects.clear();
+        self.selected = None;
+        self.rename = None;
+        self.edit_pick_tris.clear();
+        self.last_scan = None;
+        self.preflight_topic = None;
+        self.selected_attention = None;
+        self.reset_prepare_tools();
+        self.drag_mode = DragMode::None;
+        self.live_xform = false;
+        self.live_dirty = false;
+        self.drag_layer = None;
+        self.drag_delta = Mat4::IDENTITY;
+        self.project_path = None;
+        self.resume_offer = None;
+        self.slice_name_prefix = DEFAULT_SLICE_PREFIX.to_string();
+        self.history_seed_pending = false;
+        self.rebuild();
+        self.frame_build_volume();
+        self.reset_history();
+        self.saved_sig = self.history_baseline_sig;
+        self.status = "New project.".to_string();
+    }
+
+    /// "Unsaved changes" before an action that replaces the scene: Save (then carry on, unless the
+    /// save was cancelled or failed), Discard, or Cancel.
+    fn unsaved_changes_window(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_scene_action.clone() else {
+            return;
+        };
+        let what = match &action {
+            SceneAction::New => "starting a new project".to_string(),
+            SceneAction::Open => "opening another project".to_string(),
+            SceneAction::OpenPath(p) => format!("opening {}", file_name(p)),
+        };
+        let (mut save, mut discard, mut cancel) = (false, false, false);
+        let close = modal_overlay(
+            ctx,
+            "unsaved-changes",
+            "Unsaved changes",
+            egui::vec2(420.0, 170.0),
+            |ui| {
+                let name = self
+                    .project_path
+                    .as_deref()
+                    .map(file_name)
+                    .unwrap_or_else(|| "This project".to_string());
+                ui.label(format!(
+                    "{name} has changes that aren't saved. Save them before {what}?"
+                ));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let btn = egui::Button::new(egui::RichText::new("Save").strong())
+                        .fill(ACCENT.gamma_multiply(0.85));
+                    save = ui.add(btn).clicked();
+                    discard = ui.button("Discard").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            },
+        );
+        if save {
+            self.pending_scene_action = None;
+            self.save_project();
+            // Only carry on if the changes really are on disk now (the save dialog may have been
+            // cancelled, or the write may have failed).
+            if !self.has_unsaved_changes() {
+                self.perform_scene_action(action);
+            }
+        } else if discard {
+            self.pending_scene_action = None;
+            self.perform_scene_action(action);
+        } else if cancel || close {
+            self.pending_scene_action = None;
+        }
+    }
+
     /// `Ctrl+S` / File ▸ Save. Overwrites the open project in place; if this is a never-saved scratch
     /// session (no `project_path`), falls back to Save As so the user picks a destination once.
     fn save_project(&mut self) {
@@ -4638,6 +4786,7 @@ impl App {
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
                 self.push_recent(&path);
+                self.saved_sig = self.scene_signature();
                 self.status = format!(
                     "Saved {} ({} objects).",
                     file_name(&path),
@@ -5044,6 +5193,7 @@ impl App {
     /// deliberately quiet — small regular text, subtle gray hover, no accent chrome — so it reads
     /// as the lowest layer of the navigation hierarchy (the stage bar below is the loud one).
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let mut do_new = false;
         let mut do_open = false;
         let mut do_save = false;
         let mut do_save_as = false;
@@ -5086,6 +5236,13 @@ impl App {
             ui.label(egui::RichText::new("OniSlicer").size(12.5));
             ui.add_space(6.0);
             ui.menu_button("File", |ui| {
+                if ui
+                    .add(egui::Button::new("New project").shortcut_text("Ctrl+N"))
+                    .clicked()
+                {
+                    do_new = true;
+                    ui.close();
+                }
                 if ui.button("Open project…").clicked() {
                     do_open = true;
                     ui.close();
@@ -5192,8 +5349,11 @@ impl App {
         if do_redo {
             self.redo();
         }
+        if do_new {
+            self.request_scene_action(SceneAction::New);
+        }
         if do_open {
-            self.open_project();
+            self.request_scene_action(SceneAction::Open);
         }
         if do_save {
             self.save_project();
@@ -5208,7 +5368,7 @@ impl App {
             self.add_primitive(p);
         }
         if let Some(path) = open_recent {
-            self.load_project_from(path);
+            self.request_scene_action(SceneAction::OpenPath(path));
         }
         if open_settings {
             self.show_settings = true;
@@ -7927,6 +8087,13 @@ impl App {
                 ui.label("Mirror");
                 changed |= mirror_combo(ui, &mut p.mirror);
             });
+            changed |= ui
+                .checkbox(&mut p.supports_anti_aliasing, "Supports anti-aliasing")
+                .on_hover_text(
+                    "Whether this printer's panel can expose grey pixels. Off: every slice for it is \
+                     black and white, whatever the resin's anti-aliasing setting says.",
+                )
+                .changed();
             ui.horizontal(|ui| {
                 ui.label("Default format");
                 egui::ComboBox::from_id_salt("printer-edit-format")
@@ -8027,6 +8194,11 @@ impl App {
         let mut changed = false;
         let mut color = r.color.clone().unwrap_or_default();
         let mut aa = r.base.anti_alias.factor().max(1) as u8;
+        // The selected printer's name when it can't use anti-aliasing (for the note beside the field).
+        let no_aa_printer = self
+            .current_printer()
+            .filter(|p| !p.supports_anti_aliasing)
+            .map(|p| p.meta.name);
         let (mut do_delete, mut do_revert, mut do_export, mut do_import, mut do_duplicate) =
             (false, false, false, false, false);
         // "Tuned for" choices — built before rendering so the field closures (holding `&mut r`) never
@@ -8174,6 +8346,19 @@ impl App {
                     .add(egui::DragValue::new(&mut aa).speed(1.0).range(1..=8))
                     .changed();
             });
+            // Resins are shared across printers, so the field stays editable; say plainly when the
+            // selected printer will slice without it.
+            if aa > 1 {
+                if let Some(p) = no_aa_printer.as_deref() {
+                    ui.colored_label(
+                        WARN,
+                        format!(
+                            "{} {p} can't show grey pixels: slices without anti-aliasing.",
+                            icons::WARN
+                        ),
+                    );
+                }
+            }
         });
         section(ui, "Dimensional accuracy", |ui| {
             ui.weak("X/Y compensation — cancels UV light bleed.");
@@ -8298,6 +8483,38 @@ impl App {
                     .changed();
             });
         });
+        section(ui, "Bottom-layer waits", |ui| {
+            let mut separate = r.base.bottom_waits.is_some();
+            if ui
+                .checkbox(&mut separate, "Separate waits for the bottom layers")
+                .on_hover_text(
+                    "The settle before each burn-in exposure lets resin flow back under a large, flat \
+                     first layer, which is what makes it stick to the plate. Community profiles often \
+                     rest several seconds (up to ~40 s) here. Off = the bottom layers wait like every \
+                     other layer. Transition layers always use the normal waits, as in CHITUBOX and \
+                     Lychee.",
+                )
+                .changed()
+            {
+                // Start from the normal values, so switching it on changes nothing until edited.
+                r.base.bottom_waits = separate.then(|| r.base.normal_waits());
+                changed = true;
+            }
+            if let Some(w) = r.base.bottom_waits.as_mut() {
+                for (label, v) in [
+                    ("Rest before lift (s)", &mut w.rest_before_lift_s),
+                    ("Rest after lift (s)", &mut w.rest_after_lift_s),
+                    ("Light-off delay (s)", &mut w.light_off_delay_s),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        changed |= ui
+                            .add(egui::DragValue::new(v).speed(0.1).range(0.0..=120.0))
+                            .changed();
+                    });
+                }
+            }
+        });
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Duplicate").clicked() {
@@ -8412,8 +8629,7 @@ impl App {
                 });
             });
         if open {
-            self.resume_offer = None;
-            self.load_project_from(path);
+            self.request_scene_action(SceneAction::OpenPath(path));
         } else if dismiss {
             self.resume_offer = None;
         }
@@ -8442,11 +8658,12 @@ impl eframe::App for App {
         self.poll_support_regen(ctx);
         self.poll_preflight();
         self.poll_simulator(ctx);
-        // Global keyboard shortcuts (Ctrl+Z/Y/Shift+Z undo-redo, Ctrl+S save, Ctrl+Shift+S save-as).
+        // Global keyboard shortcuts (Ctrl+Z/Y/Shift+Z undo-redo, Ctrl+N new, Ctrl+S save, Ctrl+Shift+S save-as).
         // COMMAND = Ctrl/⌘ per platform. Skipped while a text field is focused so it keeps its own
         // text-undo; checked Shift+S before plain S so the modified chord wins.
         let (mut do_undo, mut do_redo) = (false, false);
         let (mut do_save, mut do_save_as) = (false, false);
+        let mut do_new = false;
         if !ctx.egui_wants_keyboard_input() {
             ctx.input_mut(|i| {
                 use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
@@ -8463,7 +8680,13 @@ impl eframe::App for App {
                 } else if i.consume_shortcut(&Sc::new(M::COMMAND, Key::S)) {
                     do_save = true;
                 }
+                if i.consume_shortcut(&Sc::new(M::COMMAND, Key::N)) {
+                    do_new = true;
+                }
             });
+        }
+        if do_new {
+            self.request_scene_action(SceneAction::New);
         }
         if do_undo {
             self.undo();
@@ -8481,6 +8704,7 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.manage_window(ctx);
         self.preflight_gate_window(ctx);
+        self.unsaved_changes_window(ctx);
         egui::Panel::top("menubar").show(ui, |ui| self.menu_bar(ui));
         // Project scope (printer + resin + build volume) sits directly under the menubar — above the
         // workflow stages, since it's a project-wide choice, not a per-stage step.

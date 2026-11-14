@@ -103,6 +103,11 @@ build_volume_mm = [218.88, 122.88, 220.0]
 resolution = { x = 11520, y = 5120 }
 pixel_size_um = [19.0, 24.0]
 mirror = "x"
+# No anti-aliasing (user decision, 2026-10-16): the Saturn 4 series is treated as unable to show
+# grey pixels, so slices are always black and white. One review reports the 16K panel reads only 8
+# grey levels with anti-aliasing disabled for .goo; the 12K panels are taken to behave the same, and
+# Elegoo's own ROOK.goo has anti-aliasing off. Re-enable per printer if proven otherwise.
+supports_anti_aliasing = false
 default_format = "goo"
 
 [[printers]]
@@ -115,6 +120,7 @@ peel = "tilt"
 # 2.72 s/layer, derived from Elegoo's own ROOK.goo: printing_time 6497 s over 1000 layers,
 # minus its exposure sum (2780.7 s) and its after-retract waits (997.5 s).
 peel_cycle_s = 2.72
+supports_anti_aliasing = false
 default_format = "goo"
 
 [[printers]]
@@ -126,6 +132,7 @@ pixel_size_um = [14.0, 19.0]
 mirror = "x"
 peel = "tilt"
 peel_cycle_s = 2.72
+supports_anti_aliasing = false
 default_format = "goo"
 
 [[printers]]

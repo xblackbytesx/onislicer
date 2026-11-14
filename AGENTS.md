@@ -60,13 +60,13 @@ Only `cli`, `app` (and future `server`) are native-only.
 |---|---|---|
 | `oni-types` | Cross-cutting value types: `Resolution`, `Mirror`, `FormatId`, `AntiAlias`, unit newtypes. (Small foundational crate — a pragmatic addition beyond the original plan list to keep the dep DAG acyclic.) | ✅ |
 | `oni-geo` | `Mesh`/`Triangle`/`Aabb` (+ `Triangle::area`, `Mesh::signed_volume` — divergence-theorem volume in f64, `× sx·sy·sz` for a scaled model), STL load (binary+ASCII), `PositionedModel` (`world_triangles()` includes any realized support geometry; `scale`/`place_on_plate` take a **per-axis `Vec3`** — see the non-uniform-scale bullet), plane↔mesh intersection, the support seam (`SupportGenerator` trait + `SupportStructure`/`SupportConfig`/`SupportPoint`/`Pillar`/`Bridge`), **auto-orientation** (`orient.rs`: `best_orientation` minimizes supported-overhang area over build directions — see the Prepare/roadmap notes), mesh **health + repair** (`repair.rs`: weld-based `analyze`/`analyze_with_defects`/`repair` — non-manifold fin/membrane peel, debris-shell drop, ear-clip hole fill, defect-edge locations). | ✅ |
-| `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill over **per-solid triangle groups**: group 0 = model+hollow shell, one group per support solid from `PositionedModel::slice_groups()`; each group fills even-odd and **ORs** into the layer via pixel max, with per-group Z-extent culling — this is what makes overlapping support solids union instead of XOR-cancelling hollow), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. Per-phase `SliceTimings` (build/compute(scan:raster)/encode) surfaced after each slice. **`island_scan.rs`** — print-resolution island detection riding along with the export (see the two-tier island bullet). | ✅ |
+| `oni-slice` | `Slicer` trait + `CpuSlicer` (active-edge-table scanline fill over **per-solid triangle groups**: group 0 = the model's own mesh, filled by **winding number** (even-odd fallback, see the fill-rule bullet under Quality invariants), with the hollow shell cut out of it; one group per support solid from `PositionedModel::support_solid_triangles()`, filled even-odd; every group **ORs** into the layer via pixel max, with per-group Z-extent culling — this is what makes overlapping support solids union instead of XOR-cancelling hollow), 8bpp `LayerBitmap`, `SliceParams`/`SlicedLayer`, RLE run primitive, streaming `SliceDriver`/`LayerSink`. `parallel` feature (rayon) is **off by default** so wasm stays clean. Per-phase `SliceTimings` (build/compute(scan:raster)/encode) surfaced after each slice. **`island_scan.rs`** — print-resolution island detection riding along with the export (see the two-tier island bullet). | ✅ |
 | `oni-support` | Auto-support generator (`AutoSupportGenerator`). Voxelizes the model once into a **rasterized occupancy `SolidGrid`** (built by slicing — robust on non-manifold / bad-normal sculpts where triangle ray tests fail); **all** collision runs against it, **radius-aware** (`highest_solid_below_radius` / `solid_near`: exact disc-vs-cell test, candidate cells from the **disc's world extent** so a column centred just off-grid still sees what its body reaches, and the pillar *body* — not just its centreline — is kept clear). Pipeline: overhang-face + grid **island** detection (grounding is **8-connected**: the carried-up mask is 3×3-dilated, so steep-but-attached features don't re-flag as fresh islands every layer at coarse cells) → thinning (**mandatory island/minimum anchors are never merged** — `SupportPointKind::is_mandatory`, each is its feature's sole anchor; overhang points thin to one per **(XY cell × Z band)** bucket so stacked tiers keep coverage, lowest tip wins, mandatory-covered buckets add none) → **drain-hole avoidance** (`avoid_holes`: nudge contacts off hole mouths) → **single-pass radius-aware routing** (`Landing`-based: vertical pillar to plate if body-clear; **on-model rest only when the body's highest obstruction *is* the landing surface** (`bz ≤ cz + tol`, `tol = max(r, 2·cell)`) — a higher side obstruction is a graze and disqualifies the drop; on-model bases are **embedded** below the quantized surface (`embed`: ½ cell clamped 0.15–0.4 mm) so they always fuse; else **route around** to a nearby clear column — plate *or* clean on-model landing — with the angled tip capped at **45° from vertical** (`joint_z = contact.z − max(tip_len, offset)`, too-close landings rejected) and collision-checked at its **real tapered radius** (`segment_clear_tapered`: pillar-radius end → contact-radius end); else **mandatory anchors graze-fallback** straight down on-model (a graze mark beats a detached island; respects `allow_on_model`), discretionary points **give up → `SupportStructure.unsupported`** (surfaced as **amber attention balls** — see the pre-flight bullet's unified attention-point system — + status) → **X-cross bracing** (`brace.rs`, Lychee-style cross brackets; defaults tuned to the industry per user: interval 3 mm, max span 5 mm, radius 0.35 mm: pairs of pillars within `Bracing.max_span_mm` whose shared window — off feet/joints by 1 mm — is ≥2 mm and where at least one exceeds `max_unbraced_height_mm` get opposing diagonals per interval band; each pillar braces to its **2 nearest** partners (clutter cap, pair survives if either side keeps it), every strut collision-checked via `segment_clear_tapered` and dropped individually, brace radius capped at 0.8× the thinner pillar; deterministic, no RNG. **Always-live by design**: the pass runs at the end of `SupportSession::build` — the single funnel for Generate, transform regen, project load and every manual-edit click — so braces re-knit on any change and there is deliberately **no separate "create bracings" action** (user-approved; a button could never produce a different result). UI: Bracing toggle + Interval/Max span/Brace r in the Advanced foldout; brace count in the Generate status; bridges hashed into `scene_signature` for undo). Tessellation (`tessellate.rs`): each column is **one closed lathed surface** — base cap → flared plate foot / **short on-model skirt** (1.5×r, no geometry below the base so nothing pokes through thin walls) → body → **oblique cone reaching the contact at exactly the contact radius, then an embedded spike tapering to a point** (`TIP_APEX_R_MM` 0.02) over the tip's resolved depth → apex cap — at **24 radial segments**. **Tip-shape decision (2026-07, after "tips scar too deep")**: the old build ended the cone at `contact + dir·depth` still at the *full* contact radius + flat cap — a blunt plug whose entry hole was wider than the nominal tip radius (~0.4 mm wide, flat 0.3 mm floor at Medium defaults); now the entry mark *is* the advertised tip diameter, the buried cone snaps clean, ~6× less buried volume at Medium (round, not the old octagonal 8), tip paired to its pillar via the exact `tip.base == pillar.top` point, **no blend spheres** (a sphere overlapping the pillar tube XOR-carved hollow crescents under even-odd fill). One mesh per column/bridge/raft-piece → `supports.solids`, each a watertight manifold (asserted by `analyze(..).is_clean()` tests) sliced as its own OR-composited fill region — see the `SupportGenerator` bullet for the invariant. **Manual supports + per-support strength** (decided architecture: *manual edits are edits to the point set, never the pillar set* — routing/tessellation stay automatic so every hardening applies to manual points for free): geo owns `SupportStrength` (Light/Medium/Heavy **absolute radii table + per-class tip depth** `depth_mm()`: 0.15/0.20/0.30 — depth scales with the class so a Light tip's scar stays proportionate; `SupportConfig.contact_depth_mm` default dropped 0.3 → **0.2** for Medium parity; single source for the app's global preset *and* per-point overrides), `SupportPoint.strength: Option<SupportStrength>` + `SupportPoint.depth_mm: Option<f32>` (route resolves pillar/contact/foot radii **and depth** per point — precedence: explicit per-point depth > class depth > cfg; `SupportTip.pillar_radius_mm` + `Pillar.foot_radius_mm` + `SupportTip.depth_mm` carry the resolved values, serde-default 0 → cfg fallback for legacy projects), `SupportPointKind::Manual` (mandatory), and `SupportEdits {added, removed, overrides, depth_overrides, manual_only}` stored in the object's **local frame** (survive move/rotate/scale, persisted in projects via `ProjectObject.support_edits`). `oni_support::SupportSession` caches the expensive half (grid + detect + thin) per (placement, cfg) — `build(edits, drain_holes)` merges auto+manual, hole-avoids, matches removal/override markers to the **nearest point within `max(1.5·cell, 0.6mm)`** (markers are keyed by contact position — the only stable identity across regens; matched *post*-hole-nudge = what the user clicked; removals skip `Manual` kind so the app's direct `added`-deletion is the only way to kill a manual point), then routes; `AutoSupportGenerator.generate` = session + empty edits. **Generation is backgrounded in the app** (hollow-style job queue: `SupportGenReq`/`SupportGenActive` + `support_gen_queue`, results keyed to the stable `SceneObject.id`): `run_support_gen` is a dispatcher — a warm cached session builds **synchronously** (edit-tool clicks stay instant, selection re-resolved inline), a cold/stale session queues a worker thread (voxelize + detect + route off the UI loop; one at a time; a newer request supersedes the object's queued one; heavy inputs are captured at job *start*, not enqueue, so a waiting request generates for the freshest placement + edits, and the pump reuses a session another job landed meanwhile). Apply guards: object gone → drop; placement changed mid-compute → re-enqueue with the object's live cfg; marker selection re-resolved by contact proximity. `cancel_support_gen` runs on Clear, on mesh repair (`repair_object_inner` also cancels in-flight **hollows** via the factored `cancel_hollow` — a result computed from the pre-repair mesh must never land), and from the panel's Cancel button (which re-seats the lift if nothing landed). Lift semantics at dispatch: old supports are dropped only when the lift *changes* (they'd draw/slice at the wrong height for the whole run); an unchanged lift keeps them visible until the replacement lands. `slice()` refuses while support/hollow jobs are pending (the export would silently miss them — a failed print, not a slower one), and `scene_settled` waits for the queue so a whole Generate stays one undo step. `manual_only` drops the auto layer (set when hand-supporting a never-generated object; Generate always re-enables auto). App UI: the Prepare stage's **Supports tool** (Auto | Raft | Edit sub-mode pills — see "Workflow stages"); the Edit pill activates the manual tool (structurally exclusive with the drain tool via `PrepareTool`; Esc exits, Del removes): click surface = add (`place_strength` "Place as" combo, Default = global), **hover/click a whole pillar to select it** — `pick_support_column` ray-tests the per-tip column solids (the tessellation **ordering contract**: `solids[i] ↔ tips[i]`, a degenerate column stays as an *empty* mesh at its index so indices never shift; trailing bridge/raft solids aren't pickable), the hovered column tints **blue** (`COLOR_SUPPORT_HOVER`, pointer becomes a hand) and the selected one **deeper blue** (`COLOR_SUPPORT_SELECTED`, selected wins over hover) via per-solid colors in `add_supports_to_scene`; tip contact markers stay clickable too (ray-vs-contact ≤ `SUPPORT_PICK_MM`; unplaceable points are no longer clicked here — they're anchored via the attention-ball "Add support here" / step-1.5 ball-click), everything occlusion-guarded by `ray_mesh_hit` over `edit_pick_tris` (the selected object's world triangles, **cached by `rebuild` while editing** so per-frame hover doesn't re-transform the mesh; hover fires a rebuild only when the hovered index *changes* — a lightweight recolor-only scene refresh is the noted follow-up if that ever feels heavy); a column-body hit beats add-on-surface, so clicking an existing pillar never spawns a new support; selected card = strength combo + **Tip depth** DragValue (shows the resolved value; editing creates a per-support override — manual points carry both in their `added` entry, auto points get positional `overrides`/`depth_overrides` entries — with a ↺ back to the class/global default per the app-wide reset convention) + Remove; the global **Tip depth** lives in Supports ▸ Advanced (clamped 0.05–1.0; `apply_strength` copies the class depth into cfg and the preset label match includes it); markers = teal crosses, amber when selected, drawn only while editing; selection re-resolved by contact proximity after each regen; edits hashed into `scene_signature` so undo covers them. **Roadmap**: Phase 2 *adaptive* tip penetration (auto-varying by surface curvature/feature — the preset/per-point depth controls landed 2026-07), Phase 3 feathering, Phase 4 force/suction-aware density + a precision slider (`SupportConfig.route_around_steps` is the first dial). Remaining: local-minima detection (`Minimum` kind is emitted by nothing yet), multi-object collision awareness, dragging existing tips. Implements geo's `SupportGenerator`. | ✅ |
 | `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
 | `oni-formats` | `FormatWriter` trait, `PrintArtifactMeta`, `GooWriter`, `SvgWriter`, registry. | ✅ |
 | `oni-core` | `SliceJob` façade tying geo→slice→formats; progress/cancel. | ✅ |
 | `oni-project` | `.onislicer` (3MF/OPC ZIP) project read/write: meshes + `<build>` transforms + an `onislicer.json` metadata part. zip+roxmltree+serde_json. | ❌ (native; not in wasm gate) |
-| `oni-cli` | `oni slice model.stl --printer <id> -o out.goo`. | ❌ |
+| `oni-cli` | `oni slice model.stl --printer <id> -o out.goo`; `oni inspect file.goo [--compare other.goo]` (see "Inspecting `.goo` files"). | ❌ |
 | `oni-app` | Minimal eframe desktop app (viewport TODO). | ❌ |
 
 ## The downward-only dependency rule (enforced)
@@ -719,7 +719,10 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
      26.1 → 23.2 → 20.2 → 2.5 s; the header only *declares* `transition_layers`. We wrote a hard
      bottom→normal step, i.e. declared a transition and delivered none — a 12× exposure cliff exactly
      where transition layers exist to prevent one. `write_layer_content` now calls the shared
-     `layer_exposure_seconds`, so the file and the time estimate ramp identically.
+     `layer_exposure_seconds`, so the file and the time estimate ramp identically. What matches is
+     *where* the ramp lives; its *shape* is Lychee's (`k/t`, landing on normal), not CHITUBOX's
+     (steps of `(bottom − normal) / (bottom_layers + transition_layers + 1)`, then a jump), because
+     the community profiles we bundle were tuned in Lychee.
   3. **`total_volume` is mm³, not ml** — the vendor pairs 11708.4 with 12.88 g, which only reconciles
      at 1.1 g/ml as mm³. Our brand-new plumbing was under-reporting 1000×.
   4. **`exposure_delay_mode = 1`** with `turn_off_time = 0` and the settle in **after-retract**. We
@@ -728,6 +731,17 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   Also matched: `anti_aliasing_level = 0` (not 1) for "off", and `grey_scale_level = true` always —
   the vendor sets it with AA off, so it describes the 8-bit layer data, not anti-aliasing. **AA is off
   in the vendor's own file**, which settles a standing question.
+- **Anti-aliasing support is a printer property** (`PrinterProfile::supports_anti_aliasing`,
+  2026-10-16, user decision). Absent = `true`, not written when `true`. When `false`,
+  `PrinterProfile::effective_settings` forces `anti_alias = None`, and oni-core applies it in
+  both `build_params` and `slice_to_writer`, so the rasterizer, the file header (`.goo` AA level,
+  CTB level) and the app preview agree: no grey pixel ever reaches a printer that can't show one.
+  The resin keeps its setting (resins are shared across printers); the resin editor shows a note
+  when the selected printer will ignore it, the printer editor has the switch, the CLI prints a
+  note. Marked `false`: the whole Saturn 4 series (`saturn-4`, `saturn-4-ultra`,
+  `saturn-4-ultra-16k`). Evidence: one review says the 16K panel reads only 8 grey levels and `.goo`
+  anti-aliasing is disabled on it; the 12K panels are taken to behave the same per the user, and
+  Elegoo's own `ROOK.goo` has anti-aliasing off. Re-enable per printer if a print proves otherwise.
 - **`PeelMode` — the peel mechanism is a printer property** (`oni-profiles`, 2026-07). The same
   reference file writes a lift distance of exactly one layer height and a **lift speed of `0`**: the
   Saturn 4 Ultra **tilts the vat** instead of lifting the plate, so the resin's `LiftSettings`
@@ -746,9 +760,12 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   three consumers: the app's pre-slice **estimate**, the simulator's per-layer **clock**, and the
   **`printing_time`** stamped into the `.goo` header. A layer costs its exposure plus the machine's
   motion. **Exposure is the resin's** (`PrintSettings::layer_exposure_seconds(i)` — bottom layers,
-  then `transition_layers` ramping `k/(t+1)` toward normal, so the ramp approaches but never
-  *reaches* `normal_s`); **motion is the printer's** (`PrinterProfile::layer_motion_seconds`, which
-  reads the resin's lift numbers only when the machine actually lifts — see `PeelMode` above).
+  then `transition_layers` ramping `k/t` down to normal, Lychee's ramp, so the last transition layer
+  is exactly `normal_s`; changed from our earlier `k/(t+1)` on 2026-10-16 after reading Lychee's own
+  output, since the bundled community profiles were tuned in Lychee); the **waits** are per layer
+  (`waits_for_layer`, bottom layers can differ); **motion is the printer's**
+  (`PrinterProfile::layer_peel_seconds`, which reads the resin's lift numbers only when the machine
+  actually lifts; see `PeelMode` above).
   `PrinterProfile::estimated_print_seconds(settings, layers)` is the total.
   **It lives in `oni-profiles`, not in the app**, for a specific reason: the number the machine
   displays disagreeing with the number the app quoted is the kind of small lie that erodes trust in
@@ -770,7 +787,25 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   affine map, so per-axis scale needs no special case). `App::print_estimate` was rewritten onto that
   same function, so the figure on screen and the figure the printer displays are **one calculation**,
   not two that agree. Density/price ride on `JobConfig`, so the **CLI fills them too**.
-  Still zero: **`.ctb`'s `print_time_s`** — the identical one-liner, left for a deliberate call.
+  **`.ctb` `print_time_s` / encrypted `PrintTime`** (2026-10-16): the same model, applied to the
+  settings as the container carries them (`ctb::print_time_s(meta, carried, layers)`). v2 CTB has
+  no rest fields, so its time counts light-off delays only (and can read lower than the app's
+  estimate by exactly the rests). The encrypted container runs per-layer settings, so its
+  `PrintTime` is the plain estimate.
+- **Encrypted CTB timing modes** (2026-10-16, field semantics from UVtools' reader). The container
+  has two **mutually exclusive** modes: *light-off* (`LightOffDelay` / `BottomLightOffDelay`, no
+  rests) and *wait-time* (`RestTimeBeforeLift`, `RestTimeAfterLift` + `…2` + `…3`,
+  `RestTimeAfterRetract` + `…2` = the settle before curing; both light-off fields 0). `Timing`
+  picks light-off when the profile has no rests (files unchanged from before) and wait-time as soon
+  as any rest is set. The global block has **one** set of rests and no bottom set, so the normal
+  waits go there; every `LayerDef` carries its layer's exact waits (bottom set included).
+  **`PerLayerSettings = 0x40` (on, 2026-10-16, user decision):** the board executes each
+  `LayerDef`, which is what delivers the transition ramp and the bottom-layer waits on this
+  container. `TransitionLayerCount` stays 0 so firmware can't ramp a second time on top of the
+  table. Not yet confirmed on a ChiTu board: check one export in UVtools (per-layer values present)
+  and on hardware before relying on it. Pinned by `rests_are_written_in_wait_time_mode`,
+  `profiles_without_rests_keep_light_off_mode` and
+  `per_layer_settings_are_on_and_the_time_is_the_full_estimate`.
   **(Superseded.)** This bullet used to record a "known discrepancy, needs hardware": that
   `write_layer_content` wrote bottom-or-normal exposure with no transition ramp while the header
   declared `transition_layers`, with the open question of whether the machine ramps from the header
@@ -779,11 +814,19 @@ CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates
   shared `layer_exposure_seconds`, so file and estimate ramp identically. Left here as a marker
   because the note outlived its fix by a while and read as an open hardware risk that no longer
   existed.
-  **Still open (needs hardware or a deliberate call):** `PrintSettings` has **one** set of waits for
-  all layers (`layer_wait_seconds` = both rests + light-off delay), but community profiles set
-  **bottom-specific** ones — the 30 µm Saturn 4 Ultra profile rests 40 s before each burn-in layer.
-  Only the normal-layer values survive an import, and burn-in settle time is exactly what drives
-  first-layer adhesion, so this is the gap most likely to show up as a raft that doesn't stick.
+  **Bottom-layer waits (closed 2026-10-16).** `PrintSettings::bottom_waits: Option<Waits>` carries
+  separate rests + light-off delay for the `bottom_layers`; `None` (every older profile) means the
+  bottom layers wait like the rest, and it is not written on export. `waits_for_layer(index)` is the
+  single source for the `.goo` per-layer table, the `.goo` header's bottom slots, the CTB bottom
+  light-off, the time estimate (`PrinterProfile::layer_seconds` = exposure + waits(index) + peel;
+  `layer_peel_seconds` is the peel alone) and the simulator. Semantics read from two vendor files
+  for the Saturn 4 Ultra: `ROOK.goo` (CHITUBOX, bottom settle 0.5 s vs 1.0 s) and
+  `Cali-Dragon_v1.goo` (Lychee, SUNLU ABS-Like 35 µm community profile: bottom 3 / 0 / 3 s vs
+  0.5 / 0 / 1 s). In both, **transition layers use the normal waits**; only their exposure ramps.
+  The SUNLU 35 µm Saturn 4 Ultra profile carries the Lychee values; the 50 µm one has no file
+  behind it and carries the 35 µm values over (user decision; noted as an estimate in
+  `sunlu.toml`, to be replaced by a reading if a Lychee export of that profile turns up). Pinned by `bottom_layers_carry_their_own_waits` (goo) and
+  `bottom_waits_apply_to_the_bottom_layers_only` (profiles).
 - **Built-in primitives** (`oni-geo/src/primitive.rs`, 2026-07, user — "should we ship something
   like Lychee's chicken / Blender's Suzanne?"). Seven shapes (six primitives plus the mascot) generated **procedurally, not shipped as
   STLs**: a generated mesh is watertight and outward-wound *by construction*, costs no repository
@@ -965,9 +1008,9 @@ and only the per-machine anchor was off; every Saturn 4 Ultra profile shows **"L
 Settings: off"**, a third independent confirmation of `PeelMode::Tilt`; and all four use a **1 s**
 settle before curing where we had 0.5 s — matching Elegoo's own reference file, which retroactively
 vindicates the UVtools wait-time warning that was dismissed here as generic advice.
-**Known gap this exposed:** community profiles set **bottom-specific waits** (the 30 µm one rests
-40 s before each burn-in layer); `PrintSettings` has one set of rests for all layers, so only the
-normal-layer values survive. Worth closing — burn-in settle time drives first-layer adhesion.
+**Gap this exposed (closed 2026-10-16):** community profiles set **bottom-specific waits** (the
+30 µm one rests 40 s before each burn-in layer). `PrintSettings::bottom_waits` now carries them; see
+the bottom-layer waits bullet under the print-time model.
 UI: the label sits beside the resin picker, tinted `WARN` when `needs_test()`, with `hint()` on hover;
 the resin editor has a "Settings from" combo so a calibrated profile can be marked `Measured`. The
 real follow-up is the **calibration-print generator** (Tier 2) — provenance labels the problem,
@@ -1122,6 +1165,21 @@ its constraints are not obvious:
   is the way to get a placement matrix; `positioned()` only when a model is actually needed.
 - **The plate volume is cached** in `App::plate_volume_mm3`, refreshed by `rebuild`; the Export tab
   shows the estimate every frame and must not walk the triangles to do it.
+- **The model is filled by winding number, not even-odd** (2026-11). Even-odd cancels wherever two
+  shells of one mesh overlap, so kitbashed models, nested solids, doubled shells and pre-supported
+  files printed with voids (two overlapping cubes sliced with the overlap empty).
+  `PositionedModel::body_fill_rule` picks `FillRule::NonZero` when `Mesh::is_consistently_wound()`
+  (the same test as `MeshHealth::inconsistent_winding`, cached on the mesh and seeded by `analyze`)
+  and `FillRule::EvenOdd` otherwise. The fallback is there because a mesh with flipped faces has no
+  usable winding number: counted by sign, a row through a flipped face bridges to the next part.
+  Repair unifies the winding, so repairing a flagged mesh is what moves it to the union fill.
+  `intersect_triangle_z` returns its segment **oriented by the triangle's winding** (from the
+  vertex order, never a computed normal); the crossing sign comes from that. The hollow shell is
+  cut out by its **own parity**, tracked beside the body's winding, never summed into it: summed,
+  a cavity under two overlapping body shells stays filled (2 - 1). Support solids stay even-odd
+  (our own clean manifolds, one region each). Behaviour to know: a cavity modelled with
+  inward-facing walls stays empty; a nested shell with outward-facing walls is now solid.
+  Any code that edits `Mesh::triangles` in place must build a new `Mesh` (the answer is cached).
 - **Mirror last.** `CpuSlicer::rasterize_into` composites unmirrored into one shared frame;
   `MultiSlicer` then erases drain holes, applies X/Y compensation and mirrors once. Holes are
   world-space, so carving them after the flip put them on the wrong side of a MirrorX panel (every
@@ -1161,9 +1219,32 @@ its constraints are not obvious:
   output back in tests).
 - **No per-frame polling.** Waiting states use `request_repaint_after` (`POLL_INTERVAL`, or the exact
   debounce deadline); jobs wake the UI themselves when they finish.
-- **CTB exposure tables carry the transition ramp** (plain CTB v2 has no header field for it). The
-  encrypted container writes `PerLayerSettings = 0`, so its board ignores the table; a real ramp
-  there needs `TransitionLayerCount` set, which wants a hardware check first.
+- **CTB exposure tables carry the transition ramp** (plain CTB v2 has no header field for it; the
+  encrypted container has per-layer settings on and `TransitionLayerCount = 0`, so the table is the
+  only ramp either board sees).
+
+## Inspecting `.goo` files (2026-10-16)
+
+`oni inspect` reads a `.goo` from **any** slicer and reports what it would make a printer do, so
+our output can be checked against a trusted slicer's (Lychee, CHITUBOX) without risking a printer.
+It reads files only; nothing is executed, nothing reverse-engineered.
+
+- `oni_formats::goo_read::GooFile`: bounds-checked parser, the mirror of our writer. Untrusted
+  input never panics. `layer_bitmap(i)` verifies the RLE checksum **and** that the runs cover
+  exactly width × height pixels (firmware decodes into uninitialised memory, so a short layer
+  prints stale data).
+- `oni_core::inspect::inspect_goo`: header sanity, Z steps, exposure plausibility, per-layer
+  cured area, cross-sections and median pillar diameter, cured volume vs the header's claim, and
+  print-resolution islands by our own `IslandScanner`. Layers decode in parallel batches (1 GiB
+  budget, like the slice driver). About 17 s for a 1075-layer 12K file (9 s with `--no-islands`).
+- `--compare` prints both reports and a side-by-side table: settings, the per-layer
+  exposure/wait table for every common layer, mirror (X vs Y is fine, a flip vs none is not),
+  volume, islands.
+- **Learned from Lychee's own `Cali-Dragon_v1.goo`:** its header says anti-aliasing ×8 while every
+  layer is pure black and white (supports `supports_anti_aliasing = false` on the Saturn 4); our
+  scanner finds 8 tiny islands (0.06 to 0.13 mm²) + 59 specks in it, a calibration point for how
+  seriously to take islands that small; its volume field matches its layers exactly (mm³), and it
+  writes the volume into the weight field too.
 
 ## Format notes & gotchas
 
@@ -1172,15 +1253,18 @@ its constraints are not obvious:
   01=grey+value); one's-complement checksum; no encryption. `oni-formats/src/goo.rs` is a
   clean-room reimplementation mapped from the **MIT** `connorslade/goo` crate, written as a
   *streaming* writer. Guards: `header_is_exact_size` (must equal 195,477), our decoder round-trip,
-  and a byte-diff vs the `goo` crate behind `--features goo-reference` (`make test-goo`). We emit
-  black/white/grey chunks only — **not** the optional diff-from-previous chunk (tag 0b10) the
-  reference uses to compress grey *gradients*; our output stays valid (round-trip proves it) but is
-  larger for anti-aliased layers. Adding diff-compression (smaller AA files + full byte-identity) is
-  a planned optimization. `printing_time` carries a real estimate as of 2026-07 (see the
+  and a byte-diff vs the `goo` crate behind `--features goo-reference` (`make test-goo`). Since
+  2026-10-16 we emit all four chunk types, including **diff-from-previous** (tag 0b10: a grey run
+  within ±15 of the previous chunk's value, never the layer's first chunk, split at 255 pixels), so
+  output is byte-identical to the reference for anti-aliased layers too (`rle_matches_reference`
+  covers gradients, sign changes, the 255 split and every step size). The saving is modest (about
+  3% of RLE bytes on an anti-aliased sphere: most bytes are long black/white runs, and only small
+  grey steps qualify). Evidence that firmware decodes the chunk is Elegoo's published spec plus the
+  reference encoder; neither vendor file we have uses anti-aliasing, so no vendor file shows one. `printing_time` carries a real estimate as of 2026-07 (see the
   print-time-model bullet); `total_volume`/`weight`/`price` are still 0. **Still confirm on hardware
   / in UVtools**: the per-layer `data_len` convention (currently marker+data+checksum), lift-speed
-  units (mm/min vs mm/s), and whether the machine ramps transition exposures from the header field
-  or from the per-layer table (we write no ramp per layer) are the likely tweaks.
+  units (mm/min vs mm/s; moot on tilt machines, which write speed 0) are the likely tweaks. The
+  transition ramp question is settled: the per-layer table carries it (see the `ROOK.goo` bullet).
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
 - **`.ctb`**: `oni-formats/src/ctb.rs` writes **unencrypted** CTB (magic `0x12FD0086` v2,
@@ -1367,7 +1451,16 @@ its constraints are not obvious:
   path is tracked in `App::project_path`, set on Open/Recent/Resume and on Save As, so no re-prompt;
   **Save as…** (`Ctrl+Shift+S`) always prompts and re-points `project_path` (first save of a scratch
   session, or branching a derivative). A never-saved session has `project_path: None`, so `Ctrl+S`
-  falls through to Save As. Both go through `write_project_to(path)` (shared writer, guarded by
+  falls through to Save As. **New project** (File menu, `Ctrl+N`, 2026-10-16): `new_project()`
+  clears the plate and every per-scene state, abandons the old scene's background jobs, sets
+  `project_path: None` and keeps the printer/resin selection (as Lychee and CHITUBOX do); refused
+  while a slice runs. **Everything that replaces the scene** (New, Open, Open recent, the resume
+  banner) goes through `request_scene_action(SceneAction)`, which asks Save / Discard / Cancel first
+  when `has_unsaved_changes()`: the scene signature differs from `saved_sig`, set on save, on open
+  (once the re-hollows land) and on a new project. Open asks *before* the file picker. Save only
+  carries on if the save really happened. Object names and unapplied per-object support settings
+  are not in the signature, so they don't count as unsaved.
+  Both go through `write_project_to(path)` (shared writer, guarded by
   `can_save()`). A **Recent ▾** menu reopens past projects; with resume
   enabled (Settings, default on), startup shows a dismissable top **banner** offering the most recent
   project that still exists on disk (`RecentProject`, persisted under the `recent` storage key).

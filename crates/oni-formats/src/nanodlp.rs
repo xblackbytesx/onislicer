@@ -180,6 +180,7 @@ mod tests {
                 rest_before_lift_s: 0.0,
                 rest_after_lift_s: 0.5,
             },
+            bottom_waits: None,
         };
         PrintArtifactMeta {
             resolution: printer.resolution,

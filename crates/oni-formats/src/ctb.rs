@@ -80,7 +80,7 @@ impl FormatWriter for CtbWriter {
             // use; no risk of a board applying it twice). A hard step here is a 10×-plus exposure
             // cliff right above the bottom layers. Confirm in UVtools before relying on it.
             exposure_s: s.layer_exposure_seconds(layer.index),
-            light_off_s: s.exposure.light_off_delay_s,
+            light_off_s: s.waits_for_layer(layer.index).light_off_delay_s,
             rle: encode_rle7(&layer.bitmap.pixels),
         });
         Ok(())
@@ -132,7 +132,10 @@ impl FormatWriter for CtbWriter {
         u32(&mut buf, off_layer_table as u32);
         u32(&mut buf, layers.len() as u32);
         u32(&mut buf, off_small_hdr as u32);
-        u32(&mut buf, 0); // print_time_s
+        u32(
+            &mut buf,
+            print_time_s(&meta, &without_rests(s), layers.len()),
+        ); // print_time_s
         u32(&mut buf, 0); // mirror
         u32(&mut buf, off_ext as u32);
         u32(&mut buf, EXT_CONFIG_SIZE as u32);
@@ -156,7 +159,7 @@ impl FormatWriter for CtbWriter {
         f32(&mut buf, 0.0); // volume ml
         f32(&mut buf, 0.0); // mass g
         f32(&mut buf, 0.0); // price
-        f32(&mut buf, s.exposure.light_off_delay_s); // bot_light_off
+        f32(&mut buf, s.bottom_layer_waits().light_off_delay_s); // bot_light_off
         f32(&mut buf, s.exposure.light_off_delay_s); // light_off
         u32(&mut buf, s.bottom_layers);
         zeros(&mut buf, 16);
@@ -206,6 +209,34 @@ impl FormatWriter for CtbWriter {
         }
         Ok(())
     }
+}
+
+/// The print-time header field for a CTB file: the shared print-time model
+/// (`PrinterProfile::estimated_print_seconds`, the same one behind the app's estimate and `.goo`'s
+/// `printing_time`) applied to `carried`, the settings **as this container carries them**, so the
+/// printer's display describes what the board will actually do with the file. Whole seconds; `as
+/// u32` saturates and maps NaN to 0 (the field's old "unknown").
+pub(crate) fn print_time_s(
+    meta: &PrintArtifactMeta,
+    carried: &oni_profiles::PrintSettings,
+    layers: usize,
+) -> u32 {
+    meta.printer
+        .estimated_print_seconds(carried, layers as u32)
+        .round() as u32
+}
+
+/// `s` as a v2 CTB carries it: the format has no rest fields, so only the light-off delays remain
+/// (the per-layer table still carries the exposure ramp).
+fn without_rests(s: &oni_profiles::PrintSettings) -> oni_profiles::PrintSettings {
+    let mut s = *s;
+    s.lift.rest_before_lift_s = 0.0;
+    s.lift.rest_after_lift_s = 0.0;
+    if let Some(w) = s.bottom_waits.as_mut() {
+        w.rest_before_lift_s = 0.0;
+        w.rest_after_lift_s = 0.0;
+    }
+    s
 }
 
 // ---- little-endian writers ----
@@ -388,10 +419,48 @@ mod tests {
         let want: Vec<f32> = (0..7).map(|i| settings.layer_exposure_seconds(i)).collect();
         assert_eq!(got, want);
         assert!(
-            got[2] < 30.0 && got[2] > got[4] && got[4] > 2.0,
+            got[2] < 30.0 && got[2] > got[3] && got[3] > 2.0,
             "a ramp: {got:?}"
         );
+        assert!((got[4] - 2.0).abs() < 1e-4, "landing on normal: {got:?}");
         w.finish(&mut sink).unwrap();
+    }
+
+    /// The header's print time is the shared estimate for what the file carries: per-layer ramp,
+    /// light-off delays, no rests (v2 CTB has no field for them).
+    #[test]
+    fn print_time_describes_what_the_container_carries() {
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let printer = reg.printers().next().unwrap().clone();
+        let mut settings = reg.resins().next().unwrap().base;
+        settings.bottom_layers = 3;
+        settings.exposure.transition_layers = 4;
+        settings.lift.rest_before_lift_s = 2.0;
+        settings.lift.rest_after_lift_s = 1.0;
+        let meta = crate::PrintArtifactMeta {
+            resolution: oni_types::Resolution::new(8, 8),
+            pixel_size_um: printer.pixel_size(),
+            printer: printer.clone(),
+            settings,
+            layer_height_um: 50,
+            layer_count: 200,
+            volume_mm3: 0.0,
+            weight_g: 0.0,
+            cost: 0.0,
+            previews: Vec::new(),
+        };
+        let mut no_rests = settings;
+        no_rests.lift.rest_before_lift_s = 0.0;
+        no_rests.lift.rest_after_lift_s = 0.0;
+        let expected = printer.estimated_print_seconds(&no_rests, 200).round() as u32;
+        assert!(expected > 0);
+        assert_eq!(
+            print_time_s(&meta, &without_rests(&settings), 200),
+            expected
+        );
+        // Rests would have added 3 s × 200 layers; they must not be charged.
+        let with_rests = printer.estimated_print_seconds(&settings, 200).round() as u32;
+        assert!(with_rests >= expected + 590, "{with_rests} vs {expected}");
     }
 
     #[test]

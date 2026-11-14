@@ -501,12 +501,12 @@ mod tests {
                 [1, 2, 6], [1, 6, 5], // +X
                 [0, 4, 7], [0, 7, 3], // -X
             ];
-            Mesh {
-                triangles: faces
+            Mesh::new(
+                faces
                     .iter()
                     .map(|f| Triangle::new(v[f[0]], v[f[1]], v[f[2]]))
                     .collect(),
-            }
+            )
         }
 
         // 50 µm pixels, 35 µm layers — a real Saturn-class pitch. The two must stay *incommensurate*:

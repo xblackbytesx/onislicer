@@ -23,6 +23,23 @@ enum Cmd {
     Slice(SliceArgs),
     /// Inspect bundled / available profiles.
     Profiles(ProfilesArgs),
+    /// Inspect a .goo from any slicer: settings, per-layer table, supports, islands, integrity.
+    Inspect(InspectArgs),
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    /// The .goo file to inspect.
+    file: PathBuf,
+    /// A second .goo to compare against (e.g. the same model sliced in Lychee).
+    #[arg(long)]
+    compare: Option<PathBuf>,
+    /// Print every layer's row instead of grouping identical layers.
+    #[arg(long)]
+    layers: bool,
+    /// Skip the print-resolution island scan (the slowest part).
+    #[arg(long)]
+    no_islands: bool,
 }
 
 #[derive(Args)]
@@ -74,6 +91,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Slice(a) => run_slice(a),
+        Cmd::Inspect(a) => run_inspect(a),
         Cmd::Profiles(p) => match p.what {
             ProfilesCmd::List => list_profiles(),
         },
@@ -119,6 +137,15 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         } else {
             AntiAlias::Grayscale { samples: f }
         };
+    }
+
+    // A printer without grey levels slices black and white (`PrinterProfile::effective_settings`,
+    // applied in oni-core); say so rather than silently ignoring the request.
+    if !printer.supports_anti_aliasing && settings.anti_alias != AntiAlias::None {
+        eprintln!(
+            "note: {} doesn't support anti-aliasing; slicing without it.",
+            printer.meta.name
+        );
     }
 
     let format = match &a.format {
@@ -242,6 +269,326 @@ fn run_slice(a: SliceArgs) -> Result<()> {
 
 /// Center already-placed (world-coordinate) models on the plate and drop them onto z = 0 together,
 /// preserving their relative layout. Used for multi-object 3MF imports.
+fn run_inspect(a: InspectArgs) -> Result<()> {
+    use oni_core::inspect::{inspect_goo, InspectOptions, InspectReport};
+    let opts = InspectOptions {
+        islands: !a.no_islands,
+    };
+    let load = |path: &PathBuf| -> Result<(String, InspectReport)> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading `{}`", path.display()))?;
+        let report =
+            inspect_goo(&bytes, &opts).with_context(|| format!("parsing `{}`", path.display()))?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((name, report))
+    };
+    // A comparison inspects both files at once, one per thread; they are independent.
+    let (first, second) = std::thread::scope(|s| {
+        let other = a.compare.as_ref().map(|p| s.spawn(move || load(p)));
+        let first = load(&a.file);
+        (
+            first,
+            other.map(|h| h.join().expect("inspect thread panicked")),
+        )
+    });
+    let first = first?;
+    print_report(&first.0, &first.1, a.layers);
+    let mut undecodable = first.1.has_undecodable_layers();
+    if let Some(second) = second {
+        let second = second?;
+        println!();
+        print_report(&second.0, &second.1, a.layers);
+        println!();
+        print_comparison(&first, &second);
+        undecodable |= second.1.has_undecodable_layers();
+    }
+    if undecodable {
+        return Err(anyhow!("layers that don't decode: do not print this file"));
+    }
+    Ok(())
+}
+
+fn waits_str(w: [f32; 3]) -> String {
+    format!("{}/{}/{} s", trim(w[0]), trim(w[1]), trim(w[2]))
+}
+
+/// A number without trailing zeros (2.10 -> 2.1, 3.00 -> 3).
+fn trim(v: f32) -> String {
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn hms(secs: u32) -> String {
+    format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+}
+
+fn mirror_str(h: &oni_core::inspect::GooHeader) -> &'static str {
+    match (h.mirror_x, h.mirror_y) {
+        (false, false) => "none",
+        (true, false) => "X",
+        (false, true) => "Y",
+        (true, true) => "X+Y",
+    }
+}
+
+fn print_report(name: &str, r: &oni_core::inspect::InspectReport, all_layers: bool) {
+    let h = &r.header;
+    println!("{name}  (written by {} {})", h.software, h.software_version);
+    println!(
+        "  Printer      {}  {} x {} px, {:.1} x {:.1} um pixels, mirror {}",
+        h.printer_name,
+        h.resolution.x,
+        h.resolution.y,
+        r.pixel_mm.0 * 1000.0,
+        r.pixel_mm.1 * 1000.0,
+        mirror_str(h)
+    );
+    println!(
+        "  Layers       {} x {} um = {:.2} mm",
+        h.layer_count,
+        trim(h.layer_height_mm * 1000.0),
+        h.layer_count as f32 * h.layer_height_mm
+    );
+    println!(
+        "  Exposure     bottom {} s x {} layers, {} transition layers, normal {} s",
+        trim(h.bottom_exposure_s),
+        h.bottom_layers,
+        h.transition_layers,
+        trim(h.exposure_s)
+    );
+    if h.delay_mode_waits {
+        println!(
+            "  Waits        bottom {}, normal {}  (before lift / after lift / before cure)",
+            waits_str(h.bottom_waits_s),
+            waits_str(h.waits_s)
+        );
+    } else {
+        println!(
+            "  Waits        single light-off delay {} s",
+            trim(h.turn_off_s)
+        );
+    }
+    println!(
+        "  Motion       lift {} mm @ {}, retract {} mm @ {}",
+        trim(h.lift[0]),
+        trim(h.lift[1]),
+        trim(h.retract[0]),
+        trim(h.retract[1])
+    );
+    let aa = match h.anti_aliasing {
+        0 => "off".to_string(),
+        n => format!("x{n}"),
+    };
+    println!("  Anti-alias   {aa}");
+    println!("  Print time   {} (header)", hms(h.printing_time_s));
+    println!(
+        "  Resin        {:.2} ml cured by the layers (header says {:.2} ml)",
+        r.cured_volume_mm3 / 1000.0,
+        h.volume_mm3 / 1000.0
+    );
+
+    // Per-layer table: consecutive layers with identical parameters collapse into one row.
+    println!("  Layer table  exposure, then waits before lift / after lift / before cure");
+    let mut groups: Vec<(u32, u32, f32, [f32; 3])> = Vec::new();
+    for l in &r.layers {
+        match groups.last_mut() {
+            Some(g) if !all_layers && g.2 == l.exposure_s && g.3 == l.waits_s => g.1 = l.index,
+            _ => groups.push((l.index, l.index, l.exposure_s, l.waits_s)),
+        }
+    }
+    let shown = if all_layers { groups.len() } else { 16 };
+    for (a, b, e, w) in groups.iter().take(shown) {
+        let range = if a == b {
+            a.to_string()
+        } else {
+            format!("{a}-{b}")
+        };
+        println!("    {range:>11}  {:>7} s  {}", trim(*e), waits_str(*w));
+    }
+    if groups.len() > shown {
+        println!(
+            "    ... {} more groups (--layers shows all)",
+            groups.len() - shown
+        );
+    }
+
+    // Structure every 10% of the height: how much cures and how it is split up. Low in the print
+    // the separate cross-sections are support pillars, so their count and thickness compare supports.
+    println!("  Structure    height       area mm2  sections  pillar dia (median of those < 3 mm)");
+    let n = r.layers.len();
+    for k in 0..10 {
+        let Some(l) = r.layers.get(n * k / 10) else {
+            continue;
+        };
+        let pillar = l
+            .median_pillar_mm
+            .map(|d| format!("{d:.2} mm"))
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "    {:>3}%  z {:>6.2} mm  {:>8.1}  {:>8}  {pillar}",
+            k * 10,
+            l.z_mm,
+            l.cured_area_mm2,
+            l.cross_sections
+        );
+    }
+    match &r.islands {
+        Some(s) if s.is_empty() => println!("  Islands      none"),
+        Some(s) => {
+            println!(
+                "  Islands      {} (+{} specks): material with nothing beneath it",
+                s.islands.len(),
+                s.specks
+            );
+            for i in s.islands.iter().take(5) {
+                println!(
+                    "    layer {} (z {:.2} mm) at ({:.1}, {:.1}) mm, {:.3} mm2",
+                    i.layer,
+                    i.z_um as f32 / 1000.0,
+                    i.pos_mm.x,
+                    i.pos_mm.y,
+                    i.area_mm2
+                );
+            }
+        }
+        None => println!("  Islands      not scanned"),
+    }
+    if r.problems.is_empty() {
+        println!(
+            "  Integrity    all {} layers decode, checksums match, every layer fills the panel",
+            r.layers.len()
+        );
+    } else {
+        println!("  Problems");
+        for p in &r.problems {
+            println!("    ! {p}");
+        }
+    }
+}
+
+fn print_comparison(
+    (an, a): &(String, oni_core::inspect::InspectReport),
+    (bn, b): &(String, oni_core::inspect::InspectReport),
+) {
+    println!("Comparison   {an}  vs  {bn}");
+    let (ha, hb) = (&a.header, &b.header);
+    let row = |label: &str, x: String, y: String| {
+        let mark = if x == y { " " } else { "!" };
+        println!("  {mark} {label:<18} {x:<26} {y}");
+    };
+    let res = |h: &oni_core::inspect::GooHeader| format!("{}x{}", h.resolution.x, h.resolution.y);
+    let lift =
+        |h: &oni_core::inspect::GooHeader| format!("{} mm @ {}", trim(h.lift[0]), trim(h.lift[1]));
+    row("resolution", res(ha), res(hb));
+    row("mirror", mirror_str(ha).into(), mirror_str(hb).into());
+    row(
+        "layer height um",
+        trim(ha.layer_height_mm * 1000.0),
+        trim(hb.layer_height_mm * 1000.0),
+    );
+    row(
+        "layers",
+        ha.layer_count.to_string(),
+        hb.layer_count.to_string(),
+    );
+    row(
+        "bottom layers",
+        ha.bottom_layers.to_string(),
+        hb.bottom_layers.to_string(),
+    );
+    row(
+        "transition layers",
+        ha.transition_layers.to_string(),
+        hb.transition_layers.to_string(),
+    );
+    row(
+        "bottom exposure s",
+        trim(ha.bottom_exposure_s),
+        trim(hb.bottom_exposure_s),
+    );
+    row(
+        "normal exposure s",
+        trim(ha.exposure_s),
+        trim(hb.exposure_s),
+    );
+    row(
+        "bottom waits",
+        waits_str(ha.bottom_waits_s),
+        waits_str(hb.bottom_waits_s),
+    );
+    row("normal waits", waits_str(ha.waits_s), waits_str(hb.waits_s));
+    row("lift", lift(ha), lift(hb));
+    row(
+        "anti-alias",
+        ha.anti_aliasing.to_string(),
+        hb.anti_aliasing.to_string(),
+    );
+    row(
+        "print time",
+        hms(ha.printing_time_s),
+        hms(hb.printing_time_s),
+    );
+    row(
+        "resin ml (layers)",
+        format!("{:.2}", a.cured_volume_mm3 / 1000.0),
+        format!("{:.2}", b.cured_volume_mm3 / 1000.0),
+    );
+    // A mirror in X vs one in Y is not a disagreement about chirality: the two images differ by a
+    // 180° rotation, so neither prints a mirror image. Only "none" vs a flip would.
+    if (ha.mirror_x || ha.mirror_y) != (hb.mirror_x || hb.mirror_y) {
+        println!(
+            "    note: one file is mirrored and the other is not; one of them prints mirror-imaged"
+        );
+    }
+
+    // What the machine does per layer, for every layer both files have.
+    let common = a.layers.len().min(b.layers.len());
+    let diffs: Vec<usize> = (0..common)
+        .filter(|&i| {
+            let (x, y) = (&a.layers[i], &b.layers[i]);
+            (x.exposure_s - y.exposure_s).abs() > 1e-3
+                || x.waits_s
+                    .iter()
+                    .zip(&y.waits_s)
+                    .any(|(p, q)| (p - q).abs() > 1e-3)
+        })
+        .collect();
+    if diffs.is_empty() {
+        println!("  Layer table: identical exposure and waits on all {common} common layers");
+    } else {
+        println!(
+            "  Layer table: {} of {common} common layers differ; the first:",
+            diffs.len()
+        );
+        for &i in diffs.iter().take(8) {
+            let (x, y) = (&a.layers[i], &b.layers[i]);
+            println!(
+                "    layer {i:>5}: {} s {}   vs   {} s {}",
+                trim(x.exposure_s),
+                waits_str(x.waits_s),
+                trim(y.exposure_s),
+                waits_str(y.waits_s)
+            );
+        }
+    }
+    let islands = |r: &oni_core::inspect::InspectReport| {
+        r.islands
+            .as_ref()
+            .map(|s| format!("{} (+{} specks)", s.islands.len(), s.specks))
+            .unwrap_or_else(|| "not scanned".into())
+    };
+    println!("  Islands:     {}   vs   {}", islands(a), islands(b));
+    if ha.layer_count != hb.layer_count {
+        println!(
+            "  Note: {} vs {} layers, so the model sits or is oriented differently; compare the \
+             structure tables by height rather than layer by layer.",
+            ha.layer_count, hb.layer_count
+        );
+    }
+}
+
 fn prepare_group(models: &mut [PositionedModel], printer: &PrinterProfile) {
     let mut combined: Option<Aabb> = None;
     for m in models.iter() {

@@ -67,9 +67,14 @@ base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, b
 # `light_off_delay_s` is the pause *before* curing: the community uses 1 s across every variant and
 # so does Elegoo's own reference file — we had 0.5 s.
 #
-# NOTE: the community profiles also set **bottom-specific waits** (the 30 µm one rests 40 s before
-# each burn-in layer). `PrintSettings` has one set of rests for all layers, so only the normal-layer
-# values survive here — a real gap worth closing.
+# The community profiles also set **bottom-specific waits** (`bottom_waits`: the settle before each
+# burn-in exposure is what lets resin flow back under a large flat first layer, i.e. adhesion). The
+# 35 µm entry carries them, read straight from a `.goo` Lychee exported with that exact profile
+# (`feedback-data/Cali-Dragon_v1.goo`: same 2.1 / 30 s exposures, 5 bottom and 6 transition layers,
+# same 0.5 / 0 / 1 s normal waits; bottom waits 3 / 0 / 3 s). The 50 µm entry has no such file
+# behind it, so it **carries the 35 µm values over** (user decision, 2026-10-16): same resin, printer
+# and community, and the burn-in settle is about resin flowing back under the plate, not layer
+# height. An estimate, not a reading: replace it if a Lychee export of the 50 µm profile turns up.
 
 [[resins]]
 # 500+ users, 13+ approvals, 100+ prints — the best-evidenced profile in the bundle.
@@ -80,7 +85,7 @@ color = "Black"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
 provenance = "community"
-base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.5, bottom_s = 35.0, transition_layers = 8, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.0, rest_after_lift_s = 0.0 } }
+base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.5, bottom_s = 35.0, transition_layers = 8, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.0, rest_after_lift_s = 0.0 }, bottom_waits = { rest_before_lift_s = 3.0, rest_after_lift_s = 0.0, light_off_delay_s = 3.0 } }
 
 [[resins]]
 # 5+ users, 10+ prints. Less evidence behind it than the 50 µm entry above, but it is still the only
@@ -94,7 +99,7 @@ color = "Black"
 tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
 provenance = "community"
-base = { layer_height_um = 35, bottom_layers = 5, exposure = { normal_s = 2.1, bottom_s = 30.0, transition_layers = 6, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.5, rest_after_lift_s = 0.0 } }
+base = { layer_height_um = 35, bottom_layers = 5, exposure = { normal_s = 2.1, bottom_s = 30.0, transition_layers = 6, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.5, rest_after_lift_s = 0.0 }, bottom_waits = { rest_before_lift_s = 3.0, rest_after_lift_s = 0.0, light_off_delay_s = 3.0 } }
 
 [[resins]]
 meta = { id = "sunlu/water-washable-grey", schema_version = 1, name = "SUNLU Water-Washable Grey — 50 µm", short_name = "sunlu-water-washable-grey", source = "bundled", license = "CC0-1.0" }

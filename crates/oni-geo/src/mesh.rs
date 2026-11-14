@@ -2,6 +2,7 @@
 //! Triangle meshes and axis-aligned bounding boxes.
 
 use glam::{Mat4, Vec3};
+use std::sync::OnceLock;
 
 /// A single triangle with its (geometric) face normal.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,14 +57,50 @@ impl Triangle {
 }
 
 /// A triangle-soup mesh (as produced by STL).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Mesh {
     pub triangles: Vec<Triangle>,
+    /// Cached answer to [`Mesh::is_consistently_wound`]. Finding it needs a weld + adjacency pass,
+    /// and the slicer asks every time it is built, so it is computed once per mesh.
+    ///
+    /// Meshes are immutable once shared (see `PositionedModel`), which is what keeps this valid.
+    /// Code that edits `triangles` in place on a mesh that may already have been asked must build a
+    /// new mesh with [`Mesh::new`] instead.
+    wound: OnceLock<bool>,
+}
+
+/// Two meshes are equal when their triangles are; whether the winding answer happens to be cached
+/// yet says nothing about the geometry.
+impl PartialEq for Mesh {
+    fn eq(&self, other: &Self) -> bool {
+        self.triangles == other.triangles
+    }
 }
 
 impl Mesh {
     pub fn new(triangles: Vec<Triangle>) -> Self {
-        Self { triangles }
+        Self {
+            triangles,
+            wound: OnceLock::new(),
+        }
+    }
+
+    /// Whether every pair of neighbouring faces agrees on which side is outside (no flipped
+    /// faces). Computed on first use and cached.
+    ///
+    /// This decides how the slicer fills the mesh. A consistently wound mesh is filled by
+    /// **winding number**, so shells that overlap or sit inside one another union into solid
+    /// material. A mesh with flipped faces has no trustworthy winding number, so it falls back to
+    /// an even-odd fill, which needs no orientation at all (see `oni_slice::CpuSlicer`).
+    pub fn is_consistently_wound(&self) -> bool {
+        *self
+            .wound
+            .get_or_init(|| crate::repair::consistently_wound(self))
+    }
+
+    /// Record the winding answer when a pass that already welded the mesh found it for free.
+    pub(crate) fn seed_consistently_wound(&self, consistent: bool) {
+        let _ = self.wound.set(consistent);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -90,6 +127,8 @@ impl Mesh {
     pub fn transformed(&self, m: &Mat4) -> Mesh {
         Mesh {
             triangles: self.triangles.iter().map(|t| t.transformed(m)).collect(),
+            // An affine map keeps neighbours agreeing (a mirror flips every face together).
+            wound: self.wound.clone(),
         }
     }
 

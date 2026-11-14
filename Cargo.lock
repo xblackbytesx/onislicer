@@ -2136,6 +2136,7 @@ dependencies = [
  "oni-profiles",
  "oni-slice",
  "oni-types",
+ "rayon",
  "thiserror 2.0.21",
 ]
 
