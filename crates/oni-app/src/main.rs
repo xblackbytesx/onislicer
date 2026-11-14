@@ -4758,6 +4758,7 @@ impl App {
                             dir: h.dir.to_array(),
                             radius_mm: h.radius_mm,
                             length_mm: h.length_mm,
+                            through_wall: false,
                         })
                         .collect(),
                     // Persist generated supports as the resolved set (the cached mesh is dropped via

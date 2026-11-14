@@ -1,0 +1,1117 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::*;
+use glam::Vec3;
+use oni_geo::support::{ManualSupport, SupportEdits};
+use oni_geo::Primitive;
+
+/// An editor with automatic checks off, for tests about edits and builds: `take_work` then
+/// returns exactly the hollowing and support work.
+fn builds_only() -> Editor {
+    let mut e = Editor::new();
+    e.set_auto_check(false);
+    e
+}
+
+/// A Saturn 4 Ultra 12K panel at 50 µm layers.
+fn grid() -> PrintGrid {
+    PrintGrid {
+        pixel_um: (19.0, 24.0),
+        layer_height_um: 50,
+        plate_origin_mm: glam::Vec2::ZERO,
+    }
+}
+
+/// A table: a slab on one central leg, standing on the plate. Its corners hang in the air at
+/// the layer the slab starts, but they are joined to the leg there, so nothing is detached.
+/// With `floater`, a separate block hovers beside it: a true island.
+fn table(floater: bool) -> oni_geo::Mesh {
+    use glam::Mat4;
+    let part = |size: Vec3, at: Vec3| {
+        Primitive::Cube
+            .build(1.0)
+            .transformed(&(Mat4::from_translation(at) * Mat4::from_scale(size)))
+            .triangles
+    };
+    let mut tris = part(Vec3::new(4.0, 4.0, 10.0), Vec3::new(0.0, 0.0, 5.0));
+    tris.extend(part(Vec3::new(16.0, 16.0, 2.0), Vec3::new(0.0, 0.0, 11.0)));
+    if floater {
+        tris.extend(part(Vec3::new(3.0, 3.0, 2.0), Vec3::new(0.0, 14.0, 6.0)));
+    }
+    oni_geo::Mesh::new(tris)
+}
+
+fn cube(editor: &mut Editor) -> ObjectId {
+    editor
+        .add_mesh("cube", Primitive::Cube.build(20.0), Placement::default())
+        .unwrap()
+}
+
+fn ball(editor: &mut Editor) -> ObjectId {
+    let placement = Placement {
+        pos_mm: [50.0, 50.0, 0.0],
+        ..Placement::default()
+    };
+    editor
+        .add_mesh("ball", Primitive::Sphere.build(20.0), placement)
+        .unwrap()
+}
+
+fn moved(editor: &Editor, id: ObjectId, f: impl FnOnce(&mut Placement)) -> Command {
+    let mut p = editor.scene().get(id).unwrap().placement();
+    f(&mut p);
+    Command::SetPlacement(id, p)
+}
+
+/// Work and its results cross threads in every real host.
+#[test]
+fn work_can_be_sent_to_another_thread() {
+    fn is_send<T: Send>() {}
+    is_send::<Work>();
+    is_send::<WorkResult>();
+}
+
+#[test]
+fn add_remove_undo_redo() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    let b = cube(&mut e);
+    assert_eq!(e.scene().objects().len(), 2);
+    e.apply(Command::Remove(a)).unwrap();
+    assert!(e.scene().get(a).is_none());
+    assert!(e.undo());
+    assert_eq!(
+        e.scene().index_of(a),
+        Some(0),
+        "back in its old list position"
+    );
+    assert!(e.undo());
+    assert!(e.scene().get(b).is_none());
+    assert!(e.redo());
+    assert!(
+        e.scene().get(b).is_some(),
+        "redo brings back the same object, same id"
+    );
+    assert!(e.redo() && !e.can_redo());
+    assert!(e.scene().get(a).is_none());
+}
+
+/// An id handed to a background job must never come to mean a different object, even when the
+/// object it named was undone away and something else added.
+#[test]
+fn ids_are_not_reused_after_undo() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.undo();
+    let b = cube(&mut e);
+    assert_ne!(a, b);
+}
+
+#[test]
+fn a_new_edit_discards_the_redo_branch() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.apply(Command::Rename(a, "one".into())).unwrap();
+    e.undo();
+    e.apply(Command::Rename(a, "two".into())).unwrap();
+    assert!(!e.can_redo());
+    assert_eq!(e.scene().get(a).unwrap().name(), "two");
+}
+
+#[test]
+fn commands_that_change_nothing_leave_no_undo_step() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.mark_saved();
+    let p = e.scene().get(a).unwrap().placement();
+    e.apply(Command::SetPlacement(a, p)).unwrap();
+    e.apply(Command::SetLocked(a, false)).unwrap();
+    e.apply(Command::ClearSupports(a)).unwrap();
+    assert!(!e.has_unsaved_changes());
+    e.undo();
+    assert!(
+        e.scene().is_empty(),
+        "the only step on the stack was the Add"
+    );
+}
+
+#[test]
+fn a_failed_command_changes_nothing() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.mark_saved();
+    let gone = ObjectId(999);
+    assert_eq!(
+        e.apply(Command::Remove(gone)).err(),
+        Some(CommandError::NoSuchObject(gone))
+    );
+    let nan = moved(&e, a, |p| p.pos_mm[0] = f32::NAN);
+    assert!(matches!(e.apply(nan), Err(CommandError::Invalid(_))));
+    assert!(matches!(
+        e.apply(Command::SetHollow(a, Some(-1.0))),
+        Err(CommandError::Invalid(_))
+    ));
+    assert!(matches!(
+        e.apply(Command::Rename(a, "   ".into())),
+        Err(CommandError::Invalid(_))
+    ));
+    assert!(!e.has_unsaved_changes());
+}
+
+#[test]
+fn a_locked_object_cannot_be_moved() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.apply(Command::SetLocked(a, true)).unwrap();
+    let cmd = moved(&e, a, |p| p.pos_mm[0] = 30.0);
+    assert_eq!(e.apply(cmd).err(), Some(CommandError::Locked(a)));
+    assert_eq!(e.scene().get(a).unwrap().placement().pos_mm[0], 0.0);
+}
+
+#[test]
+fn scale_is_clamped_to_the_allowed_range() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    let cmd = moved(&e, a, |p| p.scale_pct = [0.0, 100.0, 1.0e9]);
+    e.apply(cmd).unwrap();
+    let s = e.scene().get(a).unwrap().placement().scale_pct;
+    assert_eq!(s, [SCALE_MIN_PCT, 100.0, SCALE_MAX_PCT]);
+}
+
+/// A drag changes the placement every frame; the user made one move.
+#[test]
+fn a_transaction_is_one_undo_step() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.begin();
+    for x in 1..=30 {
+        let cmd = moved(&e, a, |p| p.pos_mm[0] = x as f32);
+        e.apply(cmd).unwrap();
+    }
+    e.commit();
+    assert_eq!(e.scene().get(a).unwrap().placement().pos_mm[0], 30.0);
+    e.undo();
+    assert_eq!(e.scene().get(a).unwrap().placement().pos_mm[0], 0.0);
+    e.undo();
+    assert!(e.scene().is_empty());
+}
+
+#[test]
+fn a_cancelled_transaction_restores_the_scene() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.begin();
+    let cmd = moved(&e, a, |p| p.rot_deg[2] = 45.0);
+    e.apply(cmd).unwrap();
+    e.cancel();
+    assert_eq!(e.scene().get(a).unwrap().placement(), Placement::default());
+    e.undo();
+    assert!(
+        e.scene().is_empty(),
+        "the cancelled drag left no step behind"
+    );
+}
+
+#[test]
+fn unsaved_changes_follow_the_history() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    assert!(e.has_unsaved_changes());
+    e.mark_saved();
+    e.apply(Command::Rename(a, "renamed".into())).unwrap();
+    assert!(e.has_unsaved_changes());
+    e.undo();
+    assert!(!e.has_unsaved_changes(), "back at the saved state");
+    e.redo();
+    assert!(e.has_unsaved_changes());
+}
+
+#[test]
+fn selection_is_restored_by_undo_and_never_dangles() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    let b = cube(&mut e);
+    e.select(Some(b));
+    e.apply(Command::Remove(b)).unwrap();
+    e.select(Some(b));
+    assert_eq!(e.selection(), None, "cannot select what is not there");
+    e.select(Some(a));
+    e.undo();
+    assert_eq!(e.selection(), Some(b), "as it was before the removal");
+}
+
+#[test]
+fn hollowing_is_requested_once_and_lands() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    assert_eq!(
+        e.scene().get(a).unwrap().hollow_state(),
+        HollowState::Pending
+    );
+    assert!(!e.is_settled());
+    let mut work = e.take_work();
+    assert_eq!(work.len(), 1);
+    assert!(e.take_work().is_empty(), "already handed out");
+    let d = e.deliver(work.pop().unwrap().run());
+    assert!(matches!(d, Delivery::Hollowed { wall_mm, .. } if wall_mm == 2.0));
+    let o = e.scene().get(a).unwrap();
+    assert!(o.hollow_shell().is_some());
+    assert!(o.positioned_for_slice().hollow_shell.is_some());
+    assert!(e.is_settled());
+    assert!(e.take_work().is_empty());
+}
+
+/// The shell is carved in the mesh's own frame: moving and rotating keep it, scaling does not.
+#[test]
+fn a_shell_survives_a_move_but_not_a_scale() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    e.run_to_completion();
+    let cmd = moved(&e, a, |p| {
+        p.pos_mm = [40.0, 10.0, 0.0];
+        p.rot_deg = [30.0, 0.0, 15.0];
+    });
+    e.apply(cmd).unwrap();
+    assert!(e.scene().get(a).unwrap().hollow_shell().is_some());
+    assert!(e.take_work().is_empty());
+
+    let cmd = moved(&e, a, |p| p.scale_pct = [150.0; 3]);
+    e.apply(cmd).unwrap();
+    let o = e.scene().get(a).unwrap();
+    assert_eq!(o.hollow_state(), HollowState::Pending);
+    assert!(
+        o.hollow_shell().is_none(),
+        "the old wall is the wrong thickness now"
+    );
+    assert_eq!(e.run_to_completion().len(), 1);
+    assert!(e.scene().get(a).unwrap().hollow_shell().is_some());
+}
+
+/// A result for inputs that changed while it was computing must not land.
+#[test]
+fn a_stale_hollow_result_is_dropped_and_the_work_reissued() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    let old = e.take_work().pop().unwrap();
+    e.apply(Command::SetHollow(a, Some(3.0))).unwrap();
+    let new = e.take_work();
+    assert_eq!(new.len(), 1, "the new wall needs its own run");
+    assert_eq!(e.deliver(old.run()), Delivery::Stale);
+    assert_eq!(
+        e.scene().get(a).unwrap().hollow_state(),
+        HollowState::Pending
+    );
+    for w in new {
+        assert!(matches!(e.deliver(w.run()), Delivery::Hollowed { wall_mm, .. } if wall_mm == 3.0));
+    }
+}
+
+#[test]
+fn a_result_for_a_removed_object_is_dropped() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    let work = e.take_work().pop().unwrap();
+    e.apply(Command::Remove(a)).unwrap();
+    assert_eq!(e.deliver(work.run()), Delivery::Stale);
+}
+
+#[test]
+fn too_thin_to_hollow_is_reported_and_not_retried() {
+    let mut e = builds_only();
+    let a = e
+        .add_mesh("chip", Primitive::Cube.build(2.0), Placement::default())
+        .unwrap();
+    e.apply(Command::SetHollow(a, Some(5.0))).unwrap();
+    let d = e.run_to_completion();
+    assert_eq!(
+        d,
+        vec![Delivery::TooThinToHollow {
+            id: a,
+            wall_mm: 5.0
+        }]
+    );
+    assert_eq!(
+        e.scene().get(a).unwrap().hollow_state(),
+        HollowState::TooThin
+    );
+    assert!(e.is_settled());
+}
+
+#[test]
+fn making_solid_again_drops_the_shell() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    e.run_to_completion();
+    e.apply(Command::SetHollow(a, None)).unwrap();
+    assert_eq!(e.scene().get(a).unwrap().hollow_state(), HollowState::Solid);
+    assert!(e.is_settled());
+    e.undo();
+    assert!(
+        e.scene().get(a).unwrap().hollow_shell().is_some(),
+        "undo brings the built shell back with it, no recompute"
+    );
+}
+
+/// A channel through the wall is sized from the wall as it is now, so stretching the model (which
+/// thickens the wall along that axis) can never leave it stopping short of the cavity.
+#[test]
+fn a_through_wall_drain_tracks_the_wall_and_the_scale() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    let hole = DrainHoleLocal {
+        point: Vec3::new(0.0, 0.0, -10.0),
+        dir: Vec3::Z,
+        radius_mm: 1.0,
+        depth: DrainDepth::ThroughWall,
+    };
+    e.apply(Command::AddDrainHole(a, hole)).unwrap();
+    let length = |e: &Editor| {
+        let h = e.scene().get(a).unwrap().world_drain_holes()[0];
+        (h.b - h.a).length() - 0.5
+    };
+    assert!((length(&e) - (DEFAULT_WALL_MM + DRAIN_PENETRATION_MM)).abs() < 1e-3);
+    e.apply(Command::SetHollow(a, Some(3.0))).unwrap();
+    assert!((length(&e) - (3.0 + DRAIN_PENETRATION_MM)).abs() < 1e-3);
+    let cmd = moved(&e, a, |p| p.scale_pct = [100.0, 100.0, 200.0]);
+    e.apply(cmd).unwrap();
+    assert!((length(&e) - (6.0 + DRAIN_PENETRATION_MM)).abs() < 1e-3);
+    e.apply(Command::RemoveDrainHole(a, 0)).unwrap();
+    assert!(e.scene().get(a).unwrap().drain_holes().is_empty());
+}
+
+#[test]
+fn generating_supports_lifts_the_object_and_lands() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    let lift = e.scene().get(a).unwrap().support_cfg().lift_mm;
+    assert!(lift > 0.0);
+    let z0 = e.scene().get(a).unwrap().transform().w_axis.z;
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let o = e.scene().get(a).unwrap();
+    assert!(o.supports_on() && o.supports_pending() && o.supports().is_none());
+    assert!(
+        (o.transform().w_axis.z - z0 - lift).abs() < 1e-4,
+        "already floating"
+    );
+    let d = e.run_to_completion();
+    assert!(matches!(d[..], [Delivery::Supported { supports, .. }] if supports > 0));
+    let o = e.scene().get(a).unwrap();
+    assert!(!o.supports_pending());
+    assert!(o.positioned_for_slice().supports.is_some());
+    assert!(e.is_settled());
+}
+
+/// Sliding or spinning the object carries its supports along; nothing is recomputed.
+#[test]
+fn supports_follow_a_slide_and_a_spin() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    let before = e
+        .scene()
+        .get(a)
+        .unwrap()
+        .supports()
+        .unwrap()
+        .structure
+        .clone();
+    let cmd = moved(&e, a, |p| {
+        p.pos_mm[0] += 10.0;
+        p.pos_mm[1] -= 4.0;
+    });
+    e.apply(cmd).unwrap();
+    let after = e
+        .scene()
+        .get(a)
+        .unwrap()
+        .supports()
+        .unwrap()
+        .structure
+        .clone();
+    assert!(e.take_work().is_empty());
+    assert_eq!(before.tips.len(), after.tips.len());
+    for (b, a) in before.tips.iter().zip(&after.tips) {
+        assert!((a.contact - b.contact - Vec3::new(10.0, -4.0, 0.0)).length() < 1e-3);
+    }
+    for (b, a) in before.pillars.iter().zip(&after.pillars) {
+        assert!((a.base.z - b.base.z).abs() < 1e-4, "feet stay on the plate");
+    }
+    // A spin about the vertical axis keeps them too, turned about the object.
+    let cmd = moved(&e, a, |p| p.rot_deg[2] = 90.0);
+    e.apply(cmd).unwrap();
+    assert!(e.scene().get(a).unwrap().supports().is_some());
+    assert!(e.take_work().is_empty());
+    // Undo returns the supports to where they stood, sharing the earlier structure.
+    e.undo();
+    e.undo();
+    let back = e
+        .scene()
+        .get(a)
+        .unwrap()
+        .supports()
+        .unwrap()
+        .structure
+        .clone();
+    assert!((back.tips[0].contact - before.tips[0].contact).length() < 1e-5);
+}
+
+/// A tilt, a scale or a change in height makes the supports wrong: they go, and new ones are owed.
+#[test]
+fn supports_are_regenerated_after_a_tilt_scale_or_height_change() {
+    let edits: [fn(&mut Placement); 3] = [
+        |p| p.rot_deg[0] = 25.0,
+        |p| p.scale_pct = [120.0; 3],
+        |p| p.pos_mm[2] = 3.0,
+    ];
+    for edit in edits {
+        let mut e = builds_only();
+        let a = ball(&mut e);
+        e.apply(Command::GenerateSupports(a)).unwrap();
+        e.run_to_completion();
+        let cmd = moved(&e, a, edit);
+        e.apply(cmd).unwrap();
+        let o = e.scene().get(a).unwrap();
+        assert!(o.supports().is_none() && o.supports_pending() && o.supports_on());
+        assert!(
+            o.lift_mm() > 0.0,
+            "it stays floating while the new supports generate"
+        );
+        let d = e.run_to_completion();
+        assert!(matches!(d[..], [Delivery::Supported { .. }]));
+        assert!(e.is_settled());
+    }
+}
+
+/// During a drag the supports are left alone, and nothing is computed, until the drag ends.
+#[test]
+fn a_drag_computes_nothing_until_it_ends() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    e.begin();
+    for deg in [5.0, 10.0, 15.0] {
+        let cmd = moved(&e, a, |p| p.rot_deg[0] = deg);
+        e.apply(cmd).unwrap();
+        assert!(e.take_work().is_empty());
+        assert!(!e.is_settled());
+        assert!(e.scene().get(a).unwrap().supports().is_some());
+    }
+    e.commit();
+    assert_eq!(
+        e.take_work().len(),
+        1,
+        "one generation for where the drag ended"
+    );
+}
+
+/// The object slid while its supports were computing: the result is still right, just elsewhere.
+#[test]
+fn a_result_for_an_object_that_slid_meanwhile_is_carried_along() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let work = e.take_work().pop().unwrap();
+    let cmd = moved(&e, a, |p| p.pos_mm[0] += 25.0);
+    e.apply(cmd).unwrap();
+    assert!(e.take_work().is_empty(), "the run in flight still serves");
+    assert!(matches!(e.deliver(work.run()), Delivery::Supported { .. }));
+    let o = e.scene().get(a).unwrap();
+    let centre = o.transform().transform_point3(Vec3::ZERO);
+    let tips = &o.supports().unwrap().structure.tips;
+    let mean_x = tips.iter().map(|t| t.contact.x).sum::<f32>() / tips.len() as f32;
+    assert!(
+        (mean_x - centre.x).abs() < 1.0,
+        "supports sit under the moved object"
+    );
+}
+
+#[test]
+fn a_result_for_an_object_that_tilted_meanwhile_is_dropped() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let work = e.take_work().pop().unwrap();
+    let cmd = moved(&e, a, |p| p.rot_deg[1] = 40.0);
+    e.apply(cmd).unwrap();
+    assert_eq!(e.deliver(work.run()), Delivery::Stale);
+    assert!(e.scene().get(a).unwrap().supports().is_none());
+    assert_eq!(e.take_work().len(), 1, "owed again for the tilted pose");
+}
+
+/// Undoing Generate removes the supports and the lift; a run still in flight for the undone state
+/// must not bring them back.
+#[test]
+fn undoing_generate_cannot_be_overtaken_by_a_late_result() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    let z0 = e.scene().get(a).unwrap().transform().w_axis.z;
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let work = e.take_work().pop().unwrap();
+    e.undo();
+    assert_eq!(e.deliver(work.run()), Delivery::Stale);
+    let o = e.scene().get(a).unwrap();
+    assert!(!o.supports_on() && o.supports().is_none());
+    assert_eq!(o.transform().w_axis.z, z0);
+    assert!(e.is_settled());
+    // Redo asks again: the generation is owed for that state.
+    e.redo();
+    assert!(matches!(
+        e.run_to_completion()[..],
+        [Delivery::Supported { .. }]
+    ));
+}
+
+/// Editing one support re-routes on the detection already done, which is what keeps a click in
+/// the editor instant.
+#[test]
+fn a_manual_edit_reuses_the_detection_session() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let cold = e.take_work().pop().unwrap();
+    assert!(!cold.is_quick());
+    e.deliver(cold.run());
+    let n = e
+        .scene()
+        .get(a)
+        .unwrap()
+        .supports()
+        .unwrap()
+        .structure
+        .tips
+        .len();
+
+    let edits = SupportEdits {
+        added: vec![ManualSupport {
+            pos: Vec3::new(9.0, 0.0, 0.0),
+            strength: None,
+            depth_mm: None,
+        }],
+        ..SupportEdits::default()
+    };
+    e.apply(Command::SetSupportEdits(a, edits)).unwrap();
+    let warm = e.take_work().pop().unwrap();
+    assert!(warm.is_quick());
+    e.deliver(warm.run());
+    let m = e
+        .scene()
+        .get(a)
+        .unwrap()
+        .supports()
+        .unwrap()
+        .structure
+        .tips
+        .len();
+    assert_eq!(
+        m,
+        n + 1,
+        "the manual support was added to the automatic set"
+    );
+}
+
+#[test]
+fn clearing_supports_seats_the_object_and_forgets_the_edits() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    let z0 = e.scene().get(a).unwrap().transform().w_axis.z;
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    e.apply(Command::ClearSupports(a)).unwrap();
+    let o = e.scene().get(a).unwrap();
+    assert!(!o.supports_on() && o.supports().is_none());
+    assert_eq!(o.transform().w_axis.z, z0);
+    assert_eq!(*o.support_edits(), SupportEdits::default());
+    assert!(e.is_settled());
+}
+
+/// A repaired mesh is a different surface: hollowing and supports are rebuilt for it, because the
+/// user's intent (hollow, supported) has not changed.
+#[test]
+fn replacing_the_mesh_rebuilds_what_was_built_from_it() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    let asset = std::sync::Arc::new(MeshAsset::new(Primitive::Sphere.build(24.0)));
+    e.apply(Command::ReplaceMesh(a, asset)).unwrap();
+    let o = e.scene().get(a).unwrap();
+    assert_eq!(o.hollow_state(), HollowState::Pending);
+    assert!(o.supports().is_none() && o.supports_pending());
+    let d = e.run_to_completion();
+    assert_eq!(d.len(), 2);
+    assert!(e.is_settled());
+}
+
+#[test]
+fn a_new_project_starts_clean() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    e.select(Some(a));
+    e.reset();
+    assert!(e.scene().is_empty() && !e.can_undo() && !e.has_unsaved_changes());
+    assert_eq!(e.selection(), None);
+}
+
+/// Checks wait for the geometry to be final, then run without being asked.
+#[test]
+fn checks_run_once_the_builds_have_landed() {
+    let mut e = Editor::new();
+    let a = cube(&mut e);
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    let work = e.take_work();
+    assert!(
+        matches!(work[..], [Work::Hollow(_)]),
+        "no point checking a model whose shell is still coming"
+    );
+    let mut work = work;
+    e.deliver(work.pop().unwrap().run());
+    let checks = e.take_work();
+    assert!(
+        matches!(checks[..], [Work::Voids(_)]),
+        "no print grid, so no scan"
+    );
+    assert!(!e.is_checked());
+    for w in checks {
+        assert!(w.is_check());
+        e.deliver(w.run());
+    }
+    assert!(e.is_checked());
+    assert!(e.take_work().is_empty());
+}
+
+/// A sealed hollow cube is the textbook resin trap; drilling a drain hole clears it.
+#[test]
+fn a_sealed_hollow_is_a_trap_until_it_is_drained() {
+    let mut e = Editor::new();
+    let a = cube(&mut e);
+    assert!(
+        e.scene().get(a).unwrap().voids().is_none(),
+        "not checked yet"
+    );
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    e.run_to_completion();
+    assert_eq!(e.scene().get(a).unwrap().voids().unwrap().traps.len(), 1);
+
+    let hole = DrainHoleLocal {
+        point: Vec3::new(0.0, 0.0, -10.0),
+        dir: Vec3::Z,
+        radius_mm: 1.5,
+        depth: DrainDepth::ThroughWall,
+    };
+    e.apply(Command::AddDrainHole(a, hole)).unwrap();
+    assert!(
+        e.scene().get(a).unwrap().voids().is_none(),
+        "the old finding is for a model without the hole"
+    );
+    e.run_to_completion();
+    assert!(e.scene().get(a).unwrap().voids().unwrap().traps.is_empty());
+}
+
+/// The scan runs on the printer's pixel grid and reports where a tip belongs.
+#[test]
+fn islands_are_measured_at_print_resolution() {
+    let mut e = Editor::new();
+    e.set_print_grid(Some(grid()));
+    let placement = Placement {
+        pos_mm: [60.0, 40.0, 0.0],
+        ..Placement::default()
+    };
+    let clean = e.add_mesh("table", table(false), placement).unwrap();
+    let d = e.run_to_completion();
+    assert!(d.contains(&Delivery::IslandsScanned {
+        id: clean,
+        islands: 0,
+        specks: 0
+    }));
+    assert!(e.is_checked());
+
+    e.apply(Command::ReplaceMesh(
+        clean,
+        std::sync::Arc::new(MeshAsset::new(table(true))),
+    ))
+    .unwrap();
+    assert!(
+        e.islands(clean).is_none(),
+        "a different mesh: not known yet"
+    );
+    e.run_to_completion();
+    let report = e.islands(clean).unwrap();
+    assert!(report.print_resolution);
+    assert_eq!(report.islands.len(), 1);
+    let island = report.islands[0];
+    // The floater: 3 x 3 mm, starting 5 mm up, 14 mm along +Y from the leg.
+    let t = e.scene().get(clean).unwrap().transform();
+    let expect = t.transform_point3(Vec3::new(0.0, 14.0, 5.0));
+    assert!((island.pos.truncate() - expect.truncate()).length() < 0.1);
+    assert!(
+        (island.pos.z - expect.z).abs() <= 0.051,
+        "on its first layer"
+    );
+    assert_eq!(island.layer, Some(100));
+    assert!((island.area_mm2.unwrap() - 9.0).abs() < 0.3);
+}
+
+/// Moving an object makes its findings stale (they are world positions); so does a new grid.
+#[test]
+fn findings_go_stale_with_the_object_and_the_grid() {
+    let mut e = Editor::new();
+    e.set_print_grid(Some(grid()));
+    let a = e
+        .add_mesh("table", table(true), Placement::default())
+        .unwrap();
+    e.run_to_completion();
+    assert!(e.islands(a).is_some() && e.scene().get(a).unwrap().voids().is_some());
+
+    let cmd = moved(&e, a, |p| p.pos_mm[0] = 30.0);
+    e.apply(cmd).unwrap();
+    assert!(e.islands(a).is_none() && e.scene().get(a).unwrap().voids().is_none());
+    e.undo();
+    assert!(e.islands(a).is_some(), "back where the findings were made");
+    assert!(e.take_work().is_empty());
+
+    let finer = PrintGrid {
+        layer_height_um: 35,
+        ..grid()
+    };
+    e.set_print_grid(Some(finer));
+    assert!(e.islands(a).is_none());
+    let work = e.take_work();
+    assert!(
+        matches!(work[..], [Work::Islands(..)]),
+        "voids do not depend on the grid"
+    );
+}
+
+/// A scan that was running when the object changed must not be shown for the new state.
+#[test]
+fn a_stale_scan_is_dropped() {
+    let mut e = Editor::new();
+    e.set_print_grid(Some(grid()));
+    let a = e
+        .add_mesh("table", table(true), Placement::default())
+        .unwrap();
+    let work = e.take_work();
+    let cmd = moved(&e, a, |p| p.rot_deg[2] = 30.0);
+    e.apply(cmd).unwrap();
+    for w in work {
+        assert_eq!(e.deliver(w.run()), Delivery::Stale);
+    }
+    assert!(e.islands(a).is_none());
+    assert_eq!(e.take_work().len(), 2);
+}
+
+/// Without a printer there is no pixel grid; the coarse pass stands in and says so.
+#[test]
+fn without_a_grid_the_coarse_estimate_stands_in() {
+    let mut e = Editor::new();
+    let a = e
+        .add_mesh("table", table(true), Placement::default())
+        .unwrap();
+    e.run_to_completion();
+    let report = e.islands(a).unwrap();
+    assert!(!report.print_resolution);
+    assert_eq!(report.islands.len(), 1);
+    assert_eq!(report.islands[0].layer, None);
+}
+
+/// With automatic checks off nothing is checked until asked, and one request covers the plate.
+#[test]
+fn checks_can_be_on_request_only() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    assert!(e.run_to_completion().is_empty());
+    e.request_check();
+    assert_eq!(
+        e.run_to_completion(),
+        vec![Delivery::VoidsChecked {
+            id: a,
+            traps: 0,
+            cups: 0
+        }]
+    );
+    let cmd = moved(&e, a, |p| p.pos_mm[0] = 5.0);
+    e.apply(cmd).unwrap();
+    assert!(
+        e.take_work().is_empty(),
+        "the request was served; a new change needs a new one"
+    );
+}
+
+/// Supports ground what they hold: an island with a support under it is no longer one.
+#[test]
+fn a_supported_island_is_no_longer_reported() {
+    let mut e = Editor::new();
+    e.set_print_grid(Some(grid()));
+    let a = e
+        .add_mesh("table", table(true), Placement::default())
+        .unwrap();
+    e.run_to_completion();
+    assert_eq!(e.islands(a).unwrap().islands.len(), 1);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    assert!(e.scene().get(a).unwrap().supports().is_some());
+    let report = e.islands(a).unwrap();
+    assert!(report.islands.is_empty(), "left: {:?}", report.islands);
+}
+
+/// Saving and reopening gives back the same scene: same supports where they stood, the hollow
+/// shell rebuilt from its wall, everything authored intact.
+#[test]
+fn records_round_trip_a_scene() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::Rename(a, "orb".into())).unwrap();
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let hole = DrainHoleLocal {
+        point: Vec3::new(0.0, 0.0, -10.0),
+        dir: Vec3::Z,
+        radius_mm: 1.0,
+        depth: DrainDepth::ThroughWall,
+    };
+    e.apply(Command::AddDrainHole(a, hole)).unwrap();
+    e.apply(Command::SetLocked(a, true)).unwrap();
+    e.run_to_completion();
+    let before = e.scene().get(a).unwrap().clone();
+    let records = e.scene().records();
+    assert!(records[0].supports.is_some());
+
+    let mut f = builds_only();
+    let ids = f.load(records);
+    assert!(!f.has_unsaved_changes() && !f.can_undo());
+    let o = f.scene().get(ids[0]).unwrap();
+    assert_eq!(o.name(), "orb");
+    assert!(o.locked());
+    assert_eq!(o.placement(), before.placement());
+    assert_eq!(o.drain_holes(), before.drain_holes());
+    assert!((o.transform().w_axis - before.transform().w_axis).length() < 1e-5);
+    // Supports are there at once, realized, exactly where they were.
+    let (was, now) = (before.supports().unwrap(), o.supports().unwrap());
+    assert_eq!(was.structure.tips.len(), now.structure.tips.len());
+    assert_eq!(was.structure.solids.len(), now.structure.solids.len());
+    assert!((was.structure.tips[0].contact - now.structure.tips[0].contact).length() < 1e-5);
+    assert!(!o.supports_pending());
+    // The shell is owed, and nothing else.
+    assert_eq!(o.hollow_state(), HollowState::Pending);
+    let d = f.run_to_completion();
+    assert!(matches!(d[..], [Delivery::Hollowed { .. }]));
+    assert!(f.is_settled());
+}
+
+/// Supports still generating are not stored half-done.
+#[test]
+fn a_record_omits_supports_that_are_not_in_place() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    assert!(e.scene().records()[0].supports.is_none());
+    e.run_to_completion();
+    assert!(e.scene().records()[0].supports.is_some());
+}
+
+/// A record from a damaged or hostile file is pulled into range, not trusted.
+#[test]
+fn loading_forces_values_into_range() {
+    let mut r = ObjectRecord::new("bad", Primitive::Cube.build(10.0));
+    r.placement.scale_pct = [1.0e12, 100.0, 100.0];
+    r.hollow_wall_mm = Some(f32::NAN);
+    r.drain_holes.push(DrainHoleLocal {
+        point: Vec3::splat(f32::INFINITY),
+        dir: Vec3::Z,
+        radius_mm: 1.0,
+        depth: DrainDepth::ThroughWall,
+    });
+    let mut worse = ObjectRecord::new("worse", Primitive::Cube.build(10.0));
+    worse.placement.pos_mm[1] = f32::NAN;
+    let mut e = builds_only();
+    let ids = e.load(vec![r, worse]);
+    let o = e.scene().get(ids[0]).unwrap();
+    assert_eq!(o.placement().scale_pct[0], SCALE_MAX_PCT);
+    assert_eq!(o.hollow_wall_mm(), None);
+    assert!(o.drain_holes().is_empty());
+    assert_eq!(
+        e.scene().get(ids[1]).unwrap().placement(),
+        Placement::default()
+    );
+    assert!(e.run_to_completion().is_empty());
+}
+
+/// Arrange packs by real footprints: nothing overlaps, locked objects stay, and it is one step.
+#[test]
+fn arrange_lays_objects_out_without_overlap() {
+    let mut e = builds_only();
+    let sizes = [30.0, 12.0, 20.0, 8.0, 25.0];
+    let ids: Vec<ObjectId> = sizes
+        .iter()
+        .map(|&s| {
+            e.add_mesh("box", Primitive::Cube.build(s), Placement::default())
+                .unwrap()
+        })
+        .collect();
+    let pinned = ids[1];
+    e.apply(Command::SetLocked(pinned, true)).unwrap();
+    let plate = (80.0, 120.0);
+    let out = e.arrange(plate);
+    assert_eq!(
+        out,
+        Arranged {
+            placed: 4,
+            fits: true
+        }
+    );
+    assert_eq!(
+        e.scene().get(pinned).unwrap().placement(),
+        Placement::default()
+    );
+
+    let boxes: Vec<(Vec3, Vec3)> = ids
+        .iter()
+        .filter(|id| **id != pinned)
+        .map(|id| {
+            let bb = e
+                .scene()
+                .get(*id)
+                .unwrap()
+                .positioned()
+                .world_aabb()
+                .unwrap();
+            (bb.min, bb.max)
+        })
+        .collect();
+    for (i, a) in boxes.iter().enumerate() {
+        assert!(a.0.x >= ARRANGE_GAP_MM - 1e-3 && a.1.x <= plate.0 - ARRANGE_GAP_MM + 1e-3);
+        assert!(a.0.y >= ARRANGE_GAP_MM - 1e-3 && a.1.y <= plate.1 - ARRANGE_GAP_MM + 1e-3);
+        for b in &boxes[i + 1..] {
+            let apart_x =
+                a.1.x + ARRANGE_GAP_MM <= b.0.x + 1e-3 || b.1.x + ARRANGE_GAP_MM <= a.0.x + 1e-3;
+            let apart_y =
+                a.1.y + ARRANGE_GAP_MM <= b.0.y + 1e-3 || b.1.y + ARRANGE_GAP_MM <= a.0.y + 1e-3;
+            assert!(apart_x || apart_y, "{a:?} overlaps {b:?}");
+        }
+    }
+    e.undo();
+    for id in &ids {
+        assert_eq!(
+            e.scene().get(*id).unwrap().placement(),
+            Placement::default()
+        );
+    }
+}
+
+/// Too much for the plate: still laid out without overlap, and it says so.
+#[test]
+fn arrange_reports_when_the_plate_is_too_small() {
+    let mut e = builds_only();
+    for _ in 0..6 {
+        cube(&mut e);
+    }
+    assert!(!e.arrange((50.0, 50.0)).fits);
+    assert!(e.arrange((200.0, 200.0)).fits);
+}
+
+/// Arranging an object carries its supports with it, and they count toward its footprint.
+#[test]
+fn arrange_moves_supports_with_their_object() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    e.arrange((150.0, 150.0));
+    assert!(e.take_work().is_empty());
+    let o = e.scene().get(a).unwrap();
+    assert!(o.supports().is_some());
+    let centre = o.transform().transform_point3(Vec3::ZERO);
+    assert!(
+        (centre.x - 75.0).abs() < 2.0 && (centre.y - 75.0).abs() < 2.0,
+        "centred: {centre}"
+    );
+}
+
+/// Repair is asked for, computed anywhere, and lands as one undoable mesh swap.
+#[test]
+fn repair_replaces_the_mesh_as_one_undo_step() {
+    let mut e = builds_only();
+    // A cube with one face missing: an open mesh.
+    let mut tris = Primitive::Cube.build(10.0).triangles;
+    tris.truncate(10);
+    let a = e
+        .add_mesh("open", oni_geo::Mesh::new(tris), Placement::default())
+        .unwrap();
+    assert!(!e.scene().get(a).unwrap().asset().health.is_clean());
+    let work = e.repair_work(a).unwrap();
+    match e.deliver(work.run()) {
+        Delivery::Repaired { report, .. } => assert!(report.after.is_clean()),
+        other => panic!("{other:?}"),
+    }
+    assert!(e.scene().get(a).unwrap().asset().health.is_clean());
+    e.undo();
+    assert!(!e.scene().get(a).unwrap().asset().health.is_clean());
+}
+
+#[test]
+fn a_repair_for_a_mesh_that_was_replaced_meanwhile_is_dropped() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    let work = e.repair_work(a).unwrap();
+    let other = std::sync::Arc::new(MeshAsset::new(Primitive::Sphere.build(10.0)));
+    e.apply(Command::ReplaceMesh(a, other)).unwrap();
+    assert_eq!(e.deliver(work.run()), Delivery::Stale);
+}
+
+/// Auto-orient turns a flat plate hanging in the air face-down onto its edge or face, cutting
+/// the area that needs support; it is one undo step and refused on a locked object.
+#[test]
+fn auto_orient_reduces_the_overhang() {
+    let mut e = builds_only();
+    let slab = Primitive::Cube
+        .build(1.0)
+        .transformed(&glam::Mat4::from_scale(Vec3::new(30.0, 30.0, 2.0)));
+    let tilted = Placement {
+        rot_deg: [35.0, 0.0, 0.0],
+        ..Placement::default()
+    };
+    let a = e.add_mesh("slab", slab, tilted).unwrap();
+    let work = e.orient_work(a, OrientQuality::Fast).unwrap();
+    match e.deliver(work.run()) {
+        Delivery::Oriented {
+            overhang_before_mm2,
+            overhang_after_mm2,
+            ..
+        } => assert!(overhang_after_mm2 < overhang_before_mm2 * 0.5),
+        other => panic!("{other:?}"),
+    }
+    assert_ne!(
+        e.scene().get(a).unwrap().placement().rot_deg,
+        tilted.rot_deg
+    );
+    e.undo();
+    assert_eq!(e.scene().get(a).unwrap().placement(), tilted);
+
+    e.apply(Command::SetLocked(a, true)).unwrap();
+    assert_eq!(
+        e.orient_work(a, OrientQuality::Fast).err(),
+        Some(CommandError::Locked(a))
+    );
+}
+
+/// A cancelled scan yields nothing; other work ignores the flag.
+#[test]
+fn a_scan_can_be_cancelled() {
+    use std::sync::atomic::AtomicBool;
+    let mut e = Editor::new();
+    e.set_print_grid(Some(grid()));
+    e.add_mesh("table", table(true), Placement::default())
+        .unwrap();
+    let cancelled = AtomicBool::new(true);
+    for w in e.take_work() {
+        let is_scan = matches!(w, Work::Islands(..));
+        assert_eq!(w.run_unless(&cancelled).is_none(), is_scan);
+    }
+}

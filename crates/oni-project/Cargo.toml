@@ -9,6 +9,7 @@ description = "OniSlicer project files: a .onislicer (3MF/OPC) package of meshes
 
 [dependencies]
 oni-geo = { workspace = true }
+oni-scene = { workspace = true }
 oni-profiles = { workspace = true }
 oni-types = { workspace = true }
 glam = { workspace = true }

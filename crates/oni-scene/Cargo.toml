@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "oni-scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The OniSlicer document: objects on the plate, the commands that edit them, undo, and the background work their derived geometry needs. No UI, no threads."
+
+[dependencies]
+oni-types = { workspace = true }
+oni-geo = { workspace = true }
+oni-slice = { workspace = true }
+oni-support = { workspace = true }
+oni-hollow = { workspace = true }
+glam = { workspace = true }
+thiserror = { workspace = true }

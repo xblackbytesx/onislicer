@@ -104,7 +104,7 @@ impl DefectEdges {
 }
 
 /// What [`repair`] changed, plus the before/after [`MeshHealth`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepairReport {
     pub before: MeshHealth,
     pub after: MeshHealth,

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Objects as plain data, for loading and saving.
+//!
+//! The scene does not know any file format. It hands out and takes in [`ObjectRecord`]s, which
+//! hold exactly what is worth storing: the authored state, plus the generated supports as their
+//! resolved primitives (so a reopened project shows the same supports it was saved with, without
+//! regenerating). The hollow shell is never stored; it is rebuilt from the wall thickness, which
+//! keeps the saved mesh the user's own.
+
+use crate::editor::Editor;
+use crate::object::{DrainHoleLocal, MeshAsset, Object, ObjectId, Placement, SupportBuild};
+use crate::Scene;
+use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
+use oni_geo::{Infill, Mesh};
+use std::sync::Arc;
+
+/// One object as stored.
+#[derive(Clone)]
+pub struct ObjectRecord {
+    pub name: String,
+    pub mesh: Arc<Mesh>,
+    pub placement: Placement,
+    pub locked: bool,
+    pub scale_locked: bool,
+    pub hollow_wall_mm: Option<f32>,
+    pub infill: Option<Infill>,
+    pub drain_holes: Vec<DrainHoleLocal>,
+    pub support_cfg: SupportConfig,
+    pub support_edits: SupportEdits,
+    /// Generated supports as saved, with the settings they were built with.
+    pub supports: Option<StoredSupports>,
+}
+
+/// A generated support structure and the settings it was built with. The realized solids need
+/// not be present: they are rebuilt from the primitives on load.
+#[derive(Clone)]
+pub struct StoredSupports {
+    pub cfg: SupportConfig,
+    pub structure: SupportStructure,
+}
+
+impl ObjectRecord {
+    /// A record for a bare mesh, everything else at its default.
+    pub fn new(name: impl Into<String>, mesh: impl Into<Arc<Mesh>>) -> Self {
+        Self {
+            name: name.into(),
+            mesh: mesh.into(),
+            placement: Placement::default(),
+            locked: false,
+            scale_locked: true,
+            hollow_wall_mm: None,
+            infill: None,
+            drain_holes: Vec::new(),
+            support_cfg: SupportConfig::default(),
+            support_edits: SupportEdits::default(),
+            supports: None,
+        }
+    }
+}
+
+impl Object {
+    /// This object as it should be stored.
+    ///
+    /// Supports are included only when they are in place for the object as it stands. An object
+    /// whose supports are still generating is stored without them; save when
+    /// [`Editor::is_settled`] holds to avoid that.
+    pub fn record(&self) -> ObjectRecord {
+        ObjectRecord {
+            name: self.name.clone(),
+            mesh: self.asset.mesh.clone(),
+            placement: self.placement,
+            locked: self.locked,
+            scale_locked: self.scale_locked,
+            hollow_wall_mm: self.hollow_wall_mm,
+            infill: self.infill,
+            drain_holes: self.drain_holes.clone(),
+            support_cfg: self.support_cfg,
+            support_edits: self.support_edits.clone(),
+            supports: self
+                .support
+                .as_ref()
+                .filter(|b| b.placement == self.placement && self.support_wanted.is_none())
+                .map(|b| StoredSupports {
+                    cfg: b.cfg,
+                    structure: SupportStructure::clone(&b.structure),
+                }),
+        }
+    }
+}
+
+impl Scene {
+    /// Every object as it should be stored, in list order.
+    pub fn records(&self) -> Vec<ObjectRecord> {
+        self.objects.iter().map(Object::record).collect()
+    }
+}
+
+impl Editor {
+    /// Replace the scene with stored objects (a project was opened). History is cleared and the
+    /// result counts as saved. Returns the new ids, in order.
+    ///
+    /// Stored supports appear at once. Hollow shells are rebuilt: they come back through
+    /// [`take_work`](Self::take_work) like any other hollowing.
+    ///
+    /// Values are forced into range rather than trusted: a record can come from a file someone
+    /// else made.
+    pub fn load(&mut self, records: Vec<ObjectRecord>) -> Vec<ObjectId> {
+        self.reset();
+        let mut ids = Vec::with_capacity(records.len());
+        for r in records {
+            let id = self.counters.next_object();
+            let placement = if r.placement.is_finite() {
+                r.placement.clamped()
+            } else {
+                Placement::default()
+            };
+            let mut o = Object::new(
+                id,
+                r.name,
+                Arc::new(MeshAsset::new(r.mesh)),
+                placement,
+                self.counters.tick(),
+            );
+            o.locked = r.locked;
+            o.scale_locked = r.scale_locked;
+            o.hollow_wall_mm = r.hollow_wall_mm.filter(|w| w.is_finite() && *w > 0.0);
+            o.infill = r.infill;
+            o.drain_holes = r
+                .drain_holes
+                .into_iter()
+                .filter(|h| {
+                    h.point.is_finite()
+                        && h.dir.is_finite()
+                        && h.radius_mm.is_finite()
+                        && h.radius_mm > 0.0
+                })
+                .collect();
+            o.drains_stamp = self.counters.tick();
+            o.support_cfg = r.support_cfg.clamped();
+            o.support_edits = r.support_edits.sanitized();
+            if let Some(s) = r.supports.filter(|s| s.structure.is_sane()) {
+                let cfg = s.cfg.clamped();
+                let mut structure = s.structure;
+                structure.raft = structure.raft.map(|raft| raft.clamped());
+                structure.solids = oni_support::realize(&structure, &cfg);
+                // The stored primitives are world positions at the saved placement plus the
+                // lift the supports were generated with; restoring that lift reproduces it.
+                o.supports_on = true;
+                o.lift_mm = cfg.lift_mm.max(0.0);
+                o.refresh_transform();
+                o.support = Some(SupportBuild {
+                    structure: Arc::new(structure),
+                    cfg,
+                    placement: o.placement,
+                    transform: o.transform,
+                    stamp: self.counters.tick(),
+                });
+            }
+            ids.push(id);
+            self.scene.objects.push(o);
+        }
+        self.scene.stamp = self.counters.tick();
+        self.mark_saved();
+        ids
+    }
+}

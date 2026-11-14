@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The background work a scene needs, as plain values.
+//!
+//! The editor never starts a thread. It says what has to be computed ([`Editor::take_work`]),
+//! each piece carrying everything it needs; the host runs [`Work::run`] wherever it likes (a
+//! thread, a worker, inline in a test) and hands the result back ([`Editor::deliver`]). A result
+//! computed for inputs that have since changed is recognised and dropped, and the work is handed
+//! out again for the current inputs.
+
+use crate::check::{self, IslandReport, PrintGrid, VoidReport};
+use crate::editor::{Command, CommandError, Editor};
+use crate::object::{
+    HollowKey, MeshAsset, ObjectId, Placement, PrintKey, SessionCache, ShellBuild, Stamp,
+    SupportBuild,
+};
+use glam::Mat4;
+use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
+use oni_geo::{Mesh, PositionedModel};
+use oni_geo::{OrientQuality, OrientResult, RepairReport};
+use oni_support::SupportSession;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// What a piece of work was handed out for; identifies a result when it comes back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Ticket {
+    Hollow(ObjectId, HollowKey),
+    Supports(ObjectId, Stamp),
+    Voids(ObjectId, PrintKey),
+    Islands(ObjectId, PrintKey, PrintGrid),
+}
+
+/// One self-contained computation. `Send`, so it can be moved to any thread.
+pub enum Work {
+    Hollow(HollowWork),
+    Supports(Box<SupportWork>),
+    /// Look for resin traps and suction cups.
+    Voids(CheckWork),
+    /// Slice the object at print resolution and look for islands.
+    Islands(CheckWork, PrintGrid),
+    /// Repair the mesh. Asked for with [`Editor::repair_work`].
+    Repair(RequestedWork),
+    /// Find the rotation needing the least support. Asked for with [`Editor::orient_work`].
+    Orient(RequestedWork, OrientQuality),
+}
+
+/// Work the user asked for on one object, with the state it was asked in: its result is an edit,
+/// and it only applies if the object has not been changed in the meantime.
+pub struct RequestedWork {
+    id: ObjectId,
+    mesh_stamp: Stamp,
+    mesh: Arc<Mesh>,
+    placement: Placement,
+    overhang_angle_deg: f32,
+}
+
+/// One object exactly as it will be sliced, and the key that says what state that was.
+pub struct CheckWork {
+    id: ObjectId,
+    key: PrintKey,
+    model: PositionedModel,
+}
+
+pub struct HollowWork {
+    id: ObjectId,
+    key: HollowKey,
+    mesh: Arc<Mesh>,
+    /// Wall to carve at in the mesh's own frame.
+    local_wall_mm: f32,
+}
+
+pub struct SupportWork {
+    id: ObjectId,
+    stamp: Stamp,
+    mesh: Stamp,
+    /// The mesh at its placement, with its drain holes (tips keep off the hole mouths).
+    model: PositionedModel,
+    /// Manual edits, in world space.
+    edits: SupportEdits,
+    cfg: SupportConfig,
+    placement: Placement,
+    lift_mm: f32,
+    /// A detection session that is still valid for these inputs, when the object has one.
+    session: Option<Arc<SupportSession>>,
+}
+
+impl Work {
+    /// The object this is for.
+    pub fn object(&self) -> ObjectId {
+        match self {
+            Work::Hollow(w) => w.id,
+            Work::Supports(w) => w.id,
+            Work::Voids(w) | Work::Islands(w, _) => w.id,
+            Work::Repair(w) | Work::Orient(w, _) => w.id,
+        }
+    }
+
+    /// True for a check, as opposed to work that builds printable geometry. A host with one
+    /// worker should run builds first: checks only start once an object's builds have landed.
+    pub fn is_check(&self) -> bool {
+        matches!(self, Work::Voids(_) | Work::Islands(..))
+    }
+
+    /// True when this takes milliseconds (supports re-routed on a warm detection session), so a
+    /// host may run it inline instead of on a thread: that is what keeps a click in the support
+    /// editor feeling instant.
+    pub fn is_quick(&self) -> bool {
+        matches!(self, Work::Supports(w) if w.session.is_some())
+    }
+
+    /// Do the computation. Pure: reads only what the work carries.
+    pub fn run(self) -> WorkResult {
+        self.run_unless(&AtomicBool::new(false))
+            .expect("nothing sets the flag")
+    }
+
+    /// Like [`run`](Self::run), but gives up (returning `None`) once `cancelled` is set. Worth
+    /// using for checks: a print-resolution scan of a tall model takes a while, and the moment the
+    /// user edits the object its result is already stale. Other work runs to the end regardless.
+    pub fn run_unless(self, cancelled: &AtomicBool) -> Option<WorkResult> {
+        Some(match self {
+            Work::Islands(w, grid) => WorkResult::Islands {
+                id: w.id,
+                key: w.key,
+                grid,
+                report: check::scan_islands(&w.model, &grid, cancelled)?.map(Arc::new),
+            },
+            other => other.run_to_end(),
+        })
+    }
+
+    fn run_to_end(self) -> WorkResult {
+        match self {
+            Work::Repair(w) => {
+                let (mesh, report) = oni_geo::repair(&w.mesh);
+                WorkResult::Repaired {
+                    id: w.id,
+                    mesh_stamp: w.mesh_stamp,
+                    // Analysed here, on the worker, so the editor never pays for it.
+                    asset: Arc::new(MeshAsset::new(mesh)),
+                    report,
+                }
+            }
+            Work::Orient(w, quality) => {
+                // Orient the mesh as scaled: scale comes before rotation, so under a non-uniform
+                // scale the faces that overhang are not the raw mesh's.
+                let scaled;
+                let mesh = if w.placement.non_uniform_scale() {
+                    scaled = w.mesh.transformed(&Mat4::from_scale(w.placement.scale()));
+                    &scaled
+                } else {
+                    w.mesh.as_ref()
+                };
+                WorkResult::Oriented {
+                    id: w.id,
+                    mesh_stamp: w.mesh_stamp,
+                    placement: w.placement,
+                    result: oni_geo::best_orientation(
+                        mesh,
+                        w.overhang_angle_deg,
+                        w.placement.rot_deg,
+                        quality,
+                    ),
+                }
+            }
+            Work::Voids(w) => WorkResult::Voids {
+                id: w.id,
+                key: w.key,
+                report: Arc::new(check::find_voids(&w.model)),
+            },
+            Work::Islands(w, grid) => WorkResult::Islands {
+                id: w.id,
+                key: w.key,
+                grid,
+                report: check::scan_islands(&w.model, &grid, &AtomicBool::new(false))
+                    .expect("nothing sets the flag")
+                    .map(Arc::new),
+            },
+            Work::Hollow(w) => {
+                let out = oni_hollow::hollow(&w.mesh, w.local_wall_mm);
+                WorkResult::Hollow {
+                    id: w.id,
+                    key: w.key,
+                    shell: out.shell.map(Arc::new),
+                    under_resolved: out.under_resolved,
+                }
+            }
+            Work::Supports(w) => {
+                let w = *w;
+                let session = match w.session {
+                    Some(s) => Ok(s),
+                    None => SupportSession::new(&w.model, &w.cfg)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string()),
+                };
+                let built = session.map(|s| {
+                    let structure = s.build(&w.edits, &w.model.drain_holes);
+                    (s, structure)
+                });
+                WorkResult::Supports(Box::new(SupportResult {
+                    id: w.id,
+                    stamp: w.stamp,
+                    mesh: w.mesh,
+                    cfg: w.cfg,
+                    placement: w.placement,
+                    lift_mm: w.lift_mm,
+                    transform: w.model.transform,
+                    built,
+                }))
+            }
+        }
+    }
+}
+
+/// What [`Work::run`] produced. Opaque: it only goes back into [`Editor::deliver`].
+pub enum WorkResult {
+    Hollow {
+        id: ObjectId,
+        key: HollowKey,
+        shell: Option<Arc<Mesh>>,
+        under_resolved: bool,
+    },
+    Supports(Box<SupportResult>),
+    Voids {
+        id: ObjectId,
+        key: PrintKey,
+        report: Arc<VoidReport>,
+    },
+    Islands {
+        id: ObjectId,
+        key: PrintKey,
+        grid: PrintGrid,
+        report: Result<Arc<IslandReport>, String>,
+    },
+    Repaired {
+        id: ObjectId,
+        mesh_stamp: Stamp,
+        asset: Arc<MeshAsset>,
+        report: RepairReport,
+    },
+    Oriented {
+        id: ObjectId,
+        mesh_stamp: Stamp,
+        placement: Placement,
+        result: Option<OrientResult>,
+    },
+}
+
+pub struct SupportResult {
+    id: ObjectId,
+    stamp: Stamp,
+    mesh: Stamp,
+    cfg: SupportConfig,
+    placement: Placement,
+    lift_mm: f32,
+    transform: Mat4,
+    built: Result<(Arc<SupportSession>, SupportStructure), String>,
+}
+
+/// What became of a delivered result, for the host's status line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Delivery {
+    /// The object changed (or went away) while this was computing. Nothing was applied; if the
+    /// work is still needed it will be handed out again.
+    Stale,
+    Hollowed {
+        id: ObjectId,
+        wall_mm: f32,
+        under_resolved: bool,
+    },
+    /// The model has no interior deeper than the wall; it stays solid.
+    TooThinToHollow {
+        id: ObjectId,
+        wall_mm: f32,
+    },
+    Supported {
+        id: ObjectId,
+        supports: usize,
+        braces: usize,
+        /// Points the generator could not reach. They need a manual support.
+        unplaced: usize,
+    },
+    /// Generation failed. Supports were turned off again if the object had none, so it does not
+    /// stay floating on its lift with nothing underneath.
+    SupportsFailed {
+        id: ObjectId,
+        error: String,
+    },
+    /// Traps and cups were looked for; the counts found.
+    VoidsChecked {
+        id: ObjectId,
+        traps: usize,
+        cups: usize,
+    },
+    /// Islands were measured at print resolution.
+    IslandsScanned {
+        id: ObjectId,
+        islands: usize,
+        specks: u32,
+    },
+    CheckFailed {
+        id: ObjectId,
+        error: String,
+    },
+    /// The mesh was replaced by its repaired version (one undo step). `report` says what was
+    /// fixed and what the mesh's health is now.
+    Repaired {
+        id: ObjectId,
+        report: RepairReport,
+    },
+    /// The object was rotated to the orientation needing the least support (one undo step).
+    Oriented {
+        id: ObjectId,
+        overhang_before_mm2: f32,
+        overhang_after_mm2: f32,
+    },
+    /// No orientation could be found (a degenerate mesh), or the object is locked.
+    NotOriented {
+        id: ObjectId,
+    },
+}
+
+impl Editor {
+    /// The work the scene needs that has not been handed out yet. Call it after applying commands
+    /// (and after delivering results); run each piece and [`deliver`](Self::deliver) what comes
+    /// back. Returns nothing while a transaction is open: a drag is not a state worth computing
+    /// for.
+    pub fn take_work(&mut self) -> Vec<Work> {
+        if self.in_transaction() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut live: Vec<Ticket> = Vec::new();
+        for o in &self.scene.objects {
+            if o.mesh().is_empty() {
+                continue;
+            }
+            if let (Some(key), Some(wall)) = (o.hollow_key(), o.hollow_wall_mm) {
+                if o.shell.as_ref().map(|b| b.key) != Some(key) {
+                    let t = Ticket::Hollow(o.id, key);
+                    live.push(t);
+                    if !self.in_flight.contains(&t) {
+                        out.push(Work::Hollow(HollowWork {
+                            id: o.id,
+                            key,
+                            mesh: o.mesh().clone(),
+                            local_wall_mm: o.local_wall_mm(wall),
+                        }));
+                    }
+                }
+            }
+            if let Some(stamp) = o.support_wanted {
+                let t = Ticket::Supports(o.id, stamp);
+                live.push(t);
+                if !self.in_flight.contains(&t) {
+                    let mut model = o.positioned();
+                    model.drain_holes = o.world_drain_holes();
+                    let cfg = o.support_cfg;
+                    let session = o
+                        .session
+                        .as_ref()
+                        .filter(|c| {
+                            c.mesh == o.mesh_stamp
+                                && c.placement == o.placement
+                                && c.lift_mm == o.lift_mm
+                                && *c.session.cfg() == cfg.clamped()
+                        })
+                        .map(|c| c.session.clone());
+                    out.push(Work::Supports(Box::new(SupportWork {
+                        id: o.id,
+                        stamp,
+                        mesh: o.mesh_stamp,
+                        edits: o.world_support_edits(),
+                        model,
+                        cfg,
+                        placement: o.placement,
+                        lift_mm: o.lift_mm,
+                        session,
+                    })));
+                }
+            }
+        }
+        // Checks, once what an object prints as is final. Checking a state that is about to be
+        // replaced by a landing shell or support structure would be thrown away.
+        if self.auto_check || self.check_requested {
+            let grid = self.grid.filter(PrintGrid::is_usable);
+            for o in &self.scene.objects {
+                if o.mesh().is_empty() || !o.is_built() {
+                    continue;
+                }
+                let key = o.print_key();
+                let check = || CheckWork {
+                    id: o.id,
+                    key,
+                    model: o.positioned_for_slice(),
+                };
+                if o.voids.as_ref().map(|(k, _)| *k) != Some(key) {
+                    let t = Ticket::Voids(o.id, key);
+                    live.push(t);
+                    if !self.in_flight.contains(&t) {
+                        out.push(Work::Voids(check()));
+                    }
+                }
+                let Some(grid) = grid else { continue };
+                if o.scan.as_ref().map(|(k, g, _)| (*k, *g)) != Some((key, grid)) {
+                    let t = Ticket::Islands(o.id, key, grid);
+                    live.push(t);
+                    if !self.in_flight.contains(&t) {
+                        out.push(Work::Islands(check(), grid));
+                    }
+                }
+            }
+        }
+        // Whatever is no longer wanted can be forgotten; whatever is wanted is now out.
+        self.in_flight = live;
+        out
+    }
+
+    /// Work that repairs this object's mesh. Run it and [`deliver`](Self::deliver) the result:
+    /// the mesh is then replaced as one undo step, and hollowing and supports are rebuilt for
+    /// it. If the object is edited before the result arrives, the result is dropped.
+    pub fn repair_work(&self, id: ObjectId) -> Result<Work, CommandError> {
+        self.requested(id).map(Work::Repair)
+    }
+
+    /// Work that finds the rotation of this object needing the least support (the same overhang
+    /// criterion its support settings use). Delivering the result rotates the object as one undo
+    /// step. Refused on a locked object.
+    pub fn orient_work(&self, id: ObjectId, quality: OrientQuality) -> Result<Work, CommandError> {
+        let w = self.requested(id)?;
+        if self.scene.get(id).is_some_and(|o| o.locked()) {
+            return Err(CommandError::Locked(id));
+        }
+        Ok(Work::Orient(w, quality))
+    }
+
+    fn requested(&self, id: ObjectId) -> Result<RequestedWork, CommandError> {
+        let o = self.scene.get(id).ok_or(CommandError::NoSuchObject(id))?;
+        if o.mesh().is_empty() {
+            return Err(CommandError::Invalid("the object has no geometry"));
+        }
+        Ok(RequestedWork {
+            id,
+            mesh_stamp: o.mesh_stamp,
+            mesh: o.mesh().clone(),
+            placement: o.placement(),
+            overhang_angle_deg: o.support_cfg().overhang_angle_deg,
+        })
+    }
+
+    /// Give the printer's pixel grid and the layer height (from the chosen printer and resin), or
+    /// `None` when there is no printer. Islands are then measured at that resolution; changing it
+    /// makes earlier scans stale.
+    pub fn set_print_grid(&mut self, grid: Option<PrintGrid>) {
+        self.grid = grid;
+    }
+
+    pub fn print_grid(&self) -> Option<PrintGrid> {
+        self.grid
+    }
+
+    /// Whether checks run on their own as soon as an object's geometry is final (the default), or
+    /// only after [`request_check`](Self::request_check).
+    pub fn set_auto_check(&mut self, on: bool) {
+        self.auto_check = on;
+    }
+
+    /// Ask for every object to be checked as it stands. Needed only with automatic checks off.
+    pub fn request_check(&mut self) {
+        self.check_requested = true;
+    }
+
+    /// True when every object has been checked as it stands: [`islands`](Self::islands) and
+    /// [`Object::voids`] answer for the whole plate.
+    pub fn is_checked(&self) -> bool {
+        let grid = self.grid.filter(PrintGrid::is_usable);
+        self.is_settled()
+            && self.scene.objects.iter().all(|o| {
+                o.mesh().is_empty()
+                    || (o.voids().is_some() && grid.is_none_or(|g| o.island_scan(&g).is_some()))
+            })
+    }
+
+    /// The islands in an object as it stands, or `None` if that has not been established yet.
+    /// Measured at print resolution when a print grid is set; otherwise the coarse estimate.
+    pub fn islands(&self, id: ObjectId) -> Option<IslandReport> {
+        let o = self.scene.get(id)?;
+        match self.grid.filter(PrintGrid::is_usable) {
+            Some(grid) => o.island_scan(&grid).cloned(),
+            None => o.voids().map(VoidReport::coarse_island_report),
+        }
+    }
+
+    /// True when nothing is owed: every hollow shell and support structure matches its object.
+    /// Slice only when this holds, or the export silently misses what is still computing.
+    pub fn is_settled(&self) -> bool {
+        !self.in_transaction()
+            && self.scene.objects.iter().all(|o| {
+                o.mesh().is_empty()
+                    || (o.support_wanted.is_none()
+                        && o.hollow_key() == o.shell.as_ref().map(|b| b.key))
+            })
+    }
+
+    /// Hand a finished result back. Applying one is not an undo step of its own: it completes the
+    /// command that asked for it.
+    pub fn deliver(&mut self, result: WorkResult) -> Delivery {
+        match result {
+            WorkResult::Repaired {
+                id,
+                mesh_stamp,
+                asset,
+                report,
+            } => {
+                if self.scene.get(id).map(|o| o.mesh_stamp) != Some(mesh_stamp) {
+                    return Delivery::Stale;
+                }
+                match self.apply(Command::ReplaceMesh(id, asset)) {
+                    Ok(_) => Delivery::Repaired { id, report },
+                    Err(_) => Delivery::Stale,
+                }
+            }
+            WorkResult::Oriented {
+                id,
+                mesh_stamp,
+                placement,
+                result,
+            } => {
+                let unchanged = self
+                    .scene
+                    .get(id)
+                    .is_some_and(|o| o.mesh_stamp == mesh_stamp && o.placement() == placement);
+                if !unchanged {
+                    return Delivery::Stale;
+                }
+                let Some(r) = result else {
+                    return Delivery::NotOriented { id };
+                };
+                let turned = Placement {
+                    rot_deg: r.euler_deg,
+                    ..placement
+                };
+                match self.apply(Command::SetPlacement(id, turned)) {
+                    Ok(_) => Delivery::Oriented {
+                        id,
+                        overhang_before_mm2: r.overhang_area_before,
+                        overhang_after_mm2: r.overhang_area_after,
+                    },
+                    Err(_) => Delivery::NotOriented { id },
+                }
+            }
+            WorkResult::Voids { id, key, report } => {
+                self.in_flight.retain(|t| *t != Ticket::Voids(id, key));
+                let Some(o) = self.scene.get_mut(id) else {
+                    return Delivery::Stale;
+                };
+                if o.print_key() != key {
+                    return Delivery::Stale;
+                }
+                let (traps, cups) = (report.traps.len(), report.cups.len());
+                o.voids = Some((key, report));
+                self.finish_check_request();
+                Delivery::VoidsChecked { id, traps, cups }
+            }
+            WorkResult::Islands {
+                id,
+                key,
+                grid,
+                report,
+            } => {
+                self.in_flight
+                    .retain(|t| *t != Ticket::Islands(id, key, grid));
+                let current = self.grid;
+                let Some(o) = self.scene.get_mut(id) else {
+                    return Delivery::Stale;
+                };
+                if o.print_key() != key || current != Some(grid) {
+                    return Delivery::Stale;
+                }
+                // A failed scan is still recorded (as an empty report): left unrecorded, the same
+                // scan would be handed out again and fail again, forever. The error is reported
+                // once and the object is scanned again when it next changes.
+                match report {
+                    Ok(report) => {
+                        let (islands, specks) = (report.islands.len(), report.specks);
+                        o.scan = Some((key, grid, report));
+                        self.finish_check_request();
+                        Delivery::IslandsScanned {
+                            id,
+                            islands,
+                            specks,
+                        }
+                    }
+                    Err(error) => {
+                        o.scan = Some((key, grid, Arc::new(IslandReport::default())));
+                        Delivery::CheckFailed { id, error }
+                    }
+                }
+            }
+            WorkResult::Hollow {
+                id,
+                key,
+                shell,
+                under_resolved,
+            } => {
+                self.in_flight.retain(|t| *t != Ticket::Hollow(id, key));
+                let Some(o) = self.scene.get_mut(id) else {
+                    return Delivery::Stale;
+                };
+                if o.hollow_key() != Some(key) {
+                    return Delivery::Stale;
+                }
+                let too_thin = shell.is_none();
+                o.shell = Some(ShellBuild {
+                    key,
+                    shell,
+                    under_resolved,
+                });
+                if too_thin {
+                    Delivery::TooThinToHollow {
+                        id,
+                        wall_mm: key.wall_mm,
+                    }
+                } else {
+                    Delivery::Hollowed {
+                        id,
+                        wall_mm: key.wall_mm,
+                        under_resolved,
+                    }
+                }
+            }
+            WorkResult::Supports(r) => {
+                let r = *r;
+                let id = r.id;
+                self.in_flight
+                    .retain(|t| *t != Ticket::Supports(id, r.stamp));
+                let counters = &mut self.counters;
+                let Some(o) = self.scene.get_mut(id) else {
+                    return Delivery::Stale;
+                };
+                if o.support_wanted != Some(r.stamp) || o.mesh_stamp != r.mesh {
+                    return Delivery::Stale;
+                }
+                let (session, structure) = match r.built {
+                    Ok(b) => b,
+                    Err(error) => {
+                        o.support_wanted = None;
+                        if o.support.is_none() {
+                            o.supports_on = false;
+                            if o.lift_mm != 0.0 {
+                                o.lift_mm = 0.0;
+                                o.refresh_transform();
+                            }
+                        }
+                        return Delivery::SupportsFailed { id, error };
+                    }
+                };
+                // The object may have slid or spun while this ran. That keeps the result usable
+                // (it is carried along just below); a tilt, scale or height change does not.
+                if !o.placement.keeps_supports_from(&r.placement) {
+                    o.support_wanted = Some(counters.tick());
+                    return Delivery::Stale;
+                }
+                let report = Delivery::Supported {
+                    id,
+                    supports: structure.tips.len(),
+                    braces: structure.bridges.len(),
+                    unplaced: structure.unsupported.len(),
+                };
+                o.session = Some(SessionCache {
+                    session,
+                    mesh: r.mesh,
+                    placement: r.placement,
+                    lift_mm: r.lift_mm,
+                });
+                o.support = Some(SupportBuild {
+                    structure: Arc::new(structure),
+                    cfg: r.cfg,
+                    placement: r.placement,
+                    transform: r.transform,
+                    stamp: counters.tick(),
+                });
+                o.support_wanted = None;
+                o.follow_placement(counters);
+                report
+            }
+        }
+    }
+
+    /// An explicit check request is done once the whole plate has been checked.
+    fn finish_check_request(&mut self) {
+        if self.check_requested && self.is_checked() {
+            self.check_requested = false;
+        }
+    }
+
+    /// Run everything the scene needs, here and now, until nothing is owed. For tests, the CLI
+    /// and anywhere else blocking is fine.
+    pub fn run_to_completion(&mut self) -> Vec<Delivery> {
+        let mut out = Vec::new();
+        loop {
+            let work = self.take_work();
+            if work.is_empty() {
+                return out;
+            }
+            for w in work {
+                out.push(self.deliver(w.run()));
+            }
+        }
+    }
+}

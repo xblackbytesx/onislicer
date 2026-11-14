@@ -37,7 +37,13 @@ pub struct DrainHoleData {
     pub point: [f32; 3],
     pub dir: [f32; 3],
     pub radius_mm: f32,
+    /// Channel length as it stood when saved.
     pub length_mm: f32,
+    /// The channel is "through the wall": its length follows the hollow wall and the scale, and
+    /// `length_mm` is only what that came to at save time (kept so older builds, which read the
+    /// length alone, still open the file). Absent in older files, where every length is literal.
+    #[serde(default)]
+    pub through_wall: bool,
 }
 
 /// Generated supports + raft persisted as the **resolved set** (Lychee/Chitubox-style), not a baked
@@ -136,6 +142,95 @@ impl ProjectObject {
         self.support_edits = self.support_edits.sanitized();
         self
     }
+}
+
+/// The stored objects of a project as scene records, ready for `oni_scene::Editor::load`.
+pub fn scene_records(objects: Vec<ProjectObject>) -> Vec<oni_scene::ObjectRecord> {
+    use oni_scene::{DrainDepth, DrainHoleLocal, ObjectRecord, Placement, StoredSupports};
+    objects
+        .into_iter()
+        .map(|o| ObjectRecord {
+            name: o.name,
+            mesh: o.mesh,
+            placement: Placement {
+                rot_deg: o.rotation_deg,
+                scale_pct: o.scale_pct,
+                pos_mm: o.position_mm,
+            },
+            locked: o.locked,
+            scale_locked: o.scale_locked,
+            hollow_wall_mm: o.hollow_wall_mm,
+            infill: o.infill,
+            drain_holes: o
+                .drain_holes
+                .iter()
+                .map(|d| DrainHoleLocal {
+                    point: Vec3::from(d.point),
+                    dir: Vec3::from(d.dir),
+                    radius_mm: d.radius_mm,
+                    depth: if d.through_wall {
+                        DrainDepth::ThroughWall
+                    } else {
+                        DrainDepth::Fixed(d.length_mm)
+                    },
+                })
+                .collect(),
+            // Files from before per-object settings existed fall back to the settings their
+            // supports were built with, so Generate reproduces what was loaded.
+            support_cfg: o
+                .support_cfg
+                .or(o.support.as_ref().map(|s| s.config))
+                .unwrap_or_default(),
+            support_edits: o.support_edits,
+            supports: o.support.map(|s| StoredSupports {
+                cfg: s.config,
+                structure: s.structure,
+            }),
+        })
+        .collect()
+}
+
+/// A scene's objects as they are stored in a project.
+pub fn project_objects(scene: &oni_scene::Scene) -> Vec<ProjectObject> {
+    use oni_scene::DrainDepth;
+    scene
+        .objects()
+        .iter()
+        .map(|o| {
+            let r = o.record();
+            ProjectObject {
+                name: r.name,
+                mesh: r.mesh,
+                rotation_deg: r.placement.rot_deg,
+                scale_pct: r.placement.scale_pct,
+                scale_locked: r.scale_locked,
+                position_mm: r.placement.pos_mm,
+                hollow_wall_mm: r.hollow_wall_mm,
+                drain_holes: r
+                    .drain_holes
+                    .iter()
+                    .map(|h| DrainHoleData {
+                        point: h.point.to_array(),
+                        dir: h.dir.to_array(),
+                        radius_mm: h.radius_mm,
+                        length_mm: match h.depth {
+                            DrainDepth::ThroughWall => o.through_wall_depth_mm(),
+                            DrainDepth::Fixed(mm) => mm,
+                        },
+                        through_wall: h.depth == DrainDepth::ThroughWall,
+                    })
+                    .collect(),
+                infill: r.infill,
+                support: r.supports.map(|s| SupportData {
+                    config: s.cfg,
+                    structure: s.structure,
+                }),
+                support_cfg: Some(r.support_cfg),
+                support_edits: r.support_edits,
+                locked: r.locked,
+            }
+        })
+        .collect()
 }
 
 /// A full slicing project.
@@ -733,6 +828,7 @@ mod tests {
                 hollow_wall_mm: Some(1.9),
                 infill: Some(oni_geo::Infill::default()),
                 drain_holes: vec![DrainHoleData {
+                    through_wall: false,
                     point: [1.0, 0.5, 0.2],
                     dir: [0.0, 0.0, -1.0],
                     radius_mm: 1.5,
@@ -847,6 +943,72 @@ mod tests {
         assert!((bb.min.x - 50.8).abs() < 1e-3, "translated 2 in: {bb:?}");
         assert!((bb.max.x - 76.2).abs() < 1e-3, "1 in wide: {bb:?}");
         assert!(parse_3mf_objects(&xml.replace("inch", "furlong")).is_err());
+    }
+
+    /// A scene saved to a project file and opened again is the same scene: supports where they
+    /// stood, the hollow wall, and a through-wall drain that is still through-wall (so it keeps
+    /// following the wall), not frozen at the length it had when saved.
+    #[test]
+    fn a_scene_survives_the_project_file() {
+        use oni_scene::{Command, DrainDepth, DrainHoleLocal, Editor, Placement};
+        let mut e = Editor::new();
+        e.set_auto_check(false);
+        let placement = Placement {
+            pos_mm: [40.0, 30.0, 0.0],
+            rot_deg: [0.0, 0.0, 20.0],
+            ..Placement::default()
+        };
+        let id = e
+            .add_mesh("orb", oni_geo::Primitive::Sphere.build(20.0), placement)
+            .unwrap();
+        e.apply(Command::SetHollow(id, Some(2.5))).unwrap();
+        e.apply(Command::GenerateSupports(id)).unwrap();
+        for depth in [DrainDepth::ThroughWall, DrainDepth::Fixed(7.0)] {
+            let hole = DrainHoleLocal {
+                point: Vec3::new(0.0, 0.0, -10.0),
+                dir: Vec3::Z,
+                radius_mm: 1.0,
+                depth,
+            };
+            e.apply(Command::AddDrainHole(id, hole)).unwrap();
+        }
+        e.run_to_completion();
+        let tips = e
+            .scene()
+            .get(id)
+            .unwrap()
+            .supports()
+            .unwrap()
+            .structure
+            .tips
+            .clone();
+
+        let project = Project {
+            objects: project_objects(e.scene()),
+            ..sample_project()
+        };
+        // What an older build reads: the through-wall length as it stood.
+        assert!((project.objects[0].drain_holes[0].length_mm - 7.5).abs() < 1e-4);
+        let mut bytes = Cursor::new(Vec::new());
+        save(&project, &mut bytes).unwrap();
+        bytes.set_position(0);
+        let loaded = load(bytes).unwrap();
+
+        let mut f = Editor::new();
+        f.set_auto_check(false);
+        let ids = f.load(scene_records(loaded.objects));
+        let o = f.scene().get(ids[0]).unwrap();
+        assert_eq!(o.name(), "orb");
+        assert_eq!(o.placement(), placement);
+        assert_eq!(o.hollow_wall_mm(), Some(2.5));
+        assert_eq!(o.drain_holes()[0].depth, DrainDepth::ThroughWall);
+        assert_eq!(o.drain_holes()[1].depth, DrainDepth::Fixed(7.0));
+        let back = &o.supports().unwrap().structure;
+        assert_eq!(back.tips.len(), tips.len());
+        assert!((back.tips[0].contact - tips[0].contact).length() < 1e-3);
+        assert!(!back.solids.is_empty(), "realized on load");
+        f.run_to_completion();
+        assert!(f.is_settled() && f.scene().get(ids[0]).unwrap().hollow_shell().is_some());
     }
 
     #[test]

@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! One object on the plate: what the user set, and the geometry built from it.
+
+use crate::check::{IslandReport, PrintGrid, VoidReport};
+use glam::{Mat4, Vec3};
+use oni_geo::support::{ManualSupport, SupportConfig, SupportEdits, SupportStructure};
+use oni_geo::{DefectEdges, DrainHole, Infill, Mesh, MeshHealth, PositionedModel};
+use oni_support::SupportSession;
+use std::sync::Arc;
+
+/// How far past the inside of the wall a drain channel is cut, so it breaks through into the
+/// cavity instead of stopping flush with it.
+pub const DRAIN_PENETRATION_MM: f32 = 5.0;
+/// The wall a drain channel is sized against on an object that is not hollowed.
+pub const DEFAULT_WALL_MM: f32 = 1.9;
+/// Scale limits, percent of the imported size.
+pub const SCALE_MIN_PCT: f32 = 1.0;
+pub const SCALE_MAX_PCT: f32 = 2000.0;
+
+/// Identity of an object for as long as it exists, across list edits, undo and redo. Never reused
+/// within an editing session, so a background result can always be matched to the object it was
+/// computed for (or to nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(pub u64);
+
+/// A point in the session's edit history. Every change takes a fresh, larger stamp, and undo never
+/// hands one out twice, so "is this result for the state I have now" is a plain comparison even
+/// after the user has gone back and edited again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct Stamp(pub(crate) u64);
+
+/// The session's source of stamps and object ids. Lives outside the undoable scene on purpose:
+/// restoring an old scene must not rewind it.
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    stamp: u64,
+    object: u64,
+}
+
+impl Counters {
+    pub(crate) fn tick(&mut self) -> Stamp {
+        self.stamp += 1;
+        Stamp(self.stamp)
+    }
+
+    pub(crate) fn next_object(&mut self) -> ObjectId {
+        self.object += 1;
+        ObjectId(self.object)
+    }
+}
+
+/// Where an object sits: rotation, scale in its own frame (applied before the rotation), and its
+/// offset on the plate. The object is always seated on the plate first; `pos_mm[2]` lifts it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    pub rot_deg: [f32; 3],
+    pub scale_pct: [f32; 3],
+    pub pos_mm: [f32; 3],
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            rot_deg: [0.0; 3],
+            scale_pct: [100.0; 3],
+            pos_mm: [0.0; 3],
+        }
+    }
+}
+
+impl Placement {
+    /// Scale as a factor per axis.
+    pub fn scale(&self) -> Vec3 {
+        Vec3::from(self.scale_pct) / 100.0
+    }
+
+    /// True when the axes differ enough to matter (a distorted model, not float noise).
+    pub fn non_uniform_scale(&self) -> bool {
+        let s = self.scale_pct;
+        (s[0] - s[1]).abs() > 1e-3 || (s[0] - s[2]).abs() > 1e-3
+    }
+
+    /// Largest over smallest scale factor: how much thicker a hollow wall comes out along the most
+    /// stretched axis than along the least. `1.0` for a uniform scale.
+    pub fn wall_spread(&self) -> f32 {
+        let s = self.scale();
+        s.max_element() / s.min_element().max(1e-3)
+    }
+
+    pub(crate) fn is_finite(&self) -> bool {
+        self.rot_deg
+            .iter()
+            .chain(&self.scale_pct)
+            .chain(&self.pos_mm)
+            .all(|v| v.is_finite())
+    }
+
+    /// The same placement with the scale forced into the allowed range.
+    pub(crate) fn clamped(mut self) -> Self {
+        for s in &mut self.scale_pct {
+            *s = s.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
+        }
+        self
+    }
+
+    /// Whether supports built at `built` still fit the model here once moved along with it.
+    ///
+    /// A slide across the plate or a spin about the vertical axis keeps every overhang and every
+    /// pillar exactly as it was. A tilt or a scale changes what overhangs, and a change in height
+    /// leaves the pillars short of the plate or sunk into it; those need a fresh generation.
+    pub fn keeps_supports_from(&self, built: &Placement) -> bool {
+        built.rot_deg[0] == self.rot_deg[0]
+            && built.rot_deg[1] == self.rot_deg[1]
+            && built.pos_mm[2] == self.pos_mm[2]
+            && built
+                .scale_pct
+                .iter()
+                .zip(&self.scale_pct)
+                .all(|(a, b)| (a - b).abs() <= 1e-4)
+    }
+}
+
+/// An imported mesh together with what was measured from it once: its health, where its defects
+/// are, and its size. Shared and immutable; a repair makes a new one.
+#[derive(Debug, Clone)]
+pub struct MeshAsset {
+    pub mesh: Arc<Mesh>,
+    pub health: MeshHealth,
+    /// Hole rims and non-manifold edges, in the mesh's own frame.
+    pub defects: DefectEdges,
+    /// Bounding-box size of the mesh as imported (the basis of the Size fields).
+    pub size_mm: Vec3,
+}
+
+impl MeshAsset {
+    pub fn new(mesh: impl Into<Arc<Mesh>>) -> Self {
+        let mesh = mesh.into();
+        let (health, defects) = oni_geo::analyze_with_defects(&mesh);
+        let size_mm = mesh.aabb().map(|bb| bb.size()).unwrap_or(Vec3::ZERO);
+        Self {
+            mesh,
+            health,
+            defects,
+            size_mm,
+        }
+    }
+}
+
+/// How deep a drain channel is cut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DrainDepth {
+    /// Through the hollow wall, whatever it currently is. Re-derived whenever the wall or the
+    /// scale changes, so the channel never ends up stopping inside a wall that grew.
+    ThroughWall,
+    /// A fixed length in millimetres (a vent drilled to reach a specific pocket).
+    Fixed(f32),
+}
+
+/// A drain hole in the object's **own** frame, so it follows every move, rotation and scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrainHoleLocal {
+    /// Where the channel meets the outer surface.
+    pub point: Vec3,
+    /// Unit direction into the model.
+    pub dir: Vec3,
+    pub radius_mm: f32,
+    pub depth: DrainDepth,
+}
+
+/// What a hollow shell was built from. The shell is carved in the mesh's own frame, so it
+/// survives moves and rotations; a different mesh, scale or wall makes it stale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HollowKey {
+    pub(crate) mesh: Stamp,
+    pub(crate) scale_pct: [f32; 3],
+    pub(crate) wall_mm: f32,
+}
+
+/// The result of hollowing, kept with the key it was built for.
+#[derive(Debug, Clone)]
+pub(crate) struct ShellBuild {
+    pub(crate) key: HollowKey,
+    /// `None` when the model has no interior deeper than the wall.
+    pub(crate) shell: Option<Arc<Mesh>>,
+    pub(crate) under_resolved: bool,
+}
+
+/// Where an object's hollowing stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HollowState {
+    /// Not hollowed.
+    Solid,
+    /// Hollowing was asked for and the shell for the current mesh, scale and wall is not here yet.
+    Pending,
+    /// Too thin to hollow at this wall: it prints solid.
+    TooThin,
+    /// Hollow. `under_resolved` means the inner surface is coarser than ideal for this size.
+    Hollow { under_resolved: bool },
+}
+
+/// Generated supports, with what they were generated from.
+#[derive(Debug, Clone)]
+pub struct SupportBuild {
+    /// World space, at the placement below.
+    pub structure: Arc<SupportStructure>,
+    /// The settings this structure was actually built with. The object's live settings may have
+    /// been edited since without regenerating.
+    pub cfg: SupportConfig,
+    pub(crate) placement: Placement,
+    pub(crate) transform: Mat4,
+    /// Identifies this generation, so checks made on it can tell when it has been replaced.
+    pub(crate) stamp: Stamp,
+}
+
+/// Everything that decides what an object prints as and where: a check made for one key says
+/// nothing about an object whose key has moved on. Built from the object on demand, so there is no
+/// list of "things that invalidate a check" to keep in step with the code.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrintKey {
+    mesh: Stamp,
+    placement: Placement,
+    lift_mm: f32,
+    /// The wall, when hollowing is on (it also sizes through-wall drains), and whether its shell
+    /// is in place yet.
+    hollow: Option<(HollowKey, bool)>,
+    infill: Option<Infill>,
+    drains: Stamp,
+    supports: Option<(Stamp, Placement)>,
+}
+
+/// The expensive half of support generation (voxel grid and detected points), kept so an edit to
+/// one support re-routes in milliseconds. Valid only for the exact inputs it was built from.
+#[derive(Clone)]
+pub(crate) struct SessionCache {
+    pub(crate) session: Arc<SupportSession>,
+    pub(crate) mesh: Stamp,
+    pub(crate) placement: Placement,
+    pub(crate) lift_mm: f32,
+}
+
+/// One object on the plate.
+///
+/// Fields fall in two groups. **Authored** state is what the user set: the mesh, placement,
+/// hollow wall, drain holes, support settings and edits, and whether supports are wanted. It is
+/// what a project stores and what undo walks through. **Built** state is geometry computed from
+/// it, the hollow shell and the support structure, each kept with the inputs it was built from.
+/// Built state is never edited directly: change the authored state and the editor reports the
+/// work needed to bring the built state back in line.
+///
+/// Fields are private so that every change goes through a command and the cached transform and
+/// the staleness rules cannot be bypassed.
+#[derive(Clone)]
+pub struct Object {
+    pub(crate) id: ObjectId,
+    pub(crate) name: String,
+    pub(crate) locked: bool,
+    pub(crate) scale_locked: bool,
+    pub(crate) asset: Arc<MeshAsset>,
+    /// Changes whenever the mesh is replaced.
+    pub(crate) mesh_stamp: Stamp,
+    pub(crate) placement: Placement,
+    /// World transform for `placement` plus the support lift. Cached: seating the model on the
+    /// plate walks every vertex.
+    pub(crate) transform: Mat4,
+
+    pub(crate) hollow_wall_mm: Option<f32>,
+    pub(crate) shell: Option<ShellBuild>,
+    pub(crate) infill: Option<Infill>,
+    pub(crate) drain_holes: Vec<DrainHoleLocal>,
+    /// Changes whenever a drain hole is added or removed.
+    pub(crate) drains_stamp: Stamp,
+
+    pub(crate) support_cfg: SupportConfig,
+    pub(crate) support_edits: SupportEdits,
+    /// The user asked for supports on this object (Generate, or a manual support edit).
+    pub(crate) supports_on: bool,
+    /// Extra height the object floats at while supported, so pillars and a raft fit underneath.
+    pub(crate) lift_mm: f32,
+    /// A generation is owed for the inputs as they stood at this stamp.
+    pub(crate) support_wanted: Option<Stamp>,
+    pub(crate) support: Option<SupportBuild>,
+    pub(crate) session: Option<SessionCache>,
+
+    /// Resin traps and suction cups found on this object, with the key they were found for.
+    pub(crate) voids: Option<(PrintKey, Arc<VoidReport>)>,
+    /// Islands found at print resolution, with the key and grid they were found for.
+    pub(crate) scan: Option<(PrintKey, PrintGrid, Arc<IslandReport>)>,
+}
+
+impl Object {
+    pub(crate) fn new(
+        id: ObjectId,
+        name: String,
+        asset: Arc<MeshAsset>,
+        placement: Placement,
+        mesh_stamp: Stamp,
+    ) -> Self {
+        let mut o = Self {
+            id,
+            name,
+            locked: false,
+            scale_locked: true,
+            asset,
+            mesh_stamp,
+            placement,
+            transform: Mat4::IDENTITY,
+            hollow_wall_mm: None,
+            shell: None,
+            infill: None,
+            drain_holes: Vec::new(),
+            drains_stamp: Stamp::default(),
+            support_cfg: SupportConfig::default(),
+            support_edits: SupportEdits::default(),
+            supports_on: false,
+            lift_mm: 0.0,
+            support_wanted: None,
+            support: None,
+            session: None,
+            voids: None,
+            scan: None,
+        };
+        o.refresh_transform();
+        o
+    }
+
+    pub fn id(&self) -> ObjectId {
+        self.id
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// Locked against moving, rotating and scaling.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+    /// Whether the three scale axes are edited together.
+    pub fn scale_locked(&self) -> bool {
+        self.scale_locked
+    }
+    pub fn asset(&self) -> &Arc<MeshAsset> {
+        &self.asset
+    }
+    pub fn mesh(&self) -> &Arc<Mesh> {
+        &self.asset.mesh
+    }
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+    /// The object's size in millimetres along its own axes at the current scale.
+    pub fn size_mm(&self) -> Vec3 {
+        self.asset.size_mm * self.placement.scale()
+    }
+    /// The object's frame to the world, support lift included.
+    pub fn transform(&self) -> Mat4 {
+        self.transform
+    }
+    pub fn hollow_wall_mm(&self) -> Option<f32> {
+        self.hollow_wall_mm
+    }
+    pub fn infill(&self) -> Option<Infill> {
+        self.infill
+    }
+    pub fn drain_holes(&self) -> &[DrainHoleLocal] {
+        &self.drain_holes
+    }
+    pub fn support_cfg(&self) -> &SupportConfig {
+        &self.support_cfg
+    }
+    pub fn support_edits(&self) -> &SupportEdits {
+        &self.support_edits
+    }
+    /// Whether supports are wanted on this object (they may still be generating).
+    pub fn supports_on(&self) -> bool {
+        self.supports_on
+    }
+    pub fn lift_mm(&self) -> f32 {
+        self.lift_mm
+    }
+    /// The generated supports, if a generation has landed.
+    pub fn supports(&self) -> Option<&SupportBuild> {
+        self.support.as_ref()
+    }
+    /// True while a support generation is owed and has not landed.
+    pub fn supports_pending(&self) -> bool {
+        self.support_wanted.is_some()
+    }
+
+    /// What a hollow shell for the object as it stands must have been built from; `None` when the
+    /// object is not hollowed.
+    pub fn hollow_key(&self) -> Option<HollowKey> {
+        self.hollow_wall_mm.map(|wall_mm| HollowKey {
+            mesh: self.mesh_stamp,
+            scale_pct: self.placement.scale_pct,
+            wall_mm,
+        })
+    }
+
+    /// The key for what this object prints as right now.
+    pub fn print_key(&self) -> PrintKey {
+        PrintKey {
+            mesh: self.mesh_stamp,
+            placement: self.placement,
+            lift_mm: self.lift_mm,
+            hollow: self
+                .hollow_key()
+                .map(|k| (k, self.current_shell().is_some())),
+            infill: self.infill,
+            drains: self.drains_stamp,
+            supports: self.support.as_ref().map(|b| (b.stamp, b.placement)),
+        }
+    }
+
+    /// True when the hollow shell and the supports this object asks for are both in place, so
+    /// what it prints as is final and worth checking.
+    pub fn is_built(&self) -> bool {
+        self.support_wanted.is_none()
+            && self
+                .support
+                .as_ref()
+                .is_none_or(|b| b.placement == self.placement)
+            && self.hollow_key() == self.shell.as_ref().map(|b| b.key)
+    }
+
+    /// Resin traps and suction cups, if they have been checked for the object as it stands.
+    /// `None` means not checked yet (or changed since), which is not the same as "none found".
+    pub fn voids(&self) -> Option<&VoidReport> {
+        let key = self.print_key();
+        self.voids
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, r)| r.as_ref())
+    }
+
+    /// Islands measured at the resolution of `grid`, if that scan has been made for the object as
+    /// it stands.
+    pub fn island_scan(&self, grid: &PrintGrid) -> Option<&IslandReport> {
+        let key = self.print_key();
+        self.scan
+            .as_ref()
+            .filter(|(k, g, _)| *k == key && g == grid)
+            .map(|(_, _, r)| r.as_ref())
+    }
+
+    /// The build matching the current mesh, scale and wall, if there is one.
+    fn current_shell(&self) -> Option<&ShellBuild> {
+        let key = self.hollow_key()?;
+        self.shell.as_ref().filter(|b| b.key == key)
+    }
+
+    pub fn hollow_state(&self) -> HollowState {
+        if self.hollow_wall_mm.is_none() {
+            return HollowState::Solid;
+        }
+        match self.current_shell() {
+            None => HollowState::Pending,
+            Some(b) if b.shell.is_none() => HollowState::TooThin,
+            Some(b) => HollowState::Hollow {
+                under_resolved: b.under_resolved,
+            },
+        }
+    }
+
+    /// The hollow inner shell, in the mesh's own frame. A shell built for an earlier scale or wall
+    /// is never returned: its wall would be the wrong thickness.
+    pub fn hollow_shell(&self) -> Option<&Arc<Mesh>> {
+        self.current_shell()?.shell.as_ref()
+    }
+
+    /// The wall thickness to carve at in the mesh's own frame so that, after scaling, the wall is
+    /// **at least** the requested figure everywhere: the least-scaled axis gets it exactly and the
+    /// others come out thicker. Thicker is the safe side; a wall thinner than asked is what fails.
+    pub(crate) fn local_wall_mm(&self, wall_mm: f32) -> f32 {
+        (wall_mm / self.placement.scale().min_element().max(1e-3)).max(0.05)
+    }
+
+    /// Length of a drain channel cut through the wall: the thickest the wall can be along any
+    /// axis, plus the overshoot into the cavity.
+    pub fn through_wall_depth_mm(&self) -> f32 {
+        self.hollow_wall_mm.unwrap_or(DEFAULT_WALL_MM) * self.placement.wall_spread()
+            + DRAIN_PENETRATION_MM
+    }
+
+    /// The drain holes as world-space capsules.
+    pub fn world_drain_holes(&self) -> Vec<DrainHole> {
+        let t = self.transform;
+        self.drain_holes
+            .iter()
+            .map(|h| {
+                let surf = t.transform_point3(h.point);
+                let dir = t.transform_vector3(h.dir).normalize_or_zero();
+                let length = match h.depth {
+                    DrainDepth::ThroughWall => self.through_wall_depth_mm(),
+                    DrainDepth::Fixed(mm) => mm,
+                };
+                DrainHole {
+                    a: surf - dir * 0.5, // start just outside the surface so the rim opens
+                    b: surf + dir * length,
+                    radius_mm: h.radius_mm,
+                }
+            })
+            .collect()
+    }
+
+    /// The manual support edits (stored in the object's frame) in world space.
+    pub fn world_support_edits(&self) -> SupportEdits {
+        let t = self.transform;
+        let e = &self.support_edits;
+        SupportEdits {
+            added: e
+                .added
+                .iter()
+                .map(|m| ManualSupport {
+                    pos: t.transform_point3(m.pos),
+                    ..*m
+                })
+                .collect(),
+            removed: e.removed.iter().map(|p| t.transform_point3(*p)).collect(),
+            overrides: e
+                .overrides
+                .iter()
+                .map(|(p, s)| (t.transform_point3(*p), *s))
+                .collect(),
+            depth_overrides: e
+                .depth_overrides
+                .iter()
+                .map(|(p, d)| (t.transform_point3(*p), *d))
+                .collect(),
+            manual_only: e.manual_only,
+        }
+    }
+
+    /// The mesh at its placement, nothing attached. Shares the mesh.
+    pub fn positioned(&self) -> PositionedModel {
+        PositionedModel {
+            transform: self.transform,
+            ..PositionedModel::new(self.asset.mesh.clone())
+        }
+    }
+
+    /// Everything that prints: the mesh with its hollow shell, infill, drain holes and supports.
+    ///
+    /// Inside an open transaction (a drag in progress) the supports may still sit at the placement
+    /// the drag started from; they are brought along when the transaction commits.
+    pub fn positioned_for_slice(&self) -> PositionedModel {
+        let mut pm = self.positioned();
+        pm.hollow_shell = self.hollow_shell().cloned();
+        pm.infill = self.infill;
+        pm.drain_holes = self.world_drain_holes();
+        pm.supports = self.support.as_ref().map(|b| b.structure.clone());
+        pm
+    }
+
+    pub(crate) fn refresh_transform(&mut self) {
+        let p = &self.placement;
+        self.transform = oni_geo::placement_transform(
+            &self.asset.mesh,
+            p.scale(),
+            p.rot_deg.map(f32::to_radians),
+            Vec3::new(p.pos_mm[0], p.pos_mm[1], p.pos_mm[2] + self.lift_mm),
+        );
+    }
+
+    /// Bring built supports in line with the placement after it changed: carry them along if
+    /// they still fit, otherwise drop them and ask for a fresh generation.
+    pub(crate) fn follow_placement(&mut self, counters: &mut Counters) {
+        let Some(build) = self.support.as_mut() else {
+            return;
+        };
+        if build.placement == self.placement {
+            return;
+        }
+        if self.placement.keeps_supports_from(&build.placement) {
+            let delta = self.transform * build.transform.inverse();
+            // Copy-on-write: an undo snapshot sharing the old structure keeps it.
+            transform_supports(Arc::make_mut(&mut build.structure), delta);
+            build.placement = self.placement;
+            build.transform = self.transform;
+        } else {
+            self.support = None;
+            self.support_wanted = Some(counters.tick());
+        }
+    }
+}
+
+/// Move a support structure's world-space geometry rigidly by `m`.
+fn transform_supports(sup: &mut SupportStructure, m: Mat4) {
+    for g in &mut sup.solids {
+        *g = g.transformed(&m);
+    }
+    for p in sup.points.iter_mut().chain(&mut sup.unsupported) {
+        p.pos = m.transform_point3(p.pos);
+        p.normal = m.transform_vector3(p.normal);
+    }
+    for t in &mut sup.tips {
+        t.contact = m.transform_point3(t.contact);
+        t.base = m.transform_point3(t.base);
+        t.normal = m.transform_vector3(t.normal);
+    }
+    for p in &mut sup.pillars {
+        p.base = m.transform_point3(p.base);
+        p.top = m.transform_point3(p.top);
+    }
+    for b in &mut sup.bridges {
+        b.a = m.transform_point3(b.a);
+        b.b = m.transform_point3(b.b);
+    }
+}

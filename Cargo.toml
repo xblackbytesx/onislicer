@@ -9,6 +9,7 @@ members = [
     "crates/oni-profiles",
     "crates/oni-formats",
     "crates/oni-project",
+    "crates/oni-scene",
     "crates/oni-core",
     "crates/oni-cli",
     "crates/oni-app",
@@ -72,6 +73,7 @@ oni-hollow = { path = "crates/oni-hollow" }
 oni-profiles = { path = "crates/oni-profiles" }
 oni-formats = { path = "crates/oni-formats" }
 oni-project = { path = "crates/oni-project" }
+oni-scene = { path = "crates/oni-scene" }
 oni-core = { path = "crates/oni-core" }
 
 [profile.release]

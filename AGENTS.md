@@ -64,6 +64,7 @@ Only `cli`, `app` (and future `server`) are native-only.
 | `oni-support` | Auto-support generator (`AutoSupportGenerator`). Voxelizes the model once into a **rasterized occupancy `SolidGrid`** (built by slicing — robust on non-manifold / bad-normal sculpts where triangle ray tests fail); **all** collision runs against it, **radius-aware** (`highest_solid_below_radius` / `solid_near`: exact disc-vs-cell test, candidate cells from the **disc's world extent** so a column centred just off-grid still sees what its body reaches, and the pillar *body* — not just its centreline — is kept clear). Pipeline: overhang-face + grid **island** detection (grounding is **8-connected**: the carried-up mask is 3×3-dilated, so steep-but-attached features don't re-flag as fresh islands every layer at coarse cells) → thinning (**mandatory island/minimum anchors are never merged** — `SupportPointKind::is_mandatory`, each is its feature's sole anchor; overhang points thin to one per **(XY cell × Z band)** bucket so stacked tiers keep coverage, lowest tip wins, mandatory-covered buckets add none) → **drain-hole avoidance** (`avoid_holes`: nudge contacts off hole mouths) → **single-pass radius-aware routing** (`Landing`-based: vertical pillar to plate if body-clear; **on-model rest only when the body's highest obstruction *is* the landing surface** (`bz ≤ cz + tol`, `tol = max(r, 2·cell)`) — a higher side obstruction is a graze and disqualifies the drop; on-model bases are **embedded** below the quantized surface (`embed`: ½ cell clamped 0.15–0.4 mm) so they always fuse; else **route around** to a nearby clear column — plate *or* clean on-model landing — with the angled tip capped at **45° from vertical** (`joint_z = contact.z − max(tip_len, offset)`, too-close landings rejected) and collision-checked at its **real tapered radius** (`segment_clear_tapered`: pillar-radius end → contact-radius end); else **mandatory anchors graze-fallback** straight down on-model (a graze mark beats a detached island; respects `allow_on_model`), discretionary points **give up → `SupportStructure.unsupported`** (surfaced as **amber attention balls** — see the pre-flight bullet's unified attention-point system — + status) → **X-cross bracing** (`brace.rs`, Lychee-style cross brackets; defaults tuned to the industry per user: interval 3 mm, max span 5 mm, radius 0.35 mm: pairs of pillars within `Bracing.max_span_mm` whose shared window — off feet/joints by 1 mm — is ≥2 mm and where at least one exceeds `max_unbraced_height_mm` get opposing diagonals per interval band; each pillar braces to its **2 nearest** partners (clutter cap, pair survives if either side keeps it), every strut collision-checked via `segment_clear_tapered` and dropped individually, brace radius capped at 0.8× the thinner pillar; deterministic, no RNG. **Always-live by design**: the pass runs at the end of `SupportSession::build` — the single funnel for Generate, transform regen, project load and every manual-edit click — so braces re-knit on any change and there is deliberately **no separate "create bracings" action** (user-approved; a button could never produce a different result). UI: Bracing toggle + Interval/Max span/Brace r in the Advanced foldout; brace count in the Generate status; bridges hashed into `scene_signature` for undo). Tessellation (`tessellate.rs`): each column is **one closed lathed surface** — base cap → flared plate foot / **short on-model skirt** (1.5×r, no geometry below the base so nothing pokes through thin walls) → body → **oblique cone reaching the contact at exactly the contact radius, then an embedded spike tapering to a point** (`TIP_APEX_R_MM` 0.02) over the tip's resolved depth → apex cap — at **24 radial segments**. **Tip-shape decision (2026-07, after "tips scar too deep")**: the old build ended the cone at `contact + dir·depth` still at the *full* contact radius + flat cap — a blunt plug whose entry hole was wider than the nominal tip radius (~0.4 mm wide, flat 0.3 mm floor at Medium defaults); now the entry mark *is* the advertised tip diameter, the buried cone snaps clean, ~6× less buried volume at Medium (round, not the old octagonal 8), tip paired to its pillar via the exact `tip.base == pillar.top` point, **no blend spheres** (a sphere overlapping the pillar tube XOR-carved hollow crescents under even-odd fill). One mesh per column/bridge/raft-piece → `supports.solids`, each a watertight manifold (asserted by `analyze(..).is_clean()` tests) sliced as its own OR-composited fill region — see the `SupportGenerator` bullet for the invariant. **Manual supports + per-support strength** (decided architecture: *manual edits are edits to the point set, never the pillar set* — routing/tessellation stay automatic so every hardening applies to manual points for free): geo owns `SupportStrength` (Light/Medium/Heavy **absolute radii table + per-class tip depth** `depth_mm()`: 0.15/0.20/0.30 — depth scales with the class so a Light tip's scar stays proportionate; `SupportConfig.contact_depth_mm` default dropped 0.3 → **0.2** for Medium parity; single source for the app's global preset *and* per-point overrides), `SupportPoint.strength: Option<SupportStrength>` + `SupportPoint.depth_mm: Option<f32>` (route resolves pillar/contact/foot radii **and depth** per point — precedence: explicit per-point depth > class depth > cfg; `SupportTip.pillar_radius_mm` + `Pillar.foot_radius_mm` + `SupportTip.depth_mm` carry the resolved values, serde-default 0 → cfg fallback for legacy projects), `SupportPointKind::Manual` (mandatory), and `SupportEdits {added, removed, overrides, depth_overrides, manual_only}` stored in the object's **local frame** (survive move/rotate/scale, persisted in projects via `ProjectObject.support_edits`). `oni_support::SupportSession` caches the expensive half (grid + detect + thin) per (placement, cfg) — `build(edits, drain_holes)` merges auto+manual, hole-avoids, matches removal/override markers to the **nearest point within `max(1.5·cell, 0.6mm)`** (markers are keyed by contact position — the only stable identity across regens; matched *post*-hole-nudge = what the user clicked; removals skip `Manual` kind so the app's direct `added`-deletion is the only way to kill a manual point), then routes; `AutoSupportGenerator.generate` = session + empty edits. **Generation is backgrounded in the app** (hollow-style job queue: `SupportGenReq`/`SupportGenActive` + `support_gen_queue`, results keyed to the stable `SceneObject.id`): `run_support_gen` is a dispatcher — a warm cached session builds **synchronously** (edit-tool clicks stay instant, selection re-resolved inline), a cold/stale session queues a worker thread (voxelize + detect + route off the UI loop; one at a time; a newer request supersedes the object's queued one; heavy inputs are captured at job *start*, not enqueue, so a waiting request generates for the freshest placement + edits, and the pump reuses a session another job landed meanwhile). Apply guards: object gone → drop; placement changed mid-compute → re-enqueue with the object's live cfg; marker selection re-resolved by contact proximity. `cancel_support_gen` runs on Clear, on mesh repair (`repair_object_inner` also cancels in-flight **hollows** via the factored `cancel_hollow` — a result computed from the pre-repair mesh must never land), and from the panel's Cancel button (which re-seats the lift if nothing landed). Lift semantics at dispatch: old supports are dropped only when the lift *changes* (they'd draw/slice at the wrong height for the whole run); an unchanged lift keeps them visible until the replacement lands. `slice()` refuses while support/hollow jobs are pending (the export would silently miss them — a failed print, not a slower one), and `scene_settled` waits for the queue so a whole Generate stays one undo step. `manual_only` drops the auto layer (set when hand-supporting a never-generated object; Generate always re-enables auto). App UI: the Prepare stage's **Supports tool** (Auto | Raft | Edit sub-mode pills — see "Workflow stages"); the Edit pill activates the manual tool (structurally exclusive with the drain tool via `PrepareTool`; Esc exits, Del removes): click surface = add (`place_strength` "Place as" combo, Default = global), **hover/click a whole pillar to select it** — `pick_support_column` ray-tests the per-tip column solids (the tessellation **ordering contract**: `solids[i] ↔ tips[i]`, a degenerate column stays as an *empty* mesh at its index so indices never shift; trailing bridge/raft solids aren't pickable), the hovered column tints **blue** (`COLOR_SUPPORT_HOVER`, pointer becomes a hand) and the selected one **deeper blue** (`COLOR_SUPPORT_SELECTED`, selected wins over hover) via per-solid colors in `add_supports_to_scene`; tip contact markers stay clickable too (ray-vs-contact ≤ `SUPPORT_PICK_MM`; unplaceable points are no longer clicked here — they're anchored via the attention-ball "Add support here" / step-1.5 ball-click), everything occlusion-guarded by `ray_mesh_hit` over `edit_pick_tris` (the selected object's world triangles, **cached by `rebuild` while editing** so per-frame hover doesn't re-transform the mesh; hover fires a rebuild only when the hovered index *changes* — a lightweight recolor-only scene refresh is the noted follow-up if that ever feels heavy); a column-body hit beats add-on-surface, so clicking an existing pillar never spawns a new support; selected card = strength combo + **Tip depth** DragValue (shows the resolved value; editing creates a per-support override — manual points carry both in their `added` entry, auto points get positional `overrides`/`depth_overrides` entries — with a ↺ back to the class/global default per the app-wide reset convention) + Remove; the global **Tip depth** lives in Supports ▸ Advanced (clamped 0.05–1.0; `apply_strength` copies the class depth into cfg and the preset label match includes it); markers = teal crosses, amber when selected, drawn only while editing; selection re-resolved by contact proximity after each regen; edits hashed into `scene_signature` so undo covers them. **Roadmap**: Phase 2 *adaptive* tip penetration (auto-varying by surface curvature/feature — the preset/per-point depth controls landed 2026-07), Phase 3 feathering, Phase 4 force/suction-aware density + a precision slider (`SupportConfig.route_around_steps` is the first dial). Remaining: local-minima detection (`Minimum` kind is emitted by nothing yet), multi-object collision awareness, dragging existing tips. Implements geo's `SupportGenerator`. | ✅ |
 | `oni-profiles` | `ProfileMeta`, `PrinterProfile`/`ResinProfile`/`PrintProfile`, `PrintSettings`, `ProfileRegistry`, import/export, bundled Elegoo profiles. | ✅ |
 | `oni-formats` | `FormatWriter` trait, `PrintArtifactMeta`, `GooWriter`, `SvgWriter`, registry. | ✅ |
+| `oni-scene` | **The document, headless** (2026-11): objects on the plate, the `Command`s that edit them, undo/redo with transactions, unsaved-change tracking, and the background work their built geometry needs, as data. No UI, no threads. The rewritten app is built on this; the current `oni-app` does not use it yet and keeps its own `SceneObject`. See "The scene crate" below. | ✅ |
 | `oni-core` | `SliceJob` façade tying geo→slice→formats; progress/cancel. | ✅ |
 | `oni-project` | `.onislicer` (3MF/OPC ZIP) project read/write: meshes + `<build>` transforms + an `onislicer.json` metadata part. zip+roxmltree+serde_json. | ❌ (native; not in wasm gate) |
 | `oni-cli` | `oni slice model.stl --printer <id> -o out.goo`; `oni inspect file.goo [--compare other.goo]` (see "Inspecting `.goo` files"). | ❌ |
@@ -72,10 +73,74 @@ Only `cli`, `app` (and future `server`) are native-only.
 ## The downward-only dependency rule (enforced)
 
 Dependencies point **down the table only**: `app/cli → core → {formats, profiles, support, hollow, slice, geo} → types`
-(and `support → {slice, geo}`, `hollow → {slice, geo}`).
+(and `support → {slice, geo}`, `hollow → {slice, geo}`, `scene → {support, hollow, slice, geo}`, `project → scene`).
 Never let a native-only dep (tokio, winit, wgpu, rfd, …) leak into a wasm-clean crate.
 CI runs `cargo build --target wasm32-unknown-unknown` over the wasm-clean crates on every PR
 (`make build-wasm`) — if that breaks, you introduced a forbidden dependency.
+
+## The scene crate (`oni-scene`, 2026-11)
+
+The start of the app rewrite: everything about the document that needs no window, so it can be
+tested and reused. Rules it holds so that no front end has to:
+
+- **Every edit is a `Command`** through `Editor::apply`: validated before anything changes, a
+  no-op leaves no undo step, a failure changes nothing. A drag wraps its per-frame commands in
+  `begin` / `commit` (or `cancel`) and is one undo step.
+- **Authored vs built state.** Authored: mesh, placement, hollow wall, infill, drain holes, support
+  settings and edits, "supports on". Built: the hollow shell and the support structure, each stored
+  with what it was built from. A build that no longer matches is never returned
+  (`Object::hollow_shell`), never edited in place.
+- **Background work is data.** `Editor::take_work()` returns `Work` values that carry their inputs;
+  the host runs `Work::run()` on any thread and passes the result to `Editor::deliver()`, which
+  applies it or reports `Delivery::Stale`. Nothing is handed out twice, nothing during an open
+  transaction. `Work::is_quick()` marks a re-route on a warm detection session (run it inline).
+  `is_settled()` is the "safe to slice" test.
+- **Stamps, not hashes.** Each change takes a fresh `Stamp` from a counter that undo never rewinds,
+  so "is this result for the state I have" and "does the scene differ from the saved one" are
+  plain comparisons, also after undo-then-edit. Object ids come from the same kind of counter and
+  are never reused.
+- **Objects are addressed by `ObjectId`**, never by list index. Selection is an id.
+- **Supports follow a slide or a Z spin** (rigidly moved, normals included); a tilt, a scale or a
+  height change drops them and owes a new generation. The object stays on its lift meanwhile.
+- **A through-wall drain's depth is derived** from the wall and the scale when it is used
+  (`DrainDepth::ThroughWall`), never stored, so it cannot go stale.
+- **Replacing the mesh (repair) keeps intent**: hollowing and supports are rebuilt for the new mesh.
+
+Differences from the old app's behaviour, on purpose: the lift is kept while supports regenerate
+after a tilt (the old app dropped the model to the plate and lifted it again); a height change
+regenerates supports (the old app moved the pillars off the plate with the model); repair no
+longer discards hollowing and supports.
+
+- **Checks are work too, and islands are measured at print resolution.** Once an object's builds
+  have landed, `take_work` hands out `Work::Voids` (resin traps, suction cups) and, when a
+  `PrintGrid` is set (`Editor::set_print_grid`: pixel pitch, layer height, plate origin),
+  `Work::Islands`: the object sliced on the printer's own pixel grid, **cropped to the object** and
+  aligned to the panel's pixels, through the same `IslandScanner` the export uses. That makes the
+  authoritative scan the interactive one; the coarse voxel islands only stand in while no grid is
+  known (`IslandReport::print_resolution` says which). Results are kept with the `PrintKey` they
+  were made for (`Object::print_key`, built from the object on demand), so a finding for a state
+  that has moved on is never returned and nothing has to clear it. Automatic by default
+  (`set_auto_check(false)` + `request_check()` for on-demand). `is_checked()` = the whole plate
+  has been checked as it stands. Per object: one object resting on another is not seen as
+  grounded by it; the export-time scan of the composited plate remains the final word.
+- **Loading and saving go through `ObjectRecord`** (`Scene::records`, `Editor::load`), plain data
+  with no file format in it. `oni-project` maps records to and from the project file
+  (`scene_records`, `project_objects`). Stored supports appear at once (solids re-realized); the
+  hollow shell comes back as ordinary work. `load` forces values into range. Project files gained
+  `DrainHoleData::through_wall` (absent = a literal length, as before).
+
+- **Repair and auto-orient are requested work** (`Editor::repair_work`, `orient_work`): computed
+  off the UI thread, mesh analysis included, and delivered as one undo step each. A result for an
+  object edited in the meantime is dropped. Both were synchronous in the old app.
+- **`Editor::arrange(plate)` packs by real footprints** (mesh plus supports and raft), in rows,
+  deepest first, `ARRANGE_GAP_MM` apart, centred, one undo step, and reports whether everything
+  fits. Locked objects stay put. (The old app spread objects over a fixed grid of equal cells,
+  whatever their size.)
+- **`Work::run_unless(&cancelled)`** lets a host abandon a long island scan the moment its object
+  changes; other work ignores the flag.
+
+Not in the crate yet: the print job (printer, resin, format), which is where the profile redesign
+plugs in.
 
 ## Key traits & contracts
 
@@ -1180,6 +1245,13 @@ its constraints are not obvious:
   (our own clean manifolds, one region each). Behaviour to know: a cavity modelled with
   inward-facing walls stays empty; a nested shell with outward-facing walls is now solid.
   Any code that edits `Mesh::triangles` in place must build a new `Mesh` (the answer is cached).
+- **An unbalanced scanline is re-sampled, never filled as found** (2026-11). A scanline exactly on
+  a contour vertex can lose a crossing (two triangles compute the shared vertex a rounding step
+  apart), which used to drop the row or fill the space between parts: 3 rows on a 60-layer,
+  40-sphere 12K plate. `rasterize_into` checks that entries and exits balance and, if not, samples
+  up to `SCAN_RETRIES` times a hair higher. Pinned by
+  `a_scanline_through_a_contour_vertex_is_not_dropped`. This is the degeneracy behind the false
+  one-pixel islands and the reason `trap.rs` voxelizes with grayscale sampling.
 - **Mirror last.** `CpuSlicer::rasterize_into` composites unmirrored into one shared frame;
   `MultiSlicer` then erases drain holes, applies X/Y compensation and mirrors once. Holes are
   world-space, so carving them after the flip put them on the wrong side of a MirrorX panel (every

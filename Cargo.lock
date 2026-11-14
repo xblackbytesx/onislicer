@@ -2196,12 +2196,26 @@ dependencies = [
  "glam",
  "oni-geo",
  "oni-profiles",
+ "oni-scene",
  "oni-types",
  "roxmltree",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "oni-scene"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "oni-geo",
+ "oni-hollow",
+ "oni-slice",
+ "oni-support",
+ "oni-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

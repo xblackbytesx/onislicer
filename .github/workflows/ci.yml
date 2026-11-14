@@ -41,6 +41,7 @@ jobs:
         run: >
           cargo build --target wasm32-unknown-unknown
           -p oni-types -p oni-geo -p oni-slice -p oni-support
+          -p oni-hollow -p oni-scene
           -p oni-profiles -p oni-formats -p oni-core
 
   audit:

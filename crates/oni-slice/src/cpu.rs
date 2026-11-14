@@ -49,6 +49,10 @@ impl Edge {
     }
 }
 
+/// How many times an unbalanced scanline is re-sampled slightly higher before it is filled as
+/// found. One nudge clears a vertex; the second covers two vertices stacked within the first.
+const SCAN_RETRIES: u32 = 2;
+
 /// Where a scanline crosses one edge.
 #[derive(Clone, Copy)]
 struct Crossing {
@@ -274,14 +278,41 @@ impl CpuSlicer {
                     *c = 0.0;
                 }
                 for k in 0..f {
-                    let scan_y = row as f32 + (k as f32 + 0.5) * inv_f;
-                    // Activate edges that have started (sorted by y_lo, scan_y monotonic increasing).
-                    while next < edges.len() && edges[next].y_lo <= scan_y {
-                        active.push(next);
-                        next += 1;
+                    let mut scan_y = row as f32 + (k as f32 + 0.5) * inv_f;
+                    // A closed surface is entered as often as it is left, so a scanline whose
+                    // crossings do not balance has lost one: it passes through a contour vertex
+                    // that two triangles computed a rounding step apart, in the sliver where one
+                    // edge has ended and the next has not begun. Filling it unbalanced drops the
+                    // row or fills the space between parts. Sample a hair higher instead, clear
+                    // of the vertex. The nudge is far below a sub-scanline, so the edge list
+                    // still advances monotonically; a surface that is really open stays
+                    // unbalanced and is filled as found after the retries.
+                    let nudge = (scan_y.abs() * 16.0 * f32::EPSILON).max(1e-3);
+                    for attempt in 0..=SCAN_RETRIES {
+                        // Activate edges that have started (sorted by y_lo, scan_y only grows).
+                        while next < edges.len() && edges[next].y_lo <= scan_y {
+                            active.push(next);
+                            next += 1;
+                        }
+                        // Retire edges fully below the scanline.
+                        active.retain(|&e| edges[e].y_hi > scan_y);
+                        let (mut wind, mut carves) = (0i32, 0u32);
+                        for &e in &active {
+                            match edges[e].step {
+                                Crossing::CARVE => carves += 1,
+                                s => wind += s as i32,
+                            }
+                        }
+                        let balanced = carves % 2 == 0
+                            && match group.rule {
+                                FillRule::NonZero => wind == 0,
+                                FillRule::EvenOdd => wind % 2 == 0,
+                            };
+                        if balanced || attempt == SCAN_RETRIES {
+                            break;
+                        }
+                        scan_y += nudge;
                     }
-                    // Retire edges fully below the scanline.
-                    active.retain(|&e| edges[e].y_hi > scan_y);
                     if active.is_empty() {
                         continue;
                     }
@@ -699,6 +730,39 @@ mod tests {
             assert_eq!(layer.bitmap.get(120, y), 0, "gap bridged on row {y}");
         }
         assert_eq!(layer.bitmap.lit_pixels(), 2 * 40 * 100);
+    }
+
+    /// A scanline that lands exactly on a contour vertex can lose a crossing: the two triangles
+    /// sharing that vertex each compute it, a rounding step apart, so one edge has already ended
+    /// and the next has not begun. Unpaired, the row either vanished or filled the space
+    /// *between* parts. This sphere, at this placement and layer, hits it on row 4198 (found by
+    /// diffing whole-plate output); every row of a round cross-section must be one unbroken span
+    /// about as wide as its neighbours.
+    #[test]
+    fn a_scanline_through_a_contour_vertex_is_not_dropped() {
+        let ball = moved(&oni_geo::Primitive::Sphere.build(18.0), 15.0, 75.0, 9.0);
+        let p = SliceParams {
+            resolution: Resolution::new(1300, 4500),
+            layer_height_um: 50,
+            ..params(1, 19.0)
+        };
+        let layer = CpuSlicer::new(&PositionedModel::new(ball))
+            .slice_layer(126, &p)
+            .unwrap();
+        let width = |y: u32| (0..1300).filter(|&x| layer.bitmap.get(x, y) > 0).count() as i64;
+        let rows: Vec<u32> = (0..4500).filter(|&y| width(y) > 0).collect();
+        let (top, bottom) = (rows[0], *rows.last().unwrap());
+        assert!(
+            bottom - top > 800,
+            "the cross-section should be ~900 rows tall"
+        );
+        for y in top + 1..bottom {
+            let (w, prev) = (width(y), width(y - 1));
+            assert!(
+                (w - prev).abs() <= prev / 4 + 40,
+                "row {y} is {w} px wide next to a {prev} px row"
+            );
+        }
     }
 
     #[test]
