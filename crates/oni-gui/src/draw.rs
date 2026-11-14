@@ -264,6 +264,16 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         }
     }
 
+    // The cross-section at the cut: what is cured on the layer the cut exposes.
+    if let Some(cap) = app.cap.as_ref().filter(|m| !m.triangles.is_empty()) {
+        f.draws.push(Draw {
+            geometry: Geometry::Mesh(cap.clone()),
+            transform: Mat4::IDENTITY,
+            color: view::CUT,
+            // Flat and bright, and not itself cut away: it sits exactly at the cut.
+            shading: Shading::Marker,
+        });
+    }
     let shown = if simulating { 0 } else { MAX_MARKERS };
     for (i, issue) in app.issues().iter().enumerate().take(shown) {
         let focused = app.focused_issue == Some(i);

@@ -12,10 +12,12 @@
 
 use crate::app::{Act, App, IssueKind};
 use crate::theme;
-use glam::Vec2;
+use glam::{Vec2, Vec3};
+use oni_geo::{Mesh, Triangle};
 use oni_scene::{ObjectId, PrintKey};
 use oni_slice::{LayerBitmap, MultiSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, Mirror, Resolution};
+use std::sync::Arc;
 
 /// Printer pixels sliced beyond the visible window at native resolution, so X/Y compensation
 /// near the edge of the window sees its real neighbours.
@@ -160,8 +162,12 @@ pub struct LayerView {
     /// Keep the whole plate in view until the user pans or zooms.
     pub fit: bool,
     slicer: Option<(SceneKey, MultiSlicer)>,
+    /// World XY box of everything the slicer holds, supports and rafts included.
+    extent: Option<(Vec2, Vec2)>,
     texture: Option<egui::TextureHandle>,
     shown: Option<Shown>,
+    /// The cross-section drawn in the 3D view, and what it was made from.
+    cap: Option<(Shown, Arc<Mesh>)>,
 }
 
 impl Default for LayerView {
@@ -171,8 +177,10 @@ impl Default for LayerView {
             mm_per_pt: 0.1,
             fit: true,
             slicer: None,
+            extent: None,
             texture: None,
             shown: None,
+            cap: None,
         }
     }
 }
@@ -191,10 +199,117 @@ impl LayerView {
                 .iter()
                 .map(|o| o.positioned_for_slice())
                 .collect();
+            let mut extent: Option<(Vec2, Vec2)> = None;
+            for v in models.iter().flat_map(|m| m.world_triangles()).flatten() {
+                let p = v.truncate();
+                extent = Some(extent.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
+            }
+            self.extent = extent;
             self.slicer = Some((key, MultiSlicer::new(&models)));
         }
         &self.slicer.as_ref().expect("just set").1
     }
+
+    /// The cross-section of the plate at the cut, for the 3D view: the layer the cut exposes,
+    /// **sliced by the slicer that makes the print**, as a flat mesh at the cut height. So what
+    /// is drawn solid is what is cured there: a solid model is solid, a hollowed one shows its
+    /// wall at the thickness it will print with, with infill, drain holes and supports.
+    /// Remade only when the plate, the layer or the job changes.
+    pub fn cap(
+        &mut self,
+        scene: &oni_scene::Scene,
+        job: &SliceParams,
+        clip_mm: f32,
+    ) -> Option<Arc<Mesh>> {
+        let (_, top) = self.slicer(scene).z_extent_mm();
+        let count = layer_count(top, job.layer_height_um);
+        let (lo, hi) = self.extent?;
+        if count == 0 {
+            return None;
+        }
+        let index = layer_at(Some(clip_mm), job.layer_height_um, count);
+        let window = cap_window(
+            lo,
+            hi,
+            Vec2::new(job.pixel_size_um.0, job.pixel_size_um.1) / 1000.0,
+        );
+        let made_from = Shown {
+            scene: self.slicer.as_ref().map(|(k, _)| k.clone())?,
+            index,
+            window,
+            job: (job.layer_height_um, job.xy_compensation_mm, job.antialias),
+        };
+        if self.cap.as_ref().is_none_or(|(k, _)| *k != made_from) {
+            let slicer = &self.slicer.as_ref()?.1;
+            let bitmap = render(slicer, index, &window, job)?;
+            let z = (index + 1) as f32 * job.layer_height_um as f32 / 1000.0;
+            self.cap = Some((made_from, Arc::new(cap_mesh(&bitmap, &window, z))));
+        }
+        self.cap.as_ref().map(|(_, m)| m.clone())
+    }
+}
+
+/// Longest side of the cross-section's bitmap, in pixels.
+const CAP_MAX_SIDE: f32 = 3000.0;
+
+/// The window the cross-section is sliced over: everything on the plate, a pixel of margin, on
+/// the printer's own pixel grid when that fits in [`CAP_MAX_SIDE`] and on a coarser square
+/// grid when the plate is too full for that.
+fn cap_window(lo: Vec2, hi: Vec2, pitch_mm: Vec2) -> Window {
+    let fits = ((hi - lo) / pitch_mm).max_element() + 4.0 <= CAP_MAX_SIDE;
+    let pixel_mm = if fits {
+        pitch_mm
+    } else {
+        Vec2::splat((hi - lo).max_element() / (CAP_MAX_SIDE - 8.0))
+    };
+    let first = (lo / pixel_mm).floor() - Vec2::splat(2.0);
+    let size = ((hi / pixel_mm).ceil() + Vec2::splat(2.0)) - first;
+    Window {
+        origin_mm: first * pixel_mm,
+        pixel_mm,
+        size_px: (size.x.max(1.0) as u32, size.y.max(1.0) as u32),
+        native: fits,
+    }
+}
+
+/// The lit pixels of `bitmap` as a flat mesh at height `z`, facing up: one quad per run of lit
+/// pixels in a row. A few thousand triangles for a full plate, drawn like any other mesh.
+pub fn cap_mesh(bitmap: &LayerBitmap, window: &Window, z: f32) -> Mesh {
+    let w = bitmap.width as usize;
+    let mut triangles = Vec::new();
+    for (row, pixels) in bitmap.pixels.chunks_exact(w.max(1)).enumerate() {
+        let (y0, y1) = (
+            window.origin_mm.y + row as f32 * window.pixel_mm.y,
+            window.origin_mm.y + (row + 1) as f32 * window.pixel_mm.y,
+        );
+        let mut x = 0;
+        while x < w {
+            if pixels[x] <= 127 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < w && pixels[x] > 127 {
+                x += 1;
+            }
+            let (x0, x1) = (
+                window.origin_mm.x + start as f32 * window.pixel_mm.x,
+                window.origin_mm.x + x as f32 * window.pixel_mm.x,
+            );
+            let corner = |x: f32, y: f32| Vec3::new(x, y, z);
+            triangles.push(Triangle::new(
+                corner(x0, y0),
+                corner(x1, y0),
+                corner(x1, y1),
+            ));
+            triangles.push(Triangle::new(
+                corner(x0, y0),
+                corner(x1, y1),
+                corner(x0, y1),
+            ));
+        }
+    }
+    Mesh::new(triangles)
 }
 
 /// Show the layer view in the central area.
@@ -536,6 +651,41 @@ mod tests {
         assert!(lit(&b, &w, Vec2::new(90.05, 50.05)));
         assert!(!lit(&b, &w, Vec2::new(89.95, 50.05)));
         assert!(!lit(&b, &w, Vec2::new(90.05, 49.95)));
+    }
+
+    fn area(mesh: &Mesh) -> f32 {
+        mesh.triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.vertices;
+                (b - a).cross(c - a).length() * 0.5
+            })
+            .sum()
+    }
+
+    /// The cross-section is the cured area of the layer, at the cut height, on the printer's
+    /// pixels: a 20 mm cube is 400 mm² of it, facing up, exactly where the cube stands.
+    #[test]
+    fn the_cross_section_is_the_cured_layer() {
+        let window = cap_window(Vec2::new(90.0, 50.0), Vec2::new(110.0, 70.0), PITCH);
+        assert!(window.native && window.pixel_mm == PITCH);
+        let bitmap = render(&cube(), 100, &window, &job()).unwrap();
+        let cap = cap_mesh(&bitmap, &window, 5.05);
+        assert!((area(&cap) - 400.0).abs() < 2.0, "{}", area(&cap));
+        for t in &cap.triangles {
+            assert!(t.normal.z > 0.99);
+            for v in t.vertices {
+                assert_eq!(v.z, 5.05);
+                assert!(v.x > 89.9 && v.x < 110.1 && v.y > 49.9 && v.y < 70.1, "{v}");
+            }
+        }
+        // Above the cube nothing is cured: no cross-section.
+        let above = render(&cube(), 500, &window, &job()).unwrap();
+        assert!(cap_mesh(&above, &window, 25.0).triangles.is_empty());
+        // A plate too full for printer pixels gets a coarser grid that still covers it.
+        let full = cap_window(Vec2::ZERO, Vec2::new(218.0, 122.0), PITCH);
+        assert!(!full.native && full.size_px.0 <= 3000);
+        assert!(full.origin_mm.x < 0.0 && full.end_mm().x > 218.0 && full.end_mm().y > 122.0);
     }
 
     #[test]

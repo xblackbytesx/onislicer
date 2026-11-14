@@ -305,6 +305,8 @@ pub struct App {
     pub support_sel: Option<Vec3>,
     /// Height (mm) above which the 3D view is cut away; `None` shows everything.
     pub clip_mm: Option<f32>,
+    /// The cross-section at the cut, drawn in the 3D view (see `LayerView::cap`).
+    pub cap: Option<Arc<Mesh>>,
     /// Show one layer from above instead of the 3D view.
     pub view2d: bool,
     /// The start of the suggested file name for a slice; kept in the project.
@@ -435,6 +437,7 @@ impl App {
             support_sel: None,
             drain_diameter_mm: 3.0,
             clip_mm: None,
+            cap: None,
             view2d: false,
             show_settings: false,
             library: Default::default(),
@@ -838,6 +841,22 @@ impl App {
             }
             Err(e) => self.say(format!("Could not save: {e}.")),
         }
+    }
+
+    /// Bring the cross-section at the cut up to date with the plate. Called before the 3D view
+    /// is drawn. Nothing is shown without a cut, without a job to slice with, or in the middle
+    /// of a drag (the section would be re-sliced on every frame of it).
+    pub fn refresh_cap(&mut self) {
+        self.cap = None;
+        let Some(clip) = self.clip_mm else { return };
+        if self.editor.in_transaction() {
+            return;
+        }
+        let Ok(job) = self.job() else { return };
+        let params = oni_core::build_params(&job.printer, &job.row.settings);
+        let mut layers = std::mem::take(&mut self.layers);
+        self.cap = layers.cap(self.editor.scene(), &params, clip);
+        self.layers = layers;
     }
 
     /// Once per frame while the simulator is open: move its clock and show what is printed so
@@ -2075,6 +2094,55 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the dialog never answered");
+    }
+
+    /// Cutting through the model shows what is cured at the cut: all of a solid cube, only the
+    /// wall of a hollowed one, at the thickness that was asked for.
+    #[test]
+    fn the_cut_shows_solid_as_solid_and_hollow_at_its_wall() {
+        let area = |app: &App| -> f32 {
+            app.cap.as_ref().map_or(0.0, |m| {
+                m.triangles
+                    .iter()
+                    .map(|t| {
+                        let [a, b, c] = t.vertices;
+                        (b - a).cross(c - a).length() * 0.5
+                    })
+                    .sum()
+            })
+        };
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        app.refresh_cap();
+        assert!(app.cap.is_none(), "no cut, no cross-section");
+        app.clip_mm = Some(10.0);
+        app.refresh_cap();
+        assert!((area(&app) - 400.0).abs() < 3.0, "solid: {}", area(&app));
+        let frame = crate::draw::frame(&app, 1.6);
+        assert_eq!(frame.draws.len(), 2, "the cube and its cross-section");
+
+        // Hollowed to 2 mm: a 20 mm square less a 16 mm one.
+        let cube = app.editor.scene().objects()[0].id();
+        app.run(Act::Cmd(Command::SetHollow(cube, Some(2.0))), 0.0);
+        settle(&mut app);
+        app.refresh_cap();
+        let wall = area(&app);
+        assert!(
+            (wall - 144.0).abs() < 6.0,
+            "a 2 mm wall is 144 mm², got {wall}"
+        );
+        // A thicker wall shows thicker.
+        app.run(Act::Cmd(Command::SetHollow(cube, Some(4.0))), 0.0);
+        settle(&mut app);
+        app.refresh_cap();
+        assert!(
+            (area(&app) - 256.0).abs() < 8.0,
+            "a 4 mm wall is 256 mm², got {}",
+            area(&app)
+        );
     }
 
     /// File dialogs do not stop the app: asking returns at once, the answer arrives later, and

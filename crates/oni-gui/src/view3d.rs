@@ -199,6 +199,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         (rect.width() * ppp).round() as u32,
         (rect.height() * ppp).round() as u32,
     );
+    app.refresh_cap();
     let mut draw = crate::draw::frame(app, aspect);
     if let Some((_, _, _, g)) = &gizmo {
         g.lines(hot, &mut draw.overlay_lines);

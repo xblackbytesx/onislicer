@@ -346,6 +346,14 @@ longer discards hollowing and supports.
   halve up to twice, else fall back to the square edge (never panic, never a dirty mesh); pillar
   feet stay clear of the slope region because `bevel ≤ margin − 0.55` at defaults. UI: a Raft
   sub-section in the Supports tab, with Edge/Bevel rows shown for every style.
+- **Hollow walls were half a voxel thin, fixed 2026-11-15.** The chamfer distance counts from
+  voxel centre to voxel centre, so the first voxel inside the model reads one cell deep while
+  the surface is only half a cell away. Cutting the shell at `dist = wall` made every wall
+  `wall - cell/2`: 1.75 mm for 2 mm asked (12.5% at four voxels per wall), exactly so on a cube.
+  Found the first time the app drew a true cross-section and its area was measured. `hollow`
+  now cuts at `wall + cell/2`. `the_wall_is_as_thick_as_asked` pins it: flat faces within 2%,
+  a sphere 0 to 12% over on average and nowhere more than 7% under. Shells are re-derived on
+  load, so existing projects get the corrected (thicker) wall the next time they open.
 - **3D hollowing** (`oni-hollow`). `hollow(mesh, wall_mm) -> {shell: Option<Mesh>, under_resolved}`:
   slice-based **voxelize** (robust, like `SolidGrid`, padded all 6 faces) → 3D **Borgefors chamfer**
   interior distance transform → **surface-nets** isosurface at `dist = wall` = the inner shell. The
@@ -1257,6 +1265,16 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   what makes a failed print likely (too tall, broken meshes, islands, unreached points, traps,
   cups); if there is anything, a prompt shows it with "Slice anyway" and "Cancel". Printing is
   never refused. A clean plate slices at once.
+- **The cut shows the sliced layer** (`LayerView::cap`, `App::refresh_cap`, 2026-11-15, user).
+  With the layer slider down, the 3D view used to show the model cut open and empty, solid or
+  not. Now the layer the cut exposes is **sliced by the export's own `MultiSlicer`** and drawn in
+  white at the cut height, so solid is solid and a hollow wall has the thickness it will print
+  with, infill, drain holes and supports included. It is geometry, not a texture: one quad per
+  run of lit pixels (`layers::cap_mesh`), a few thousand triangles through the ordinary mesh
+  pipeline, so no new GPU code. Sliced over everything on the plate on the printer's own pixel
+  grid, with the job's anti-aliasing and compensation, while that fits in 3000 px
+  (`cap_window`); a fuller plate gets a coarser square grid. Remade only when the plate, layer
+  or job changes; not drawn during a drag. The simulator shows it too (the layer being printed).
 - **File dialogs never run on the UI thread** (`App::ask`, 2026-11-15, user-reported). A blocking
   `rfd` dialog stops the event loop for as long as it is open, the window stops answering the
   compositor, and the system offers to kill the app: true of every open, save and slice since

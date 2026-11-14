@@ -67,7 +67,12 @@ pub fn hollow(mesh: &Mesh, wall_mm: f32) -> HollowOutcome {
         return HollowOutcome::empty();
     };
     let dist = dt::interior_distance_mm(&grid);
-    let tris = surface_nets::extract(&grid, &dist, wall);
+    // The distance field counts from voxel centre to voxel centre, so the first voxel inside the
+    // model reads one cell deep. The surface itself runs between that voxel and its neighbour
+    // outside: half a cell nearer. Cutting at `wall` therefore made every wall half a cell thin
+    // (12.5% at the ideal four voxels per wall, measured exactly so on a cube through the app's
+    // cross-section view). Cutting half a cell deeper puts the inner surface where it was asked.
+    let tris = surface_nets::extract(&grid, &dist, wall + cell * 0.5);
     HollowOutcome {
         shell: (!tris.is_empty()).then(|| Mesh::new(tris)),
         under_resolved,
@@ -110,6 +115,48 @@ mod tests {
         Mesh::new(t)
     }
 
+    /// The wall is the thickness that was asked for: exactly on flat faces, and on a sphere on
+    /// average a little over and nowhere more than a few percent under. A wall that comes out
+    /// thin is the failure that matters, and it used to be thin by half a voxel everywhere.
+    #[test]
+    fn the_wall_is_as_thick_as_asked() {
+        for wall in [1.0f32, 2.0, 4.0] {
+            let cube = oni_geo::Primitive::Cube.build(20.0);
+            let outer = cube.aabb().unwrap();
+            let inner = hollow(&cube, wall).shell.unwrap().aabb().unwrap();
+            for got in (inner.min - outer.min)
+                .to_array()
+                .into_iter()
+                .chain((outer.max - inner.max).to_array())
+            {
+                assert!(
+                    (got - wall).abs() < 0.02 * wall,
+                    "cube, {wall} mm asked: {got}"
+                );
+            }
+
+            let ball = oni_geo::Primitive::Sphere.build(30.0);
+            let centre = ball.aabb().unwrap().center();
+            let shell = hollow(&ball, wall).shell.unwrap();
+            let walls: Vec<f32> = shell
+                .triangles
+                .iter()
+                .flat_map(|t| t.vertices)
+                .map(|v| 15.0 - (v - centre).length())
+                .collect();
+            let mean = walls.iter().sum::<f32>() / walls.len() as f32;
+            let thinnest = walls.iter().copied().fold(f32::MAX, f32::min);
+            assert!(
+                mean >= wall && mean <= wall * 1.12,
+                "ball, {wall} mm asked: mean {mean}"
+            );
+            assert!(
+                thinnest >= wall * 0.93,
+                "ball, {wall} mm asked: thinnest {thinnest}"
+            );
+        }
+    }
+
     #[test]
     fn cube_hollows_to_an_inset_shell() {
         let cube = box_mesh(Vec3::ZERO, Vec3::splat(20.0));
@@ -121,11 +168,11 @@ mod tests {
         for axis in 0..3 {
             let (mn, mx) = (bb.min.to_array()[axis], bb.max.to_array()[axis]);
             assert!(
-                (1.4..=2.7).contains(&mn),
+                (1.95..=2.3).contains(&mn),
                 "inner wall min on axis {axis} = {mn}"
             );
             assert!(
-                (17.3..=18.6).contains(&mx),
+                (17.7..=18.05).contains(&mx),
                 "inner wall max on axis {axis} = {mx}"
             );
         }
