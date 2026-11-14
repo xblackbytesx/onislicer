@@ -26,6 +26,8 @@ pub mod view {
     pub const VOLUME: [f32; 3] = [0.30, 0.34, 0.44];
     pub const VOLUME_OVER: [f32; 3] = [0.90, 0.25, 0.20];
     pub const FRONT: [f32; 3] = [0.94, 0.63, 0.16];
+    /// The surface of the resin in the simulator.
+    pub const VAT: [f32; 3] = [0.35, 0.60, 0.95];
     pub const MODEL: [f32; 3] = [0.74, 0.76, 0.80];
     pub const MODEL_SELECTED: [f32; 3] = [0.96, 0.66, 0.20];
     pub const MODEL_BROKEN: [f32; 3] = [0.62, 0.26, 0.24];

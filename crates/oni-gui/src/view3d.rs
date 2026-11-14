@@ -41,7 +41,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     let under = |app: &App, pos: egui::Pos2| -> (Option<crate::pick::Hit>, Vec3) {
         let n = ndc(rect, pos);
         let (o, d) = app.cam.ray(aspect, n);
-        let hit = pick(app.editor.scene(), o, d);
+        // The simulator shows the scene turned over: nothing in it can be pointed at.
+        let hit = if app.sim.is_some() {
+            None
+        } else {
+            pick(app.editor.scene(), o, d)
+        };
         let point = hit
             .map(|h| h.point)
             .unwrap_or_else(|| app.cam.point_at_target_depth(aspect, n));
@@ -51,7 +56,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     // --- Gizmo (Layout stage, on the selected, unlocked object) ---
     let to_px = |pos: egui::Pos2| Vec2::new(pos.x - rect.left(), pos.y - rect.top());
     let view_px = Vec2::new(rect.width(), rect.height());
-    let gizmo = (app.stage == Stage::Layout)
+    let gizmo = (app.stage == Stage::Layout && app.sim.is_none())
         .then(|| app.editor.selection())
         .flatten()
         .and_then(|id| app.editor.scene().get(id))
@@ -123,7 +128,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let d = response.drag_delta();
         // Dragging right turns the scene right (the eye goes left); dragging up looks from below
         // less, i.e. raises the eye.
-        app.cam.orbit(pivot, -d.x * ORBIT_SPEED, d.y * ORBIT_SPEED);
+        let up = if app.prefs.invert_orbit_y { -1.0 } else { 1.0 };
+        app.cam
+            .orbit(pivot, -d.x * ORBIT_SPEED, d.y * up * ORBIT_SPEED);
     }
 
     // --- Pan ---
@@ -141,7 +148,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if scroll != 0.0 {
             app.grab_camera();
             let anchor = pointer.map_or(app.cam.target, |p| under(app, p).1);
-            app.cam.zoom(anchor, (-scroll * ZOOM_SPEED).exp());
+            let dir = if app.prefs.invert_zoom { 1.0 } else { -1.0 };
+            app.cam.zoom(anchor, (dir * scroll * ZOOM_SPEED).exp());
         }
     }
 
@@ -153,7 +161,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             app.acts.push(Act::Select(Some(hit.object)));
             app.cam = goal; // centring is small; no need to animate it
         }
-    } else if response.clicked() {
+    } else if response.clicked() && app.sim.is_none() {
         let hit = pointer.and_then(|p| under(app, p).0);
         // With the support tool, a click on a column (tip or pillar) in front of the model
         // selects that support.
@@ -224,6 +232,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
 /// inside: at hollow walls, drain holes, where supports meet the model.
 pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let top = app.plate_height_mm;
+    if app.sim.is_some() {
+        return; // the simulator's own bar moves through the layers
+    }
     if top <= 0.0 || rect.height() < 240.0 {
         app.clip_mm = None;
         return;

@@ -16,6 +16,7 @@ mod panels;
 mod pick;
 mod render;
 mod settings;
+mod sim;
 mod theme;
 mod tools;
 mod view3d;

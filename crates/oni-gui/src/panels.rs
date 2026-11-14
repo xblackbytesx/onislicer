@@ -74,6 +74,11 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                     app.acts.push(Act::Redo);
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("Preferences…").clicked() {
+                    app.show_prefs = true;
+                    ui.close();
+                }
             });
             ui.menu_button("View", |ui| {
                 use crate::camera::ViewPreset as V;
@@ -92,6 +97,14 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
                 ui.separator();
+                if ui
+                    .button("Simulate the print")
+                    .on_hover_text("Play the print back layer by layer")
+                    .clicked()
+                {
+                    app.acts.push(Act::Simulate);
+                    ui.close();
+                }
                 if ui
                     .add(egui::Button::new("Fit everything").shortcut_text("F"))
                     .clicked()
@@ -1108,6 +1121,130 @@ pub fn unsaved_prompt(app: &mut App, ctx: &egui::Context, now: f64) {
     }
 }
 
+/// The simulator's bar under the view: play, scrub, pace and where the print is.
+pub fn sim_bar(app: &mut App, ui: &mut egui::Ui) {
+    let Some(sim) = &app.sim else { return };
+    let (layer, layers, t, total, playing) =
+        (sim.layer(), sim.layers(), sim.t, sim.total(), sim.playing);
+    let exposure = app
+        .job()
+        .map(|j| j.settings.layer_exposure_seconds(layer))
+        .unwrap_or(0.0);
+    egui::Panel::bottom("sim-bar")
+        .frame(egui::Frame::NONE.fill(theme::BAR_FILL).inner_margin(6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Simulator").strong());
+                let label = if playing {
+                    "Pause"
+                } else if t >= total {
+                    "Play again"
+                } else {
+                    "Play"
+                };
+                if ui
+                    .add(egui::Button::new(label).min_size(egui::vec2(84.0, 0.0)))
+                    .on_hover_text("Space")
+                    .clicked()
+                {
+                    app.acts.push(Act::ToggleSimulation);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").on_hover_text("Esc").clicked() {
+                        app.acts.push(Act::StopSimulation);
+                    }
+                    let mut prefs = app.prefs;
+                    egui::ComboBox::from_id_salt("sim-pace")
+                        .selected_text(format!("in {}", pace(prefs.sim_play_seconds)))
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for s in crate::sim::PLAY_SECONDS {
+                                ui.selectable_value(&mut prefs.sim_play_seconds, s, pace(s));
+                            }
+                        })
+                        .response
+                        .on_hover_text("How long playing the whole print takes");
+                    if prefs != app.prefs {
+                        app.acts.push(Act::SetPrefs(prefs));
+                    }
+                    ui.label(format!(
+                        "Layer {} of {layers} · {} of {} · lit {exposure:.1} s",
+                        layer + 1,
+                        duration(t),
+                        duration(total)
+                    ));
+                    // The scrubber takes what is left in the middle.
+                    let mut at = layer + 1;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 16.0).max(80.0);
+                    if ui
+                        .add(egui::Slider::new(&mut at, 1..=layers.max(1)).show_value(false))
+                        .changed()
+                    {
+                        app.acts
+                            .push(Act::StepLayer(at as i32 - (layer + 1) as i32));
+                    }
+                });
+            });
+        });
+}
+
+fn pace(seconds: f32) -> String {
+    if seconds >= 60.0 {
+        format!("{:.0} min", seconds / 60.0)
+    } else {
+        format!("{seconds:.0} s")
+    }
+}
+
+/// How the app behaves: the user's preferences.
+pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
+    if !app.show_prefs {
+        return;
+    }
+    let mut open = true;
+    let mut prefs = app.prefs;
+    egui::Window::new("Preferences")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            section(ui, "View");
+            ui.checkbox(&mut prefs.invert_orbit_y, "Turn the view the other way when dragging up and down");
+            ui.checkbox(&mut prefs.invert_zoom, "Zoom the other way when scrolling");
+            section(ui, "Work");
+            ui.checkbox(&mut prefs.auto_check, "Check for islands, traps and suction cups after every change")
+                .on_hover_text(
+                    "Off: the plate is checked when you ask in the Issues panel, and before a slice. \
+                     Worth turning off for very large plates.",
+                );
+            form(ui, "prefs-work", |ui| {
+                ui.label("Auto-orient").on_hover_text(
+                    "How many orientations auto-orient tries. Thorough can take a few seconds on a large model.",
+                );
+                use oni_scene::OrientQuality as Q;
+                let name = |q: Q| match q {
+                    Q::Fast => "Fast",
+                    Q::Balanced => "Balanced",
+                    Q::Thorough => "Thorough",
+                };
+                egui::ComboBox::from_id_salt("prefs-orient")
+                    .selected_text(name(prefs.orient_quality))
+                    .show_ui(ui, |ui| {
+                        for q in [Q::Fast, Q::Balanced, Q::Thorough] {
+                            ui.selectable_value(&mut prefs.orient_quality, q, name(q));
+                        }
+                    });
+                ui.end_row();
+            });
+            section(ui, "Starting up");
+            ui.checkbox(&mut prefs.reopen_last, "Open the most recent project");
+        });
+    app.show_prefs = open;
+    if prefs != app.prefs {
+        app.acts.push(Act::SetPrefs(prefs));
+    }
+}
+
 /// What is wrong with the plate, before a slice: the user decides, but always sees it first.
 pub fn slice_prompt(app: &mut App, ctx: &egui::Context) {
     let Some(concerns) = app.slice_concerns.clone() else {
@@ -1324,6 +1461,19 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
                 RichText::new("The plate has issues (see Issues). You can still slice.").weak(),
             );
         }
+        if ui
+            .add_enabled(
+                ready && app.sim.is_none(),
+                egui::Button::new("Simulate the print"),
+            )
+            .on_hover_text(
+                "Play the print back layer by layer, at the pace of the real print, \
+                 hanging from the plate as it does in the printer",
+            )
+            .clicked()
+        {
+            app.acts.push(Act::Simulate);
+        }
     }
     if let Some(last) = &app.last_slice {
         ui.add_space(4.0);
@@ -1441,10 +1591,15 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
             "Checks run on their own once there is something to check."
         } else if app.editor.is_checked() {
             "Nothing found."
-        } else {
+        } else if app.prefs.auto_check {
             "Checking…"
+        } else {
+            "Not checked. Automatic checks are off in Preferences."
         };
         ui.label(RichText::new(text).weak());
+        if !app.prefs.auto_check && !app.editor.is_checked() && ui.button("Check now").clicked() {
+            app.acts.push(Act::CheckNow);
+        }
         return;
     }
     if app.editor.print_grid().is_none() {

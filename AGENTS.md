@@ -1177,7 +1177,7 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   view), `view3d` (3D view and its input), `draw` (scene to draw list), `render` (wgpu), `camera`,
   `pick`, `workers` (threads for `oni_scene::Work`), `theme` (every colour and the egui style),
   `gizmo`, `tools` (what a click means), `layers` (2D layer view), `settings` (print settings
-  editor), `library` (printers and resins).
+  editor), `library` (printers and resins), `sim` (print simulator).
 - **The UI never edits the document.** Panels and the viewport push `Act`s; the frame applies them
   in order after the UI is built. One path for every edit, and no borrows on the document while
   it is being drawn. A numeric drag pushes `Begin` / `Commit` around its commands, so it is one
@@ -1257,13 +1257,30 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   what makes a failed print likely (too tall, broken meshes, islands, unreached points, traps,
   cups); if there is anything, a prompt shows it with "Slice anyway" and "Cancel". Printing is
   never refused. A clean plate slices at once.
+- **Simulator** (`sim`, tested; `Act::Simulate`, View menu and Export): the print played back
+  layer by layer. Its clock is print time from `PrinterProfile::layer_seconds`, the same model as
+  the estimate and the file, so bottom layers take their real share. In the 3D view the scene is
+  drawn **as the printer holds it**: `Sim::hanging` turns the whole frame upside-down about the
+  plate (a half turn about X, not a mirror image, so handedness and face winding are kept),
+  with the newest layer at z = 0, the vat surface, and the plate rising above it. It is one
+  matrix multiplied into `Frame::view_proj`, with the light turned back by its inverse; the clip
+  stays in world z, so no shader changed. Nothing can be picked while it is open (the scene on
+  screen is not where the scene is). The layer view just follows the layer. The bar under the
+  view has play/pause (Space), a scrubber, the pace (whole print in 15 s to 5 min) and Close
+  (Esc); arrow keys step. It closes itself when the layer count changes under it and puts the
+  cut height back. Not modelled: the peel motion within a layer.
+- **Preferences** (`Prefs`, Edit menu, stored under `prefs`): orbit and zoom direction,
+  auto-orient quality, automatic checks (off: `Check now` in Issues, and a slice still runs them
+  first), reopen the last project at startup, simulator pace.
 - **Done so far**: Layout (add STL/3MF/shapes, drop files, arrange, gizmos, transform fields with
   linked scale, auto-orient, repair, lock, rename, remove), Prepare (hollow, drain holes,
   generate/clear supports, manual supports with per-support strength and tip depth, raft and
   bracing settings), layer clip, 2D layer view, Export (job summary, print time, checks, slice to file), projects (open/save/recent, unsaved prompt),
   undo/redo. Also infill, fix-from-issue and the print settings editor (see "Resins by bottle").
-  The library window covers printers, bottles, import and export. **Not yet**: simulator, app
-  settings.
+  The library window covers printers, bottles, import and export. Simulator and preferences are
+  in. Everything the old `oni-app` did that was meant to be kept is now here; **the next step
+  is the owner's trial of this app, then retiring `oni-app`** (and moving the stored resin
+  schema to per-bottle, see "Staging").
 
 ## Resins by bottle (`oni-profiles::resin`, 2026-11)
 

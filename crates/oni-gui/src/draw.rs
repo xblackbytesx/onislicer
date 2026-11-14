@@ -52,7 +52,7 @@ fn wire_box(out: &mut Vec<LineVertex>, lo: Vec3, hi: Vec3, color: [f32; 3]) {
 
 /// The plate: a 10 mm grid with a brighter outline, the build volume above it, and a marker on
 /// the side that faces the front of the printer.
-fn plate(out: &mut Vec<LineVertex>, size: Vec3, over_height: bool) {
+fn plate(out: &mut Vec<LineVertex>, size: Vec3, volume: Option<bool>) {
     let step = 10.0;
     let mut x = 0.0;
     while x < size.x {
@@ -83,6 +83,8 @@ fn plate(out: &mut Vec<LineVertex>, size: Vec3, over_height: bool) {
     ] {
         line(out, a, b, view::GRID_EDGE);
     }
+    // The simulator shows the plate alone: the volume above it means nothing upside-down.
+    let Some(over_height) = volume else { return };
     let volume = if over_height {
         view::VOLUME_OVER
     } else {
@@ -130,7 +132,30 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         background: view::BACKGROUND,
         ..Frame::default()
     };
-    plate(&mut f.lines, size, app.plate_height_mm > size.z + 1e-3);
+    let simulating = app.sim.is_some();
+    plate(
+        &mut f.lines,
+        size,
+        (!simulating).then_some(app.plate_height_mm > size.z + 1e-3),
+    );
+    if let Some(sim) = &app.sim {
+        // As the printer holds it: hanging from the plate, the newest layer at the surface of
+        // the vat. One transform on the whole frame; the light turns with it so the shading
+        // still comes from the eye.
+        let hang = sim.hanging(size.y);
+        f.view_proj *= hang;
+        f.light_dir = hang.inverse().transform_vector3(f.light_dir);
+        let (h, m) = (sim.height_mm(), 6.0);
+        let corners = [
+            Vec3::new(-m, -m, h),
+            Vec3::new(size.x + m, -m, h),
+            Vec3::new(size.x + m, size.y + m, h),
+            Vec3::new(-m, size.y + m, h),
+        ];
+        for i in 0..4 {
+            line(&mut f.lines, corners[i], corners[(i + 1) % 4], view::VAT);
+        }
+    }
 
     for o in scene.objects() {
         if o.mesh().is_empty() {
@@ -196,7 +221,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             );
         }
         // While editing supports, every tip is a clickable marker.
-        if selected && app.tool == Tool::Supports {
+        if selected && app.tool == Tool::Supports && !simulating {
             let chosen = app.selected_support().map(|(_, info)| info.tip.contact);
             if let Some(b) = o.supports() {
                 for tip in b.structure.tips.iter().take(MAX_MARKERS * 4) {
@@ -239,7 +264,8 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         }
     }
 
-    for (i, issue) in app.issues().iter().enumerate().take(MAX_MARKERS) {
+    let shown = if simulating { 0 } else { MAX_MARKERS };
+    for (i, issue) in app.issues().iter().enumerate().take(shown) {
         let focused = app.focused_issue == Some(i);
         match issue.kind {
             IssueKind::Unreached => f.draws.push(Draw {

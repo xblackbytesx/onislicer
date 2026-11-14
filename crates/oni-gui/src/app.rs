@@ -82,6 +82,14 @@ pub enum Act {
     /// Remove the user's own settings in use, going back to the row they stood in for.
     ResetSettings,
     SetFormat(Option<oni_types::FormatId>),
+    /// Play the print back layer by layer.
+    Simulate,
+    StopSimulation,
+    /// Play or pause the simulator.
+    ToggleSimulation,
+    SetPrefs(Prefs),
+    /// Check the plate now (with automatic checks off).
+    CheckNow,
     /// The user's name, vendor, density and price for a resin bottle.
     SetBottleDetails(oni_profiles::BottleDetails),
     /// A resin of the user's own, starting from the settings of `template`.
@@ -164,6 +172,37 @@ pub fn output_name(
         parts.push(compact_duration(seconds));
     }
     format!("{}.{ext}", parts.join("_"))
+}
+
+/// How the app behaves, as the user set it. Kept between sessions.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// Dragging up tilts the view the other way.
+    pub invert_orbit_y: bool,
+    /// Scrolling zooms the other way.
+    pub invert_zoom: bool,
+    /// How hard auto-orient looks for the best orientation.
+    pub orient_quality: OrientQuality,
+    /// Check for islands, traps and suction cups after every change. Off: only when asked.
+    pub auto_check: bool,
+    /// Open the most recent project when the app starts.
+    pub reopen_last: bool,
+    /// Seconds the simulator takes to play a whole print.
+    pub sim_play_seconds: f32,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            invert_orbit_y: false,
+            invert_zoom: false,
+            orient_quality: OrientQuality::Balanced,
+            auto_check: true,
+            reopen_last: false,
+            sim_play_seconds: 60.0,
+        }
+    }
 }
 
 /// What the unsaved-changes prompt is holding back.
@@ -262,6 +301,10 @@ pub struct App {
     /// Cured volume of the plate (mm³) and what it was measured for.
     volume: Option<(Vec<(ObjectId, oni_scene::PrintKey)>, f32)>,
     pub library: crate::library::Library,
+    pub prefs: Prefs,
+    pub show_prefs: bool,
+    /// The simulator, while it is open.
+    pub sim: Option<crate::sim::Sim>,
     /// The print settings editor is open.
     pub show_settings: bool,
     /// The layer height typed into "another layer height" in the settings editor.
@@ -316,6 +359,17 @@ impl App {
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .collect();
+        if let Some(prefs) = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Prefs>(s, "prefs"))
+        {
+            app.run(Act::SetPrefs(prefs), 0.0);
+        }
+        if app.prefs.reopen_last {
+            if let Some(path) = app.recent.first().cloned() {
+                app.open_project(path);
+            }
+        }
         app.frame_plate();
         app
     }
@@ -357,6 +411,9 @@ impl App {
             view2d: false,
             show_settings: false,
             library: Default::default(),
+            prefs: Prefs::default(),
+            show_prefs: false,
+            sim: None,
             name_prefix: DEFAULT_NAME_PREFIX.to_string(),
             slice_wanted: false,
             slice_concerns: None,
@@ -696,6 +753,21 @@ impl App {
         }
     }
 
+    /// Once per frame while the simulator is open: move its clock and show what is printed so
+    /// far. A plate or job that no longer has the layers it was opened for closes it.
+    pub fn tick_simulation(&mut self, wall_seconds: f32) {
+        let Some(sim) = &self.sim else { return };
+        let layers = self.job().map(|j| self.print_time(&j).0).unwrap_or(0);
+        if layers != sim.layers() {
+            return self.run(Act::StopSimulation, 0.0);
+        }
+        let play = self.prefs.sim_play_seconds;
+        if let Some(sim) = &mut self.sim {
+            sim.advance(wall_seconds, play);
+            self.clip_mm = Some(sim.height_mm());
+        }
+    }
+
     /// The profile library changed: list the bottles again and find the job's settings again.
     /// Returns what the job has to say about it, if anything.
     fn library_changed(&mut self) -> Option<String> {
@@ -875,6 +947,10 @@ impl App {
             return self.say("Nothing to slice: the plate is empty.");
         }
         if !(self.editor.is_settled() && self.editor.is_checked()) {
+            if !self.prefs.auto_check {
+                // A slice is always preceded by the checks, also when they are not automatic.
+                self.editor.request_check();
+            }
             self.slice_wanted = true;
             return self.say("Finishing supports and checks first; the slice starts after.");
         }
@@ -1111,7 +1187,7 @@ impl App {
                     )
                 });
             }
-            Act::Orient(id) => match self.editor.orient_work(id, OrientQuality::Balanced) {
+            Act::Orient(id) => match self.editor.orient_work(id, self.prefs.orient_quality) {
                 Ok(w) => self.workers.request(w),
                 Err(e) => self.say(format!("{e}.")),
             },
@@ -1459,6 +1535,49 @@ impl App {
                     self.quit_confirmed = true;
                 }
             }
+            Act::StepLayer(by) if self.sim.is_some() => {
+                if let Some(sim) = &mut self.sim {
+                    sim.playing = false;
+                    sim.set_layer((sim.layer() as i64 + by as i64).max(0) as u32);
+                }
+            }
+            Act::Simulate => {
+                let job = match self.job() {
+                    Ok(job) => job,
+                    Err(e) => return self.say(format!("Nothing to simulate yet: {e}.")),
+                };
+                let layers = self.print_time(&job).0;
+                if layers == 0 {
+                    return self.say("Nothing to simulate: the plate is empty.");
+                }
+                if !self.editor.is_settled() {
+                    return self.say(
+                        "Still computing supports or hollowing; simulate when it has finished.",
+                    );
+                }
+                self.sim = Some(crate::sim::Sim::new(&job, layers, self.clip_mm));
+                self.tool = Tool::Select;
+                self.say("Simulating the print. Space plays and pauses, Esc closes.");
+            }
+            Act::StopSimulation => {
+                if let Some(sim) = self.sim.take() {
+                    self.clip_mm = sim.saved_clip;
+                    self.say("");
+                }
+            }
+            Act::SetPrefs(prefs) => {
+                self.prefs = Prefs {
+                    sim_play_seconds: prefs.sim_play_seconds.clamp(5.0, 3600.0),
+                    ..prefs
+                };
+                self.editor.set_auto_check(self.prefs.auto_check);
+            }
+            Act::CheckNow => self.editor.request_check(),
+            Act::ToggleSimulation => {
+                if let Some(sim) = &mut self.sim {
+                    sim.toggle();
+                }
+            }
             Act::StepLayer(by) => {
                 let lh = self.editor.job().layer_height_um as f32 / 1000.0;
                 let top = self.plate_height_mm;
@@ -1538,6 +1657,7 @@ impl App {
         }
         let selection = self.editor.selection();
         let (tool, stage) = (self.tool, self.stage);
+        let simulating = self.sim.is_some();
         let gizmo_mode = &mut self.gizmo_mode;
         let acts = &mut self.acts;
         ctx.input_mut(|i| {
@@ -1585,8 +1705,13 @@ impl App {
                     acts.push(Act::StepLayer(by));
                 }
             }
+            if simulating && i.key_pressed(Key::Space) {
+                acts.push(Act::ToggleSimulation);
+            }
             if i.key_pressed(Key::Escape) {
-                acts.push(if tool != Tool::Select {
+                acts.push(if simulating {
+                    Act::StopSimulation
+                } else if tool != Tool::Select {
                     Act::SetTool(Tool::Select)
                 } else {
                     Act::Select(None)
@@ -1619,6 +1744,7 @@ impl eframe::App for App {
             .collect();
         eframe::set_value(storage, "recent", &recent);
         eframe::set_value(storage, "user_profiles", &self.reg.user_profiles());
+        eframe::set_value(storage, "prefs", &self.prefs);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1633,6 +1759,10 @@ impl eframe::App for App {
             self.report(d);
         }
         self.poll_slice();
+        self.tick_simulation(ctx.input(|i| i.stable_dt));
+        if self.sim.as_ref().is_some_and(|s| s.playing) {
+            ctx.request_repaint();
+        }
         if self.slice_wanted && self.editor.is_settled() && self.editor.is_checked() {
             self.request_slice();
         }
@@ -1668,6 +1798,7 @@ impl eframe::App for App {
         }
         crate::settings::window(self, &ctx);
         crate::library::window(self, &ctx);
+        crate::panels::prefs_window(self, &ctx);
         crate::panels::slice_prompt(self, &ctx);
         crate::panels::unsaved_prompt(self, &ctx, now);
 
@@ -1680,6 +1811,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                crate::panels::sim_bar(self, ui);
                 if self.view2d {
                     crate::layers::show(self, ui);
                 } else {
@@ -1802,6 +1934,67 @@ mod tests {
         assert!(app.slice.is_none(), "nothing started");
         app.run(Act::CancelSlice, 0.0);
         assert!(app.slice_concerns.is_none());
+    }
+
+    /// The simulator follows the print: it shows the layers printed so far, restores the view
+    /// when closed, and closes itself when the plate changes under it. Preferences reach the
+    /// editor.
+    #[test]
+    fn the_simulator_plays_the_print_and_gets_out_of_the_way() {
+        let mut app = app();
+        app.run(Act::Simulate, 0.0);
+        assert!(app.sim.is_none(), "{}", app.status);
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        app.clip_mm = Some(7.0);
+        app.run(Act::Simulate, 0.0);
+        assert_eq!(app.sim.as_ref().unwrap().layers(), 400);
+        app.tick_simulation(0.0);
+        assert_eq!(app.clip_mm, Some(0.05), "one layer in");
+        // Half the playing time: more than half the bottom-heavy clock, less than half the height.
+        app.tick_simulation(app.prefs.sim_play_seconds / 2.0);
+        let z = app.clip_mm.unwrap();
+        assert!(z > 2.0 && z < 10.0, "{z}");
+        let frame = crate::draw::frame(&app, 1.6);
+        assert_ne!(
+            frame.view_proj,
+            app.cam.view_proj(1.6),
+            "the scene hangs from the plate"
+        );
+        app.run(Act::StepLayer(-5), 0.0);
+        assert!(!app.sim.as_ref().unwrap().playing);
+        app.tick_simulation(1000.0);
+        assert!(
+            (app.clip_mm.unwrap() - (z - 0.25)).abs() < 1e-3,
+            "paused five layers back"
+        );
+        app.run(Act::ToggleSimulation, 0.0);
+        app.tick_simulation(1000.0);
+        assert_eq!(app.clip_mm, Some(20.0));
+        app.run(Act::StopSimulation, 0.0);
+        assert_eq!(app.clip_mm, Some(7.0), "the cut is where it was");
+
+        // The plate changes under it: it closes.
+        app.run(Act::Simulate, 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cylinder), 0.0);
+        let id = app.editor.scene().objects()[1].id();
+        let mut p = app.editor.scene().get(id).unwrap().placement();
+        p.scale_pct = [100.0, 100.0, 150.0];
+        app.run(Act::Cmd(Command::SetPlacement(id, p)), 0.0);
+        app.refresh_plate_height();
+        app.tick_simulation(0.1);
+        assert!(app.sim.is_none());
+
+        let prefs = Prefs {
+            auto_check: false,
+            sim_play_seconds: 1.0,
+            ..Prefs::default()
+        };
+        app.run(Act::SetPrefs(prefs), 0.0);
+        assert_eq!(app.prefs.sim_play_seconds, 5.0, "kept in range");
+        assert!(!app.prefs.auto_check);
     }
 
     /// The library, end to end: a price on a bundled bottle reaches the job, a resin of the
