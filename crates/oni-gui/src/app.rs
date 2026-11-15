@@ -211,6 +211,8 @@ pub struct Prefs {
     pub auto_check: bool,
     /// Open the most recent project when the app starts.
     pub reopen_last: bool,
+    /// When not opening it outright: offer the most recent project, quietly, on an empty plate.
+    pub offer_last: bool,
     /// Seconds the simulator takes to play a whole print.
     pub sim_play_seconds: f32,
 }
@@ -223,6 +225,7 @@ impl Default for Prefs {
             orient_quality: OrientQuality::Balanced,
             auto_check: true,
             reopen_last: false,
+            offer_last: true,
             sim_play_seconds: 60.0,
         }
     }
@@ -335,6 +338,8 @@ pub struct App {
     /// Tests: what the next file dialog "returns", instead of opening one.
     #[cfg(test)]
     pub fake_pick: Vec<PathBuf>,
+    /// The project offered for continuing, at startup, until something else happens.
+    pub resume_offer: Option<PathBuf>,
     /// The next click on a model marks its side to protect (Layout).
     pub protect_pick: bool,
     pub prefs: Prefs,
@@ -401,10 +406,10 @@ impl App {
         {
             app.run(Act::SetPrefs(prefs), 0.0);
         }
-        if app.prefs.reopen_last {
-            if let Some(path) = app.recent.first().cloned() {
-                app.open_project(path);
-            }
+        match app.recent.first().cloned() {
+            Some(path) if app.prefs.reopen_last => app.open_project(path),
+            Some(path) if app.prefs.offer_last => app.resume_offer = Some(path),
+            _ => {}
         }
         app.frame_plate();
         app
@@ -455,6 +460,7 @@ impl App {
             wake: wake.clone(),
             #[cfg(test)]
             fake_pick: Vec::new(),
+            resume_offer: None,
             protect_pick: false,
             prefs: Prefs::default(),
             show_prefs: false,
@@ -610,6 +616,8 @@ impl App {
     }
 
     fn apply(&mut self, cmd: Command) -> Option<ObjectId> {
+        // Work has started on something: the offer to continue the last project has lapsed.
+        self.resume_offer = None;
         // A slice that was waiting for the plate to settle was asked for before this edit.
         self.slice_wanted = false;
         match self.editor.apply(cmd) {
@@ -690,6 +698,7 @@ impl App {
     }
 
     fn open_project(&mut self, path: PathBuf) {
+        self.resume_offer = None;
         match oni_project::load_path(&path) {
             Ok(project) => {
                 self.name_prefix = project

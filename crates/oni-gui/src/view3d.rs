@@ -232,6 +232,47 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     }
     overlay(app, ui, rect);
     clip_slider(app, ui, rect);
+    resume_offer(app, ui, rect);
+}
+
+/// A small card in the corner of an empty plate offering the project last worked on. It asks
+/// for nothing: it goes away on its own as soon as anything is put on the plate.
+fn resume_offer(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+    let Some(path) = app.resume_offer.clone() else {
+        return;
+    };
+    if !app.editor.scene().is_empty() {
+        app.resume_offer = None;
+        return;
+    }
+    let name = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    egui::Area::new(egui::Id::new("resume-offer"))
+        .fixed_pos(rect.left_bottom() + egui::vec2(12.0, -12.0))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Last time:").color(theme::MUTED));
+                    if ui
+                        .link(name)
+                        .on_hover_text(format!("Open {}", path.display()))
+                        .clicked()
+                    {
+                        app.acts.push(Act::OpenPath(path.clone()));
+                    }
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Dismiss. Turn this off for good in Preferences.")
+                        .clicked()
+                    {
+                        app.resume_offer = None;
+                    }
+                });
+            });
+        });
 }
 
 /// A vertical slider on the right edge that cuts the view away from the top down, to look

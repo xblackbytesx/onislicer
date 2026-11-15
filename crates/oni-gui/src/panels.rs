@@ -1306,6 +1306,13 @@ pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
             });
             section(ui, "Starting up");
             ui.checkbox(&mut prefs.reopen_last, "Open the most recent project");
+            ui.add_enabled(
+                !prefs.reopen_last,
+                egui::Checkbox::new(
+                    &mut prefs.offer_last,
+                    "Offer the most recent project on an empty plate",
+                ),
+            );
         });
     app.show_prefs = open;
     if prefs != app.prefs {

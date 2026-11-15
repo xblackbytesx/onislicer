@@ -1318,6 +1318,11 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   view has play/pause (Space), a scrubber, the pace (whole print in 15 s to 5 min) and Close
   (Esc); arrow keys step. It closes itself when the layer count changes under it and puts the
   cut height back. Not modelled: the peel motion within a layer.
+- **The last project is offered, quietly** (`App::resume_offer`, `view3d::resume_offer`): at
+  startup, a small "Last time: <name>" card in the corner of the empty plate, with a link to
+  open it and a dismiss. It never asks: it is gone as soon as any edit is made, a project is
+  opened or the plate is no longer empty. Preferences can turn it off or open the project
+  outright instead.
 - **Preferences** (`Prefs`, Edit menu, stored under `prefs`): orbit and zoom direction,
   auto-orient quality, automatic checks (off: `Check now` in Issues, and a slice still runs them
   first), reopen the last project at startup, simulator pace.
