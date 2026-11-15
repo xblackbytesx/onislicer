@@ -282,19 +282,19 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     if app.sim.is_some() {
         return; // the simulator's own bar moves through the layers
     }
-    if top <= 0.0 || rect.height() < 240.0 {
+    if top <= 0.0 || rect.height() < 360.0 {
         app.clip_mm = None;
         return;
     }
     let layer_mm = app.editor.job().layer_height_um as f32 / 1000.0;
     egui::Area::new(egui::Id::new("clip-slider"))
-        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 64.0))
+        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 196.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     let mut z = app.clip_mm.unwrap_or(top).min(top);
-                    ui.spacing_mut().slider_width = (rect.height() - 190.0).clamp(120.0, 520.0);
+                    ui.spacing_mut().slider_width = (rect.height() - 330.0).clamp(100.0, 520.0);
                     let r = ui
                         .add(
                             egui::Slider::new(&mut z, 0.0..=top)
@@ -318,99 +318,128 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         });
 }
 
-/// View controls, floating in the top-right corner of the 3D view.
+/// View controls, floating in the top-right corner of the view: which view, the view cube, and
+/// a row of small icon buttons. Narrow on purpose: it sits over the model.
 pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+    const CUBE: f32 = 92.0;
     egui::Area::new(egui::Id::new("view-overlay"))
         .fixed_pos(rect.right_top() + egui::vec2(-12.0, 12.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (label, on, hint) in [
-                        ("3D", false, "The model in 3D"),
-                        (
-                            "Layers",
-                            true,
-                            "One layer from above, as the printer exposes it. \
-                             Arrow up and down step through the layers.",
-                        ),
-                    ] {
-                        if ui
-                            .selectable_label(app.view2d == on, label)
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
-                            app.view2d = on;
+                ui.set_width(CUBE);
+                ui.vertical_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        for (label, on, hint) in [
+                            ("3D", false, "The model in 3D"),
+                            (
+                                "Layers",
+                                true,
+                                "One layer from above, as the printer exposes it. \
+                                 Arrow up and down step through the layers.",
+                            ),
+                        ] {
+                            if ui
+                                .selectable_label(app.view2d == on, label)
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                app.view2d = on;
+                            }
                         }
-                    }
-                    ui.separator();
+                    });
                     if app.view2d {
-                        if ui
-                            .small_button(theme::icon::FRAME)
-                            .on_hover_text("Fit the plate in view (double-click)")
-                            .clicked()
-                        {
+                        if icon_button(
+                            ui,
+                            theme::icon::FRAME,
+                            false,
+                            "Fit the plate in view (double-click)",
+                        ) {
                             app.layers.fit = true;
                         }
                         return;
                     }
-                    for (label, preset) in [
-                        ("Home", ViewPreset::Home),
-                        ("Front", ViewPreset::Front),
-                        ("Right", ViewPreset::Right),
-                        ("Top", ViewPreset::Top),
-                    ] {
-                        if ui.small_button(label).clicked() {
-                            app.acts.push(Act::View(preset));
+                    match crate::viewcube::show(ui, &app.cam, CUBE) {
+                        Some(crate::viewcube::Used::LookFrom(dir)) => {
+                            app.acts.push(Act::ViewFrom(dir));
                         }
+                        Some(crate::viewcube::Used::Turn(d)) => {
+                            app.grab_camera();
+                            let up = if app.prefs.invert_orbit_y { -1.0 } else { 1.0 };
+                            let pivot = app.cam.target;
+                            // The cube is small: a drag across it is about half a turn.
+                            app.cam.orbit(
+                                pivot,
+                                -d.x * ORBIT_SPEED * 4.0,
+                                d.y * up * ORBIT_SPEED * 4.0,
+                            );
+                        }
+                        None => {}
                     }
-                    ui.separator();
-                    if ui
-                        .small_button(theme::icon::FRAME)
-                        .on_hover_text("Fit the selection, or everything, in view (F)")
-                        .clicked()
-                    {
-                        app.acts.push(if app.editor.selection().is_some() {
-                            Act::FrameSelection
-                        } else {
-                            Act::FrameAll
-                        });
-                    }
-                    let ortho = app.cam.projection == Projection::Orthographic;
-                    if ui
-                        .selectable_label(ortho, "Ortho")
-                        .on_hover_text("Orthographic projection: no perspective, true proportions")
-                        .clicked()
-                    {
-                        app.cam.projection = if ortho {
-                            Projection::Perspective
-                        } else {
-                            Projection::Orthographic
-                        };
-                    }
-                    let has_supports = app
-                        .editor
-                        .scene()
-                        .objects()
-                        .iter()
-                        .any(|o| o.supports().is_some());
-                    if has_supports {
-                        let icon = if app.show_supports {
-                            theme::icon::EYE
-                        } else {
-                            theme::icon::EYE_SLASH
-                        };
-                        if ui
-                            .small_button(format!("{icon} Supports"))
-                            .on_hover_text(
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if icon_button(ui, theme::icon::HOME, false, "The home view") {
+                            app.acts.push(Act::View(ViewPreset::Home));
+                        }
+                        if icon_button(
+                            ui,
+                            theme::icon::FRAME,
+                            false,
+                            "Fit the selection, or everything, in view (F)",
+                        ) {
+                            app.acts.push(if app.editor.selection().is_some() {
+                                Act::FrameSelection
+                            } else {
+                                Act::FrameAll
+                            });
+                        }
+                        let perspective = app.cam.projection == Projection::Perspective;
+                        if icon_button(
+                            ui,
+                            theme::icon::PERSPECTIVE,
+                            perspective,
+                            "Perspective. Off: no perspective, true proportions.",
+                        ) {
+                            app.cam.projection = if perspective {
+                                Projection::Orthographic
+                            } else {
+                                Projection::Perspective
+                            };
+                        }
+                        let has_supports = app
+                            .editor
+                            .scene()
+                            .objects()
+                            .iter()
+                            .any(|o| o.supports().is_some());
+                        if has_supports {
+                            let icon = if app.show_supports {
+                                theme::icon::EYE
+                            } else {
+                                theme::icon::EYE_SLASH
+                            };
+                            if icon_button(
+                                ui,
+                                icon,
+                                !app.show_supports,
                                 "Show or hide supports in the view. They are always exported.",
-                            )
-                            .clicked()
-                        {
-                            app.show_supports = !app.show_supports;
+                            ) {
+                                app.show_supports = !app.show_supports;
+                            }
                         }
-                    }
+                    });
                 });
             });
         });
+}
+
+/// A small square button that is only an icon; what it does is in its hover text.
+fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool, hint: &str) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new(icon).size(15.0))
+            .selected(on)
+            .min_size(egui::vec2(21.0, 21.0)),
+    )
+    .on_hover_text(hint)
+    .clicked()
 }

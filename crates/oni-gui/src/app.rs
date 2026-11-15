@@ -84,6 +84,8 @@ pub enum Act {
     SetFormat(Option<oni_types::FormatId>),
     /// The user chose these in a file dialog.
     Picked(Asked, Vec<PathBuf>),
+    /// Turn the view to look from this direction (the view cube).
+    ViewFrom(Vec3),
     /// Start or stop choosing the side to protect: the next click on a model marks it.
     PickProtectedSide(bool),
     /// Mark the side of `object` that faces along world `normal` as the one to protect.
@@ -1688,6 +1690,10 @@ impl App {
                     }
                     None => self.say(failed),
                 }
+            }
+            Act::ViewFrom(dir) => {
+                let goal = crate::viewcube::looking_from(&self.cam, dir);
+                self.fly_to(goal, now);
             }
             Act::View(preset) => {
                 let mut goal = self.cam;

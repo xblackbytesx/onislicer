@@ -20,6 +20,7 @@ mod sim;
 mod theme;
 mod tools;
 mod view3d;
+mod viewcube;
 mod workers;
 
 /// Display name and persistence identity. Changing it orphans saved settings.

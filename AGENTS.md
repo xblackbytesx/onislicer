@@ -1205,7 +1205,7 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   view), `view3d` (3D view and its input), `draw` (scene to draw list), `render` (wgpu), `camera`,
   `pick`, `workers` (threads for `oni_scene::Work`), `theme` (every colour and the egui style),
   `gizmo`, `tools` (what a click means), `layers` (2D layer view), `settings` (print settings
-  editor), `library` (printers and resins), `sim` (print simulator).
+  editor), `library` (printers and resins), `sim` (print simulator), `viewcube`.
 - **The UI never edits the document.** Panels and the viewport push `Act`s; the frame applies them
   in order after the UI is built. One path for every edit, and no borrows on the document while
   it is being drawn. A numeric drag pushes `Begin` / `Commit` around its commands, so it is one
@@ -1318,6 +1318,15 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   view has play/pause (Space), a scrubber, the pace (whole print in 15 s to 5 min) and Close
   (Esc); arrow keys step. It closes itself when the layer count changes under it and puts the
   cut height back. Not modelled: the peel motion within a layer.
+- **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the view controls in the
+  top-right corner are a narrow card: 3D | Layers, the cube, and a row of icon buttons (home,
+  fit, perspective, show supports) whose meaning is in their hover text. The cube turns with
+  the camera. Each visible face is nine patches: the middle looks straight at that face, the
+  rim patches look from the edge or corner they border, so 26 directions; a drag on the cube
+  turns the view. It is drawn with the egui painter from the camera's own basis, no GPU code.
+  `viewcube::looking_from` turns the camera without moving its target; straight up or down
+  keeps the heading, squared to the nearest side. The named views stay in the View menu. The
+  layer slider starts below the card.
 - **The last project is offered, quietly** (`App::resume_offer`, `view3d::resume_offer`): at
   startup, a small "Last time: <name>" card in the corner of the empty plate, with a link to
   open it and a dismiss. It never asks: it is gone as soon as any edit is made, a project is
