@@ -91,6 +91,8 @@ pub struct ProjectObject {
     /// Locked against transforms (move/rotate/scale) so it can't be nudged by accident. Persisted so
     /// a locked object stays locked across save/load.
     pub locked: bool,
+    /// The cosmetic side auto-orient keeps away from the supports (mesh frame), if one is marked.
+    pub protected_side: Option<oni_geo::ProtectedSide>,
 }
 
 impl ProjectObject {
@@ -158,6 +160,7 @@ pub fn scene_records(objects: Vec<ProjectObject>) -> Vec<oni_scene::ObjectRecord
                 pos_mm: o.position_mm,
             },
             locked: o.locked,
+            protected_side: o.protected_side,
             scale_locked: o.scale_locked,
             hollow_wall_mm: o.hollow_wall_mm,
             infill: o.infill,
@@ -228,6 +231,7 @@ pub fn project_objects(scene: &oni_scene::Scene) -> Vec<ProjectObject> {
                 support_cfg: Some(r.support_cfg),
                 support_edits: r.support_edits,
                 locked: r.locked,
+                protected_side: r.protected_side,
             }
         })
         .collect()
@@ -381,6 +385,8 @@ struct MetaObject {
     support_edits: SupportEdits,
     #[serde(default)]
     locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected_side: Option<oni_geo::ProtectedSide>,
 }
 
 fn locked_by_default() -> bool {
@@ -414,6 +420,7 @@ impl Meta {
                     support_cfg: o.support_cfg,
                     support_edits: o.support_edits.clone(),
                     locked: o.locked,
+                    protected_side: o.protected_side,
                 })
                 .collect(),
         }
@@ -583,6 +590,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             support_cfg: m.support_cfg,
             support_edits: m.support_edits,
             locked: m.locked,
+            protected_side: m.protected_side,
         })
         .map(ProjectObject::sanitized)
         .collect();
@@ -939,6 +947,10 @@ mod tests {
                     manual_only: true,
                 },
                 locked: true,
+                protected_side: Some(oni_geo::ProtectedSide {
+                    dir: Vec3::new(0.0, -1.0, 0.0),
+                    reach_deg: 50.0,
+                }),
             }],
             resin_id: Some("elegoo/standard-grey".into()),
             print_profile_id: Some("elegoo/saturn-3-ultra+standard-grey-50".into()),
@@ -1103,6 +1115,11 @@ mod tests {
         assert_eq!(loaded.objects.len(), 1);
         let o = &loaded.objects[0];
         assert_eq!(o.name, "part");
+        let side = o.protected_side.expect("the protected side round-trips");
+        assert_eq!(
+            (side.dir, side.reach_deg),
+            (Vec3::new(0.0, -1.0, 0.0), 50.0)
+        );
         assert_eq!(o.mesh.triangle_count(), 2);
         assert!((o.scale_pct[0] - 120.0).abs() < 1e-3);
         assert!((o.scale_pct[1] - 80.0).abs() < 1e-3);

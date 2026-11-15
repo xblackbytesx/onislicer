@@ -52,6 +52,7 @@ pub struct RequestedWork {
     mesh: Arc<Mesh>,
     placement: Placement,
     overhang_angle_deg: f32,
+    protected_side: Option<oni_geo::ProtectedSide>,
 }
 
 /// One object exactly as it will be sliced, and the key that says what state that was.
@@ -155,11 +156,17 @@ impl Work {
                     id: w.id,
                     mesh_stamp: w.mesh_stamp,
                     placement: w.placement,
-                    result: oni_geo::best_orientation(
+                    result: oni_geo::best_orientation_protecting(
                         mesh,
                         w.overhang_angle_deg,
                         w.placement.rot_deg,
                         quality,
+                        // A normal goes through a scale by its inverse, so on the scaled mesh
+                        // the side's direction is the stored one divided by the scale.
+                        w.protected_side.map(|s| oni_geo::ProtectedSide {
+                            dir: s.dir / w.placement.scale(),
+                            ..s
+                        }),
                     ),
                 }
             }
@@ -257,6 +264,16 @@ pub struct SupportResult {
     built: Result<(Arc<SupportSession>, SupportStructure), String>,
 }
 
+/// How auto-orient fared with a protected side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProtectedOutcome {
+    /// Supported area on the protected side (mm²), before and after.
+    pub before_mm2: f32,
+    pub after_mm2: f32,
+    /// The least supported area overall that an orientation reaches with nothing protected.
+    pub unprotected_best_mm2: f32,
+}
+
 /// What became of a delivered result, for the host's status line.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delivery {
@@ -313,6 +330,9 @@ pub enum Delivery {
         id: ObjectId,
         overhang_before_mm2: f32,
         overhang_after_mm2: f32,
+        /// With a protected side: the supported area on it before and after, and the least
+        /// supported area reachable with nothing protected (what the protection cost against).
+        protected: Option<ProtectedOutcome>,
     },
     /// No orientation could be found (a degenerate mesh), or the object is locked.
     NotOriented {
@@ -445,6 +465,7 @@ impl Editor {
             mesh: o.mesh().clone(),
             placement: o.placement(),
             overhang_angle_deg: o.support_cfg().overhang_angle_deg,
+            protected_side: o.protected_side(),
         })
     }
 
@@ -541,11 +562,20 @@ impl Editor {
                     ..placement
                 };
                 match self.apply(Command::SetPlacement(id, turned)) {
-                    Ok(_) => Delivery::Oriented {
-                        id,
-                        overhang_before_mm2: r.overhang_area_before,
-                        overhang_after_mm2: r.overhang_area_after,
-                    },
+                    Ok(_) => {
+                        Delivery::Oriented {
+                            id,
+                            overhang_before_mm2: r.overhang_area_before,
+                            overhang_after_mm2: r.overhang_area_after,
+                            protected: self.scene.get(id).and_then(|o| o.protected_side()).map(
+                                |_| ProtectedOutcome {
+                                    before_mm2: r.protected_area_before,
+                                    after_mm2: r.protected_area_after,
+                                    unprotected_best_mm2: r.overhang_area_unprotected,
+                                },
+                            ),
+                        }
+                    }
                     Err(_) => Delivery::NotOriented { id },
                 }
             }

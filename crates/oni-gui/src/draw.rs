@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Turns the scene into a draw list for the renderer.
 
-use crate::app::{App, IssueKind};
+use crate::app::{App, IssueKind, Stage};
 use crate::render::{Draw, Frame, Geometry, LineVertex, Shading};
 use crate::theme::view;
 use crate::tools::Tool;
@@ -187,6 +187,26 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                         color,
                     );
                 }
+            }
+        }
+        // The side auto-orient protects: an arrow out of the model, the way that side looks.
+        if let (true, Stage::Layout, Some(side)) = (selected, app.stage, o.protected_side()) {
+            let t = o.transform();
+            // A normal goes through the transform by its inverse transpose.
+            let dir =
+                (glam::Mat3::from_mat4(t).inverse().transpose() * side.dir).normalize_or_zero();
+            let (centre, reach) = (o.pivot(), o.size_mm().length() * 0.5);
+            let (from, to) = (centre + dir * reach * 0.6, centre + dir * (reach + 12.0));
+            let side_a = dir.any_orthonormal_vector();
+            let side_b = dir.cross(side_a);
+            line(&mut f.overlay_lines, from, to, view::PROTECTED);
+            for s in [side_a, -side_a, side_b, -side_b] {
+                line(
+                    &mut f.overlay_lines,
+                    to,
+                    to - dir * 4.0 + s * 2.0,
+                    view::PROTECTED,
+                );
             }
         }
         // Seen only through the cut: the inside wall of a hollowed model.

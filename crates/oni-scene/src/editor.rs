@@ -59,6 +59,9 @@ pub enum Command {
     Rename(ObjectId, String),
     SetLocked(ObjectId, bool),
     SetScaleLocked(ObjectId, bool),
+    /// Mark the cosmetic side auto-orient should keep away from the supports (a direction in
+    /// the mesh's own frame), or `None` to protect nothing. Changes nothing about the print.
+    SetProtectedSide(ObjectId, Option<oni_geo::ProtectedSide>),
     /// Move, rotate or scale. Refused on a locked object.
     SetPlacement(ObjectId, Placement),
     /// Swap the mesh for another (a repair). Hollowing and supports are rebuilt for the new mesh.
@@ -343,6 +346,15 @@ impl Editor {
             }
             SetLocked(id, v) => replace(&mut object(scene, id)?.locked, v),
             SetScaleLocked(id, v) => replace(&mut object(scene, id)?.scale_locked, v),
+            SetProtectedSide(id, side) => {
+                let side = match side {
+                    Some(s) => Some(s.sanitized().ok_or(CommandError::Invalid(
+                        "the protected side needs a direction",
+                    ))?),
+                    None => None,
+                };
+                replace(&mut object(scene, id)?.protected_side, side)
+            }
             SetPlacement(id, placement) => {
                 let o = object(scene, id)?;
                 if o.locked {

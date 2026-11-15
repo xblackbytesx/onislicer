@@ -756,6 +756,26 @@ longer discards hollowing and supports.
   A **non-uniformly scaled** object is oriented from its **scaled** mesh (one `transformed` clone) —
   scale precedes rotation, so the raw mesh's normals aren't the ones that will face the plate.
   **Verified end-to-end**: an elevated flat plate needing 100 support tips drops to 1 after orient.
+- **A side to keep clean** (`ProtectedSide`, `best_orientation_protecting`, 2026-11-15, user).
+  Auto-orient minimizes supported area and so, often enough, lays the detailed front of a model
+  on the supports. Nothing in a mesh says which side is the cosmetic one, so the user marks it:
+  a direction in the mesh's own frame plus a reach (default 60°); every face whose normal is
+  within the reach belongs to the side. The search is unchanged, only its score: supported area
+  on the side counts `ProtectedSide::WEIGHT` (25) times. **A strong preference, not a rule**,
+  because some models have no orientation that clears the side, and then the one with the least
+  there is wanted. A second, small term charges a protected face for facing the plate at all,
+  in proportion to how squarely: without it the search parks the side one degree past the
+  support angle, which is unsupported by the letter and still a down-facing surface (found by
+  the first test). With nothing marked the result is bit-for-bit what it was. The result reports
+  the supported area on the side before and after and the plain search's own best, so the app
+  can say what the protection cost. Scene: `Object::protected_side`, `Command::SetProtectedSide`
+  (undoable, changes nothing about the print), carried into `Work::Orient` (divided by the scale
+  on a non-uniformly scaled mesh, as a normal must be); saved per object in the project
+  (`protected_side`, absent in older files; the old app drops it on save). App: Layout ▸ "Side
+  to keep clean": Mark the side, click the model, a green arrow shows it; Auto-orient then
+  honours it. Considered and left out: guessing the side from triangle density (wrong on
+  decimated meshes, and a wrong guess reads as being ignored), painting faces (same weighting,
+  more UI: a later step), offering several candidate orientations.
 - **Print estimate** (`App::print_estimate` → the Export ▸ Estimate section). Pre-slice **resin
   volume / weight / cost / time**, live and instant (no slice). Volume from **geometry** via
   `Mesh::signed_volume`: per object wall = |model vol| − |hollow-cavity vol|, `× sx·sy·sz`, **plus**

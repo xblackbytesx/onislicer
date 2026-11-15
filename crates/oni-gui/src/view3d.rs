@@ -178,6 +178,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
                 app.acts
                     .push(Act::SelectSupport(column.map(|(contact, _)| contact)));
             }
+            // Choosing the side to protect: the face that was clicked says which way it looks.
+            Some(h) if app.protect_pick => app.acts.push(Act::Protect {
+                object: h.object,
+                normal: h.normal,
+            }),
             // A Prepare tool owns clicks on the selected object; any other click still selects.
             Some(h) if app.tool != Tool::Select && app.editor.selection() == Some(h.object) => {
                 app.acts.push(Act::ToolClick {
@@ -189,7 +194,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             _ => app.acts.push(Act::Select(hit.map(|h| h.object))),
         }
     }
-    if app.tool != Tool::Select && response.hovered() {
+    if (app.tool != Tool::Select || app.protect_pick) && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
 

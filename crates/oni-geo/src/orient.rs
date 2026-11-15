@@ -47,8 +47,15 @@ pub struct OrientResult {
     pub euler_deg: [f32; 3],
     /// Supported overhang area (mm²) at the model's current orientation…
     pub overhang_area_before: f32,
-    /// …and at the chosen one (`≤ before`).
+    /// …and at the chosen one (`≤ before` unless a side is protected).
     pub overhang_area_after: f32,
+    /// Supported area on the protected side (mm²) before and after; both 0 with no side
+    /// protected.
+    pub protected_area_before: f32,
+    pub protected_area_after: f32,
+    /// The least supported area the search reaches when nothing is protected: what the
+    /// protection is measured against. Equal to `overhang_area_after` with no side protected.
+    pub overhang_area_unprotected: f32,
 }
 
 /// Find the orientation minimizing supported overhang area. `overhang_deg` is the same angle the
@@ -60,12 +67,78 @@ pub fn best_orientation(
     current_euler_deg: [f32; 3],
     quality: OrientQuality,
 ) -> Option<OrientResult> {
-    // Precompute (unit normal, area) per non-degenerate triangle — the hot inner loop reads this.
-    let tris: Vec<(Vec3, f32)> = mesh
+    best_orientation_protecting(mesh, overhang_deg, current_euler_deg, quality, None)
+}
+
+/// The side of a model that should come out clean: its cosmetic side, which supports would scar.
+///
+/// Nothing in a mesh says which side that is, so the user points at it. Every face looking
+/// within `reach_deg` of `dir` belongs to it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProtectedSide {
+    /// Outward direction of the side, in the mesh's own frame.
+    pub dir: Vec3,
+    /// Half-angle of the cone of face normals that count as that side (degrees).
+    pub reach_deg: f32,
+}
+
+impl ProtectedSide {
+    pub const DEFAULT_REACH_DEG: f32 = 60.0;
+    /// How many times more a supported square millimetre on the protected side costs than one
+    /// elsewhere. High enough that the search clears the side whenever an orientation can, low
+    /// enough that when none can it still weighs the rest of the model.
+    pub const WEIGHT: f32 = 25.0;
+
+    /// A usable value: a unit direction and a reach within 5 to 120 degrees. `None` for a
+    /// direction that is not one.
+    pub fn sanitized(self) -> Option<Self> {
+        let dir = self.dir.normalize_or_zero();
+        (dir.is_finite() && dir != Vec3::ZERO).then(|| Self {
+            dir,
+            reach_deg: if self.reach_deg.is_finite() {
+                self.reach_deg.clamp(5.0, 120.0)
+            } else {
+                Self::DEFAULT_REACH_DEG
+            },
+        })
+    }
+}
+
+/// [`best_orientation`] with a side to keep clean. Supported area on the protected side counts
+/// [`ProtectedSide::WEIGHT`] times: a strong preference, not a rule, because some models have no
+/// orientation that clears the side entirely, and then the one with the least there is wanted.
+/// The result says what the protection cost in supported area overall.
+pub fn best_orientation_protecting(
+    mesh: &Mesh,
+    overhang_deg: f32,
+    current_euler_deg: [f32; 3],
+    quality: OrientQuality,
+    protect: Option<ProtectedSide>,
+) -> Option<OrientResult> {
+    let protect = protect.and_then(ProtectedSide::sanitized);
+    // What the plain search reaches, to measure the protection against.
+    let unprotected = match protect {
+        Some(_) => Some(
+            best_orientation_protecting(mesh, overhang_deg, current_euler_deg, quality, None)?
+                .overhang_area_after,
+        ),
+        None => None,
+    };
+    let reach_cos = protect.map(|p| p.reach_deg.to_radians().cos());
+    // Precompute per non-degenerate triangle: unit normal, area, and its area again if it is on
+    // the protected side (else 0). The hot inner loop reads this.
+    let tris: Vec<(Vec3, f32, f32)> = mesh
         .triangles
         .iter()
         .map(|t| (t.normal, t.area()))
         .filter(|(n, a)| *a > 0.0 && n.length_squared() > 0.5)
+        .map(|(n, a)| {
+            let protected = match (protect, reach_cos) {
+                (Some(p), Some(c)) => n.dot(p.dir) >= c,
+                _ => false,
+            };
+            (n, a, if protected { a } else { 0.0 })
+        })
         .collect();
     if tris.is_empty() {
         return None;
@@ -76,12 +149,29 @@ pub fn best_orientation(
 
     // Supported overhang area for down-direction `d`: faces whose outward normal points into the
     // downward cone need support.
+    let areas = |d: Vec3| -> (f32, f32) {
+        let (mut all, mut protected) = (0.0f32, 0.0f32);
+        for (n, a, p) in &tris {
+            if n.dot(d) > cos_t {
+                all += *a;
+                protected += *p;
+            }
+        }
+        (all, protected)
+    };
+    // What the search minimizes: supported area, with the protected side's part counted
+    // `WEIGHT` times. On top of that, a protected face costs a little for facing the plate at
+    // all, in proportion to how squarely it does. Without it the search is content to leave the
+    // side looking down at one degree past the support angle: no supports on it by the letter,
+    // but a down-facing surface all the same, and next to everything that does get supported.
     let area = |d: Vec3| -> f32 {
         let mut s = 0.0f32;
-        for (n, a) in &tris {
-            if n.dot(d) > cos_t {
-                s += *a;
+        for (n, a, p) in &tris {
+            let down = n.dot(d);
+            if down > cos_t {
+                s += *a + *p * (ProtectedSide::WEIGHT - 1.0);
             }
+            s += *p * down.max(0.0);
         }
         s
     };
@@ -169,10 +259,14 @@ pub fn best_orientation(
     );
     let cur_down = (r_cur.inverse() * Vec3::NEG_Z).normalize_or_zero();
 
+    let (before, after) = (areas(cur_down), areas(best_d));
     Some(OrientResult {
         euler_deg: [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
-        overhang_area_before: area(cur_down),
-        overhang_area_after: best.0,
+        overhang_area_before: before.0,
+        overhang_area_after: after.0,
+        protected_area_before: before.1,
+        protected_area_after: after.1,
+        overhang_area_unprotected: unprotected.unwrap_or(after.0),
     })
 }
 
@@ -273,6 +367,92 @@ mod tests {
             "expected the big face flat-down (~400 mm²), got {}",
             r.overhang_area_after
         );
+    }
+
+    /// A slab's two big faces are equally good to lay down, so the plain search picks either.
+    /// Protect one and it ends up on top, whichever it was, at no cost in supported area.
+    #[test]
+    fn a_protected_side_is_turned_away_from_the_supports() {
+        let m = slab();
+        for dir in [Vec3::Z, Vec3::NEG_Z] {
+            let protect = Some(ProtectedSide {
+                dir,
+                reach_deg: ProtectedSide::DEFAULT_REACH_DEG,
+            });
+            // Start with the protected face straight down: the worst case.
+            let start = if dir == Vec3::Z {
+                [180.0, 0.0, 0.0]
+            } else {
+                [0.0; 3]
+            };
+            let r = best_orientation_protecting(&m, 45.0, start, OrientQuality::Balanced, protect)
+                .unwrap();
+            assert!((r.protected_area_before - 400.0).abs() < 1.0, "{r:?}");
+            assert!(r.protected_area_after < 1.0, "{r:?}");
+            let rot = Quat::from_euler(
+                glam::EulerRot::XYZ,
+                r.euler_deg[0].to_radians(),
+                r.euler_deg[1].to_radians(),
+                r.euler_deg[2].to_radians(),
+            );
+            // Up and away from the plate (the search likes a tilt, so not straight up).
+            assert!(
+                (rot * dir).z > 0.3,
+                "the protected side faces up: {}",
+                rot * dir
+            );
+            assert!(
+                r.overhang_area_after <= r.overhang_area_unprotected + 1.0,
+                "{r:?}"
+            );
+        }
+        // With nothing protected the result is what it always was.
+        let plain = best_orientation(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Balanced).unwrap();
+        let none =
+            best_orientation_protecting(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Balanced, None)
+                .unwrap();
+        assert_eq!(plain.euler_deg, none.euler_deg);
+    }
+
+    /// The result carries what the protection is measured against: the plain search's own best,
+    /// which is also what a search with nothing (or nonsense) to protect reports for itself.
+    #[test]
+    fn protection_reports_what_it_costs() {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d, top) = (
+            v(0.0, 0.0, 0.0),
+            v(30.0, 0.0, 0.0),
+            v(30.0, 30.0, 0.0),
+            v(0.0, 30.0, 0.0),
+            v(15.0, 15.0, 6.0),
+        );
+        let m = Mesh::new(vec![
+            Triangle::new(a, c, b),
+            Triangle::new(a, d, c),
+            Triangle::new(a, b, top),
+            Triangle::new(b, c, top),
+            Triangle::new(c, d, top),
+            Triangle::new(d, a, top),
+        ]);
+        let plain = best_orientation(&m, 45.0, [0.0; 3], OrientQuality::Balanced).unwrap();
+        assert_eq!(plain.overhang_area_unprotected, plain.overhang_area_after);
+        assert_eq!(plain.protected_area_after, 0.0);
+        let protect = Some(ProtectedSide {
+            dir: Vec3::NEG_Z,
+            reach_deg: 30.0,
+        });
+        let r = best_orientation_protecting(&m, 45.0, [0.0; 3], OrientQuality::Balanced, protect)
+            .unwrap();
+        assert!(r.protected_area_after < 1.0, "{r:?}");
+        assert!((r.overhang_area_unprotected - plain.overhang_area_after).abs() < 1e-3);
+        // A direction that is none is no protection at all.
+        let none = Some(ProtectedSide {
+            dir: Vec3::ZERO,
+            reach_deg: 60.0,
+        });
+        let z =
+            best_orientation_protecting(&m, 45.0, [0.0; 3], OrientQuality::Balanced, none).unwrap();
+        assert_eq!(z.overhang_area_after, plain.overhang_area_after);
     }
 
     #[test]

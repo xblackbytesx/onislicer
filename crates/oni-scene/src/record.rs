@@ -22,6 +22,7 @@ pub struct ObjectRecord {
     pub placement: Placement,
     pub locked: bool,
     pub scale_locked: bool,
+    pub protected_side: Option<oni_geo::ProtectedSide>,
     pub hollow_wall_mm: Option<f32>,
     pub infill: Option<Infill>,
     pub drain_holes: Vec<DrainHoleLocal>,
@@ -48,6 +49,7 @@ impl ObjectRecord {
             placement: Placement::default(),
             locked: false,
             scale_locked: true,
+            protected_side: None,
             hollow_wall_mm: None,
             infill: None,
             drain_holes: Vec::new(),
@@ -71,6 +73,7 @@ impl Object {
             placement: self.placement,
             locked: self.locked,
             scale_locked: self.scale_locked,
+            protected_side: self.protected_side,
             hollow_wall_mm: self.hollow_wall_mm,
             infill: self.infill,
             drain_holes: self.drain_holes.clone(),
@@ -123,6 +126,7 @@ impl Editor {
             );
             o.locked = r.locked;
             o.scale_locked = r.scale_locked;
+            o.protected_side = r.protected_side.and_then(oni_geo::ProtectedSide::sanitized);
             o.hollow_wall_mm = r.hollow_wall_mm.filter(|w| w.is_finite() && *w > 0.0);
             o.infill = r.infill;
             o.drain_holes = r

@@ -37,10 +37,11 @@ pub use object::{
     PrintKey, Stamp, SupportBuild, DEFAULT_WALL_MM, DRAIN_PENETRATION_MM, SCALE_MAX_PCT,
     SCALE_MIN_PCT,
 };
-pub use oni_geo::{OrientQuality, RepairReport};
+pub use oni_geo::{OrientQuality, ProtectedSide, RepairReport};
 pub use record::{ObjectRecord, StoredSupports};
 pub use work::{
-    CheckWork, Delivery, HollowWork, RequestedWork, SupportResult, SupportWork, Work, WorkResult,
+    CheckWork, Delivery, HollowWork, ProtectedOutcome, RequestedWork, SupportResult, SupportWork,
+    Work, WorkResult,
 };
 
 #[cfg(test)]

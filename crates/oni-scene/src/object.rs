@@ -4,7 +4,7 @@
 use crate::check::{IslandReport, PrintGrid, VoidReport};
 use glam::{Mat4, Vec3};
 use oni_geo::support::{ManualSupport, SupportConfig, SupportEdits, SupportStructure};
-use oni_geo::{DefectEdges, DrainHole, Infill, Mesh, MeshHealth, PositionedModel};
+use oni_geo::{DefectEdges, DrainHole, Infill, Mesh, MeshHealth, PositionedModel, ProtectedSide};
 use oni_support::SupportSession;
 use std::sync::Arc;
 
@@ -258,6 +258,8 @@ pub struct Object {
     pub(crate) name: String,
     pub(crate) locked: bool,
     pub(crate) scale_locked: bool,
+    /// The cosmetic side auto-orient keeps away from the supports, in the mesh's own frame.
+    pub(crate) protected_side: Option<ProtectedSide>,
     pub(crate) asset: Arc<MeshAsset>,
     /// Changes whenever the mesh is replaced.
     pub(crate) mesh_stamp: Stamp,
@@ -303,6 +305,7 @@ impl Object {
             name,
             locked: false,
             scale_locked: true,
+            protected_side: None,
             asset,
             mesh_stamp,
             placement,
@@ -331,6 +334,10 @@ impl Object {
     }
     pub fn name(&self) -> &str {
         &self.name
+    }
+    /// The side auto-orient turns away from the supports, in the mesh's own frame.
+    pub fn protected_side(&self) -> Option<ProtectedSide> {
+        self.protected_side
     }
     /// Locked against moving, rotating and scaling.
     pub fn locked(&self) -> bool {

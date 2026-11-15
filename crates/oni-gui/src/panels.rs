@@ -413,6 +413,7 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
     };
     let (id, locked, scale_locked) = (o.id(), o.locked(), o.scale_locked());
     let (clean, base) = (o.asset().health.is_clean(), o.asset().size_mm);
+    let protected = o.protected_side();
     let before = o.placement();
     let mut p = before;
     let mut edit = Edit::default();
@@ -513,6 +514,73 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
                 ..Placement::default()
             };
             app.acts.push(Act::Cmd(Command::SetPlacement(id, reset)));
+        }
+    });
+
+    section(ui, "Side to keep clean");
+    match protected {
+        None => {
+            ui.label(
+                RichText::new(
+                    "Auto-orient looks for the least support, wherever that puts it. Mark the \
+                     side people will look at and it keeps the supports off that side.",
+                )
+                .weak()
+                .small(),
+            );
+        }
+        Some(side) => {
+            let mut reach = side.reach_deg;
+            form(ui, "protected-side", |ui| {
+                ui.label("Reach").on_hover_text(
+                    "How far around the marked direction the side extends. 60° covers a face \
+                     and what curves away from it; 90° covers the whole half of the model.",
+                );
+                let r = ui.add(
+                    egui::DragValue::new(&mut reach)
+                        .speed(0.5)
+                        .range(5.0..=120.0)
+                        .suffix("°"),
+                );
+                if r.drag_started() {
+                    app.acts.push(Act::Begin);
+                }
+                if r.changed() {
+                    app.acts.push(Act::Cmd(Command::SetProtectedSide(
+                        id,
+                        Some(oni_scene::ProtectedSide {
+                            reach_deg: reach,
+                            ..side
+                        }),
+                    )));
+                }
+                if r.drag_stopped() {
+                    app.acts.push(Act::Commit);
+                }
+                ui.end_row();
+            });
+            ui.label(
+                RichText::new("Marked with the green arrow. Auto-orient again to apply it.")
+                    .weak()
+                    .small(),
+            );
+        }
+    }
+    ui.horizontal(|ui| {
+        let label = match (app.protect_pick, protected.is_some()) {
+            (true, _) => "Click the model…",
+            (false, true) => "Mark another side",
+            (false, false) => "Mark the side",
+        };
+        if ui
+            .selectable_label(app.protect_pick, label)
+            .on_hover_text("Then click the model on the side that should come out clean")
+            .clicked()
+        {
+            app.acts.push(Act::PickProtectedSide(!app.protect_pick));
+        }
+        if protected.is_some() && ui.button("Clear").clicked() {
+            app.acts.push(Act::Cmd(Command::SetProtectedSide(id, None)));
         }
     });
     if !clean {

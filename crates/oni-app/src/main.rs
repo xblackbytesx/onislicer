@@ -4775,6 +4775,8 @@ impl App {
                     support_cfg: Some(o.support_cfg),
                     support_edits: o.support_edits.clone(),
                     locked: o.locked,
+                    // The old app has no protected side; one set in the new app is not kept here.
+                    protected_side: None,
                 })
                 .collect(),
             resin_id,

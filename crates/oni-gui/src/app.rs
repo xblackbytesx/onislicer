@@ -84,6 +84,13 @@ pub enum Act {
     SetFormat(Option<oni_types::FormatId>),
     /// The user chose these in a file dialog.
     Picked(Asked, Vec<PathBuf>),
+    /// Start or stop choosing the side to protect: the next click on a model marks it.
+    PickProtectedSide(bool),
+    /// Mark the side of `object` that faces along world `normal` as the one to protect.
+    Protect {
+        object: ObjectId,
+        normal: Vec3,
+    },
     /// Play the print back layer by layer.
     Simulate,
     StopSimulation,
@@ -328,6 +335,8 @@ pub struct App {
     /// Tests: what the next file dialog "returns", instead of opening one.
     #[cfg(test)]
     pub fake_pick: Vec<PathBuf>,
+    /// The next click on a model marks its side to protect (Layout).
+    pub protect_pick: bool,
     pub prefs: Prefs,
     pub show_prefs: bool,
     /// The simulator, while it is open.
@@ -446,6 +455,7 @@ impl App {
             wake: wake.clone(),
             #[cfg(test)]
             fake_pick: Vec::new(),
+            protect_pick: false,
             prefs: Prefs::default(),
             show_prefs: false,
             sim: None,
@@ -1242,8 +1252,36 @@ impl App {
             Delivery::Oriented {
                 overhang_before_mm2: b,
                 overhang_after_mm2: a,
+                protected: None,
                 ..
             } => format!("Oriented: overhang area {b:.0} to {a:.0} mm²."),
+            Delivery::Oriented {
+                overhang_after_mm2: a,
+                protected: Some(p),
+                ..
+            } => {
+                let side = if p.after_mm2 < 0.5 {
+                    "nothing to support on the protected side".to_string()
+                } else {
+                    format!(
+                        "{:.0} mm² still to support on the protected side (was {:.0}); no orientation clears it",
+                        p.after_mm2, p.before_mm2
+                    )
+                };
+                // What protecting it cost, against the best the plain search finds.
+                let extra = a - p.unprotected_best_mm2;
+                let cost = if extra < 0.5 {
+                    "at no cost in supported area".to_string()
+                } else if p.unprotected_best_mm2 < 0.5 {
+                    format!("{extra:.0} mm² more to support overall")
+                } else {
+                    format!(
+                        "{extra:.0} mm² more to support overall (+{:.0}%)",
+                        extra / p.unprotected_best_mm2 * 100.0
+                    )
+                };
+                format!("Oriented: {side}, {cost}.")
+            }
             Delivery::NotOriented { .. } => "Could not find a better orientation.".to_string(),
         };
         self.say(msg);
@@ -1688,6 +1726,37 @@ impl App {
                     sim.set_layer((sim.layer() as i64 + by as i64).max(0) as u32);
                 }
             }
+            Act::PickProtectedSide(on) => {
+                self.protect_pick = on;
+                if on {
+                    self.say(
+                        "Click the model on the side that should come out clean. Esc cancels.",
+                    );
+                }
+            }
+            Act::Protect { object, normal } => {
+                self.protect_pick = false;
+                let Some(o) = self.editor.scene().get(object) else {
+                    return;
+                };
+                // Into the mesh's own frame, so the mark turns with the model. A normal goes
+                // back through the transform by its transpose.
+                let dir = glam::Mat3::from_mat4(o.transform()).transpose() * normal;
+                let reach_deg = o
+                    .protected_side()
+                    .map_or(oni_scene::ProtectedSide::DEFAULT_REACH_DEG, |s| s.reach_deg);
+                self.editor.select(Some(object));
+                let side = oni_scene::ProtectedSide { dir, reach_deg };
+                if self
+                    .apply(Command::SetProtectedSide(object, Some(side)))
+                    .is_some()
+                    || self
+                        .selected()
+                        .is_some_and(|o| o.protected_side().is_some())
+                {
+                    self.say("Marked. Auto-orient now keeps that side away from the supports.");
+                }
+            }
             Act::Simulate => {
                 let job = match self.job() {
                     Ok(job) => job,
@@ -1805,6 +1874,7 @@ impl App {
         let selection = self.editor.selection();
         let (tool, stage) = (self.tool, self.stage);
         let simulating = self.sim.is_some();
+        let picking = self.protect_pick;
         let gizmo_mode = &mut self.gizmo_mode;
         let acts = &mut self.acts;
         ctx.input_mut(|i| {
@@ -1858,6 +1928,8 @@ impl App {
             if i.key_pressed(Key::Escape) {
                 acts.push(if simulating {
                     Act::StopSimulation
+                } else if picking {
+                    Act::PickProtectedSide(false)
                 } else if tool != Tool::Select {
                     Act::SetTool(Tool::Select)
                 } else {
@@ -1939,6 +2011,9 @@ impl eframe::App for App {
             }
         } else if self.quit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.stage != Stage::Layout {
+            self.protect_pick = false;
         }
         // A click tool belongs to the Prepare stage; leaving the stage puts it down.
         if self.stage != Stage::Prepare {
@@ -2094,6 +2169,66 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the dialog never answered");
+    }
+
+    /// Marking a side and auto-orienting turns that side up and away from the plate, wherever it
+    /// started, and the status line says how the side fared. The mark is in the model's own
+    /// frame, survives save and load, and is one undo step.
+    #[test]
+    fn a_marked_side_is_kept_away_from_the_supports() {
+        let mut app = app();
+        app.run(Act::AddPrimitive(Primitive::Cone), 0.0);
+        let id = app.editor.scene().objects()[0].id();
+        // Lay the cone on its side, then mark its base, which now faces along a world axis.
+        let mut p = app.editor.scene().get(id).unwrap().placement();
+        p.rot_deg = [90.0, 0.0, 0.0];
+        app.run(Act::Cmd(Command::SetPlacement(id, p)), 0.0);
+        let t = app.editor.scene().get(id).unwrap().transform();
+        let base_out = t.transform_vector3(Vec3::NEG_Z).normalize();
+        app.run(Act::PickProtectedSide(true), 0.0);
+        app.run(
+            Act::Protect {
+                object: id,
+                normal: base_out,
+            },
+            0.0,
+        );
+        assert!(!app.protect_pick);
+        let side = app
+            .editor
+            .scene()
+            .get(id)
+            .unwrap()
+            .protected_side()
+            .unwrap();
+        assert!(
+            (side.dir - Vec3::NEG_Z).length() < 1e-3,
+            "kept in the mesh's frame: {}",
+            side.dir
+        );
+
+        app.run(Act::Orient(id), 0.0);
+        settle(&mut app);
+        assert!(
+            app.status
+                .starts_with("Oriented: nothing to support on the protected side"),
+            "{}",
+            app.status
+        );
+        let t = app.editor.scene().get(id).unwrap().transform();
+        let now = t.transform_vector3(Vec3::NEG_Z).normalize();
+        assert!(now.z > 0.3, "the base looks up: {now}");
+
+        // Without the mark the plain search puts that same flat base on the plate.
+        app.run(Act::Cmd(Command::SetProtectedSide(id, None)), 0.0);
+        app.run(Act::Undo, 0.0);
+        assert!(app
+            .editor
+            .scene()
+            .get(id)
+            .unwrap()
+            .protected_side()
+            .is_some());
     }
 
     /// Cutting through the model shows what is cured at the cut: all of a solid cube, only the
