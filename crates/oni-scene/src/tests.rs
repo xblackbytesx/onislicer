@@ -1233,3 +1233,196 @@ fn a_job_naming_a_missing_profile_says_which() {
     );
     assert_eq!(e.print_grid(), None);
 }
+
+// ---- Build plates ----
+
+/// A new plate is empty, becomes the current one, and is where new objects go. One undo takes
+/// it away again, and the work goes back to the plate before.
+#[test]
+fn a_new_plate_is_where_new_objects_go() {
+    let mut e = builds_only();
+    let first = e.plate();
+    let a = cube(&mut e);
+    let second = e.add_plate();
+    assert_ne!(first, second);
+    assert_eq!(e.plate(), second);
+    assert_eq!(e.scene().plates(), &[first, second]);
+    assert_eq!(e.scene().plate_number(second), Some(2));
+    assert_eq!(e.plate_objects().count(), 0);
+    let b = ball(&mut e);
+    assert_eq!(e.scene().get(a).unwrap().plate(), first);
+    assert_eq!(e.scene().get(b).unwrap().plate(), second);
+
+    e.undo();
+    e.undo();
+    assert_eq!(e.scene().plates(), &[first]);
+    assert_eq!(e.plate(), first);
+    e.redo();
+    assert_eq!(e.plate(), second, "redo goes back to the plate it made");
+}
+
+/// Moving keeps the object's place on the plate. Selecting an object on another plate goes to
+/// that plate; switching plates drops a selection that is not on it.
+#[test]
+fn objects_move_between_plates_and_selection_follows() {
+    let mut e = builds_only();
+    let first = e.plate();
+    let a = cube(&mut e);
+    let second = e.add_plate();
+    let placement = e.scene().get(a).unwrap().placement();
+    e.apply(Command::MoveToPlate(a, second)).unwrap();
+    assert_eq!(e.scene().get(a).unwrap().plate(), second);
+    assert_eq!(e.scene().get(a).unwrap().placement(), placement);
+    assert_eq!(
+        e.apply(Command::MoveToPlate(a, PlateId(999))),
+        Err(CommandError::NoSuchPlate(PlateId(999)))
+    );
+
+    e.set_plate(first);
+    e.select(Some(a));
+    assert_eq!(e.plate(), second, "selecting went to the object's plate");
+    assert_eq!(e.selection(), Some(a));
+    e.set_plate(first);
+    assert_eq!(e.selection(), None);
+
+    e.undo();
+    assert_eq!(e.scene().get(a).unwrap().plate(), first);
+}
+
+/// Removing a plate takes what is on it; the last plate stays.
+#[test]
+fn removing_a_plate_takes_its_objects() {
+    let mut e = builds_only();
+    let first = e.plate();
+    let a = cube(&mut e);
+    let second = e.add_plate();
+    let b = ball(&mut e);
+    e.apply(Command::RemovePlate(second)).unwrap();
+    assert_eq!(e.scene().plates(), &[first]);
+    assert_eq!(e.plate(), first);
+    assert!(e.scene().get(b).is_none());
+    assert!(e.scene().get(a).is_some());
+    assert!(matches!(
+        e.apply(Command::RemovePlate(first)),
+        Err(CommandError::Invalid(_))
+    ));
+    e.undo();
+    assert!(
+        e.scene().get(b).is_some(),
+        "undo brings the plate and its objects back"
+    );
+    assert_eq!(e.scene().plates().len(), 2);
+}
+
+/// Arrange lays out the current plate and leaves the others alone.
+#[test]
+fn arrange_works_on_the_current_plate() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    let before = e.scene().get(a).unwrap().placement();
+    e.add_plate();
+    ball(&mut e);
+    ball(&mut e);
+    let out = e.arrange((200.0, 120.0));
+    assert_eq!(out.placed, 2);
+    assert_eq!(e.scene().get(a).unwrap().placement(), before);
+}
+
+/// A new plate starts with the current plate's resin and layer height; after that each plate
+/// has its own. The printer is the project's: choosing one changes every plate.
+#[test]
+fn each_plate_has_its_own_resin_and_layer_height() {
+    let reg = registry();
+    let mut e = Editor::new();
+    e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+    e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+    e.set_layer_height(&reg, 50);
+    let first = e.plate();
+    let second = e.add_plate();
+    assert_eq!(e.job_of(second), e.job_of(first), "copied when made");
+    assert_eq!(e.print_grid().unwrap().layer_height_um, 50);
+
+    e.set_layer_height(&reg, 30);
+    assert_eq!(e.job_of(second).layer_height_um, 30);
+    assert_eq!(e.job_of(first).layer_height_um, 50);
+    assert_eq!(e.print_grid().unwrap().layer_height_um, 30);
+    e.set_plate(first);
+    assert_eq!(e.print_grid().unwrap().layer_height_um, 50);
+    assert_eq!(e.job().layer_height_um, 50);
+
+    e.set_printer(&reg, Some("elegoo/mars-5-ultra".into()));
+    assert_eq!(e.job_of(first).printer, e.job_of(second).printer);
+    assert_eq!(
+        e.job_of(second).printer.as_ref().map(|p| p.0.as_str()),
+        Some("elegoo/mars-5-ultra")
+    );
+}
+
+/// Objects on a plate are scanned at that plate's layer height.
+#[test]
+fn islands_are_scanned_at_their_plates_resolution() {
+    let reg = registry();
+    let mut e = Editor::new();
+    e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+    e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+    e.set_layer_height(&reg, 50);
+    e.add_mesh("t", table(true), Placement::default()).unwrap();
+    e.add_plate();
+    e.set_layer_height(&reg, 30);
+    let b = e.add_mesh("t", table(true), Placement::default()).unwrap();
+    let mut scans: Vec<(bool, u32)> = e
+        .take_work()
+        .into_iter()
+        .filter_map(|w| match &w {
+            Work::Islands(_, g) => Some((w.object() == b, g.layer_height_um)),
+            _ => None,
+        })
+        .collect();
+    scans.sort();
+    assert_eq!(scans, vec![(false, 50), (true, 30)]);
+}
+
+/// A plate's job is saved with the project, and changing it is an unsaved change.
+#[test]
+fn a_plates_job_counts_as_an_unsaved_change() {
+    let reg = registry();
+    let mut e = Editor::new();
+    e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+    e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+    e.add_plate();
+    e.mark_saved();
+    e.set_layer_height(&reg, 30);
+    assert!(e.has_unsaved_changes());
+    e.set_layer_height(&reg, 50);
+    assert!(!e.has_unsaved_changes());
+}
+
+/// Records carry their plate's position, and loading them brings the plates back, empty ones
+/// included.
+#[test]
+fn plates_survive_records_and_load() {
+    let mut e = builds_only();
+    cube(&mut e);
+    e.add_plate();
+    e.add_plate();
+    ball(&mut e);
+    let records = e.scene().records();
+    assert_eq!(
+        records.iter().map(|r| r.plate).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    let mut f = builds_only();
+    f.load_plates(3, records);
+    assert_eq!(f.scene().plates().len(), 3);
+    assert_eq!(f.plate(), f.scene().plates()[0]);
+    let third = f.scene().plates()[2];
+    assert_eq!(f.scene().on_plate(third).count(), 1);
+    assert!(!f.has_unsaved_changes());
+
+    // A record asking for an absurd plate is held to the limit.
+    let mut wild = ObjectRecord::new("x", Primitive::Cube.build(5.0));
+    wild.plate = 1_000_000;
+    let mut g = builds_only();
+    g.load(vec![wild]);
+    assert_eq!(g.scene().plates().len(), MAX_PLATES);
+}

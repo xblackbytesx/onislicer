@@ -59,6 +59,8 @@ pub struct SupportData {
 /// One object in a project: a mesh plus its editable placement.
 #[derive(Clone, Debug)]
 pub struct ProjectObject {
+    /// The build plate it is on, by position: 0 is the first. Placement is relative to it.
+    pub plate: usize,
     pub name: String,
     /// Shared so saving a scene doesn't copy every mesh just to serialize it.
     pub mesh: Arc<Mesh>,
@@ -152,6 +154,7 @@ pub fn scene_records(objects: Vec<ProjectObject>) -> Vec<oni_scene::ObjectRecord
     objects
         .into_iter()
         .map(|o| ObjectRecord {
+            plate: o.plate,
             name: o.name,
             mesh: o.mesh,
             placement: Placement {
@@ -199,40 +202,39 @@ pub fn project_objects(scene: &oni_scene::Scene) -> Vec<ProjectObject> {
     scene
         .objects()
         .iter()
-        .map(|o| {
-            let r = o.record();
-            ProjectObject {
-                name: r.name,
-                mesh: r.mesh,
-                rotation_deg: r.placement.rot_deg,
-                scale_pct: r.placement.scale_pct,
-                scale_locked: r.scale_locked,
-                position_mm: r.placement.pos_mm,
-                hollow_wall_mm: r.hollow_wall_mm,
-                drain_holes: r
-                    .drain_holes
-                    .iter()
-                    .map(|h| DrainHoleData {
-                        point: h.point.to_array(),
-                        dir: h.dir.to_array(),
-                        radius_mm: h.radius_mm,
-                        length_mm: match h.depth {
-                            DrainDepth::ThroughWall => o.through_wall_depth_mm(),
-                            DrainDepth::Fixed(mm) => mm,
-                        },
-                        through_wall: h.depth == DrainDepth::ThroughWall,
-                    })
-                    .collect(),
-                infill: r.infill,
-                support: r.supports.map(|s| SupportData {
-                    config: s.cfg,
-                    structure: s.structure,
-                }),
-                support_cfg: Some(r.support_cfg),
-                support_edits: r.support_edits,
-                locked: r.locked,
-                protected_side: r.protected_side,
-            }
+        .zip(scene.records())
+        .map(|(o, r)| ProjectObject {
+            plate: r.plate,
+            name: r.name,
+            mesh: r.mesh,
+            rotation_deg: r.placement.rot_deg,
+            scale_pct: r.placement.scale_pct,
+            scale_locked: r.scale_locked,
+            position_mm: r.placement.pos_mm,
+            hollow_wall_mm: r.hollow_wall_mm,
+            drain_holes: r
+                .drain_holes
+                .iter()
+                .map(|h| DrainHoleData {
+                    point: h.point.to_array(),
+                    dir: h.dir.to_array(),
+                    radius_mm: h.radius_mm,
+                    length_mm: match h.depth {
+                        DrainDepth::ThroughWall => o.through_wall_depth_mm(),
+                        DrainDepth::Fixed(mm) => mm,
+                    },
+                    through_wall: h.depth == DrainDepth::ThroughWall,
+                })
+                .collect(),
+            infill: r.infill,
+            support: r.supports.map(|s| SupportData {
+                config: s.cfg,
+                structure: s.structure,
+            }),
+            support_cfg: Some(r.support_cfg),
+            support_edits: r.support_edits,
+            locked: r.locked,
+            protected_side: r.protected_side,
         })
         .collect()
 }
@@ -282,7 +284,48 @@ pub fn print_job(project: &Project, reg: &oni_profiles::ProfileRegistry) -> oni_
     }
 }
 
-/// A project file's contents for a scene and its resolved job.
+/// Every plate's print job, in plate order. A project from before plates has one, from
+/// [`print_job`]. The printer and format are the project's on every plate.
+pub fn print_jobs(
+    project: &Project,
+    reg: &oni_profiles::ProfileRegistry,
+) -> Vec<oni_scene::PrintJob> {
+    let first = print_job(project, reg);
+    if project.plates.is_empty() {
+        return vec![first];
+    }
+    project
+        .plates
+        .iter()
+        .map(|p| oni_scene::PrintJob {
+            resin: p.resin.as_deref().map(Into::into),
+            layer_height_um: p.layer_height_um,
+            ..first.clone()
+        })
+        .collect()
+}
+
+/// A project file's contents for everything in an editor: every plate with its job. The first
+/// plate's job is what a build from before plates reads, so it has to be complete.
+pub fn project_from_editor(
+    editor: &oni_scene::Editor,
+    reg: &oni_profiles::ProfileRegistry,
+    slice_name_prefix: Option<String>,
+) -> Result<Project, oni_scene::JobProblem> {
+    let first = editor.resolved_job_of(editor.scene().plates()[0], reg)?;
+    let mut project = project_from_scene(editor.scene(), &first, slice_name_prefix);
+    project.plates = editor
+        .plate_jobs()
+        .into_iter()
+        .map(|j| ProjectPlate {
+            resin: j.resin.map(|r| r.0),
+            layer_height_um: j.layer_height_um,
+        })
+        .collect();
+    Ok(project)
+}
+
+/// A project file's contents for a scene and one job, as if every plate printed with it.
 pub fn project_from_scene(
     scene: &oni_scene::Scene,
     job: &oni_scene::ResolvedJob,
@@ -297,7 +340,16 @@ pub fn project_from_scene(
         resin_id: Some(job.row.profile.0.clone()),
         print_profile_id: None,
         slice_name_prefix,
+        plates: Vec::new(),
     }
+}
+
+/// One build plate's own part of the job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectPlate {
+    /// The resin bottle, as the profile library names it.
+    pub resin: Option<String>,
+    pub layer_height_um: u32,
 }
 
 /// A full slicing project.
@@ -315,6 +367,10 @@ pub struct Project {
     /// Saved so a reopened project suggests the same name it was last exported
     /// under — `None` for projects written before this existed.
     pub slice_name_prefix: Option<String>,
+    /// Every build plate's resin and layer height, in order. Empty in files from before plates:
+    /// then there is one plate, printing with `resin_id` and `settings` above, which also stay
+    /// the first plate's so an older build can still open the file.
+    pub plates: Vec<ProjectPlate>,
 }
 
 /// A mesh imported from a generic `.3mf`, with its `<build>` transform baked in (world coords).
@@ -365,10 +421,15 @@ struct Meta {
     print_profile_id: Option<String>,
     #[serde(default)]
     slice_name_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plates: Vec<ProjectPlate>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct MetaObject {
+    /// Absent in files from before plates: the first plate.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    plate: usize,
     name: String,
     rotation_deg: [f32; 3],
     /// **Legacy uniform scale.** Superseded by `scale_pct_xyz` but still written (as the X factor)
@@ -407,6 +468,10 @@ fn locked_by_default() -> bool {
     true
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 impl Meta {
     fn from_project(p: &Project) -> Self {
         Self {
@@ -417,10 +482,12 @@ impl Meta {
             resin_id: p.resin_id.clone(),
             print_profile_id: p.print_profile_id.clone(),
             slice_name_prefix: p.slice_name_prefix.clone(),
+            plates: p.plates.clone(),
             objects: p
                 .objects
                 .iter()
                 .map(|o| MetaObject {
+                    plate: o.plate,
                     name: o.name.clone(),
                     rotation_deg: o.rotation_deg,
                     scale_pct: o.scale_pct[0],
@@ -591,6 +658,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
         .into_iter()
         .zip(meta.objects)
         .map(|(mesh, m)| ProjectObject {
+            plate: m.plate,
             name: m.name,
             mesh: Arc::new(mesh),
             rotation_deg: m.rotation_deg,
@@ -617,6 +685,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
         resin_id: meta.resin_id,
         print_profile_id: meta.print_profile_id,
         slice_name_prefix: meta.slice_name_prefix,
+        plates: meta.plates,
     })
 }
 
@@ -878,7 +947,9 @@ mod tests {
             printer_id: "elegoo/saturn-3-ultra".into(),
             settings: sample_settings(),
             format: FormatId::Goo,
+            plates: Vec::new(),
             objects: vec![ProjectObject {
+                plate: 0,
                 name: "part".into(),
                 mesh: Arc::new(Mesh::new(vec![
                     Triangle::new(
@@ -1084,6 +1155,52 @@ mod tests {
         assert!(!back.solids.is_empty(), "realized on load");
         f.run_to_completion();
         assert!(f.is_settled() && f.scene().get(ids[0]).unwrap().hollow_shell().is_some());
+    }
+
+    /// Plates come back with their objects and their own resin and layer height. The first
+    /// plate's job also stays where a build from before plates reads it.
+    #[test]
+    fn plates_survive_the_project_file() {
+        use oni_scene::Editor;
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let mut e = Editor::new();
+        e.set_auto_check(false);
+        e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
+        e.set_resin(&reg, Some("elegoo/standard-grey".into()));
+        e.set_layer_height(&reg, 50);
+        let cube = || Arc::new(oni_geo::Primitive::Cube.build(10.0));
+        e.add_mesh("a", cube(), Default::default()).unwrap();
+        e.add_plate();
+        e.add_plate();
+        e.set_layer_height(&reg, 30);
+        e.add_mesh("c", cube(), Default::default()).unwrap();
+
+        let project = project_from_editor(&e, &reg, None).unwrap();
+        assert_eq!(project.settings.layer_height_um, 50, "the first plate's");
+        let mut bytes = Cursor::new(Vec::new());
+        save(&project, &mut bytes).unwrap();
+        bytes.set_position(0);
+        let loaded = load(bytes).unwrap();
+        let jobs = print_jobs(&loaded, &reg);
+
+        let mut f = Editor::new();
+        f.set_auto_check(false);
+        f.load_plates(jobs.len(), scene_records(loaded.objects.clone()));
+        f.load_jobs(&reg, jobs);
+        assert_eq!(f.plate_jobs(), e.plate_jobs());
+        let plates = f.scene().plates().to_vec();
+        assert_eq!(plates.len(), 3);
+        assert_eq!(f.scene().on_plate(plates[0]).count(), 1);
+        assert_eq!(f.scene().on_plate(plates[1]).count(), 0);
+        assert_eq!(f.scene().on_plate(plates[2]).next().unwrap().name(), "c");
+        assert!(!f.has_unsaved_changes());
+
+        // A file from before plates is one plate, with the job it always had.
+        let old = Project {
+            plates: Vec::new(),
+            ..loaded
+        };
+        assert_eq!(print_jobs(&old, &reg), vec![print_job(&old, &reg)]);
     }
 
     /// The job comes back from the file as the same printer, bottle and layer height.

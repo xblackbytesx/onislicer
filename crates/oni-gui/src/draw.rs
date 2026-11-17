@@ -110,7 +110,6 @@ fn plate(out: &mut Vec<LineVertex>, size: Vec3, volume: Option<bool>, near_ceili
 
 /// Build this frame's draw list.
 pub fn frame(app: &App, aspect: f32) -> Frame {
-    let scene = app.editor.scene();
     let selection = app.editor.selection();
     let size = app.plate();
     let mut f = Frame {
@@ -154,7 +153,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         }
     }
 
-    for o in scene.objects() {
+    for o in app.editor.plate_objects() {
         if o.mesh().is_empty() {
             continue;
         }

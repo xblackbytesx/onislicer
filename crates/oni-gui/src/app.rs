@@ -16,8 +16,10 @@ use oni_core::{CancelToken, JobConfig, SliceOutcome};
 use oni_geo::{Mesh, Primitive};
 use oni_profiles::{ProfileId, ProfileRegistry, Resin};
 use oni_scene::{
-    Command, Delivery, Editor, IslandReport, ObjectId, OrientQuality, Placement, ResolvedJob,
+    Command, Delivery, Editor, IslandReport, ObjectId, OrientQuality, Placement, PlateId,
+    ResolvedJob,
 };
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -72,8 +74,18 @@ pub enum Act {
     FrameAll,
     FrameSelection,
     Slice,
+    /// Slice every plate with something on it, each to its own file in one folder.
+    SliceAll,
     CancelSlice,
     SetTool(Tool),
+    /// Work on this plate.
+    SetPlate(PlateId),
+    /// Add an empty plate and work on it.
+    AddPlate,
+    RemovePlate(PlateId),
+    MoveToPlate(ObjectId, PlateId),
+    /// Add a plate and move the object onto it, as one step, and work on that plate.
+    MoveToNewPlate(ObjectId),
     /// Move the cut (and the layer shown in the layer view) up or down by this many layers.
     StepLayer(i32),
     /// Save these as the user's own settings for the resin, printer and layer height in use
@@ -145,7 +157,9 @@ pub enum Act {
     Quit,
 }
 
-/// The start of a suggested file name when the user has typed none.
+/// The start of a suggested file name when the user has typed none and there is one plate.
+/// With several, each plate's own (`plate-2`). The name field stays empty until the user types
+/// one, showing this as its placeholder, so it never claims a plate it is not.
 pub const DEFAULT_NAME_PREFIX: &str = "plate-1";
 
 /// A duration for a file name: no spaces, minutes zero-padded so similar prints line up
@@ -197,8 +211,10 @@ pub enum Asked {
     Models,
     OpenProject,
     SaveProject,
-    /// Where to write the sliced file.
-    Slice,
+    /// Where to write this plate's sliced file.
+    Slice(PlateId),
+    /// The folder to write every plate's sliced file to.
+    SliceAll,
     /// Where to write this text (an exported profile).
     ExportText(String),
     ImportProfiles,
@@ -289,6 +305,8 @@ pub struct SliceRun {
     pub total: Arc<AtomicU32>,
     cancel: CancelToken,
     path: PathBuf,
+    /// Which plate, when slicing more than one: "Plate 2 of 3".
+    pub label: Option<String>,
 }
 
 pub struct App {
@@ -340,6 +358,14 @@ pub struct App {
     /// Slice was asked for while supports, hollowing or checks were still running: it starts
     /// when they are done.
     pub slice_wanted: bool,
+    /// The plate the views were last showing.
+    shown_plate: PlateId,
+    /// The slice asked for is of every plate, not just the current one.
+    pub slice_all: bool,
+    /// Plates still to slice after the one running, with their files.
+    slice_queue: VecDeque<(PlateId, PathBuf)>,
+    /// Files written so far by a slice of every plate.
+    slice_written: Vec<PathBuf>,
     /// What is wrong with the plate, shown before slicing until the user decides.
     pub slice_concerns: Option<Vec<String>>,
     /// Cured volume of the plate (mm³) and what it was measured for.
@@ -492,8 +518,12 @@ impl App {
             prefs: Prefs::default(),
             show_prefs: false,
             sim: None,
-            name_prefix: DEFAULT_NAME_PREFIX.to_string(),
+            name_prefix: String::new(),
             slice_wanted: false,
+            slice_all: false,
+            shown_plate: PlateId::default(),
+            slice_queue: VecDeque::new(),
+            slice_written: Vec::new(),
             slice_concerns: None,
             volume: None,
             new_layer_um: 30,
@@ -524,8 +554,13 @@ impl App {
     /// Everything the checks have found on the plate, worst kind first. Rebuilt on demand: it is
     /// a few dozen entries read out of results the editor already holds.
     pub fn issues(&self) -> Vec<Issue> {
+        self.issues_on(self.editor.plate())
+    }
+
+    /// What the checks found on one plate.
+    fn issues_on(&self, plate: PlateId) -> Vec<Issue> {
         let mut out = Vec::new();
-        for o in self.editor.scene().objects() {
+        for o in self.editor.scene().on_plate(plate) {
             let report: Option<IslandReport> = self.editor.islands(o.id());
             for i in report.iter().flat_map(|r| &r.islands) {
                 out.push(Issue {
@@ -539,7 +574,7 @@ impl App {
                 });
             }
         }
-        for o in self.editor.scene().objects() {
+        for o in self.editor.scene().on_plate(plate) {
             for p in o.supports().iter().flat_map(|b| &b.structure.unsupported) {
                 out.push(Issue {
                     object: o.id(),
@@ -549,7 +584,7 @@ impl App {
                 });
             }
         }
-        for o in self.editor.scene().objects() {
+        for o in self.editor.scene().on_plate(plate) {
             let Some(v) = o.voids() else { continue };
             for t in &v.traps {
                 out.push(Issue {
@@ -578,7 +613,7 @@ impl App {
     /// World bounds of one object, or of everything on the plate.
     pub fn bounds(&self, only: Option<ObjectId>) -> Option<(Vec3, Vec3)> {
         let mut acc: Option<(Vec3, Vec3)> = None;
-        for o in self.editor.scene().objects() {
+        for o in self.editor.plate_objects() {
             if only.is_some_and(|id| id != o.id()) {
                 continue;
             }
@@ -627,15 +662,37 @@ impl App {
     }
 
     fn refresh_plate_height(&mut self) {
-        self.plate_height_mm = self
-            .editor
+        self.plate_height_mm = self.height_of(self.editor.plate());
+    }
+
+    /// How tall the print on a plate is (mm).
+    fn height_of(&self, plate: PlateId) -> f32 {
+        self.editor
             .scene()
-            .objects()
-            .iter()
+            .on_plate(plate)
             .flat_map(|o| o.positioned_for_slice().world_triangles())
             .flatten()
             .map(|v| v.z)
-            .fold(0.0, f32::max);
+            .fold(0.0, f32::max)
+    }
+
+    /// "Plate 2", for messages.
+    fn plate_name(&self, plate: PlateId) -> String {
+        format!(
+            "Plate {}",
+            self.editor.scene().plate_number(plate).unwrap_or(1)
+        )
+    }
+
+    /// The plates with something on them, in order.
+    fn plates_to_slice(&self) -> Vec<PlateId> {
+        let scene = self.editor.scene();
+        scene
+            .plates()
+            .iter()
+            .copied()
+            .filter(|p| scene.on_plate(*p).next().is_some())
+            .collect()
     }
 
     fn say(&mut self, msg: impl Into<String>) {
@@ -667,7 +724,7 @@ impl App {
         self.editor.begin();
         match self.editor.add_mesh(name, mesh, placement) {
             Ok(id) => {
-                if self.editor.scene().objects().len() > 1 {
+                if self.editor.plate_objects().count() > 1 {
                     self.editor.arrange((plate.x, plate.y));
                 }
                 self.editor.select(Some(id));
@@ -731,13 +788,14 @@ impl App {
                 self.name_prefix = project
                     .slice_name_prefix
                     .clone()
-                    .filter(|p| !p.trim().is_empty())
-                    .unwrap_or_else(|| DEFAULT_NAME_PREFIX.to_string());
-                let job = oni_project::print_job(&project, &self.reg);
+                    // Projects used to store the placeholder itself.
+                    .filter(|p| !p.trim().is_empty() && p.as_str() != DEFAULT_NAME_PREFIX)
+                    .unwrap_or_default();
+                let jobs = oni_project::print_jobs(&project, &self.reg);
                 let ids = self
                     .editor
-                    .load(oni_project::scene_records(project.objects));
-                self.editor.load_job(&self.reg, job);
+                    .load_plates(jobs.len(), oni_project::scene_records(project.objects));
+                self.editor.load_jobs(&self.reg, jobs);
                 self.editor.select(ids.first().copied());
                 self.focused_issue = None;
                 self.frame_plate();
@@ -862,22 +920,21 @@ impl App {
     }
 
     fn save_project(&mut self, path: PathBuf) {
-        let job = match self.job() {
-            Ok(j) => j,
-            Err(e) => {
-                self.say(format!("Cannot save yet: {e}."));
-                return;
-            }
-        };
         if !self.editor.is_settled() {
             self.say("Still computing; save again in a moment so the supports are included.");
             return;
         }
-        let project = oni_project::project_from_scene(
-            self.editor.scene(),
-            &job,
+        let project = match oni_project::project_from_editor(
+            &self.editor,
+            &self.reg,
             Some(self.name_prefix.clone()),
-        );
+        ) {
+            Ok(p) => p,
+            Err(e) if self.editor.scene().plates().len() > 1 => {
+                return self.say(format!("Cannot save yet: on plate 1, {e}."));
+            }
+            Err(e) => return self.say(format!("Cannot save yet: {e}.")),
+        };
         match oni_project::save_path(&project, &path) {
             Ok(()) => {
                 self.editor.mark_saved();
@@ -901,7 +958,7 @@ impl App {
         let Ok(job) = self.job() else { return };
         let params = oni_core::build_params(&job.printer, &job.row.settings);
         let mut layers = std::mem::take(&mut self.layers);
-        self.cap = layers.cap(self.editor.scene(), &params, clip);
+        self.cap = layers.cap(&self.editor, &params, clip);
         self.layers = layers;
     }
 
@@ -991,27 +1048,30 @@ impl App {
     pub fn volume_ml(&mut self) -> f32 {
         let key: Vec<_> = self
             .editor
-            .scene()
-            .objects()
-            .iter()
+            .plate_objects()
             .map(|o| (o.id(), o.print_key()))
             .collect();
         if self.volume.as_ref().is_none_or(|(k, _)| *k != key) {
             let mm3 = self
                 .editor
-                .scene()
-                .objects()
-                .iter()
+                .plate_objects()
                 .map(|o| o.positioned_for_slice().cured_volume_mm3())
                 .sum();
             self.volume = Some((key, mm3));
         }
-        self.volume.as_ref().map_or(0.0, |(_, v)| v / 1000.0)
+        // An empty sum of floats is -0.0, which would show as "-0.0 ml".
+        self.volume
+            .as_ref()
+            .map_or(0.0, |(_, v)| if *v > 0.0 { v / 1000.0 } else { 0.0 })
     }
 
     /// Layers and seconds of the print as the plate stands.
     pub fn print_time(&self, job: &ResolvedJob) -> (u32, f32) {
-        let layers = crate::layers::layer_count(self.plate_height_mm, job.settings.layer_height_um);
+        self.print_time_of(self.plate_height_mm, job)
+    }
+
+    fn print_time_of(&self, height_mm: f32, job: &ResolvedJob) -> (u32, f32) {
+        let layers = crate::layers::layer_count(height_mm, job.settings.layer_height_um);
         (
             layers,
             job.printer.estimated_print_seconds(&job.settings, layers),
@@ -1020,36 +1080,66 @@ impl App {
 
     /// The name a slice would be saved under.
     pub fn output_name(&self, job: &ResolvedJob) -> String {
+        self.output_name_of(self.editor.plate(), job)
+    }
+
+    /// The start of a plate's file name when the user has typed none: `plate-2`.
+    pub fn default_name_of(&self, plate: PlateId) -> String {
+        format!(
+            "plate-{}",
+            self.editor.scene().plate_number(plate).unwrap_or(1)
+        )
+    }
+
+    /// The name one plate's slice would be saved under. With more than one plate the name says
+    /// which: `plate-2_…`, or `dragons-plate-2_…` under a name of the user's own.
+    fn output_name_of(&self, plate: PlateId, job: &ResolvedJob) -> String {
+        let scene = self.editor.scene();
+        let prefix = match scene.plate_number(plate) {
+            Some(n) if scene.plates().len() > 1 => {
+                if oni_profiles::slugify(&self.name_prefix).is_empty() {
+                    format!("plate-{n}")
+                } else {
+                    format!("{}-plate-{n}", self.name_prefix)
+                }
+            }
+            _ => self.name_prefix.clone(),
+        };
         output_name(
-            &self.name_prefix,
+            &prefix,
             &job.printer.meta.short_name(),
             &job.resin.short_name,
             job.settings.layer_height_um,
-            self.print_time(job).1,
+            self.print_time_of(self.height_of(plate), job).1,
             job.format.extension(),
         )
     }
 
     /// Everything about the plate that makes a failed print likely, one line each. Slicing is
     /// never refused over these, but never starts before the user has seen them.
-    pub fn concerns(&self) -> Vec<String> {
+    fn concerns_on(&self, plate: PlateId) -> Vec<String> {
         let mut out = Vec::new();
-        let issues = self.issues();
+        let issues = self.issues_on(plate);
+        // The current plate's height is already measured.
+        let height = if plate == self.editor.plate() {
+            self.plate_height_mm
+        } else {
+            self.height_of(plate)
+        };
         let count = |f: fn(&IssueKind) -> bool| issues.iter().filter(|i| f(&i.kind)).count();
         let plural =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        if self.plate_height_mm > self.plate().z + 1e-3 {
+        if height > self.plate().z + 1e-3 {
             out.push(format!(
                 "The plate is {:.1} mm tall; this printer builds {:.0} mm.",
-                self.plate_height_mm,
+                height,
                 self.plate().z
             ));
         }
         let broken = self
             .editor
             .scene()
-            .objects()
-            .iter()
+            .on_plate(plate)
             .filter(|o| !o.asset().health.is_clean())
             .count();
         if broken > 0 {
@@ -1089,17 +1179,27 @@ impl App {
         out
     }
 
-    /// Slice was asked for: wait for the plate to settle and be checked, show what is wrong
-    /// with it if anything is, and only then start.
+    /// Slice was asked for, of the current plate or (with `slice_all`) of every plate: wait for
+    /// the plates to settle and be checked, show what is wrong if anything is, and only then
+    /// start.
     fn request_slice(&mut self) {
         if self.slice.is_some() {
             return;
         }
-        if let Err(e) = self.job() {
-            return self.say(format!("Cannot slice: {e}."));
-        }
-        if self.editor.scene().is_empty() {
+        let plates = self.slice_targets();
+        if plates.is_empty() {
+            self.slice_wanted = false;
             return self.say("Nothing to slice: the plate is empty.");
+        }
+        for p in &plates {
+            if let Err(e) = self.editor.resolved_job_of(*p, &self.reg) {
+                self.slice_wanted = false;
+                return self.say(if plates.len() > 1 {
+                    format!("Cannot slice {}: {e}.", self.plate_name(*p))
+                } else {
+                    format!("Cannot slice: {e}.")
+                });
+            }
         }
         if !(self.editor.is_settled() && self.editor.is_checked()) {
             if !self.prefs.auto_check {
@@ -1110,11 +1210,34 @@ impl App {
             return self.say("Finishing supports and checks first; the slice starts after.");
         }
         self.slice_wanted = false;
-        let concerns = self.concerns();
+        let concerns: Vec<String> = if plates.len() > 1 {
+            plates
+                .iter()
+                .flat_map(|p| {
+                    let name = self.plate_name(*p);
+                    self.concerns_on(*p)
+                        .into_iter()
+                        .map(move |c| format!("{name}: {c}"))
+                })
+                .collect()
+        } else {
+            self.concerns_on(plates[0])
+        };
         if concerns.is_empty() {
             self.start_slice();
         } else {
             self.slice_concerns = Some(concerns);
+        }
+    }
+
+    /// The plates a slice asked for now would cover.
+    fn slice_targets(&self) -> Vec<PlateId> {
+        if self.slice_all {
+            self.plates_to_slice()
+        } else if self.editor.plate_is_empty() {
+            Vec::new()
+        } else {
+            vec![self.editor.plate()]
         }
     }
 
@@ -1123,20 +1246,30 @@ impl App {
         if self.slice.is_some() {
             return;
         }
-        let job = match self.job() {
-            Ok(j) => j,
-            Err(e) => return self.say(format!("Cannot slice: {e}.")),
-        };
-        if self.editor.scene().is_empty() {
+        let plates = self.slice_targets();
+        let Some(&plate) = plates.first() else {
             return self.say("Nothing to slice: the plate is empty.");
-        }
+        };
         if !self.editor.is_settled() {
             return self.say("Still computing supports or hollowing; slice when it has finished.");
         }
+        if self.slice_all {
+            return self.ask(Asked::SliceAll, || {
+                rfd::FileDialog::new()
+                    .set_title("Folder for the sliced plates")
+                    .pick_folder()
+                    .into_iter()
+                    .collect()
+            });
+        }
+        let job = match self.editor.resolved_job_of(plate, &self.reg) {
+            Ok(j) => j,
+            Err(e) => return self.say(format!("Cannot slice: {e}.")),
+        };
         let ext = job.format.extension();
-        let name = self.output_name(&job);
+        let name = self.output_name_of(plate, &job);
         let filter = job.format.display_name();
-        self.ask(Asked::Slice, move || {
+        self.ask(Asked::Slice(plate), move || {
             rfd::FileDialog::new()
                 .set_file_name(name)
                 .add_filter(filter, &[ext])
@@ -1146,26 +1279,64 @@ impl App {
         });
     }
 
-    /// Slice the plate as it stands to `path`, on a thread of its own.
-    fn slice_to(&mut self, path: PathBuf) {
+    /// Slice every plate with something on it into `folder`, one after another, each under
+    /// the name it would be suggested. A file of the same name is replaced, as re-slicing the
+    /// same plate should.
+    fn slice_all_to(&mut self, folder: PathBuf) {
         if self.slice.is_some() {
             return;
         }
-        let job = match self.job() {
-            Ok(j) => j,
-            Err(e) => return self.say(format!("Cannot slice: {e}.")),
-        };
-        // The plate may have changed while the dialog was open.
-        if self.editor.scene().is_empty() || !self.editor.is_settled() {
-            return self.say("The plate changed while choosing the file; slice again.");
+        let mut queue = VecDeque::new();
+        for p in self.plates_to_slice() {
+            match self.editor.resolved_job_of(p, &self.reg) {
+                Ok(job) => queue.push_back((p, folder.join(self.output_name_of(p, &job)))),
+                Err(e) => return self.say(format!("Cannot slice {}: {e}.", self.plate_name(p))),
+            }
         }
+        self.slice_written.clear();
+        self.slice_queue = queue;
+        self.next_slice();
+    }
+
+    /// Start the next plate of a slice of every plate.
+    fn next_slice(&mut self) {
+        let total = self.slice_written.len() + self.slice_queue.len();
+        let Some((plate, path)) = self.slice_queue.pop_front() else {
+            return;
+        };
+        let label = (total > 1).then(|| {
+            format!(
+                "{} ({} of {total})",
+                self.plate_name(plate),
+                self.slice_written.len() + 1
+            )
+        });
+        self.slice_plate(plate, path, label);
+    }
+
+    /// Slice one plate as it stands to `path`, on a thread of its own.
+    fn slice_plate(&mut self, plate: PlateId, path: PathBuf, label: Option<String>) {
+        if self.slice.is_some() {
+            return;
+        }
+        let job = match self.editor.resolved_job_of(plate, &self.reg) {
+            Ok(j) => j,
+            Err(e) => {
+                self.slice_queue.clear();
+                return self.say(format!("Cannot slice: {e}."));
+            }
+        };
         let models: Vec<_> = self
             .editor
             .scene()
-            .objects()
-            .iter()
+            .on_plate(plate)
             .map(|o| o.positioned_for_slice())
             .collect();
+        // The plate may have changed while the dialog was open.
+        if models.is_empty() || !self.editor.is_settled() {
+            self.slice_queue.clear();
+            return self.say("The plate changed while choosing the file; slice again.");
+        }
         let cfg = JobConfig {
             printer: job.printer.clone(),
             // The profile's own settings: the core applies the printer's say itself.
@@ -1187,14 +1358,18 @@ impl App {
                 .map_err(|e| e.to_string());
             let _ = tx.send(out);
         });
+        self.say(match &label {
+            Some(l) => format!("Slicing {l}…"),
+            None => "Slicing…".to_string(),
+        });
         self.slice = Some(SliceRun {
             rx,
             done,
             total,
             cancel,
             path,
+            label,
         });
-        self.say("Slicing…");
     }
 
     fn poll_slice(&mut self) {
@@ -1215,15 +1390,36 @@ impl App {
                         out.islands.specks
                     )
                 };
-                let msg = format!(
-                    "Wrote {} ({} layers); {found}.",
-                    path.display(),
-                    out.summary.layer_count
-                );
+                if self.slice_written.is_empty() && self.slice_queue.is_empty() {
+                    let msg = format!(
+                        "Wrote {} ({} layers); {found}.",
+                        path.display(),
+                        out.summary.layer_count
+                    );
+                    self.last_slice = Some(msg.clone());
+                    return self.say(msg);
+                }
+                self.slice_written.push(path.clone());
+                if !self.slice_queue.is_empty() {
+                    return self.next_slice();
+                }
+                let n = self.slice_written.len();
+                self.slice_written.clear();
+                let folder = path.parent().unwrap_or(&path);
+                let msg = format!("Wrote {n} plates to {}.", folder.display());
                 self.last_slice = Some(msg.clone());
                 self.say(msg);
             }
-            Err(e) => self.say(format!("Slice failed: {e}.")),
+            Err(e) => {
+                let written = self.slice_written.len();
+                self.slice_queue.clear();
+                self.slice_written.clear();
+                self.say(if written > 0 {
+                    format!("Slice failed: {e}. {written} plate(s) were written before it.")
+                } else {
+                    format!("Slice failed: {e}.")
+                });
+            }
         }
     }
 
@@ -1389,7 +1585,8 @@ impl App {
                             _ => {}
                         }
                     }
-                    Asked::Slice => self.slice_to(first),
+                    Asked::Slice(plate) => self.slice_plate(plate, first, None),
+                    Asked::SliceAll => self.slice_all_to(first),
                     Asked::ExportText(text) => match std::fs::write(&first, text) {
                         Ok(()) => self.say(format!("Exported {}.", first.display())),
                         Err(e) => self.say(format!("Could not write {}: {e}.", first.display())),
@@ -1439,7 +1636,7 @@ impl App {
                 }
                 // Keeps the printer and resin, as every slicer does.
                 self.editor.reset();
-                self.name_prefix = DEFAULT_NAME_PREFIX.to_string();
+                self.name_prefix = String::new();
                 self.project_path = None;
                 self.focused_issue = None;
                 self.frame_plate();
@@ -1462,7 +1659,10 @@ impl App {
                 None => self.run(Act::SaveAs, now),
             },
             Act::SaveAs => {
-                let name = format!("{}.onislicer", oni_profiles::slugify(&self.name_prefix));
+                let name = match oni_profiles::slugify(&self.name_prefix) {
+                    s if s.is_empty() => "project.onislicer".to_string(),
+                    s => format!("{s}.onislicer"),
+                };
                 self.ask(Asked::SaveProject, move || {
                     rfd::FileDialog::new()
                         .add_filter("OniSlicer project", &["onislicer"])
@@ -1753,7 +1953,58 @@ impl App {
                 goal.frame(lo, hi, self.view_aspect);
                 self.fly_to(goal, now);
             }
-            Act::Slice => self.request_slice(),
+            Act::Slice => {
+                self.slice_all = false;
+                self.request_slice();
+            }
+            Act::SliceAll => {
+                self.slice_all = true;
+                self.request_slice();
+            }
+            Act::SetPlate(plate) => {
+                self.editor.set_plate(plate);
+            }
+            Act::AddPlate => {
+                if self.editor.in_transaction() {
+                    self.editor.commit();
+                }
+                let plate = self.editor.add_plate();
+                self.say(format!(
+                    "Added {}. It prints with the same resin and layer height; change them \
+                     above for this plate alone.",
+                    self.plate_name(plate)
+                ));
+            }
+            Act::RemovePlate(plate) => {
+                let name = self.plate_name(plate);
+                self.apply(Command::RemovePlate(plate));
+                if !self.editor.scene().plates().contains(&plate) {
+                    self.say(format!("Removed {name}. Undo brings it back."));
+                }
+            }
+            Act::MoveToNewPlate(id) => {
+                if self.editor.in_transaction() {
+                    self.editor.commit();
+                }
+                self.editor.begin();
+                let plate = self.editor.add_plate();
+                self.apply(Command::MoveToPlate(id, plate));
+                self.editor.commit();
+                self.editor.select(Some(id));
+                self.say(format!("Moved to {}, a new plate.", self.plate_name(plate)));
+            }
+            Act::MoveToPlate(id, plate) => {
+                let name = self.plate_name(plate);
+                self.apply(Command::MoveToPlate(id, plate));
+                if self
+                    .editor
+                    .scene()
+                    .get(id)
+                    .is_some_and(|o| o.plate() == plate)
+                {
+                    self.say(format!("Moved to {name}."));
+                }
+            }
             Act::SliceAnyway => self.start_slice(),
             Act::SetFormat(format) => {
                 // The printer's own format is "no choice made", so it follows a printer switch.
@@ -1942,6 +2193,7 @@ impl App {
             }
             Act::CancelSlice => {
                 self.slice_wanted = false;
+                self.slice_queue.clear();
                 self.slice_concerns = None;
                 if let Some(run) = &self.slice {
                     run.cancel.cancel();
@@ -2157,6 +2409,17 @@ impl eframe::App for App {
             self.run(act, now);
         }
         if changed {
+            // Another plate (picked, added, removed, or brought back by undo): what was shown
+            // of the last one does not carry over.
+            if self.editor.plate() != self.shown_plate {
+                self.shown_plate = self.editor.plate();
+                if self.sim.is_some() {
+                    self.run(Act::StopSimulation, now);
+                }
+                self.clip_mm = None;
+                self.focused_issue = None;
+                self.layers.fit = true;
+            }
             self.refresh_plate_height();
             // The issue the user was looking at may be gone.
             if self.focused_issue.is_some_and(|i| i >= self.issues().len()) {
@@ -2227,7 +2490,12 @@ mod tests {
         app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
         app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
         settle(&mut app);
-        assert!(app.concerns().is_empty(), "{:?}", app.concerns());
+        let plate = app.editor.plate();
+        assert!(
+            app.concerns_on(plate).is_empty(),
+            "{:?}",
+            app.concerns_on(plate)
+        );
         let ml = app.volume_ml();
         assert!((ml - 8.0).abs() < 0.05, "a 20 mm cube is 8 ml, got {ml}");
         let job = app.job().unwrap();
@@ -2256,6 +2524,56 @@ mod tests {
         assert!(app.slice.is_none(), "nothing started");
         app.run(Act::CancelSlice, 0.0);
         assert!(app.slice_concerns.is_none());
+    }
+
+    /// A second plate starts with the first one's resin and layer height and then has its own;
+    /// suggested file names say which plate; moving an object to a new plate is one step.
+    #[test]
+    fn plates_have_their_own_job_and_file_names() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::SetLayerHeight(50), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        let first = app.editor.plate();
+        let ball = app.editor.scene().objects()[1].id();
+        app.run(Act::AddPlate, 0.0);
+        let empty = app.volume_ml();
+        assert!(empty == 0.0 && empty.is_sign_positive(), "not -0.0 ml");
+        app.run(Act::Undo, 0.0);
+
+        app.run(Act::MoveToNewPlate(ball), 0.0);
+        let second = app.editor.plate();
+        assert_ne!(first, second);
+        assert_eq!(app.editor.scene().get(ball).unwrap().plate(), second);
+        assert_eq!(app.editor.selection(), Some(ball));
+        assert_eq!(app.editor.job().layer_height_um, 50, "copied from plate 1");
+        app.run(Act::SetLayerHeight(30), 0.0);
+        assert_eq!(app.editor.job_of(first).layer_height_um, 50);
+
+        let name = |app: &App, plate| {
+            let job = app.editor.resolved_job_of(plate, &app.reg).unwrap();
+            app.output_name_of(plate, &job)
+        };
+        assert!(
+            name(&app, first).starts_with("plate-1_"),
+            "{}",
+            name(&app, first)
+        );
+        assert!(name(&app, second).starts_with("plate-2_"));
+        // Nothing typed: the name field is empty and shows the plate's own name.
+        assert!(app.name_prefix.is_empty());
+        assert_eq!(app.default_name_of(second), "plate-2");
+        assert!(name(&app, second).contains("_30um"));
+        app.name_prefix = "Dragons".into();
+        assert!(name(&app, second).starts_with("dragons-plate-2_"));
+        assert_eq!(app.plates_to_slice(), vec![first, second]);
+
+        // Undo puts the ball back on plate 1 and removes the new plate, in one step.
+        app.run(Act::Undo, 0.0);
+        assert_eq!(app.editor.scene().plates(), &[first]);
+        assert_eq!(app.editor.scene().get(ball).unwrap().plate(), first);
     }
 
     /// Let the (faked) file dialog answer, as the frame loop would.

@@ -2,7 +2,7 @@
 //! Finding what a ray hits.
 
 use glam::Vec3;
-use oni_scene::{Object, ObjectId, Scene};
+use oni_scene::{Object, ObjectId};
 
 /// Where a ray met an object.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,9 +52,9 @@ fn ray_hits_box(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> bool {
 ///
 /// The ray is taken into each object's own frame, so no mesh is transformed or copied; a box test
 /// in that frame skips the objects the ray is nowhere near.
-pub fn pick(scene: &Scene, o: Vec3, d: Vec3) -> Option<Hit> {
+pub fn pick<'a>(objects: impl IntoIterator<Item = &'a Object>, o: Vec3, d: Vec3) -> Option<Hit> {
     let mut best: Option<Hit> = None;
-    for obj in scene.objects() {
+    for obj in objects {
         if obj.mesh().is_empty() {
             continue;
         }
@@ -230,7 +230,7 @@ mod tests {
             .add_mesh("far", Primitive::Cube.build(10.0), at(60.0))
             .unwrap();
         // Along +X at mid height of the (20 mm tall) cubes.
-        let hit = pick(e.scene(), Vec3::new(-50.0, 0.0, 10.0), Vec3::X).unwrap();
+        let hit = pick(e.scene().objects(), Vec3::new(-50.0, 0.0, 10.0), Vec3::X).unwrap();
         assert_eq!(hit.object, near);
         assert!(hit.point.x > 12.0 && hit.point.x < 16.0, "{}", hit.point);
         assert!(
@@ -238,9 +238,9 @@ mod tests {
             "t is a world distance"
         );
         // From the other side the far cube comes first.
-        let hit = pick(e.scene(), Vec3::new(150.0, 0.0, 10.0), -Vec3::X).unwrap();
+        let hit = pick(e.scene().objects(), Vec3::new(150.0, 0.0, 10.0), -Vec3::X).unwrap();
         assert_eq!(hit.object, far);
         // Over the top of both: nothing.
-        assert!(pick(e.scene(), Vec3::new(-50.0, 0.0, 25.0), Vec3::X).is_none());
+        assert!(pick(e.scene().objects(), Vec3::new(-50.0, 0.0, 25.0), Vec3::X).is_none());
     }
 }

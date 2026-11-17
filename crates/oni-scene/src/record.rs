@@ -17,6 +17,8 @@ use std::sync::Arc;
 /// One object as stored.
 #[derive(Clone)]
 pub struct ObjectRecord {
+    /// Which build plate it is on, by position: 0 is the first plate.
+    pub plate: usize,
     pub name: String,
     pub mesh: Arc<Mesh>,
     pub placement: Placement,
@@ -44,6 +46,7 @@ impl ObjectRecord {
     /// A record for a bare mesh, everything else at its default.
     pub fn new(name: impl Into<String>, mesh: impl Into<Arc<Mesh>>) -> Self {
         Self {
+            plate: 0,
             name: name.into(),
             mesh: mesh.into(),
             placement: Placement::default(),
@@ -66,8 +69,10 @@ impl Object {
     /// Supports are included only when they are in place for the object as it stands. An object
     /// whose supports are still generating is stored without them; save when
     /// [`Editor::is_settled`] holds to avoid that.
+    /// `plate` is left at 0: only the scene knows the plate's position (see [`Scene::records`]).
     pub fn record(&self) -> ObjectRecord {
         ObjectRecord {
+            plate: 0,
             name: self.name.clone(),
             mesh: self.asset.mesh.clone(),
             placement: self.placement,
@@ -92,11 +97,20 @@ impl Object {
 }
 
 impl Scene {
-    /// Every object as it should be stored, in list order.
+    /// Every object as it should be stored, in list order, with its plate's position.
     pub fn records(&self) -> Vec<ObjectRecord> {
-        self.objects.iter().map(Object::record).collect()
+        self.objects
+            .iter()
+            .map(|o| ObjectRecord {
+                plate: self.plate_number(o.plate).map_or(0, |n| n - 1),
+                ..o.record()
+            })
+            .collect()
     }
 }
+
+/// More plates than anyone lays out; a file asking for more is not trusted with them.
+pub const MAX_PLATES: usize = 64;
 
 impl Editor {
     /// Replace the scene with stored objects (a project was opened). History is cleared and the
@@ -107,10 +121,32 @@ impl Editor {
     ///
     /// Values are forced into range rather than trusted: a record can come from a file someone
     /// else made.
+    ///
+    /// There are as many plates as `plates`, or as the records ask for if more (up to
+    /// [`MAX_PLATES`]); empty plates are kept. The first plate is the current one. Every plate
+    /// starts with the current job; [`load_jobs`](Self::load_jobs) gives them their own.
     pub fn load(&mut self, records: Vec<ObjectRecord>) -> Vec<ObjectId> {
+        self.load_plates(1, records)
+    }
+
+    /// [`load`](Self::load), with at least `plates` plates.
+    pub fn load_plates(&mut self, plates: usize, records: Vec<ObjectRecord>) -> Vec<ObjectId> {
         self.reset();
+        let wanted = records
+            .iter()
+            .map(|r| r.plate + 1)
+            .chain([plates])
+            .max()
+            .unwrap_or(1)
+            .clamp(1, MAX_PLATES);
+        while self.scene.plates.len() < wanted {
+            let p = self.counters.next_plate();
+            self.scene.plates.push(p);
+        }
+        self.after_plates_changed();
         let mut ids = Vec::with_capacity(records.len());
         for r in records {
+            let plate = self.scene.plates[r.plate.min(wanted - 1)];
             let id = self.counters.next_object();
             let placement = if r.placement.is_finite() {
                 r.placement.clamped()
@@ -160,6 +196,7 @@ impl Editor {
                     stamp: self.counters.tick(),
                 });
             }
+            o.plate = plate;
             ids.push(id);
             self.scene.objects.push(o);
         }

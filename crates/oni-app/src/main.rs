@@ -4730,6 +4730,7 @@ impl App {
     fn write_project_to(&mut self, path: PathBuf) {
         let resin_id = self.resin_ids.get(self.resin_idx).cloned();
         let project = oni_project::Project {
+            plates: Vec::new(),
             printer_id: self
                 .printer_ids
                 .get(self.printer_idx)
@@ -4741,6 +4742,7 @@ impl App {
                 .objects
                 .iter()
                 .map(|o| oni_project::ProjectObject {
+                    plate: 0,
                     name: o.name.clone(),
                     mesh: o.mesh.clone(),
                     rotation_deg: o.rot,

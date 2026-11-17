@@ -45,7 +45,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let hit = if app.sim.is_some() {
             None
         } else {
-            pick(app.editor.scene(), o, d)
+            pick(app.editor.plate_objects(), o, d)
         };
         let point = hit
             .map(|h| h.point)
@@ -373,6 +373,110 @@ pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         view_cube(app, ui, rect);
     }
     toolbar(app, ui, rect);
+    if app.sim.is_none() {
+        plate_strip(app, ui, rect);
+    }
+}
+
+/// The build plates, top left: one numbered chip per plate, the current one lit, and a button
+/// for another. A plate's chip says what is on it on hover, and removes it from its menu.
+fn plate_strip(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+    egui::Area::new(egui::Id::new("plate-strip"))
+        .fixed_pos(rect.left_top() + egui::vec2(14.0, 12.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(theme::CARD)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(4))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(90),
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Plate").color(theme::MUTED).size(13.0));
+                        ui.add_space(2.0);
+                        let scene = app.editor.scene();
+                        let plates = scene.plates().to_vec();
+                        let only = plates.len() == 1;
+                        for (i, plate) in plates.iter().copied().enumerate() {
+                            let n = i + 1;
+                            let chosen = plate == app.editor.plate();
+                            let objects = scene.on_plate(plate).count();
+                            let job = app.editor.job_of(plate);
+                            let resin = job
+                                .resin
+                                .as_ref()
+                                .and_then(|r| app.bottles.iter().find(|b| b.id == *r))
+                                .map_or("no resin".to_string(), |r| r.name.clone());
+                            let text = egui::RichText::new(n.to_string()).size(13.5);
+                            let button = egui::Button::new(if chosen {
+                                text.color(theme::ON_ACCENT).strong()
+                            } else {
+                                text
+                            })
+                            .fill(if chosen {
+                                theme::ACCENT
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .min_size(egui::vec2(TOOL - 4.0, TOOL - 4.0));
+                            let r = ui.add(button).on_hover_text(format!(
+                                "Plate {n}: {} · {resin} · {} µm{}",
+                                match objects {
+                                    0 => "empty".to_string(),
+                                    1 => "1 object".to_string(),
+                                    k => format!("{k} objects"),
+                                },
+                                job.layer_height_um,
+                                if only {
+                                    ""
+                                } else {
+                                    "\nRight-click to remove it"
+                                }
+                            ));
+                            if r.clicked() {
+                                app.acts.push(Act::SetPlate(plate));
+                            }
+                            if !only {
+                                r.context_menu(|ui| {
+                                    let what = match objects {
+                                        0 => format!("Remove plate {n}"),
+                                        k => format!(
+                                            "Remove plate {n} and its {k} object{}",
+                                            if k == 1 { "" } else { "s" }
+                                        ),
+                                    };
+                                    if ui.button(what).clicked() {
+                                        app.acts.push(Act::RemovePlate(plate));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+                        let add = egui::RichText::new(theme::icon::ADD).size(15.0);
+                        if ui
+                            .add(
+                                egui::Button::new(add)
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .min_size(egui::vec2(TOOL - 4.0, TOOL - 4.0)),
+                            )
+                            .on_hover_text(
+                                "Add a plate. It starts with this plate's resin and layer \
+                                 height, and is sliced to a file of its own.",
+                            )
+                            .clicked()
+                        {
+                            app.acts.push(Act::AddPlate);
+                        }
+                    });
+                });
+        });
 }
 
 /// Side of the view cube's square, points.
@@ -498,12 +602,8 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                                     Projection::Perspective
                                 };
                             }
-                            let has_supports = app
-                                .editor
-                                .scene()
-                                .objects()
-                                .iter()
-                                .any(|o| o.supports().is_some());
+                            let has_supports =
+                                app.editor.plate_objects().any(|o| o.supports().is_some());
                             if has_supports {
                                 let (icon, hint) = if app.show_supports {
                                     (

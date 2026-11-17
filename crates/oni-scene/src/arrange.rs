@@ -42,7 +42,7 @@ fn footprint(o: &Object) -> Option<(Vec2, Vec2)> {
 }
 
 impl Editor {
-    /// Lay the unlocked objects out in rows on a plate of `plate_mm` (X, Y), by their real
+    /// Lay the unlocked objects on the current plate out in rows on a plate of `plate_mm` (X, Y), by their real
     /// footprints, so that nothing overlaps, and centre the result. One undo step. Supports move
     /// with their objects; nothing has to be regenerated.
     ///
@@ -51,8 +51,7 @@ impl Editor {
         let plate = Vec2::new(plate_mm.0.max(1.0), plate_mm.1.max(1.0));
         let mut items: Vec<(ObjectId, Vec2, Vec2)> = self
             .scene
-            .objects
-            .iter()
+            .on_plate(self.plate)
             .filter(|o| !o.locked())
             .filter_map(|o| footprint(o).map(|(lo, hi)| (o.id(), lo, hi)))
             .collect();

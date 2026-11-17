@@ -187,16 +187,14 @@ impl Default for LayerView {
 
 impl LayerView {
     /// The slicer for the plate as it stands, rebuilt only when what prints has changed.
-    fn slicer(&mut self, app_scene: &oni_scene::Scene) -> &MultiSlicer {
-        let key: SceneKey = app_scene
-            .objects()
-            .iter()
+    fn slicer(&mut self, editor: &oni_scene::Editor) -> &MultiSlicer {
+        let key: SceneKey = editor
+            .plate_objects()
             .map(|o| (o.id(), o.print_key()))
             .collect();
         if self.slicer.as_ref().is_none_or(|(k, _)| *k != key) {
-            let models: Vec<_> = app_scene
-                .objects()
-                .iter()
+            let models: Vec<_> = editor
+                .plate_objects()
                 .map(|o| o.positioned_for_slice())
                 .collect();
             let mut extent: Option<(Vec2, Vec2)> = None;
@@ -217,11 +215,11 @@ impl LayerView {
     /// Remade only when the plate, the layer or the job changes.
     pub fn cap(
         &mut self,
-        scene: &oni_scene::Scene,
+        editor: &oni_scene::Editor,
         job: &SliceParams,
         clip_mm: f32,
     ) -> Option<Arc<Mesh>> {
-        let (_, top) = self.slicer(scene).z_extent_mm();
+        let (_, top) = self.slicer(editor).z_extent_mm();
         let count = layer_count(top, job.layer_height_um);
         let (lo, hi) = self.extent?;
         if count == 0 {
@@ -407,7 +405,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         pitch,
         max_side,
     );
-    let (_, hi) = view.slicer(app.editor.scene()).z_extent_mm();
+    let (_, hi) = view.slicer(&app.editor).z_extent_mm();
     let count = layer_count(hi, job.layer_height_um);
     let index = layer_at(app.clip_mm, job.layer_height_um, count);
     if count > 0 {
@@ -588,7 +586,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // A click picks the object whose footprint is under the pointer.
         if let Some(pos) = hover {
             let p = to_world(&view, pos);
-            let hit = app.editor.scene().objects().iter().find(|o| {
+            let hit = app.editor.plate_objects().find(|o| {
                 app.bounds(Some(o.id())).is_some_and(|(lo, hi)| {
                     p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
                 })

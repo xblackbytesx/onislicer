@@ -93,6 +93,12 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
                 item(app, ui, "Save project as…", "Ctrl+Shift+S", Act::SaveAs);
                 ui.separator();
                 item(app, ui, "Add model…", "", Act::AddModelDialog);
+                item(app, ui, "Add plate", "", Act::AddPlate);
+                ui.separator();
+                item(app, ui, "Slice…", "", Act::Slice);
+                if app.editor.scene().plates().len() > 1 {
+                    item(app, ui, "Slice all plates…", "", Act::SliceAll);
+                }
                 ui.separator();
                 item(app, ui, "Quit", "", Act::Quit);
             });
@@ -336,7 +342,12 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                         use std::sync::atomic::Ordering::Relaxed;
                         let (done, total) = (run.done.load(Relaxed), run.total.load(Relaxed));
                         ui.add(egui::Spinner::new().size(12.0));
-                        ui.label(format!("Slicing layer {done} of {total}"));
+                        match &run.label {
+                            Some(plate) => {
+                                ui.label(format!("Slicing {plate}: layer {done} of {total}"))
+                            }
+                            None => ui.label(format!("Slicing layer {done} of {total}")),
+                        };
                     } else if let Some(activity) = app.workers.activity() {
                         ui.add(egui::Spinner::new().size(12.0));
                         ui.label(RichText::new(activity).color(theme::MUTED));
@@ -1566,7 +1577,15 @@ fn duration(seconds: f32) -> String {
 }
 
 fn export_tools(app: &mut App, ui: &mut egui::Ui) {
-    section(ui, "Print job");
+    let scene = app.editor.scene();
+    // With more than one plate, everything here is about the current one.
+    let plate_no = (scene.plates().len() > 1)
+        .then(|| scene.plate_number(app.editor.plate()))
+        .flatten();
+    match plate_no {
+        Some(n) => section(ui, &format!("Print job · plate {n}")),
+        None => section(ui, "Print job"),
+    }
     let job = app.job();
     match &job {
         Ok(j) => {
@@ -1659,11 +1678,13 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new("Name").color(theme::MUTED))
                     .on_hover_text(
                         "Start of the suggested file name. Printer, resin, layer height and print \
-                     time are added to it.",
+                     time are added to it, and the plate when there are several. Left empty, \
+                     each plate is named by its number.",
                     );
+                let placeholder = app.default_name_of(app.editor.plate());
                 ui.add(
                     egui::TextEdit::singleline(&mut app.name_prefix)
-                        .hint_text(crate::app::DEFAULT_NAME_PREFIX)
+                        .hint_text(placeholder)
                         .desired_width(150.0),
                 );
                 ui.end_row();
@@ -1739,9 +1760,24 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     } else {
-        let ready = job.is_ok() && !app.editor.scene().is_empty();
-        if theme::primary_button(ui, "Slice…", ready).clicked() {
+        let ready = job.is_ok() && !app.editor.plate_is_empty();
+        let label = match plate_no {
+            Some(n) => format!("Slice plate {n}…"),
+            None => "Slice…".to_string(),
+        };
+        if theme::primary_button(ui, &label, ready).clicked() {
             app.acts.push(Act::Slice);
+        }
+        if plate_no.is_some()
+            && ui
+                .button("Slice all plates…")
+                .on_hover_text(
+                    "Every plate with something on it, each with its own resin and layer \
+                     height, to a file of its own in one folder",
+                )
+                .clicked()
+        {
+            app.acts.push(Act::SliceAll);
         }
         if islands + traps > 0 {
             ui.label(
@@ -1874,7 +1910,7 @@ pub fn plate(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn objects(app: &mut App, ui: &mut egui::Ui) {
-    if app.editor.scene().is_empty() {
+    if app.editor.plate_is_empty() {
         ui.label(RichText::new("Nothing on the plate yet.").weak());
         return;
     }
@@ -1882,9 +1918,7 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
     // Collected first: the rows below push acts and edit the rename buffer.
     let rows: Vec<(ObjectId, String, bool, bool, bool)> = app
         .editor
-        .scene()
-        .objects()
-        .iter()
+        .plate_objects()
         .map(|o| {
             (
                 o.id(),
@@ -1895,6 +1929,8 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
             )
         })
         .collect();
+    let plates = app.editor.scene().plates().to_vec();
+    let current = app.editor.plate();
     egui::ScrollArea::vertical()
         .id_salt("objects")
         .max_height(260.0)
@@ -1939,6 +1975,21 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
                             app.acts.push(Act::Cmd(Command::Remove(id)));
                             ui.close();
                         }
+                        ui.menu_button("Move to plate", |ui| {
+                            for (i, plate) in plates.iter().copied().enumerate() {
+                                if plate == current {
+                                    continue;
+                                }
+                                if ui.button(format!("Plate {}", i + 1)).clicked() {
+                                    app.acts.push(Act::MoveToPlate(id, plate));
+                                    ui.close();
+                                }
+                            }
+                            if ui.button("A new plate").clicked() {
+                                app.acts.push(Act::MoveToNewPlate(id));
+                                ui.close();
+                            }
+                        });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1985,7 +2036,7 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
 fn issues(app: &mut App, ui: &mut egui::Ui) {
     let issues = app.issues();
     if issues.is_empty() {
-        let text = if app.editor.scene().is_empty() {
+        let text = if app.editor.plate_is_empty() {
             "Checks run on their own once there is something to check."
         } else if app.editor.is_checked() {
             "Nothing found."

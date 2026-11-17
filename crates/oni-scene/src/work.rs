@@ -403,11 +403,11 @@ impl Editor {
         // Checks, once what an object prints as is final. Checking a state that is about to be
         // replaced by a landing shell or support structure would be thrown away.
         if self.auto_check || self.check_requested {
-            let grid = self.grid.filter(PrintGrid::is_usable);
             for o in &self.scene.objects {
                 if o.mesh().is_empty() || !o.is_built() {
                     continue;
                 }
+                let grid = self.grid_of(o.plate);
                 let key = o.print_key();
                 let check = || CheckWork {
                     id: o.id,
@@ -469,15 +469,37 @@ impl Editor {
         })
     }
 
-    /// Give the printer's pixel grid and the layer height (from the chosen printer and resin), or
-    /// `None` when there is no printer. Islands are then measured at that resolution; changing it
-    /// makes earlier scans stale.
+    /// Give every plate this pixel grid and layer height, or `None` for no print resolution.
+    /// Choosing the printer and resin does this per plate already; this is for a front end (or a
+    /// test) without a profile library. Islands are then measured at that resolution; changing
+    /// it makes earlier scans stale.
     pub fn set_print_grid(&mut self, grid: Option<PrintGrid>) {
-        self.grid = grid;
+        let plates: Vec<_> = self
+            .jobs
+            .keys()
+            .chain(&self.scene.plates)
+            .copied()
+            .collect();
+        for p in plates {
+            match grid {
+                Some(g) => {
+                    self.grids.insert(p, g);
+                }
+                None => {
+                    self.grids.remove(&p);
+                }
+            }
+        }
     }
 
+    /// The current plate's print grid.
     pub fn print_grid(&self) -> Option<PrintGrid> {
-        self.grid
+        self.grids.get(&self.plate).copied()
+    }
+
+    /// A plate's print grid, when it is usable.
+    pub(crate) fn grid_of(&self, plate: crate::PlateId) -> Option<PrintGrid> {
+        self.grids.get(&plate).copied().filter(PrintGrid::is_usable)
     }
 
     /// Whether checks run on their own as soon as an object's geometry is final (the default), or
@@ -494,11 +516,13 @@ impl Editor {
     /// True when every object has been checked as it stands: [`islands`](Self::islands) and
     /// [`Object::voids`] answer for the whole plate.
     pub fn is_checked(&self) -> bool {
-        let grid = self.grid.filter(PrintGrid::is_usable);
         self.is_settled()
             && self.scene.objects.iter().all(|o| {
                 o.mesh().is_empty()
-                    || (o.voids().is_some() && grid.is_none_or(|g| o.island_scan(&g).is_some()))
+                    || (o.voids().is_some()
+                        && self
+                            .grid_of(o.plate)
+                            .is_none_or(|g| o.island_scan(&g).is_some()))
             })
     }
 
@@ -506,7 +530,7 @@ impl Editor {
     /// Measured at print resolution when a print grid is set; otherwise the coarse estimate.
     pub fn islands(&self, id: ObjectId) -> Option<IslandReport> {
         let o = self.scene.get(id)?;
-        match self.grid.filter(PrintGrid::is_usable) {
+        match self.grid_of(o.plate) {
             Some(grid) => o.island_scan(&grid).cloned(),
             None => o.voids().map(VoidReport::coarse_island_report),
         }
@@ -600,7 +624,7 @@ impl Editor {
             } => {
                 self.in_flight
                     .retain(|t| *t != Ticket::Islands(id, key, grid));
-                let current = self.grid;
+                let current = self.scene.get(id).and_then(|o| self.grid_of(o.plate));
                 let Some(o) = self.scene.get_mut(id) else {
                     return Delivery::Stale;
                 };

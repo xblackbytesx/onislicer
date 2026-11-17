@@ -3,29 +3,60 @@
 
 use crate::check::PrintGrid;
 use crate::job::PrintJob;
-use crate::object::{Counters, DrainHoleLocal, MeshAsset, Object, ObjectId, Placement, Stamp};
+use crate::object::{
+    Counters, DrainHoleLocal, MeshAsset, Object, ObjectId, Placement, PlateId, Stamp,
+};
 use crate::work::Ticket;
 use oni_geo::support::{SupportConfig, SupportEdits};
 use oni_geo::{Infill, Mesh};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// How many undo steps are kept. Steps share their meshes and built geometry, so a step costs
 /// little more than the list of objects.
 pub const HISTORY_CAP: usize = 100;
 
-/// Everything on the plate. A value: cloning it is a snapshot, and the heavy parts are shared.
-#[derive(Clone, Default)]
+/// Everything on the build plates. A value: cloning it is a snapshot, and the heavy parts are
+/// shared.
+#[derive(Clone)]
 pub struct Scene {
     pub(crate) objects: Vec<Object>,
+    /// The build plates in order. Never empty: a scene always has a plate to put things on.
+    pub(crate) plates: Vec<PlateId>,
     /// Stamp of the last change to authored state. Two scenes with the same stamp are the same
     /// document, which is how unsaved changes are detected.
     pub(crate) stamp: Stamp,
 }
 
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            objects: Vec::new(),
+            plates: vec![PlateId::default()],
+            stamp: Stamp::default(),
+        }
+    }
+}
+
 impl Scene {
-    /// The objects in list order.
+    /// The objects in list order, on every plate.
     pub fn objects(&self) -> &[Object] {
         &self.objects
+    }
+
+    /// The build plates in order. Never empty.
+    pub fn plates(&self) -> &[PlateId] {
+        &self.plates
+    }
+
+    /// The plate's number as the user sees it ("Plate 2"), counting from 1.
+    pub fn plate_number(&self, plate: PlateId) -> Option<usize> {
+        self.plates.iter().position(|p| *p == plate).map(|i| i + 1)
+    }
+
+    /// The objects on one plate, in list order.
+    pub fn on_plate(&self, plate: PlateId) -> impl Iterator<Item = &Object> {
+        self.objects.iter().filter(move |o| o.plate == plate)
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&Object> {
@@ -80,12 +111,22 @@ pub enum Command {
     SetSupportEdits(ObjectId, SupportEdits),
     /// Remove supports, manual edits included, and seat the object back on the plate.
     ClearSupports(ObjectId),
+    /// Add an empty build plate after the others. [`Editor::add_plate`] also makes it the
+    /// current plate and returns it.
+    AddPlate,
+    /// Remove a plate and everything on it. The last plate cannot be removed.
+    RemovePlate(PlateId),
+    /// Move an object to another plate. It keeps its place on the plate, and its hollowing and
+    /// supports with it.
+    MoveToPlate(ObjectId, PlateId),
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CommandError {
     #[error("no object {0:?} in the scene")]
     NoSuchObject(ObjectId),
+    #[error("no plate {0:?} in the scene")]
+    NoSuchPlate(PlateId),
     #[error("object {0:?} is locked")]
     Locked(ObjectId),
     #[error("invalid value: {0}")]
@@ -97,6 +138,7 @@ pub enum CommandError {
 struct Snapshot {
     scene: Scene,
     selection: Option<ObjectId>,
+    plate: PlateId,
 }
 
 /// An editing session over one scene: applies commands, keeps the undo history, tracks the
@@ -104,6 +146,8 @@ struct Snapshot {
 pub struct Editor {
     pub(crate) scene: Scene,
     selection: Option<ObjectId>,
+    /// The plate being worked on: where new objects go, and whose job [`job`](Self::job) is.
+    pub(crate) plate: PlateId,
     pub(crate) counters: Counters,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -111,15 +155,19 @@ pub struct Editor {
     open: Option<Snapshot>,
     saved: Stamp,
     pub(crate) in_flight: Vec<Ticket>,
-    /// The printer's pixel grid and the layer height, when a printer and resin are chosen.
-    pub(crate) grid: Option<PrintGrid>,
+    /// Per plate: the printer's pixel grid and that plate's layer height, when a printer and
+    /// resin are chosen. Kept for plates an undo removed, so a redo finds them again.
+    pub(crate) grids: BTreeMap<PlateId, PrintGrid>,
     /// Checks are handed out as soon as an object's geometry is final, without being asked.
     pub(crate) auto_check: bool,
     /// A check was asked for explicitly and is still owed.
     pub(crate) check_requested: bool,
-    pub(crate) job: PrintJob,
-    /// The job as last saved.
-    pub(crate) saved_job: PrintJob,
+    /// The print job of every plate. The printer and the output format are the same on all of
+    /// them; resin and layer height are each plate's own. Like `grids`, entries outlive their
+    /// plates.
+    pub(crate) jobs: BTreeMap<PlateId, PrintJob>,
+    /// The jobs as last saved, in plate order.
+    pub(crate) saved_jobs: Vec<PrintJob>,
 }
 
 impl Default for Editor {
@@ -127,17 +175,18 @@ impl Default for Editor {
         Self {
             scene: Scene::default(),
             selection: None,
+            plate: PlateId::default(),
             counters: Counters::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             open: None,
             saved: Stamp::default(),
             in_flight: Vec::new(),
-            grid: None,
+            grids: BTreeMap::new(),
             auto_check: true,
             check_requested: false,
-            job: PrintJob::default(),
-            saved_job: PrintJob::default(),
+            jobs: BTreeMap::from([(PlateId::default(), PrintJob::default())]),
+            saved_jobs: vec![PrintJob::default()],
         }
     }
 }
@@ -157,9 +206,55 @@ impl Editor {
 
     /// Select an object, or nothing. Selecting is not an edit: it is never an undo step on its
     /// own, though undo does put the selection back where it was. An id that is not in the scene
-    /// selects nothing.
+    /// selects nothing. An object on another plate makes that plate the current one.
     pub fn select(&mut self, id: Option<ObjectId>) {
-        self.selection = id.filter(|id| self.scene.get(*id).is_some());
+        let found = id.and_then(|id| self.scene.get(id));
+        if let Some(o) = found {
+            self.plate = o.plate;
+        }
+        self.selection = found.map(Object::id);
+    }
+
+    /// The plate being worked on.
+    pub fn plate(&self) -> PlateId {
+        self.plate
+    }
+
+    /// Work on another plate. Like selecting, not an edit. The selection is dropped unless it is
+    /// on that plate. Returns false for a plate that is not in the scene.
+    pub fn set_plate(&mut self, plate: PlateId) -> bool {
+        if !self.scene.plates.contains(&plate) {
+            return false;
+        }
+        self.plate = plate;
+        self.keep_selection_on_plate();
+        true
+    }
+
+    /// The objects on the current plate.
+    pub fn plate_objects(&self) -> impl Iterator<Item = &Object> {
+        self.scene.on_plate(self.plate)
+    }
+
+    /// Nothing on the current plate.
+    pub fn plate_is_empty(&self) -> bool {
+        self.plate_objects().next().is_none()
+    }
+
+    /// Add an empty plate after the others and work on it. It starts with the current plate's
+    /// resin and layer height. One undo step.
+    pub fn add_plate(&mut self) -> PlateId {
+        let before: Vec<PlateId> = self.scene.plates.clone();
+        let _ = self.apply(Command::AddPlate);
+        let new = self
+            .scene
+            .plates
+            .iter()
+            .copied()
+            .find(|p| !before.contains(p))
+            .expect("AddPlate always adds a plate");
+        self.set_plate(new);
+        new
     }
 
     /// Convenience for [`Command::Add`] from a bare mesh.
@@ -186,6 +281,7 @@ impl Editor {
         let before = self.open.is_none().then(|| self.snapshot());
         let stamp = self.scene.stamp;
         let created = self.execute(cmd)?;
+        self.after_plates_changed();
         if let Some(before) = before {
             self.settle();
             if self.scene.stamp != stamp {
@@ -258,38 +354,81 @@ impl Editor {
     /// Record that the scene as it stands is what is on disk.
     pub fn mark_saved(&mut self) {
         self.saved = self.scene.stamp;
-        self.saved_job = self.job.clone();
+        self.saved_jobs = self.plate_jobs();
     }
 
-    /// Whether the scene or the print job differs from what was last saved. Undoing back to the
-    /// saved state clears it again.
+    /// Whether the scene or a plate's print job differs from what was last saved. Undoing back
+    /// to the saved state clears it again.
     pub fn has_unsaved_changes(&self) -> bool {
-        self.scene.stamp != self.saved || self.job != self.saved_job
+        self.scene.stamp != self.saved || self.plate_jobs() != self.saved_jobs
+    }
+
+    /// Every plate's job, in plate order.
+    pub fn plate_jobs(&self) -> Vec<PrintJob> {
+        self.scene
+            .plates
+            .iter()
+            .map(|p| self.jobs.get(p).cloned().unwrap_or_default())
+            .collect()
     }
 
     /// Replace the whole scene (a project was opened, or a new one started): history is cleared
     /// and the result counts as saved.
+    /// The job and print grid of the current plate are kept, as the one plate's.
     pub fn reset(&mut self) {
+        let job = self.job().clone();
+        let grid = self.grids.get(&self.plate).copied();
         self.scene = Scene::default();
         self.scene.stamp = self.counters.tick();
+        self.plate = self.scene.plates[0];
+        self.jobs = BTreeMap::from([(self.plate, job)]);
+        self.grids = grid.map(|g| (self.plate, g)).into_iter().collect();
         self.selection = None;
         self.undo.clear();
         self.redo.clear();
         self.open = None;
         self.in_flight.clear();
-        self.saved = self.scene.stamp;
+        self.mark_saved();
     }
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             scene: self.scene.clone(),
             selection: self.selection,
+            plate: self.plate,
         }
     }
 
     fn restore(&mut self, s: Snapshot) {
         self.scene = s.scene;
-        self.selection = s.selection.filter(|id| self.scene.get(*id).is_some());
+        self.plate = s.plate;
+        self.selection = s.selection;
+        self.after_plates_changed();
+    }
+
+    /// Bring the editor's own state in line after plates came or went: the current plate still
+    /// exists, every plate has a job (a new one copies the current plate's), and the selection
+    /// is on the current plate.
+    pub(crate) fn after_plates_changed(&mut self) {
+        if !self.scene.plates.contains(&self.plate) {
+            self.plate = self.scene.plates[0];
+        }
+        let job = self.job().clone();
+        let grid = self.grids.get(&self.plate).copied();
+        for p in &self.scene.plates {
+            self.jobs.entry(*p).or_insert_with(|| job.clone());
+            if let Some(g) = grid {
+                self.grids.entry(*p).or_insert(g);
+            }
+        }
+        self.keep_selection_on_plate();
+    }
+
+    fn keep_selection_on_plate(&mut self) {
+        let plate = self.plate;
+        self.selection = self
+            .selection
+            .filter(|id| self.scene.get(*id).is_some_and(|o| o.plate == plate));
     }
 
     fn push_undo(&mut self, before: Snapshot) {
@@ -312,6 +451,8 @@ impl Editor {
         use Command::*;
         let counters = &mut self.counters;
         let scene = &mut self.scene;
+        let current_plate = self.plate;
+        let mut next_plate = None;
         let mut created = None;
         // `Some(true)` = authored state changed; `Some(false)` = nothing to do.
         let changed = match cmd {
@@ -325,9 +466,9 @@ impl Editor {
                 }
                 let id = counters.next_object();
                 let stamp = counters.tick();
-                scene
-                    .objects
-                    .push(Object::new(id, name, asset, placement.clamped(), stamp));
+                let mut o = Object::new(id, name, asset, placement.clamped(), stamp);
+                o.plate = current_plate;
+                scene.objects.push(o);
                 created = Some(id);
                 true
             }
@@ -449,9 +590,39 @@ impl Editor {
                 }
                 had
             }
+            AddPlate => {
+                scene.plates.push(counters.next_plate());
+                true
+            }
+            RemovePlate(plate) => {
+                let i = scene
+                    .plates
+                    .iter()
+                    .position(|p| *p == plate)
+                    .ok_or(CommandError::NoSuchPlate(plate))?;
+                if scene.plates.len() == 1 {
+                    return Err(CommandError::Invalid("the last plate cannot be removed"));
+                }
+                scene.plates.remove(i);
+                scene.objects.retain(|o| o.plate != plate);
+                // Work on the plate that took its place, or the one before it.
+                if current_plate == plate {
+                    next_plate = Some(scene.plates[i.min(scene.plates.len() - 1)]);
+                }
+                true
+            }
+            MoveToPlate(id, plate) => {
+                if !scene.plates.contains(&plate) {
+                    return Err(CommandError::NoSuchPlate(plate));
+                }
+                replace(&mut object(scene, id)?.plate, plate)
+            }
         };
+        if let Some(p) = next_plate {
+            self.plate = p;
+        }
         if changed {
-            scene.stamp = counters.tick();
+            self.scene.stamp = self.counters.tick();
         }
         Ok(created)
     }

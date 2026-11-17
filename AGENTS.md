@@ -149,6 +149,22 @@ longer discards hollowing and supports.
   origin is always available for display. The layer height is kept across switches; when the resin
   has no settings at it, the nearest is used and reported.
 
+- **Build plates** (2026-11-17, user: "a known paradigm", Bambu/Orca style). `Scene::plates()` is
+  never empty; `PlateId` follows the `ObjectId` rules; every `Object` is on one plate and its
+  placement is relative to it. `Command::AddPlate` / `RemovePlate` (takes its objects, the last
+  plate stays) / `MoveToPlate` are undoable; `Editor::add_plate()` also switches to the new
+  plate. The **current plate** (`Editor::plate`, `set_plate`) is editor state like the
+  selection: in undo snapshots, never an edit; selecting an object on another plate switches to
+  it, switching drops a selection that is not on it. New objects and `arrange` use the current
+  plate. **One printer and format per project; resin and layer height per plate** (user,
+  2026-11-17): `job()` is the current plate's, `job_of(plate)` any plate's; `set_printer` /
+  `set_format` change every plate, `set_resin` / `set_layer_height` the current one; a new plate
+  copies the current plate's job. Each plate has its own `PrintGrid`, so islands are scanned at
+  their plate's layer height. Jobs and grids of plates an undo removed are kept, so redo finds
+  them. Records carry the plate's position (`ObjectRecord::plate`); `load_plates(n, records)` +
+  `load_jobs(reg, jobs)` restore them (`MAX_PLATES` = 64). `is_settled` / `is_checked` still
+  cover every plate.
+
 ## Key traits & contracts
 
 - `Slicer::slice_layer(&model, z_index, &params) -> SlicedLayer` — one layer; the driver owns parallelism.
@@ -1417,6 +1433,22 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   open it and a dismiss. It never asks: it is gone as soon as any edit is made, a project is
   opened or the plate is no longer empty. Preferences can turn it off or open the project
   outright instead.
+- **Plates in the app** (2026-11-17): one plate is shown at a time; everything that draws,
+  picks, measures, checks or slices reads `Editor::plate_objects()` (never `scene().objects()`
+  outside tests and saving). The plate strip (`view3d::plate_strip`) floats top left in both
+  views: numbered chips, the current one amber, hover shows contents, resin and layer height,
+  right-click removes, `+` adds. Object rows have "Move to plate" (including "A new plate",
+  `Act::MoveToNewPlate`, one undo step). A change of plate, by any route, stops the simulator,
+  clears the cut and refits the layer view (`App::shown_plate`). Slice slices the current plate;
+  **Slice all plates** (Export panel and File menu, with 2+ plates) asks for a folder once and
+  slices the non-empty plates one after another (`slice_queue`), concerns listed per plate
+  first. File names say the plate when there are several: `plate-2_…`, or `<name>-plate-2_…`.
+  The Name field holds only what the user typed (empty by default); its placeholder is the
+  current plate's name, so it never shows `plate-1` on plate 2. Files that stored the old
+  `plate-1` default load as empty.
+  The project file keeps the first plate's job in its old top-level fields, so older builds still
+  open it (as one plate, objects overlapping); `Meta::plates` (`resin`, `layer_height_um`) and
+  `MetaObject::plate` are new and absent in older files, which open as one plate.
 - **Preferences** (`Prefs`, Edit menu, stored under `prefs`): orbit and zoom direction,
   auto-orient quality, automatic checks (off: `Check now` in Issues, and a slice still runs them
   first), reopen the last project at startup, simulator pace.

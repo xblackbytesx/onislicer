@@ -23,6 +23,12 @@ pub const SCALE_MAX_PCT: f32 = 2000.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(pub u64);
 
+/// Identity of a build plate, like [`ObjectId`]: stable across undo and never reused within an
+/// editing session. Plates are shown by their position in [`Scene::plates`](crate::Scene::plates)
+/// ("Plate 2"), never by this number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct PlateId(pub u64);
+
 /// A point in the session's edit history. Every change takes a fresh, larger stamp, and undo never
 /// hands one out twice, so "is this result for the state I have now" is a plain comparison even
 /// after the user has gone back and edited again.
@@ -35,6 +41,7 @@ pub struct Stamp(pub(crate) u64);
 pub(crate) struct Counters {
     stamp: u64,
     object: u64,
+    plate: u64,
 }
 
 impl Counters {
@@ -46,6 +53,12 @@ impl Counters {
     pub(crate) fn next_object(&mut self) -> ObjectId {
         self.object += 1;
         ObjectId(self.object)
+    }
+
+    /// Plate 0 is the one every scene starts with; added plates count up from 1.
+    pub(crate) fn next_plate(&mut self) -> PlateId {
+        self.plate += 1;
+        PlateId(self.plate)
     }
 }
 
@@ -255,6 +268,8 @@ pub(crate) struct SessionCache {
 #[derive(Clone)]
 pub struct Object {
     pub(crate) id: ObjectId,
+    /// The build plate it is printed on. Placement is relative to that plate.
+    pub(crate) plate: PlateId,
     pub(crate) name: String,
     pub(crate) locked: bool,
     pub(crate) scale_locked: bool,
@@ -302,6 +317,7 @@ impl Object {
     ) -> Self {
         let mut o = Self {
             id,
+            plate: PlateId::default(),
             name,
             locked: false,
             scale_locked: true,
@@ -331,6 +347,9 @@ impl Object {
 
     pub fn id(&self) -> ObjectId {
         self.id
+    }
+    pub fn plate(&self) -> PlateId {
+        self.plate
     }
     pub fn name(&self) -> &str {
         &self.name
