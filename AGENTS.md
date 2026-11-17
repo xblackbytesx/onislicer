@@ -1449,23 +1449,34 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   The project file keeps the first plate's job in its old top-level fields, so older builds still
   open it (as one plate, objects overlapping); `Meta::plates` (`resin`, `layer_height_um`) and
   `MetaObject::plate` are new and absent in older files, which open as one plate.
-- **Support presets and density** (2026-11-17, user): the Supports panel is Preset, a picture
-  of one support, its sizes, then Placement (Density, Spacing, Overhang, Lift).
+- **Support presets and density** (2026-11-17, user): the Supports panel is short and does not
+  scroll. On top, the two choices made before generating: Preset and Density. Below them, tabs
+  (`theme::tabs`, `App::support_tab`) for fine-tuning: Shape, Bracing, Placement (Spacing,
+  Overhang, Lift, On model, Inside hollows). Tabs share one minimum height so the buttons under
+  them stay put.
   - A preset is a `SupportShape`: tip diameter, depth and length, pillar and base diameter, and
     bracing. Not spacing, overhang or lift, so one shape works at any density (user decision).
   - Built-ins are Light / Medium / Heavy (`SupportShape::builtin`) and cannot be changed. The
     user's own (`presets.rs`, `SupportPresets`) live in the app settings under
     `support_presets`, never in a project; a project keeps the numbers only.
   - The picker reads the shape against the presets (`SupportPresets::state`): Is, Modified (from
-    the preset it was last set from this session, `App::support_origin`), or Custom. Modified
-    offers Save (own presets only) and Revert; an own preset offers Rename and Delete; Save as is
-    always there. Built-in names and duplicates (any case) are refused.
+    the preset it was last set from this session, `App::support_origin`), or Custom. The row
+    shows the one action a change calls for (Save on a modified own preset, Save as otherwise);
+    the rest (Revert, Save as new, Rename, Delete) sits in the `...` menu. Naming and delete
+    confirmation take a row below. Built-in names and duplicates (any case) are refused.
   - Saving over a preset never changes objects already using it (user decision): they keep their
     numbers and read as modified until the preset is picked again.
   - Density is a `theme::segmented` bar (fixed segments, nothing shifts on hover) over
     `SupportDensity::spacing_mm()` (4.5 / 3.0 / 2.0 mm); Spacing stays to fine-tune.
-  - The picture (`diagram.rs`) is a schematic, not to scale, drawn from the object's numbers.
-    Hovering a part lights its field and the other way around (`diagram::field_hot`).
+  - Shape and Bracing are legends (`diagram::Legend`): a schematic picture on the left, not to
+    scale, drawn from the object's numbers, and the fields on the right, each joined to its part
+    by a leader line. The picture carries no text; values live in the fields only. Hovering a
+    part lights its field and the other way around, in the same frame.
+  - A legend never lets a label run into its field (user, 2026-11-17). It measures its labels:
+    with room for label, field and a picture of at least 112 pt, label and field sit side by
+    side; otherwise the label goes above its field and the picture takes what is left (92 to
+    150 pt). Only a label wider than the whole column is cut short with "…", its full name on
+    hover. Pictures scale with their width. Labels are given once, to `Legend::new`.
   - The per-support strength in Edit offers the built-ins only; its Default names the object's
     preset.
 - **Preferences** (`Prefs`, Edit menu, stored under `prefs`): orbit and zoom direction,

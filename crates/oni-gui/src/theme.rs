@@ -73,8 +73,8 @@ pub mod icon {
         ARROWS_CLOCKWISE as TOOL_ROTATE, ARROWS_OUT as FRAME, ARROWS_OUT_CARDINAL as TOOL_MOVE,
         CARET_DOUBLE_LEFT, CARET_DOUBLE_RIGHT, CHECK_CIRCLE as OK, CIRCLE_HALF as TOOL_HOLLOW,
         COLUMNS as TOOL_SUPPORTS, COMPASS as ORIENT, CORNERS_IN, CORNERS_OUT, CUBE as BRAND,
-        CUBE as SHAPE, DROP as RESIN, DROP_HALF_BOTTOM as TOOL_DRAIN, EYE, EYE_SLASH,
-        GEAR_SIX as GEAR, GRID_FOUR as ARRANGE, HOUSE as HOME, LINK, LOCK, LOCK_OPEN,
+        CUBE as SHAPE, DOTS_THREE as MORE, DROP as RESIN, DROP_HALF_BOTTOM as TOOL_DRAIN, EYE,
+        EYE_SLASH, GEAR_SIX as GEAR, GRID_FOUR as ARRANGE, HOUSE as HOME, LINK, LOCK, LOCK_OPEN,
         PENCIL_SIMPLE as TOOL_EDIT, PERSPECTIVE, PLUS as ADD, PRINTER, RESIZE as TOOL_SCALE,
         SQUARES_FOUR as TOOL_PLATE, STACK as LAYERS, STACK_SIMPLE as TOOL_RAFT, TRASH,
         WARNING as WARN, WRENCH as REPAIR, X as CLOSE,
@@ -414,4 +414,53 @@ pub fn segmented(
         egui::StrokeKind::Inside,
     );
     clicked
+}
+
+/// Tabs across the full width: equal widths, the chosen one in full text with an accent rule
+/// under it, the rest muted, one hairline under them all. Nothing moves when the choice does.
+pub fn tabs(ui: &mut egui::Ui, id: &str, labels: &[&str], selected: &mut usize) {
+    let n = labels.len().max(1) as f32;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let id = ui.make_persistent_id(id);
+    let w = rect.width() / n;
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        egui::Stroke::new(1.0, BORDER),
+    );
+    for (i, label) in labels.iter().enumerate() {
+        let tab = egui::Rect::from_min_size(
+            rect.min + egui::vec2(w * i as f32, 0.0),
+            egui::vec2(w, rect.height()),
+        );
+        let resp = ui.interact(tab, id.with(i), egui::Sense::click());
+        if resp.clicked() {
+            *selected = i;
+        }
+        let on = *selected == i;
+        let color = if on || resp.hovered() { TEXT } else { MUTED };
+        painter.text(
+            tab.center() - egui::vec2(0.0, 1.0),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            egui::TextStyle::Button.resolve(ui.style()),
+            color,
+        );
+        if on {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(tab.left() + 8.0, tab.bottom() - 2.0),
+                    egui::pos2(tab.right() - 8.0, tab.bottom()),
+                ),
+                1.0,
+                ACCENT,
+            );
+        }
+    }
+}
+
+/// A small accent button for the one action a row calls for (a preset's Save).
+pub fn accent_small(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(text).color(ON_ACCENT).strong()).fill(ACCENT))
 }

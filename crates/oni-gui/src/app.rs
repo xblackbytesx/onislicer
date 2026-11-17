@@ -353,6 +353,8 @@ pub struct App {
     pub preset_naming: Option<crate::presets::Naming>,
     /// The user's preset waiting on "Delete?" to be confirmed.
     pub preset_deleting: Option<String>,
+    /// The Supports tool's open tab: shape, bracing or placement.
+    pub support_tab: usize,
     /// The support being edited: its contact in the selected object's own frame, which is where
     /// it stays through a regeneration.
     pub support_sel: Option<Vec3>,
@@ -518,6 +520,7 @@ impl App {
             support_origin: Default::default(),
             preset_naming: None,
             preset_deleting: None,
+            support_tab: 0,
             clip_mm: None,
             cap: None,
             view2d: false,

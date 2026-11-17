@@ -70,6 +70,22 @@ impl PresetState {
             PresetState::Custom => "Custom".to_string(),
         }
     }
+
+    /// The name of the preset these sizes are or started from.
+    pub fn origin_name(&self) -> Option<String> {
+        match self {
+            PresetState::Is(r) | PresetState::Modified(r) => Some(r.name().to_string()),
+            PresetState::Custom => None,
+        }
+    }
+
+    /// The preset is one of the user's own.
+    pub fn is_mine(&self) -> bool {
+        matches!(
+            self,
+            PresetState::Is(PresetRef::Mine(_)) | PresetState::Modified(PresetRef::Mine(_))
+        )
+    }
 }
 
 impl SupportPresets {
