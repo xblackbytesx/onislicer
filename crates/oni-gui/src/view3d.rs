@@ -318,19 +318,19 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     if app.sim.is_some() {
         return; // the simulator's own bar moves through the layers
     }
-    if top <= 0.0 || rect.height() < 390.0 {
+    if top <= 0.0 || rect.height() < 330.0 {
         app.clip_mm = None;
         return;
     }
     let layer_mm = app.editor.job().layer_height_um as f32 / 1000.0;
     egui::Area::new(egui::Id::new("clip-slider"))
-        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 226.0))
+        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 136.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     let mut z = app.clip_mm.unwrap_or(top).min(top);
-                    ui.spacing_mut().slider_width = (rect.height() - 360.0).clamp(100.0, 520.0);
+                    ui.spacing_mut().slider_width = (rect.height() - 310.0).clamp(100.0, 560.0);
                     let r = ui
                         .add(
                             egui::Slider::new(&mut z, 0.0..=top)
@@ -343,9 +343,12 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         // At the very top nothing is cut: back to showing everything.
                         app.clip_mm = (z < top - layer_mm * 0.5).then_some(z);
                     }
-                    let layer = (z / layer_mm).round() as u32;
+                    // Numbered as the layer view and the file number them: 1 is the first.
+                    let um = app.editor.job().layer_height_um;
+                    let count = crate::layers::layer_count(top, um);
+                    let layer = crate::layers::layer_at(app.clip_mm, um, count) + 1;
                     ui.label(egui::RichText::new(format!("{layer}")).small())
-                        .on_hover_text("Layer at the cut");
+                        .on_hover_text(format!("Layer {layer} of {count}"));
                     if app.clip_mm.is_some()
                         && ui
                             .add(
@@ -362,18 +365,69 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         });
 }
 
-/// View controls, floating in the top-right corner of the view: which view, the view cube, and
-/// a row of small icon buttons. Narrow on purpose: it sits over the model.
+/// The view's own controls, in two places so neither crowds the model: the view cube alone in
+/// the top-right corner, and one even row of controls floating at the bottom centre.
 pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
-    const CUBE: f32 = 92.0;
-    egui::Area::new(egui::Id::new("view-overlay"))
-        .fixed_pos(rect.right_top() + egui::vec2(-12.0, 12.0))
+    if !app.view2d {
+        view_cube(app, ui, rect);
+    }
+    toolbar(app, ui, rect);
+}
+
+/// Side of the view cube's square, points.
+const CUBE: f32 = 104.0;
+
+/// The cube, with nothing around it: it reads as an object in the corner, not a panel.
+fn view_cube(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+    egui::Area::new(egui::Id::new("view-cube"))
+        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 12.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(CUBE);
-                ui.vertical_centered(|ui| {
+            match crate::viewcube::show(ui, &app.cam, CUBE) {
+                Some(crate::viewcube::Used::LookFrom(dir)) => {
+                    app.acts.push(Act::ViewFrom(dir));
+                }
+                Some(crate::viewcube::Used::Turn(d)) => {
+                    app.grab_camera();
+                    let up = if app.prefs.invert_orbit_y { -1.0 } else { 1.0 };
+                    let pivot = app.cam.target;
+                    // The cube is small: a drag across it is about half a turn.
+                    app.cam.orbit(
+                        pivot,
+                        -d.x * ORBIT_SPEED * 4.0,
+                        d.y * up * ORBIT_SPEED * 4.0,
+                    );
+                }
+                None => {}
+            }
+        });
+}
+
+/// Height of everything in the toolbar, so the row is even.
+const TOOL: f32 = 30.0;
+
+/// One pill at the bottom centre: which view, then what to do with it. Every button is the
+/// same size; the view switch is a segmented pair; thin dividers group the rest.
+fn toolbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+    egui::Area::new(egui::Id::new("view-toolbar"))
+        .fixed_pos(rect.center_bottom() + egui::vec2(0.0, -14.0))
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(theme::CARD)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(5))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(90),
+                })
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // Which view: a segmented pair.
                         for (label, on, hint) in [
                             ("3D", false, "The model in 3D"),
                             (
@@ -383,18 +437,25 @@ pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                                  Arrow up and down step through the layers.",
                             ),
                         ] {
-                            if ui
-                                .selectable_label(app.view2d == on, label)
-                                .on_hover_text(hint)
-                                .clicked()
-                            {
+                            let chosen = app.view2d == on;
+                            let text = egui::RichText::new(label).size(13.5);
+                            let button = egui::Button::new(if chosen {
+                                text.color(theme::ON_ACCENT).strong()
+                            } else {
+                                text
+                            })
+                            .fill(if chosen {
+                                theme::ACCENT
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .min_size(egui::vec2(62.0, TOOL));
+                            if ui.add(button).on_hover_text(hint).clicked() {
                                 app.view2d = on;
                             }
                         }
-                    });
-                    if app.view2d {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
+                        divider(ui);
+                        if app.view2d {
                             if icon_button(
                                 ui,
                                 theme::icon::FRAME,
@@ -403,83 +464,78 @@ pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             ) {
                                 app.layers.fit = true;
                             }
-                            focus_button(app, ui);
-                        });
-                        return;
-                    }
-                    match crate::viewcube::show(ui, &app.cam, CUBE) {
-                        Some(crate::viewcube::Used::LookFrom(dir)) => {
-                            app.acts.push(Act::ViewFrom(dir));
-                        }
-                        Some(crate::viewcube::Used::Turn(d)) => {
-                            app.grab_camera();
-                            let up = if app.prefs.invert_orbit_y { -1.0 } else { 1.0 };
-                            let pivot = app.cam.target;
-                            // The cube is small: a drag across it is about half a turn.
-                            app.cam.orbit(
-                                pivot,
-                                -d.x * ORBIT_SPEED * 4.0,
-                                d.y * up * ORBIT_SPEED * 4.0,
-                            );
-                        }
-                        None => {}
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if icon_button(ui, theme::icon::HOME, false, "The home view") {
-                            app.acts.push(Act::View(ViewPreset::Home));
-                        }
-                        if icon_button(
-                            ui,
-                            theme::icon::FRAME,
-                            false,
-                            "Fit the selection, or everything, in view (F)",
-                        ) {
-                            app.acts.push(if app.editor.selection().is_some() {
-                                Act::FrameSelection
-                            } else {
-                                Act::FrameAll
-                            });
-                        }
-                        let perspective = app.cam.projection == Projection::Perspective;
-                        if icon_button(
-                            ui,
-                            theme::icon::PERSPECTIVE,
-                            perspective,
-                            "Perspective. Off: no perspective, true proportions.",
-                        ) {
-                            app.cam.projection = if perspective {
-                                Projection::Orthographic
-                            } else {
-                                Projection::Perspective
-                            };
-                        }
-                        let has_supports = app
-                            .editor
-                            .scene()
-                            .objects()
-                            .iter()
-                            .any(|o| o.supports().is_some());
-                        if has_supports {
-                            let icon = if app.show_supports {
-                                theme::icon::EYE
-                            } else {
-                                theme::icon::EYE_SLASH
-                            };
+                        } else {
+                            if icon_button(ui, theme::icon::HOME, false, "The home view") {
+                                app.acts.push(Act::View(ViewPreset::Home));
+                            }
                             if icon_button(
                                 ui,
-                                icon,
-                                !app.show_supports,
-                                "Show or hide supports in the view. They are always exported.",
+                                theme::icon::FRAME,
+                                false,
+                                "Fit the selection, or everything, in view (F)",
                             ) {
-                                app.show_supports = !app.show_supports;
+                                app.acts.push(if app.editor.selection().is_some() {
+                                    Act::FrameSelection
+                                } else {
+                                    Act::FrameAll
+                                });
+                            }
+                            let perspective = app.cam.projection == Projection::Perspective;
+                            if icon_button(
+                                ui,
+                                theme::icon::PERSPECTIVE,
+                                perspective,
+                                if perspective {
+                                    "Perspective. Click for none: true proportions."
+                                } else {
+                                    "No perspective. Click for perspective."
+                                },
+                            ) {
+                                app.cam.projection = if perspective {
+                                    Projection::Orthographic
+                                } else {
+                                    Projection::Perspective
+                                };
+                            }
+                            let has_supports = app
+                                .editor
+                                .scene()
+                                .objects()
+                                .iter()
+                                .any(|o| o.supports().is_some());
+                            if has_supports {
+                                let (icon, hint) = if app.show_supports {
+                                    (
+                                        theme::icon::EYE,
+                                        "Supports shown. Click to hide them; they are still \
+                                         exported.",
+                                    )
+                                } else {
+                                    (
+                                        theme::icon::EYE_SLASH,
+                                        "Supports hidden. Click to show them.",
+                                    )
+                                };
+                                if icon_button(ui, icon, !app.show_supports, hint) {
+                                    app.show_supports = !app.show_supports;
+                                }
                             }
                         }
+                        divider(ui);
+                        focus_button(app, ui);
                     });
-                    focus_button(app, ui);
                 });
-            });
         });
+}
+
+/// A thin vertical line between groups of the toolbar.
+fn divider(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, TOOL), egui::Sense::hover());
+    ui.painter().vline(
+        r.center().x,
+        (r.top() + 6.0)..=(r.bottom() - 6.0),
+        egui::Stroke::new(1.0, theme::BORDER),
+    );
 }
 
 /// Focus mode on and off: the view alone, or the view with its panels.
@@ -499,10 +555,15 @@ fn focus_button(app: &mut App, ui: &mut egui::Ui) {
 
 /// A small square button that is only an icon; what it does is in its hover text.
 fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool, hint: &str) -> bool {
+    let text = egui::RichText::new(icon).size(17.0);
     ui.add(
-        egui::Button::new(egui::RichText::new(icon).size(15.0))
-            .selected(on)
-            .min_size(egui::vec2(21.0, 21.0)),
+        egui::Button::new(if on { text.color(theme::ACCENT) } else { text })
+            .fill(if on {
+                theme::ACCENT.gamma_multiply(0.18)
+            } else {
+                egui::Color32::TRANSPARENT
+            })
+            .min_size(egui::vec2(TOOL, TOOL)),
     )
     .on_hover_text(hint)
     .clicked()

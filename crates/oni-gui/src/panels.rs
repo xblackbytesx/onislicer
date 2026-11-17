@@ -442,7 +442,10 @@ pub fn tools(app: &mut App, ui: &mut egui::Ui) {
     if folded {
         return;
     }
-    egui::Panel::left("tool-panel")
+    // The id carries a version: egui keeps a panel's width between runs and does not clamp a
+    // stored width to `max_size`, so a panel once pushed wide by its content stays wide until
+    // its id changes.
+    egui::Panel::left("tool-panel-2")
         .min_size(250.0)
         .default_size(290.0)
         .max_size(380.0)

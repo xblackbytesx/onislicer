@@ -1392,9 +1392,12 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
     a dev-dependency), which also asserts the WGSL uniform block is the size of the Rust one,
     since the sandbox has no GPU. The sandbox has no GPU and no software renderer, so the owner's
   screenshots are the only way this is checked.
-- **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the view controls in the
-  top-right corner are a narrow card: 3D | Layers, the cube, and a row of icon buttons (home,
-  fit, perspective, show supports) whose meaning is in their hover text. The cube turns with
+- **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the cube stands alone
+  in the top-right corner, no card around it. The other view controls (2026-11-17, user: the
+  card was cramped and misaligned) are one floating pill at the bottom centre
+  (`view3d::toolbar`): 3D | Layers as a segmented pair, a divider, home / fit / perspective /
+  show supports, a divider, focus. Every control is 30 pt tall; toggles that are on show an
+  amber icon on a faint amber fill; the meaning is in each hover text. The cube turns with
   the camera. Each visible face is nine patches: the middle looks straight at that face, the
   rim patches look from the edge or corner they border, so 26 directions; a drag on the cube
   turns the view. It is drawn with the egui painter from the camera's own basis, no GPU code.

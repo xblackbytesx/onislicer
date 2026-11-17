@@ -345,11 +345,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         view.fit = true;
     }
     if view.fit {
-        view.center_mm = Vec2::new(plate.x, plate.y) * 0.5;
-        view.mm_per_pt = (plate.x / rect.width())
-            .max(plate.y / rect.height())
-            .max(1e-4)
-            / 0.92;
+        // The plate fits the view less the strip the toolbar floats over at the bottom, and
+        // sits centred in what is left.
+        // Also clear of the layer slider on the right edge.
+        const TOOLBAR: f32 = 76.0;
+        const SLIDER: f32 = 92.0;
+        let usable = egui::vec2(
+            (rect.width() - SLIDER).max(rect.width() * 0.5),
+            (rect.height() - TOOLBAR).max(rect.height() * 0.5),
+        );
+        view.mm_per_pt = (plate.x / usable.x).max(plate.y / usable.y).max(1e-4) / 0.94;
+        let shift = egui::vec2(rect.width() - usable.x, rect.height() - usable.y) * 0.5;
+        // Screen right is world +X and screen down is world -Y: moving the view's centre right
+        // and down puts the plate left of and above the middle.
+        view.center_mm =
+            Vec2::new(plate.x, plate.y) * 0.5 + Vec2::new(shift.x, -shift.y) * view.mm_per_pt;
     }
     if response.dragged() {
         let d = response.drag_delta();
@@ -550,13 +560,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             );
         }
     }
-    painter.text(
-        rect.left_bottom() + egui::vec2(12.0, -10.0),
-        egui::Align2::LEFT_BOTTOM,
-        text,
-        egui::FontId::proportional(12.5),
-        theme::MUTED,
+    // The readout on its own card, so the plate outline never runs through it.
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), theme::MUTED);
+    let at = rect.left_bottom() + egui::vec2(14.0, -14.0 - galley.size().y);
+    let card = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(10.0, 6.0));
+    painter.rect_filled(card, 8.0, theme::CARD);
+    painter.rect_stroke(
+        card,
+        8.0,
+        egui::Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
     );
+    painter.galley(at, galley, theme::MUTED);
     if !app.editor.is_settled() {
         painter.text(
             rect.center_top() + egui::vec2(0.0, 14.0),
