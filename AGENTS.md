@@ -1371,6 +1371,9 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
     moment the tool changed. Markers above the cut are not drawn (they floated over the
     cross-section). Points the supports could not reach are drawn in the Prepare stage only.
     Repair is a button on the object's own row. Gizmo handles are drawn three pixels wide.
+  - **Overlays belong to the tool that uses them**: the gizmo shows only with Move, Rotate or
+    Scale open; the protected-side arrow only with Orient, and short, just off the surface. Drain
+    rings above the cut are not drawn, like the issue markers.
   Still to do: viewport shading and a selection outline; the windows as dialogs with fixed
   footers. The sandbox has no GPU and no software renderer, so the owner's
   screenshots are the only way this is checked.

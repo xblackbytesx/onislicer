@@ -55,7 +55,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     egui::Window::new("Printers and resins")
         .open(&mut open)
         .collapsible(false)
-        .default_size([920.0, 600.0])
+        .default_size([920.0, 700.0])
         .default_pos([120.0, 64.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -98,7 +98,7 @@ fn columns(
             ui.set_width(230.0);
             egui::ScrollArea::vertical()
                 .id_salt("library-list")
-                .max_height(440.0)
+                .max_height(ui.available_height().max(300.0))
                 .auto_shrink([false, false])
                 .show(ui, list);
         });
@@ -107,7 +107,7 @@ fn columns(
             ui.set_width(details_width);
             egui::ScrollArea::vertical()
                 .id_salt("library-details")
-                .max_height(440.0)
+                .max_height(ui.available_height().max(300.0))
                 .auto_shrink([false, false])
                 .show(ui, details);
         });

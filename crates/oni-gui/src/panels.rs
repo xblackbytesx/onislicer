@@ -1531,7 +1531,11 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
                     "Layer height",
                     format!("{} µm", j.settings.layer_height_um),
                 );
-                row(ui, "Settings", j.origin.clone());
+                // The full origin is long; the part that matters fits, the rest is on hover.
+                ui.label(RichText::new("Settings").color(theme::MUTED));
+                ui.label(j.row.provenance.label())
+                    .on_hover_text(j.origin.clone());
+                ui.end_row();
                 row(
                     ui,
                     "Exposure",
@@ -1606,7 +1610,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.name_prefix)
                         .hint_text(crate::app::DEFAULT_NAME_PREFIX)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(150.0),
                 );
                 ui.end_row();
             });

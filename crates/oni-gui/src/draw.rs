@@ -181,15 +181,21 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             }
         }
         // The side auto-orient protects: an arrow out of the model, the way that side looks.
-        if let (true, false, Stage::Layout, Some(side)) =
-            (selected, simulating, app.stage, o.protected_side())
+        // Shown with the Orient tool, where it is set and used; elsewhere it is only clutter.
+        let orienting =
+            app.stage == Stage::Layout && app.layout_tool == crate::tools::LayoutTool::Orient;
+        if let (true, false, true, Some(side)) =
+            (selected, simulating, orienting, o.protected_side())
         {
             let t = o.transform();
             // A normal goes through the transform by its inverse transpose.
             let dir =
                 (glam::Mat3::from_mat4(t).inverse().transpose() * side.dir).normalize_or_zero();
             let (centre, reach) = (o.pivot(), o.size_mm().length() * 0.5);
-            let (from, to) = (centre + dir * reach * 0.6, centre + dir * (reach + 12.0));
+            // From just outside the model, a short way further out: it points at the side
+            // without running across the view.
+            let len = (reach * 0.35).clamp(4.0, 10.0);
+            let (from, to) = (centre + dir * reach, centre + dir * (reach + len));
             let side_a = dir.any_orthonormal_vector();
             let side_b = dir.cross(side_a);
             line(&mut f.overlay_lines, from, to, view::PROTECTED);
@@ -214,8 +220,13 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         // Drain holes: a ring at each mouth, visible through the model.
         // Editing aids have no place in the simulator.
         let holes = if simulating { &[][..] } else { o.drain_holes() };
+        let cut = app.clip_mm.unwrap_or(f32::MAX);
         for h in holes {
             let t = o.transform();
+            // Above the cut there is no model for the hole to be in.
+            if t.transform_point3(h.point).z > cut {
+                continue;
+            }
             let centre = t.transform_point3(h.point);
             let axis = t.transform_vector3(h.dir).normalize_or_zero();
             let side = axis.any_orthonormal_vector();

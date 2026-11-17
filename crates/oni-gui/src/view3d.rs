@@ -56,19 +56,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     // --- Gizmo (Layout stage, on the selected, unlocked object) ---
     let to_px = |pos: egui::Pos2| Vec2::new(pos.x - rect.left(), pos.y - rect.top());
     let view_px = Vec2::new(rect.width(), rect.height());
-    let gizmo = (app.stage == Stage::Layout && app.sim.is_none())
-        .then(|| app.editor.selection())
-        .flatten()
-        .and_then(|id| app.editor.scene().get(id))
-        .filter(|o| !o.locked())
-        .map(|o| {
-            (
-                o.id(),
-                o.placement(),
-                o.scale_locked(),
-                Gizmo::new(app.gizmo_mode, o.pivot(), &app.cam, rect.height()),
-            )
-        });
+    // Handles belong to the tools that use them: Move, Rotate and Scale.
+    let gizmo = (app.stage == Stage::Layout
+        && app.sim.is_none()
+        && app.layout_tool.mode() == Some(app.gizmo_mode))
+    .then(|| app.editor.selection())
+    .flatten()
+    .and_then(|id| app.editor.scene().get(id))
+    .filter(|o| !o.locked())
+    .map(|o| {
+        (
+            o.id(),
+            o.placement(),
+            o.scale_locked(),
+            Gizmo::new(app.gizmo_mode, o.pivot(), &app.cam, rect.height()),
+        )
+    });
     let mut hot = app.gizmo_drag.map(|(_, d)| d.axis);
     if let (Some((id, placement, uniform, g)), None) = (&gizmo, app.gizmo_drag) {
         hot = pointer.and_then(|p| g.hit(&app.cam, to_px(p), view_px));
