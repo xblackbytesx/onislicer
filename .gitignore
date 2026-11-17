@@ -25,6 +25,12 @@ target/
 /screenshots/
 /feedback-screenshots/
 
+# ---- Reference software ----
+# Other slicers' installers kept at the root for comparison. Local only (purged from history
+# 2026-11-17).
+/*.AppImage
+/*.exe
+
 # ---- Web frontend (Phase 3) ----
 node_modules/
 
