@@ -1357,9 +1357,22 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   - **Issues**: what fails a print gets a row each; points the supports could not reach are one
     line that opens, since there can be dozens.
   - **Viewport**: the build volume is drawn only when the plate is above three quarters of it.
-  Still to do, in order: the left tool rail with one tool's card at a time; objects and issues
-  as proper rows; viewport shading, selection outline and thicker gizmo handles; the windows as
-  dialogs with fixed footers. The sandbox has no GPU and no software renderer, so the owner's
+  - **A tool rail on the left** (`panels::tools`, `tools::LayoutTool` / `PrepareTool`): a 52 px
+    strip of icons for the stage and the panel of the one tool that is open. Layout: Plate,
+    Move, Rotate, Scale, Orient. Prepare: Hollow, Drain holes, Supports, Raft, Edit supports.
+    Export has one panel and no rail. The rail is the source of truth: `App::tool` (what a click
+    on the model means) is derived from `prepare_tool` every frame, and the gizmo follows
+    `layout_tool`; Esc on a click tool goes to the panel beside it. X, Y and Z are three rows in
+    their axis colours, so the panel is about 290 px wide where the old one needed 540. Folding
+    the panel leaves the rail; choosing a tool opens it again.
+  - **Void boxes** are drawn for the focused issue only, or all of them while the drain tool is
+    open. The plate's front is the word FRONT at its near edge, not a chevron.
+  - **Hints live in the panel of the tool**, not in the status line, which went stale the
+    moment the tool changed. Markers above the cut are not drawn (they floated over the
+    cross-section). Points the supports could not reach are drawn in the Prepare stage only.
+    Repair is a button on the object's own row. Gizmo handles are drawn three pixels wide.
+  Still to do: viewport shading and a selection outline; the windows as dialogs with fixed
+  footers. The sandbox has no GPU and no software renderer, so the owner's
   screenshots are the only way this is checked.
 - **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the view controls in the
   top-right corner are a narrow card: 3D | Layers, the cube, and a row of icon buttons (home,

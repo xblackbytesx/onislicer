@@ -207,7 +207,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     app.refresh_cap();
     let mut draw = crate::draw::frame(app, aspect);
     if let Some((_, _, _, g)) = &gizmo {
+        // The handles are what you grab: draw each line three pixels wide, as the line itself
+        // and a copy a pixel to either side along both screen axes.
+        let from = draw.overlay_lines.len();
         g.lines(hot, &mut draw.overlay_lines);
+        let (right, up) = app.cam.basis();
+        let px = app.cam.mm_per_pixel(rect.height() * ppp);
+        let thin: Vec<_> = draw.overlay_lines[from..].to_vec();
+        for offset in [right * px, -right * px, up * px, -up * px] {
+            draw.overlay_lines.extend(thin.iter().map(|v| {
+                let mut v = *v;
+                v.pos = (Vec3::from(v.pos) + offset).to_array();
+                v
+            }));
+        }
     }
     if let (Some(renderer), Some(rs)) = (app.renderer.as_mut(), frame.wgpu_render_state()) {
         let mut egui_renderer = rs.renderer.write();
@@ -229,6 +242,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             egui::FontId::proportional(14.0),
             theme::MUTED,
         );
+    }
+    // Which side of the plate faces the front of the printer, in words.
+    if app.sim.is_none() {
+        let plate = app.plate();
+        let front = Vec3::new(plate.x * 0.5, -7.0, 0.0);
+        if let Some(n) = app.cam.project(aspect, front) {
+            let at = egui::pos2(
+                rect.left() + (n.x * 0.5 + 0.5) * rect.width(),
+                rect.top() + (0.5 - n.y * 0.5) * rect.height(),
+            );
+            if rect.contains(at) {
+                ui.painter_at(rect).text(
+                    at,
+                    egui::Align2::CENTER_CENTER,
+                    "FRONT",
+                    egui::FontId::proportional(10.5),
+                    theme::MUTED.gamma_multiply(0.8),
+                );
+            }
+        }
     }
     overlay(app, ui, rect);
     clip_slider(app, ui, rect);

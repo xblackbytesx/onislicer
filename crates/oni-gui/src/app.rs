@@ -84,6 +84,9 @@ pub enum Act {
     SetFormat(Option<oni_types::FormatId>),
     /// The user chose these in a file dialog.
     Picked(Asked, Vec<PathBuf>),
+    /// Choose a tool on the rail of the Layout or the Prepare stage.
+    LayoutTool(crate::tools::LayoutTool),
+    PrepareTool(crate::tools::PrepareTool),
     /// Focus mode on or off: nothing but the view, the menu and the status line.
     Focus(bool),
     /// Turn the view to look from this direction (the view cube).
@@ -349,6 +352,9 @@ pub struct App {
     pub fake_pick: Vec<PathBuf>,
     /// The project offered for continuing, at startup, until something else happens.
     pub resume_offer: Option<PathBuf>,
+    /// The tool open on the left in each stage.
+    pub layout_tool: crate::tools::LayoutTool,
+    pub prepare_tool: crate::tools::PrepareTool,
     /// Focus mode: the panels, the job bar and the stage tabs are hidden.
     pub focus: bool,
     /// Focus mode was turned on by the simulator, which turns it off again when it closes.
@@ -474,6 +480,8 @@ impl App {
             #[cfg(test)]
             fake_pick: Vec::new(),
             resume_offer: None,
+            layout_tool: Default::default(),
+            prepare_tool: Default::default(),
             focus: false,
             focus_by_sim: false,
             protect_pick: false,
@@ -891,6 +899,11 @@ impl App {
         let mut layers = std::mem::take(&mut self.layers);
         self.cap = layers.cap(self.editor.scene(), &params, clip);
         self.layers = layers;
+    }
+
+    /// Choosing a tool on the rail opens the panel if it was folded away.
+    fn show_left_panel(&mut self) {
+        self.prefs.left_collapsed = false;
     }
 
     /// Once per frame while the simulator is open: move its clock and show what is printed so
@@ -1708,9 +1721,11 @@ impl App {
                 self.focus = on;
                 // Chosen by hand now, whoever turned it on: the simulator leaves it alone.
                 self.focus_by_sim = false;
-                if on {
-                    self.say("Focus mode. Tab or Esc brings the panels back.");
-                }
+                self.say(if on {
+                    "Focus mode. Tab or Esc brings the panels back."
+                } else {
+                    ""
+                });
             }
             Act::ViewFrom(dir) => {
                 let goal = crate::viewcube::looking_from(&self.cam, dir);
@@ -1848,12 +1863,32 @@ impl App {
                     self.clip_mm = (z < top - lh * 0.5).then_some(z.max(lh));
                 }
             }
+            Act::LayoutTool(tool) => {
+                self.layout_tool = tool;
+                self.protect_pick = false;
+                if let Some(mode) = tool.mode() {
+                    self.gizmo_mode = mode;
+                }
+                self.show_left_panel();
+            }
+            Act::PrepareTool(tool) => {
+                self.prepare_tool = tool;
+                self.show_left_panel();
+                self.run(Act::SetTool(tool.tool()), now);
+            }
             Act::SetTool(tool) => {
+                use crate::tools::PrepareTool as P;
+                // The rail follows: a click tool has its own panel, and putting one down
+                // (Esc) goes back to the panel beside it.
+                self.prepare_tool = match (tool, self.prepare_tool) {
+                    (Tool::Drain, _) => P::Drain,
+                    (Tool::Supports, _) => P::Edit,
+                    (Tool::Select, P::Drain) => P::Hollow,
+                    (Tool::Select, P::Edit) => P::Supports,
+                    (Tool::Select, other) => other,
+                };
                 self.tool = tool;
                 self.support_sel = None;
-                if tool != Tool::Select {
-                    self.say(tool.hint());
-                }
             }
             Act::ToolClick {
                 object,
@@ -1921,7 +1956,6 @@ impl App {
         let simulating = self.sim.is_some();
         let picking = self.protect_pick;
         let focus = self.focus;
-        let gizmo_mode = &mut self.gizmo_mode;
         let acts = &mut self.acts;
         ctx.input_mut(|i| {
             use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
@@ -1991,7 +2025,7 @@ impl App {
             if stage == Stage::Layout && i.modifiers.is_none() {
                 for mode in Mode::ALL {
                     if i.key_pressed(mode.key()) {
-                        *gizmo_mode = mode;
+                        acts.push(Act::LayoutTool(crate::tools::LayoutTool::of(mode)));
                     }
                 }
             }
@@ -2068,9 +2102,11 @@ impl eframe::App for App {
             self.protect_pick = false;
         }
         // A click tool belongs to the Prepare stage; leaving the stage puts it down.
-        if self.stage != Stage::Prepare {
-            self.tool = Tool::Select;
-        }
+        self.tool = if self.stage == Stage::Prepare {
+            self.prepare_tool.tool()
+        } else {
+            Tool::Select
+        };
         crate::settings::window(self, &ctx);
         crate::library::window(self, &ctx);
         crate::panels::prefs_window(self, &ctx);

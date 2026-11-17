@@ -11,6 +11,97 @@ use oni_scene::{Command, DrainDepth, DrainHoleLocal, Object};
 /// adding a new one beside it.
 const NEAR_MM: f32 = 1.0;
 
+/// The tools of the Layout stage, one per icon on the rail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LayoutTool {
+    /// Add models and shapes, arrange the plate.
+    #[default]
+    Plate,
+    Move,
+    Rotate,
+    Scale,
+    /// Auto-orient, and the side to keep clean.
+    Orient,
+}
+
+impl LayoutTool {
+    pub const ALL: [LayoutTool; 5] = [
+        LayoutTool::Plate,
+        LayoutTool::Move,
+        LayoutTool::Rotate,
+        LayoutTool::Scale,
+        LayoutTool::Orient,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            LayoutTool::Plate => "Plate",
+            LayoutTool::Move => "Move",
+            LayoutTool::Rotate => "Rotate",
+            LayoutTool::Scale => "Scale",
+            LayoutTool::Orient => "Orient",
+        }
+    }
+    /// The gizmo that goes with the tool, for those that have one.
+    pub fn mode(self) -> Option<crate::gizmo::Mode> {
+        use crate::gizmo::Mode;
+        match self {
+            LayoutTool::Move => Some(Mode::Move),
+            LayoutTool::Rotate => Some(Mode::Rotate),
+            LayoutTool::Scale => Some(Mode::Scale),
+            LayoutTool::Plate | LayoutTool::Orient => None,
+        }
+    }
+    pub fn of(mode: crate::gizmo::Mode) -> Self {
+        use crate::gizmo::Mode;
+        match mode {
+            Mode::Move => LayoutTool::Move,
+            Mode::Rotate => LayoutTool::Rotate,
+            Mode::Scale => LayoutTool::Scale,
+        }
+    }
+}
+
+/// The tools of the Prepare stage, one per icon on the rail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PrepareTool {
+    #[default]
+    Hollow,
+    /// Clicks on the model drill and remove drain holes.
+    Drain,
+    /// Automatic supports: settings and generate.
+    Supports,
+    Raft,
+    /// Clicks on the model add, select and remove supports by hand.
+    Edit,
+}
+
+impl PrepareTool {
+    pub const ALL: [PrepareTool; 5] = [
+        PrepareTool::Hollow,
+        PrepareTool::Drain,
+        PrepareTool::Supports,
+        PrepareTool::Raft,
+        PrepareTool::Edit,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            PrepareTool::Hollow => "Hollow",
+            PrepareTool::Drain => "Drain holes",
+            PrepareTool::Supports => "Supports",
+            PrepareTool::Raft => "Raft",
+            PrepareTool::Edit => "Edit supports",
+        }
+    }
+    /// What a click on the model means while this tool is open.
+    pub fn tool(self) -> Tool {
+        match self {
+            PrepareTool::Drain => Tool::Drain,
+            PrepareTool::Edit => Tool::Supports,
+            _ => Tool::Select,
+        }
+    }
+}
+
 /// The tool that owns clicks on the model in the Prepare stage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -20,25 +111,6 @@ pub enum Tool {
     Drain,
     /// Click the surface to add a support; click a support to select it.
     Supports,
-}
-
-impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::Select, Tool::Drain, Tool::Supports];
-    pub fn label(self) -> &'static str {
-        match self {
-            Tool::Select => "Select",
-            Tool::Drain => "Drain holes",
-            Tool::Supports => "Edit supports",
-        }
-    }
-    /// What a click does, for the status bar.
-    pub fn hint(self) -> &'static str {
-        match self {
-            Tool::Select => "",
-            Tool::Drain => "Click the model to drill a drain hole · click a hole to remove it · Esc to finish",
-            Tool::Supports => "Click the model to add a support · click a support to select it · Del removes it · Esc to finish",
-        }
-    }
 }
 
 /// A click at world `point` on `o`'s surface (outward unit `normal`) with the drain tool.

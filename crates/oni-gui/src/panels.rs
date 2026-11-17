@@ -340,8 +340,6 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                     } else if let Some(activity) = app.workers.activity() {
                         ui.add(egui::Spinner::new().size(12.0));
                         ui.label(RichText::new(activity).color(theme::MUTED));
-                    } else if app.tool != Tool::Select {
-                        ui.label(RichText::new(app.tool.hint()).color(theme::MUTED));
                     } else if app.editor.has_unsaved_changes() {
                         ui.label(RichText::new("Unsaved changes").color(theme::MUTED));
                     }
@@ -351,23 +349,126 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The left panel: the tools of the current stage.
+/// The left side: a rail of tool icons for the stage, and the panel of the tool that is open.
+/// One tool at a time, so a panel is short enough to take in without scrolling.
 pub fn tools(app: &mut App, ui: &mut egui::Ui) {
-    if app.prefs.left_collapsed {
-        return folded(
-            app,
-            ui,
-            egui::Panel::left("tools-folded"),
-            icon::CARET_DOUBLE_RIGHT,
-            "Tools and settings",
-            true,
-            |_, _| {},
-        );
+    use crate::tools::{LayoutTool as L, PrepareTool as P};
+    // (icon, name, chosen, what choosing it does)
+    let entries: Vec<(&str, &str, bool, Act)> = match app.stage {
+        Stage::Layout => L::ALL
+            .into_iter()
+            .map(|t| {
+                let icon = match t {
+                    L::Plate => icon::TOOL_PLATE,
+                    L::Move => icon::TOOL_MOVE,
+                    L::Rotate => icon::TOOL_ROTATE,
+                    L::Scale => icon::TOOL_SCALE,
+                    L::Orient => icon::ORIENT,
+                };
+                (icon, t.label(), app.layout_tool == t, Act::LayoutTool(t))
+            })
+            .collect(),
+        Stage::Prepare => P::ALL
+            .into_iter()
+            .map(|t| {
+                let icon = match t {
+                    P::Hollow => icon::TOOL_HOLLOW,
+                    P::Drain => icon::TOOL_DRAIN,
+                    P::Supports => icon::TOOL_SUPPORTS,
+                    P::Raft => icon::TOOL_RAFT,
+                    P::Edit => icon::TOOL_EDIT,
+                };
+                (icon, t.label(), app.prepare_tool == t, Act::PrepareTool(t))
+            })
+            .collect(),
+        Stage::Export => Vec::new(),
+    };
+    let folded = app.prefs.left_collapsed;
+    let title = entries
+        .iter()
+        .find(|e| e.2)
+        .map_or("Export", |e| e.1)
+        .to_string();
+    if !entries.is_empty() || folded {
+        egui::Panel::left("tool-rail")
+            .exact_size(52.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(6, 10)),
+            )
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (icon, name, on, act) in entries {
+                        // With the panel folded away no tool reads as open.
+                        let lit = on && !folded;
+                        let text = RichText::new(icon).size(20.0);
+                        let button = egui::Button::new(if lit {
+                            text.color(theme::ON_ACCENT)
+                        } else {
+                            text
+                        })
+                        .fill(if lit {
+                            theme::ACCENT
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .min_size(egui::vec2(40.0, 40.0));
+                        if ui.add(button).on_hover_text(name).clicked() {
+                            app.acts.push(act);
+                        }
+                    }
+                    if folded {
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(icon::CARET_DOUBLE_RIGHT)
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .min_size(egui::vec2(40.0, 28.0)),
+                            )
+                            .on_hover_text("Open the panel")
+                            .clicked()
+                        {
+                            let mut prefs = app.prefs;
+                            prefs.left_collapsed = false;
+                            app.acts.push(Act::SetPrefs(prefs));
+                        }
+                    }
+                });
+            });
     }
-    egui::Panel::left("tools")
-        .min_size(300.0)
-        .default_size(320.0)
+    if folded {
+        return;
+    }
+    egui::Panel::left("tool-panel")
+        .min_size(250.0)
+        .default_size(290.0)
+        .max_size(380.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::CARD)
+                .inner_margin(egui::Margin::symmetric(14, 10)),
+        )
         .show(ui, |ui| {
-            fold_button(app, ui, icon::CARET_DOUBLE_LEFT, true);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(16.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(icon::CARET_DOUBLE_LEFT)
+                                .fill(egui::Color32::TRANSPARENT),
+                        )
+                        .on_hover_text("Fold this panel away. Tab hides everything but the view.")
+                        .clicked()
+                    {
+                        let mut prefs = app.prefs;
+                        prefs.left_collapsed = true;
+                        app.acts.push(Act::SetPrefs(prefs));
+                    }
+                });
+            });
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match app.stage {
@@ -395,6 +496,7 @@ impl Edit {
 }
 
 /// Three numeric fields in a row.
+/// Three rows of a form, one per axis, each named in its gizmo colour. Returns which changed.
 fn xyz(
     ui: &mut egui::Ui,
     v: &mut [f32; 3],
@@ -403,19 +505,23 @@ fn xyz(
     edit: &mut Edit,
 ) -> [bool; 3] {
     let mut which = [false; 3];
-    ui.horizontal(|ui| {
-        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-            let r = ui.add(
-                egui::DragValue::new(&mut v[i])
-                    .speed(speed)
-                    .prefix(format!("{axis} "))
-                    .suffix(suffix)
-                    .max_decimals(2),
-            );
-            which[i] = r.changed();
-            edit.note(&r);
-        }
-    });
+    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+        let [r, g, b] = crate::gizmo::AXIS_COLORS[i].map(|c| (c * 255.0) as u8);
+        ui.label(
+            RichText::new(*axis)
+                .color(egui::Color32::from_rgb(r, g, b))
+                .strong(),
+        );
+        let r = ui.add(
+            egui::DragValue::new(&mut v[i])
+                .speed(speed)
+                .suffix(suffix)
+                .max_decimals(2),
+        );
+        which[i] = r.changed();
+        edit.note(&r);
+        ui.end_row();
+    }
     which
 }
 
@@ -426,50 +532,44 @@ fn selected(app: &App) -> Option<&oni_scene::Object> {
 }
 
 fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
-    section(ui, "Plate");
-    ui.horizontal(|ui| {
-        if ui.button(format!("{} Add model…", icon::ADD)).clicked() {
-            app.acts.push(Act::AddModelDialog);
-        }
-        ui.menu_button(format!("{} Add shape", icon::SHAPE), |ui| {
-            for p in Primitive::ALL {
-                if ui.button(p.label()).clicked() {
-                    app.acts.push(Act::AddPrimitive(p));
-                    ui.close();
+    use crate::tools::LayoutTool as L;
+    let tool = app.layout_tool;
+    if tool == L::Plate {
+        ui.horizontal(|ui| {
+            if ui.button(format!("{} Add model…", icon::ADD)).clicked() {
+                app.acts.push(Act::AddModelDialog);
+            }
+            ui.menu_button(format!("{} Add shape", icon::SHAPE), |ui| {
+                for p in Primitive::ALL {
+                    if ui.button(p.label()).clicked() {
+                        app.acts.push(Act::AddPrimitive(p));
+                        ui.close();
+                    }
                 }
-            }
+            });
         });
-    });
-    if ui
-        .button(format!("{} Arrange", icon::ARRANGE))
-        .on_hover_text("Lay the unlocked objects out on the plate so nothing overlaps")
-        .clicked()
-    {
-        app.acts.push(Act::Arrange);
-    }
-
-    section(ui, "Transform");
-    ui.horizontal(|ui| {
-        for mode in crate::gizmo::Mode::ALL {
-            let key = format!("{:?}", mode.key());
-            if ui
-                .selectable_label(app.gizmo_mode == mode, mode.label())
-                .on_hover_text(format!(
-                    "Drag the handles on the model to {} it ({key})",
-                    mode.label().to_lowercase()
-                ))
-                .clicked()
-            {
-                app.gizmo_mode = mode;
-            }
+        if ui
+            .button(format!("{} Arrange", icon::ARRANGE))
+            .on_hover_text("Lay the unlocked objects out on the plate so nothing overlaps")
+            .clicked()
+        {
+            app.acts.push(Act::Arrange);
         }
-    });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Drop model files on the window to add them.")
+                .color(theme::MUTED)
+                .small(),
+        );
+        return;
+    }
     let Some(o) = selected(app) else {
-        ui.label(RichText::new("Select an object to move, rotate or scale it.").weak());
+        ui.add_space(8.0);
+        ui.label(RichText::new("Select an object first.").color(theme::MUTED));
         return;
     };
     let (id, locked, scale_locked) = (o.id(), o.locked(), o.scale_locked());
-    let (clean, base) = (o.asset().health.is_clean(), o.asset().size_mm);
+    let base = o.asset().size_mm;
     let protected = o.protected_side();
     let before = o.placement();
     let mut p = before;
@@ -479,45 +579,38 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
     if locked {
         ui.label(RichText::new(format!("{} Locked", icon::LOCK)).color(theme::WARN));
     }
-    ui.add_enabled_ui(!locked, |ui| {
-        form(ui, "transform", |ui| {
-            ui.label("Position")
-                .on_hover_text("Where the object sits on the plate (mm)");
-            xyz(ui, &mut p.pos_mm, 0.2, " mm", &mut edit);
-            ui.end_row();
-
-            ui.label("Rotation")
-                .on_hover_text("Rotation about the object's centre (degrees)");
-            xyz(ui, &mut p.rot_deg, 0.5, "°", &mut edit);
-            ui.end_row();
-
-            ui.label("Size")
-                .on_hover_text("Size along the object's own axes (mm)");
-            let sized = xyz(ui, &mut size, 0.1, " mm", &mut edit);
-            ui.end_row();
-
-            ui.label("Scale")
-                .on_hover_text("Percent of the imported size");
-            let old = p.scale_pct;
-            let mut scaled = [false; 3];
-            ui.horizontal(|ui| {
-                scaled = xyz(ui, &mut p.scale_pct, 0.5, " %", &mut edit);
-                let link = if scale_locked {
-                    icon::LINK
-                } else {
-                    icon::LINK_BREAK
-                };
-                if ui
-                    .small_button(link)
-                    .on_hover_text("Keep the proportions: scale all three axes together")
-                    .clicked()
-                {
-                    app.acts
-                        .push(Act::Cmd(Command::SetScaleLocked(id, !scale_locked)));
-                }
+    ui.add_enabled_ui(!locked, |ui| match tool {
+        L::Move => {
+            section(ui, "Position");
+            form(ui, "move", |ui| {
+                xyz(ui, &mut p.pos_mm, 0.2, " mm", &mut edit);
             });
-            ui.end_row();
-
+        }
+        L::Rotate => {
+            section(ui, "Rotation");
+            form(ui, "rotate", |ui| {
+                xyz(ui, &mut p.rot_deg, 0.5, "°", &mut edit);
+            });
+        }
+        L::Scale => {
+            let old = p.scale_pct;
+            let (mut sized, mut scaled) = ([false; 3], [false; 3]);
+            section(ui, "Size");
+            form(ui, "size", |ui| {
+                sized = xyz(ui, &mut size, 0.1, " mm", &mut edit);
+            });
+            section(ui, "Scale");
+            form(ui, "scale", |ui| {
+                scaled = xyz(ui, &mut p.scale_pct, 0.5, " %", &mut edit);
+            });
+            let mut linked = scale_locked;
+            if ui
+                .checkbox(&mut linked, format!("{} Keep proportions", icon::LINK))
+                .on_hover_text("Scale all three axes together")
+                .changed()
+            {
+                app.acts.push(Act::Cmd(Command::SetScaleLocked(id, linked)));
+            }
             // A size edit is a scale edit expressed in millimetres.
             for i in 0..3 {
                 if sized[i] && base[i] > 1e-6 {
@@ -536,7 +629,8 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
-        });
+        }
+        L::Plate | L::Orient => {}
     });
     // A drag is one undo step: open a transaction when it starts, close it when it ends.
     if edit.drag_started {
@@ -549,15 +643,19 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
         app.acts.push(Act::Commit);
     }
 
-    ui.add_space(4.0);
+    if !matches!(tool, L::Rotate | L::Scale | L::Orient) {
+        return;
+    }
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                !locked,
-                egui::Button::new(format!("{} Auto-orient", icon::ORIENT)),
-            )
-            .on_hover_text("Rotate to the orientation that needs the least support")
-            .clicked()
+        if tool == L::Orient
+            && ui
+                .add_enabled(
+                    !locked,
+                    egui::Button::new(format!("{} Auto-orient", icon::ORIENT)),
+                )
+                .on_hover_text("Rotate to the orientation that needs the least support")
+                .clicked()
         {
             app.acts.push(Act::Orient(id));
         }
@@ -574,6 +672,9 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
+    if tool != L::Orient {
+        return;
+    }
     section(ui, "Side to keep clean");
     match protected {
         None => {
@@ -640,22 +741,12 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
             app.acts.push(Act::Cmd(Command::SetProtectedSide(id, None)));
         }
     });
-    if !clean {
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!("{} This mesh has holes or bad edges.", icon::WARN))
-                .color(theme::WARN),
-        );
-        if ui.button(format!("{} Repair", icon::REPAIR)).clicked() {
-            app.acts.push(Act::Repair(id));
-        }
-    }
 }
 
 fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
     let Some(o) = selected(app) else {
-        section(ui, "Prepare");
-        ui.label(RichText::new("Select an object to hollow or support it.").weak());
+        ui.add_space(8.0);
+        ui.label(RichText::new("Select an object first.").color(theme::MUTED));
         return;
     };
     let id = o.id();
@@ -679,175 +770,180 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
     let manual = o.support_edits().added.len();
     let suppressed = o.support_edits().removed.len();
 
-    section(ui, "Tool");
-    ui.horizontal(|ui| {
-        for tool in Tool::ALL {
-            if ui
-                .selectable_label(app.tool == tool, tool.label())
-                .clicked()
-            {
-                app.acts.push(Act::SetTool(tool));
-            }
-        }
-    });
-    if app.tool != Tool::Select {
-        ui.label(RichText::new(app.tool.hint()).weak().small());
-    }
+    use crate::tools::PrepareTool as P;
+    let tool = app.prepare_tool;
 
-    section(ui, "Hollow");
-    form(ui, "hollow", |ui| {
-        ui.label("Wall").on_hover_text(
-            "Wall thickness. Thinner saves resin and peel force; too thin cracks or bows.",
-        );
-        let r = ui.add(
-            egui::DragValue::new(&mut app.wall_mm)
-                .speed(0.05)
-                .range(0.4..=10.0)
-                .suffix(" mm"),
-        );
-        // Changing the wall of an already hollow object re-hollows it once the edit ends.
-        if wall.is_some() && (r.drag_stopped() || (r.changed() && !r.dragged())) {
-            app.acts
-                .push(Act::Cmd(Command::SetHollow(id, Some(app.wall_mm))));
-        }
-        ui.end_row();
-    });
-    ui.horizontal(|ui| {
-        if wall.is_none() {
-            if ui.button("Hollow").clicked() {
+    if tool == P::Hollow {
+        form(ui, "hollow", |ui| {
+            ui.label("Wall").on_hover_text(
+                "Wall thickness. Thinner saves resin and peel force; too thin cracks or bows.",
+            );
+            let r = ui.add(
+                egui::DragValue::new(&mut app.wall_mm)
+                    .speed(0.05)
+                    .range(0.4..=10.0)
+                    .suffix(" mm"),
+            );
+            // Changing the wall of an already hollow object re-hollows it once the edit ends.
+            if wall.is_some() && (r.drag_stopped() || (r.changed() && !r.dragged())) {
                 app.acts
                     .push(Act::Cmd(Command::SetHollow(id, Some(app.wall_mm))));
             }
-        } else if ui.button("Make solid").clicked() {
-            app.acts.push(Act::Cmd(Command::SetHollow(id, None)));
-        }
-        match hollow {
-            HollowState::Solid => {}
-            HollowState::Pending => {
-                ui.add(egui::Spinner::new().size(12.0));
-                ui.label("Hollowing…");
+            ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            if wall.is_none() {
+                if ui.button("Hollow").clicked() {
+                    app.acts
+                        .push(Act::Cmd(Command::SetHollow(id, Some(app.wall_mm))));
+                }
+            } else if ui.button("Make solid").clicked() {
+                app.acts.push(Act::Cmd(Command::SetHollow(id, None)));
             }
-            HollowState::TooThin => {
-                ui.label(RichText::new("Too thin to hollow at this wall").color(theme::WARN));
-            }
-            HollowState::Hollow { under_resolved } => {
-                ui.label(RichText::new(format!("{} Hollow", icon::OK)).color(theme::OK));
-                if under_resolved {
-                    ui.label(RichText::new("(coarse inner surface)").weak());
+            match hollow {
+                HollowState::Solid => {}
+                HollowState::Pending => {
+                    ui.add(egui::Spinner::new().size(12.0));
+                    ui.label("Hollowing…");
+                }
+                HollowState::TooThin => {
+                    ui.label(RichText::new("Too thin to hollow at this wall").color(theme::WARN));
+                }
+                HollowState::Hollow { under_resolved } => {
+                    ui.label(RichText::new(format!("{} Hollow", icon::OK)).color(theme::OK));
+                    if under_resolved {
+                        ui.label(RichText::new("(coarse inner surface)").weak());
+                    }
                 }
             }
-        }
-    });
-
-    if wall.is_some() {
-        let infill = o_infill;
-        let mut on = infill.is_some();
-        let mut v = infill.unwrap_or_default();
-        form(ui, "infill", |ui| {
-            ui.label("Infill").on_hover_text(
-                "A lattice of struts inside the cavity that braces the thin shell. It also raises \
-                 the area of every layer, and with it the peel force, so keep it sparse.",
-            );
-            ui.checkbox(&mut on, "");
-            ui.end_row();
-            if on {
-                number(
-                    ui,
-                    "Cell",
-                    "Distance between neighbouring struts.",
-                    &mut v.cell_mm,
-                    2.0..=30.0,
-                    " mm",
-                );
-                number(
-                    ui,
-                    "Strut",
-                    "Thickness of a strut.",
-                    &mut v.strut_mm,
-                    0.3..=5.0,
-                    " mm",
-                );
-                ui.label("");
-                ui.label(
-                    RichText::new(format!(
-                        "about {:.0}% of the cavity solid",
-                        v.solid_fraction() * 100.0
-                    ))
-                    .weak(),
-                );
-                ui.end_row();
-            }
         });
-        let wanted = on.then_some(v);
-        if wanted != infill {
-            app.acts.push(Act::Cmd(Command::SetInfill(id, wanted)));
+
+        if wall.is_some() {
+            let infill = o_infill;
+            let mut on = infill.is_some();
+            let mut v = infill.unwrap_or_default();
+            form(ui, "infill", |ui| {
+                ui.label("Infill").on_hover_text(
+                    "A lattice of struts inside the cavity that braces the thin shell. It also raises \
+                     the area of every layer, and with it the peel force, so keep it sparse.",
+                );
+                ui.checkbox(&mut on, "");
+                ui.end_row();
+                if on {
+                    number(
+                        ui,
+                        "Cell",
+                        "Distance between neighbouring struts.",
+                        &mut v.cell_mm,
+                        2.0..=30.0,
+                        " mm",
+                    );
+                    number(
+                        ui,
+                        "Strut",
+                        "Thickness of a strut.",
+                        &mut v.strut_mm,
+                        0.3..=5.0,
+                        " mm",
+                    );
+                    ui.label("");
+                    ui.label(
+                        RichText::new(format!(
+                            "about {:.0}% of the cavity solid",
+                            v.solid_fraction() * 100.0
+                        ))
+                        .weak(),
+                    );
+                    ui.end_row();
+                }
+            });
+            let wanted = on.then_some(v);
+            if wanted != infill {
+                app.acts.push(Act::Cmd(Command::SetInfill(id, wanted)));
+            }
         }
     }
 
-    section(ui, "Drain holes");
-    form(ui, "drain", |ui| {
-        ui.label("Diameter")
-            .on_hover_text("Diameter of newly drilled holes. 2 to 4 mm drains most resins.");
-        ui.add(
-            egui::DragValue::new(&mut app.drain_diameter_mm)
-                .speed(0.05)
-                .range(0.5..=15.0)
-                .suffix(" mm"),
+    if tool == P::Drain {
+        ui.label(
+            RichText::new("Click the model to drill a hole. Click a hole to remove it.")
+                .color(theme::MUTED)
+                .small(),
         );
-        ui.end_row();
-    });
-    ui.horizontal(|ui| {
-        ui.label(format!("{holes} hole(s)"));
-        if app.tool != Tool::Drain && ui.button("Place holes").clicked() {
-            app.acts.push(Act::SetTool(Tool::Drain));
-        }
-        if holes > 0 && ui.button("Remove all").clicked() {
-            app.acts.push(Act::Begin);
-            for i in (0..holes).rev() {
-                app.acts.push(Act::Cmd(Command::RemoveDrainHole(id, i)));
+        form(ui, "drain", |ui| {
+            ui.label("Diameter")
+                .on_hover_text("Diameter of newly drilled holes. 2 to 4 mm drains most resins.");
+            ui.add(
+                egui::DragValue::new(&mut app.drain_diameter_mm)
+                    .speed(0.05)
+                    .range(0.5..=15.0)
+                    .suffix(" mm"),
+            );
+            ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            ui.label(format!("{holes} hole(s)"));
+            if holes > 0 && ui.button("Remove all").clicked() {
+                app.acts.push(Act::Begin);
+                for i in (0..holes).rev() {
+                    app.acts.push(Act::Cmd(Command::RemoveDrainHole(id, i)));
+                }
+                app.acts.push(Act::Commit);
             }
-            app.acts.push(Act::Commit);
-        }
-    });
+        });
+    }
 
-    section(ui, "Supports");
     let mut c = cfg;
-    form(ui, "supports", |ui| {
-        ui.label("Overhang").on_hover_text(
-            "Faces shallower than this from horizontal get supports. Higher supports more.",
+    if tool == P::Supports {
+        form(ui, "supports", |ui| {
+            ui.label("Overhang").on_hover_text(
+                "Faces shallower than this from horizontal get supports. Higher supports more.",
+            );
+            ui.add(
+                egui::DragValue::new(&mut c.overhang_angle_deg)
+                    .speed(0.5)
+                    .range(10.0..=80.0)
+                    .suffix("°"),
+            );
+            ui.end_row();
+            ui.label("Spacing")
+                .on_hover_text("Distance between supports on an overhang. Smaller is denser.");
+            ui.add(
+                egui::DragValue::new(&mut c.point_spacing_mm)
+                    .speed(0.05)
+                    .range(0.5..=10.0)
+                    .suffix(" mm"),
+            );
+            ui.end_row();
+            ui.label("Lift")
+                .on_hover_text("How far the object floats above the plate on its supports.");
+            ui.add(
+                egui::DragValue::new(&mut c.lift_mm)
+                    .speed(0.1)
+                    .range(0.0..=30.0)
+                    .suffix(" mm"),
+            );
+            ui.end_row();
+        });
+        egui::CollapsingHeader::new("Tips, pillars and bracing")
+            .id_salt("support-advanced")
+            .show(ui, |ui| support_details(ui, &mut c));
+    }
+    if tool == P::Raft {
+        raft_settings(ui, &mut c);
+    }
+    if !matches!(tool, P::Supports | P::Raft | P::Edit) {
+        return;
+    }
+    if tool == P::Edit {
+        ui.label(
+            RichText::new(
+                "Click the model to add a support. Click a support to select it; Del removes it.",
+            )
+            .color(theme::MUTED)
+            .small(),
         );
-        ui.add(
-            egui::DragValue::new(&mut c.overhang_angle_deg)
-                .speed(0.5)
-                .range(10.0..=80.0)
-                .suffix("°"),
-        );
-        ui.end_row();
-        ui.label("Spacing")
-            .on_hover_text("Distance between supports on an overhang. Smaller is denser.");
-        ui.add(
-            egui::DragValue::new(&mut c.point_spacing_mm)
-                .speed(0.05)
-                .range(0.5..=10.0)
-                .suffix(" mm"),
-        );
-        ui.end_row();
-        ui.label("Lift")
-            .on_hover_text("How far the object floats above the plate on its supports.");
-        ui.add(
-            egui::DragValue::new(&mut c.lift_mm)
-                .speed(0.1)
-                .range(0.0..=30.0)
-                .suffix(" mm"),
-        );
-        ui.end_row();
-    });
-    egui::CollapsingHeader::new("Raft")
-        .id_salt("raft")
-        .show(ui, |ui| raft_settings(ui, &mut c));
-    egui::CollapsingHeader::new("Tips, pillars and bracing")
-        .id_salt("support-advanced")
-        .show(ui, |ui| support_details(ui, &mut c));
+    }
     if c != cfg {
         app.acts.push(Act::Cmd(Command::SetSupportConfig(id, c)));
     }
@@ -855,9 +951,6 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         let label = if on { "Regenerate" } else { "Generate" };
         if ui.button(label).clicked() {
             app.acts.push(Act::Generate(id));
-        }
-        if app.tool != Tool::Supports && ui.button("Edit by hand").clicked() {
-            app.acts.push(Act::SetTool(Tool::Supports));
         }
         if on && ui.button("Clear").clicked() {
             app.acts.push(Act::Cmd(Command::ClearSupports(id)));
@@ -1621,21 +1714,29 @@ fn folded(
     left: bool,
     more: impl FnOnce(&mut App, &mut egui::Ui),
 ) {
-    panel.exact_size(28.0).resizable(false).show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space(4.0);
-            if ui.small_button(open_icon).on_hover_text(hint).clicked() {
-                let mut prefs = app.prefs;
-                if left {
-                    prefs.left_collapsed = false;
-                } else {
-                    prefs.right_collapsed = false;
+    panel
+        .exact_size(44.0)
+        .resizable(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::PANEL)
+                .inner_margin(egui::Margin::symmetric(4, 10)),
+        )
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                if ui.small_button(open_icon).on_hover_text(hint).clicked() {
+                    let mut prefs = app.prefs;
+                    if left {
+                        prefs.left_collapsed = false;
+                    } else {
+                        prefs.right_collapsed = false;
+                    }
+                    app.acts.push(Act::SetPrefs(prefs));
                 }
-                app.acts.push(Act::SetPrefs(prefs));
-            }
-            more(app, ui);
+                more(app, ui);
+            });
         });
-    });
 }
 
 /// The button at the top of an open sidebar that folds it away.
@@ -1691,8 +1792,13 @@ pub fn plate(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     egui::Panel::right("plate")
-        .min_size(240.0)
-        .default_size(270.0)
+        .min_size(260.0)
+        .default_size(320.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::CARD)
+                .inner_margin(egui::Margin::symmetric(14, 10)),
+        )
         .show(ui, |ui| {
             fold_button(app, ui, icon::CARET_DOUBLE_RIGHT, false);
             section(ui, "Objects");
@@ -1745,7 +1851,14 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
                         }
                         return;
                     }
-                    let row = ui.selectable_label(selection == Some(id), &name);
+                    let shown = if name.chars().count() > 22 {
+                        format!("{}…", name.chars().take(21).collect::<String>())
+                    } else {
+                        name.clone()
+                    };
+                    let row = ui
+                        .selectable_label(selection == Some(id), format!("{} {shown}", icon::SHAPE))
+                        .on_hover_text(format!("{name}\nDouble-click to rename"));
                     if row.clicked() {
                         app.acts.push(Act::Select(Some(id)));
                     }
@@ -1778,9 +1891,21 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
                         {
                             app.acts.push(Act::Cmd(Command::SetLocked(id, !locked)));
                         }
-                        if !clean {
-                            ui.label(RichText::new(icon::WARN).color(theme::WARN))
-                                .on_hover_text("The mesh has defects. Repair is in Layout.");
+                        if !clean
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(icon::REPAIR).color(theme::WARN),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(
+                                    "This mesh has holes or bad edges and may slice wrong. \
+                                     Click to repair it.",
+                                )
+                                .clicked()
+                        {
+                            app.acts.push(Act::Repair(id));
                         }
                         if busy {
                             ui.add(egui::Spinner::new().size(11.0));

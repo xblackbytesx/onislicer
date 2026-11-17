@@ -19,7 +19,7 @@ const RING_SEGMENTS: usize = 64;
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 // X, Y, Z in vermilion, bluish green and sky blue: the usual red, green, blue order, shifted to
 // hues that stay apart for red-green colour blindness.
-const COLORS: [[f32; 3]; 3] = [[0.95, 0.45, 0.20], [0.20, 0.78, 0.60], [0.40, 0.70, 1.0]];
+pub const AXIS_COLORS: [[f32; 3]; 3] = [[0.95, 0.45, 0.20], [0.20, 0.78, 0.60], [0.40, 0.70, 1.0]];
 const HOT: [f32; 3] = [1.0, 0.90, 0.30];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,13 +31,6 @@ pub enum Mode {
 
 impl Mode {
     pub const ALL: [Mode; 3] = [Mode::Move, Mode::Rotate, Mode::Scale];
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::Move => "Move",
-            Mode::Rotate => "Rotate",
-            Mode::Scale => "Scale",
-        }
-    }
     /// The key that selects it (the letters PrusaSlicer and its relatives use).
     pub fn key(self) -> egui::Key {
         match self {
@@ -210,7 +203,11 @@ impl Gizmo {
             });
         };
         for axis in 0..3 {
-            let color = if hot == Some(axis) { HOT } else { COLORS[axis] };
+            let color = if hot == Some(axis) {
+                HOT
+            } else {
+                AXIS_COLORS[axis]
+            };
             let line = self.handle(axis);
             for pair in line.windows(2) {
                 seg(pair[0], pair[1], color);

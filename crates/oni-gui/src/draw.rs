@@ -83,21 +83,6 @@ fn plate(out: &mut Vec<LineVertex>, size: Vec3, volume: Option<bool>, near_ceili
     ] {
         line(out, a, b, view::GRID_EDGE);
     }
-    // Front of the printer: a chevron just outside the near edge, pointing at the plate.
-    let (mid, w) = (size.x * 0.5, (size.x * 0.06).clamp(4.0, 14.0));
-    let tip = Vec3::new(mid, -3.0, 0.0);
-    line(
-        out,
-        Vec3::new(mid - w, -3.0 - w * 0.6, 0.0),
-        tip,
-        view::FRONT,
-    );
-    line(
-        out,
-        tip,
-        Vec3::new(mid + w, -3.0 - w * 0.6, 0.0),
-        view::FRONT,
-    );
     // The simulator shows the plate alone: the volume above it means nothing upside-down.
     let Some(over_height) = volume else { return };
     if !near_ceiling {
@@ -254,7 +239,14 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         if selected && app.tool == Tool::Supports && !simulating {
             let chosen = app.selected_support().map(|(_, info)| info.tip.contact);
             if let Some(b) = o.supports() {
-                for tip in b.structure.tips.iter().take(MAX_MARKERS * 4) {
+                let cut = app.clip_mm.unwrap_or(f32::MAX);
+                for tip in b
+                    .structure
+                    .tips
+                    .iter()
+                    .filter(|t| t.contact.z <= cut)
+                    .take(MAX_MARKERS * 4)
+                {
                     let is_chosen = chosen == Some(tip.contact);
                     f.draws.push(Draw {
                         geometry: Geometry::Mesh(app.marker.clone()),
@@ -305,13 +297,21 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         });
     }
     let shown = if simulating { 0 } else { MAX_MARKERS };
+    let cut = app.clip_mm.unwrap_or(f32::MAX);
     for (i, issue) in app.issues().iter().enumerate().take(shown) {
         let focused = app.focused_issue == Some(i);
+        // A marker above the cut would float over the cross-section.
+        if issue.pos.z > cut {
+            continue;
+        }
         match issue.kind {
+            // Points the supports could not reach matter while working on supports; anywhere
+            // else dozens of them only hide the model.
+            IssueKind::Unreached if !(focused || app.stage == Stage::Prepare) => {}
             IssueKind::Unreached => f.draws.push(Draw {
                 geometry: Geometry::Mesh(app.marker.clone()),
                 transform: Mat4::from_translation(issue.pos)
-                    * Mat4::from_scale(Vec3::splat(2.0 * MARKER_MM)),
+                    * Mat4::from_scale(Vec3::splat(1.3 * MARKER_MM)),
                 color: if focused {
                     view::ISLAND_FOCUS
                 } else {
@@ -333,6 +333,10 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                 },
                 shading: Shading::Marker,
             }),
+            // A box per void on a model with several is a cage around it: only the one being
+            // looked at is drawn, or all of them while the drain tool is open to deal with them.
+            IssueKind::Trap { .. } | IssueKind::Cup { .. }
+                if !(focused || app.tool == Tool::Drain) => {}
             IssueKind::Trap { .. } | IssueKind::Cup { .. } => {
                 let color = match (issue.kind, focused) {
                     (_, true) => view::ISLAND_FOCUS,
