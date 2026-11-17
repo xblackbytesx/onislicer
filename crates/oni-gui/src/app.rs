@@ -1948,7 +1948,14 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        // A dialog owns the keyboard while it is open: Esc closes it, and nothing behind it
+        // should also hear the key.
+        let dialog = self.show_settings
+            || self.library.open
+            || self.show_prefs
+            || self.pending.is_some()
+            || self.slice_concerns.is_some();
+        if ctx.egui_wants_keyboard_input() || dialog {
             return;
         }
         let selection = self.editor.selection();

@@ -73,19 +73,61 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     if !app.show_settings {
         return;
     }
-    let mut open = true;
-    // Below the top bar, never taller than the window: the body scrolls when it has to.
-    let screen = ctx.content_rect();
-    egui::Window::new("Print settings")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(380.0)
-        .default_pos([screen.center().x - 190.0, screen.top() + 56.0])
-        .max_height((screen.height() - 120.0).max(240.0))
-        .vscroll(true)
-        .show(ctx, |ui| body(app, ui));
-    app.show_settings = open;
+    let close = theme::dialog(
+        ctx,
+        app,
+        theme::Dialog {
+            id: "print-settings",
+            title: "Print settings",
+            width: 440.0,
+            body: theme::DialogBody::Scroll,
+        },
+        body,
+        footer,
+    );
+    if close {
+        app.show_settings = false;
+    }
+}
+
+/// Back to the original (when there is one to go back to), and Done.
+fn footer(app: &mut App, ui: &mut egui::Ui) {
+    if let Ok(job) = app.job() {
+        let mine = job.row.source == ProfileSource::User;
+        // Under a row of the user's on a shipped resin lies the original; a resin of the
+        // user's own has nothing underneath, so there a row can only be removed while
+        // another remains.
+        let has_original = job
+            .resin
+            .rows
+            .iter()
+            .any(|r| r.source != ProfileSource::User);
+        let (label, hint) = if has_original {
+            (
+                "Back to the original",
+                "Remove your settings for this resin, printer and layer height",
+            )
+        } else {
+            (
+                "Remove this layer height",
+                "Remove these settings; the resin keeps its other layer heights",
+            )
+        };
+        if mine
+            && (has_original || job.resin.rows.len() > 1)
+            && ui.button(label).on_hover_text(hint).clicked()
+        {
+            app.acts.push(Act::ResetSettings);
+        }
+    }
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if theme::accent_button(ui, "Done")
+            .on_hover_text("Every change is saved as you make it")
+            .clicked()
+        {
+            app.show_settings = false;
+        }
+    });
 }
 
 fn body(app: &mut App, ui: &mut egui::Ui) {
@@ -317,28 +359,4 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
             app.acts.push(Act::SaveSettings(copy, Provenance::Unknown));
         }
     });
-    // Under a row of the user's on a shipped resin lies the original; a resin of the user's
-    // own has nothing underneath, so there a row can only be removed while another remains.
-    let has_original = job
-        .resin
-        .rows
-        .iter()
-        .any(|r| r.source != ProfileSource::User);
-    let (label, hint) = if has_original {
-        (
-            "Back to the original",
-            "Remove your settings for this resin, printer and layer height",
-        )
-    } else {
-        (
-            "Remove this layer height",
-            "Remove these settings; the resin keeps its other layer heights",
-        )
-    };
-    if mine
-        && (has_original || job.resin.rows.len() > 1)
-        && ui.button(label).on_hover_text(hint).clicked()
-    {
-        app.acts.push(Act::ResetSettings);
-    }
 }

@@ -1374,8 +1374,16 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   - **Overlays belong to the tool that uses them**: the gizmo shows only with Move, Rotate or
     Scale open; the protected-side arrow only with Orient, and short, just off the surface. Drain
     rings above the cut are not drawn, like the issue markers.
-  Still to do: viewport shading and a selection outline; the windows as dialogs with fixed
-  footers. The sandbox has no GPU and no software renderer, so the owner's
+  - **Every window is a `theme::dialog`** (Print settings, Printers and resins, Preferences,
+    Unsaved changes, Before you slice): a card over a dimmed window, title and close button,
+    a body that scrolls (`DialogBody::Scroll`) or hands its full height to columns that
+    scroll themselves (`Fill`, the Library), and a footer on the panel tone that never
+    scrolls away. The main action is `theme::accent_button` on the right; a secondary or
+    destructive one on the left. Never taller than the window; Esc, the close button and a
+    click outside close it, and the app's own shortcuts are off while one is open. Changes in
+    Settings, Library and Preferences apply at once, so their main action is Done.
+  Still to do: viewport shading and a selection outline (the owner is unsure it will look
+  better; build it as a separate step that can be judged on its own). The sandbox has no GPU and no software renderer, so the owner's
   screenshots are the only way this is checked.
 - **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the view controls in the
   top-right corner are a narrow card: 3D | Layers, the cube, and a row of icon buttons (home,

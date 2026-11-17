@@ -6,7 +6,7 @@
 //! for it, with a way back. Settings rows are edited in the print settings window, not here.
 
 use crate::app::{Act, App};
-use crate::theme::{form, icon, section};
+use crate::theme::{self, form, icon, section};
 use egui::RichText;
 use oni_profiles::{BottleDetails, PeelMode, PrinterProfile, ProfileId, ProfileSource, Resin};
 use oni_types::{FormatId, Mirror};
@@ -51,13 +51,16 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     if !app.library.open {
         return;
     }
-    let mut open = true;
-    egui::Window::new("Printers and resins")
-        .open(&mut open)
-        .collapsible(false)
-        .default_size([920.0, 700.0])
-        .default_pos([120.0, 64.0])
-        .show(ctx, |ui| {
+    let close = theme::dialog(
+        ctx,
+        app,
+        theme::Dialog {
+            id: "library",
+            title: "Printers and resins",
+            width: 960.0,
+            body: theme::DialogBody::Fill,
+        },
+        |app, ui| {
             ui.horizontal(|ui| {
                 for (tab, label) in [(Tab::Resins, "Resins"), (Tab::Printers, "Printers")] {
                     if ui.selectable_label(app.library.tab == tab, label).clicked() {
@@ -65,23 +68,34 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         app.library.new_name.clear();
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button("Import…")
-                        .on_hover_text("Add printers and resins from a profile file")
-                        .clicked()
-                    {
-                        app.acts.push(Act::ImportProfiles);
-                    }
-                });
             });
-            ui.separator();
+            ui.add_space(8.0);
             match app.library.tab {
                 Tab::Resins => resins(app, ui),
                 Tab::Printers => printers(app, ui),
             }
-        });
-    app.library.open = open;
+        },
+        |app, ui| {
+            if ui
+                .button(format!("{} Import…", icon::ADD))
+                .on_hover_text("Add printers and resins from a profile file")
+                .clicked()
+            {
+                app.acts.push(Act::ImportProfiles);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::accent_button(ui, "Done")
+                    .on_hover_text("Every change is saved as you make it")
+                    .clicked()
+                {
+                    app.library.open = false;
+                }
+            });
+        },
+    );
+    if close {
+        app.library.open = false;
+    }
 }
 
 /// Two columns: a list to pick from and the details of the pick.

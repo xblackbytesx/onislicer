@@ -77,7 +77,7 @@ pub mod icon {
         GEAR_SIX as GEAR, GRID_FOUR as ARRANGE, HOUSE as HOME, LINK, LOCK, LOCK_OPEN,
         PENCIL_SIMPLE as TOOL_EDIT, PERSPECTIVE, PLUS as ADD, PRINTER, RESIZE as TOOL_SCALE,
         SQUARES_FOUR as TOOL_PLATE, STACK as LAYERS, STACK_SIMPLE as TOOL_RAFT, TRASH,
-        WARNING as WARN, WRENCH as REPAIR,
+        WARNING as WARN, WRENCH as REPAIR, X as CLOSE,
     };
 }
 
@@ -194,4 +194,144 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Res
         ui.add_sized([ui.available_width(), 36.0], button)
     })
     .inner
+}
+
+/// How a dialog's body uses its height.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DialogBody {
+    /// The body scrolls as a whole when it is taller than the dialog allows.
+    Scroll,
+    /// The body gets the full height and manages it itself (columns that scroll on their own).
+    Fill,
+}
+
+/// What a dialog is: its identity, title, widest width and how its body uses the height.
+pub struct Dialog<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub width: f32,
+    pub body: DialogBody,
+}
+
+/// A dialog: a card over a dimmed window, with a title and close button, a body, and a footer
+/// that stays put whatever the body does, for the dialog's actions. Never taller than the
+/// window. Esc, the close button and a click outside all close it. `width` is the most it is
+/// given; a narrow window gets less. Returns true when it should close.
+pub fn dialog<S>(
+    ctx: &egui::Context,
+    state: &mut S,
+    spec: Dialog,
+    body: impl FnOnce(&mut S, &mut egui::Ui),
+    footer: impl FnOnce(&mut S, &mut egui::Ui),
+) -> bool {
+    let Dialog {
+        id,
+        title,
+        width,
+        body: fill,
+    } = spec;
+    const HEADER: f32 = 52.0;
+    const FOOTER: f32 = 58.0;
+    let screen = ctx.content_rect();
+    let width = width.min(screen.width() - 48.0).max(280.0);
+    let body_max = ((screen.height() - 96.0).max(300.0) - HEADER - FOOTER).max(160.0);
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new(id))
+        .frame(
+            egui::Frame::NONE
+                .fill(CARD)
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .corner_radius(egui::CornerRadius::same(10)),
+        )
+        .backdrop_color(Color32::from_black_alpha(150))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // Header: the title, and a way out.
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: 20,
+                    right: 12,
+                    top: 12,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(title).size(17.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(icon::CLOSE).size(16.0))
+                                        .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_text("Close (Esc)")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+            let line = |ui: &mut egui::Ui| {
+                let y = ui.cursor().top();
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, BORDER));
+            };
+            line(ui);
+            // Body.
+            let pad = egui::Margin::symmetric(20, 14);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                match fill {
+                    DialogBody::Scroll => {
+                        egui::ScrollArea::vertical()
+                            .id_salt((id, "body"))
+                            .max_height(body_max)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    body(state, ui);
+                                });
+                            });
+                    }
+                    DialogBody::Fill => {
+                        ui.allocate_ui(egui::vec2(ui.available_width(), body_max), |ui| {
+                            egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.set_height(body_max - 28.0);
+                                body(state, ui);
+                            });
+                        });
+                    }
+                }
+            });
+            line(ui);
+            // Footer: the dialog's actions, on the panel tone.
+            egui::Frame::NONE
+                .fill(PANEL)
+                .corner_radius(egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 10,
+                    se: 10,
+                })
+                .inner_margin(egui::Margin::symmetric(20, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.horizontal(|ui| footer(state, ui));
+                });
+        });
+    close || modal.should_close()
+}
+
+/// The main action of a dialog's footer: accent fill, dark text.
+pub fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(ON_ACCENT).strong())
+            .fill(ACCENT)
+            .min_size(egui::vec2(88.0, 0.0)),
+    )
 }

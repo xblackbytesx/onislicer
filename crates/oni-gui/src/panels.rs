@@ -1312,24 +1312,33 @@ pub fn unsaved_prompt(app: &mut App, ctx: &egui::Context, now: f64) {
         return;
     }
     let mut answer: Option<Option<bool>> = None; // Some(Some(save)) or Some(None) = cancel
-    let modal = egui::Modal::new(egui::Id::new("unsaved")).show(ctx, |ui| {
-        ui.set_width(380.0);
-        ui.heading("Unsaved changes");
-        ui.label("This project has changes that have not been saved.");
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                answer = Some(Some(true));
-            }
+    let close = theme::dialog(
+        ctx,
+        &mut answer,
+        theme::Dialog {
+            id: "unsaved",
+            title: "Unsaved changes",
+            width: 420.0,
+            body: theme::DialogBody::Scroll,
+        },
+        |_, ui| {
+            ui.label("This project has changes that have not been saved.");
+        },
+        |answer, ui| {
             if ui.button("Discard").clicked() {
-                answer = Some(Some(false));
+                *answer = Some(Some(false));
             }
-            if ui.button("Cancel").clicked() {
-                answer = Some(None);
-            }
-        });
-    });
-    if modal.should_close() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::accent_button(ui, "Save").clicked() {
+                    *answer = Some(Some(true));
+                }
+                if ui.button("Cancel").clicked() {
+                    *answer = Some(None);
+                }
+            });
+        },
+    );
+    if close {
         answer = answer.or(Some(None));
     }
     match answer {
@@ -1419,26 +1428,38 @@ pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
     if !app.show_prefs {
         return;
     }
-    let mut open = true;
     let mut prefs = app.prefs;
-    egui::Window::new("Preferences")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
+    let mut done = false;
+    let close = theme::dialog(
+        ctx,
+        &mut prefs,
+        theme::Dialog {
+            id: "preferences",
+            title: "Preferences",
+            width: 480.0,
+            body: theme::DialogBody::Scroll,
+        },
+        |prefs, ui| {
+            let prefs: &mut crate::app::Prefs = prefs;
             section(ui, "View");
-            ui.checkbox(&mut prefs.invert_orbit_y, "Turn the view the other way when dragging up and down");
+            ui.checkbox(
+                &mut prefs.invert_orbit_y,
+                "Turn the view the other way when dragging up and down",
+            );
             ui.checkbox(&mut prefs.invert_zoom, "Zoom the other way when scrolling");
             section(ui, "Work");
-            ui.checkbox(&mut prefs.auto_check, "Check for islands, traps and suction cups after every change")
-                .on_hover_text(
-                    "Off: the plate is checked when you ask in the Issues panel, and before a slice. \
-                     Worth turning off for very large plates.",
-                );
+            ui.checkbox(
+                &mut prefs.auto_check,
+                "Check for islands, traps and suction cups after every change",
+            )
+            .on_hover_text(
+                "Off: the plate is checked when you ask in the Issues panel, and before a slice. \
+                 Worth turning off for very large plates.",
+            );
             form(ui, "prefs-work", |ui| {
                 ui.label("Auto-orient").on_hover_text(
-                    "How many orientations auto-orient tries. Thorough can take a few seconds on a large model.",
-                );
+                "How many orientations auto-orient tries. Thorough can take a few seconds on a large model.",
+            );
                 use oni_scene::OrientQuality as Q;
                 let name = |q: Q| match q {
                     Q::Fast => "Fast",
@@ -1463,8 +1484,23 @@ pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
                     "Offer the most recent project on an empty plate",
                 ),
             );
-        });
-    app.show_prefs = open;
+        },
+        |_, ui| {
+            ui.label(
+                RichText::new("Changes apply at once.")
+                    .color(theme::MUTED)
+                    .small(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::accent_button(ui, "Done").clicked() {
+                    done = true;
+                }
+            });
+        },
+    );
+    if close || done {
+        app.show_prefs = false;
+    }
     if prefs != app.prefs {
         app.acts.push(Act::SetPrefs(prefs));
     }
@@ -1476,27 +1512,37 @@ pub fn slice_prompt(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let mut answer = None;
-    let modal = egui::Modal::new(egui::Id::new("slice-concerns")).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.heading("Before you slice");
-        for line in &concerns {
-            ui.label(RichText::new(format!("{} {line}", icon::WARN)).color(theme::WARN));
-        }
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Each one is listed under Issues, with a Fix where there is one.").weak(),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                answer = Some(Act::CancelSlice);
+    let close = theme::dialog(
+        ctx,
+        &mut answer,
+        theme::Dialog {
+            id: "slice-concerns",
+            title: "Before you slice",
+            width: 480.0,
+            body: theme::DialogBody::Scroll,
+        },
+        |_, ui| {
+            for line in &concerns {
+                ui.label(RichText::new(format!("{} {line}", icon::WARN)).color(theme::WARN));
             }
-            if ui.button("Slice anyway").clicked() {
-                answer = Some(Act::SliceAnyway);
-            }
-        });
-    });
-    if modal.should_close() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Each one is listed under Issues, with a Fix where there is one.")
+                    .color(theme::MUTED),
+            );
+        },
+        |answer, ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::accent_button(ui, "Slice anyway").clicked() {
+                    *answer = Some(Act::SliceAnyway);
+                }
+                if ui.button("Cancel").clicked() {
+                    *answer = Some(Act::CancelSlice);
+                }
+            });
+        },
+    );
+    if close {
         answer = answer.or(Some(Act::CancelSlice));
     }
     app.acts.extend(answer);
