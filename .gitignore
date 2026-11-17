@@ -20,6 +20,11 @@ target/
 /*.nanodlp
 /*.svg
 
+# ---- Review screenshots ----
+# Local only: screenshots for reviewing the app. Never committed (purged from history 2026-11-17).
+/screenshots/
+/feedback-screenshots/
+
 # ---- Web frontend (Phase 3) ----
 node_modules/
 
