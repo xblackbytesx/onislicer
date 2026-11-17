@@ -562,8 +562,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // The readout on its own card, so the plate outline never runs through it.
     let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), theme::MUTED);
-    let at = rect.left_bottom() + egui::vec2(14.0, -14.0 - galley.size().y);
-    let card = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(10.0, 6.0));
+    // The card sits 14 px in from the corner, its bottom level with the toolbar's.
+    let pad = egui::vec2(10.0, 6.0);
+    let at = rect.left_bottom() + egui::vec2(14.0 + pad.x, -14.0 - pad.y - galley.size().y);
+    let card = egui::Rect::from_min_size(at, galley.size()).expand2(pad);
     painter.rect_filled(card, 8.0, theme::CARD);
     painter.rect_stroke(
         card,

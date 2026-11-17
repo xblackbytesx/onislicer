@@ -349,14 +349,15 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     let layer = crate::layers::layer_at(app.clip_mm, um, count) + 1;
                     ui.label(egui::RichText::new(format!("{layer}")).small())
                         .on_hover_text(format!("Layer {layer} of {count}"));
-                    if app.clip_mm.is_some()
-                        && ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("All").small())
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .on_hover_text("Show the whole model again")
-                            .clicked()
+                    // Always there, so the card keeps its size at the top layer.
+                    if ui
+                        .add_enabled(
+                            app.clip_mm.is_some(),
+                            egui::Button::new(egui::RichText::new("All").small())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text("Show the whole model again")
+                        .clicked()
                     {
                         app.clip_mm = None;
                     }
