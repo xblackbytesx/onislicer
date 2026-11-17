@@ -164,6 +164,12 @@ pub const LABEL_WIDTH: f32 = 104.0;
 /// A two-column form: labels left, fields right. Inside it, fields look set into the surface
 /// (dark, with a hairline), which is what tells a value you can change from a button you press.
 pub fn form(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    form_with(ui, id, LABEL_WIDTH, add);
+}
+
+/// A form with its own label column width, for a dialog whose labels are longer than a
+/// panel's: every form in it uses the same width, so its fields still line up.
+pub fn form_with(ui: &mut egui::Ui, id: &str, label_width: f32, add: impl FnOnce(&mut egui::Ui)) {
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.weak_bg_fill = FIELD;
@@ -175,7 +181,7 @@ pub fn form(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
         w.active.bg_fill = FIELD;
         egui::Grid::new(id)
             .num_columns(2)
-            .min_col_width(LABEL_WIDTH)
+            .min_col_width(label_width)
             .spacing([10.0, 8.0])
             .show(ui, add);
     });

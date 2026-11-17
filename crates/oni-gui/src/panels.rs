@@ -1660,11 +1660,18 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
                 );
                 ui.end_row();
             });
-            ui.label(
-                RichText::new(format!("Saves as {}", app.output_name(j)))
-                    .weak()
-                    .small(),
-            );
+            let name = app.output_name(j);
+            // A file name has no spaces to wrap at: shown shortened, in full on hover, so it
+            // never widens the panel.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Saves as {name}"))
+                        .color(theme::MUTED)
+                        .small(),
+                )
+                .truncate(),
+            )
+            .on_hover_text(name);
             if j.needs_test {
                 ui.label(
                     RichText::new(format!(

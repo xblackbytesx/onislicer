@@ -6,10 +6,15 @@
 //! at this layer height, which is then the one found. "Back to the original" removes it again.
 
 use crate::app::{Act, App};
-use crate::theme::{self, form, icon, section};
+use crate::theme::{self, icon, section};
 use egui::RichText;
+
 use oni_profiles::{PeelMode, PrintSettings, ProfileSource, Provenance};
 use oni_types::AntiAlias;
+
+/// Label column of every form in the dialog: wide enough for its longest label, the same
+/// for all, so the fields form one column.
+const LABELS: f32 = 190.0;
 
 fn seconds(ui: &mut egui::Ui, label: &str, hint: &str, v: &mut f32, max: f32) {
     ui.label(label).on_hover_text(hint);
@@ -168,7 +173,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     let was_tested = tested;
 
     section(ui, "Exposure");
-    form(ui, "set-exposure", |ui| {
+    theme::form_with(ui, "set-exposure", LABELS, |ui| {
         seconds(
             ui,
             "Normal exposure",
@@ -201,7 +206,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
 
     let tilt = job.printer.peel == PeelMode::Tilt;
     section(ui, "Waits");
-    form(ui, "set-waits", |ui| {
+    theme::form_with(ui, "set-waits", LABELS, |ui| {
         waits(
             ui,
             tilt,
@@ -215,13 +220,23 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
         ui.checkbox(&mut own, "");
         ui.end_row();
         match (own, s.bottom_waits.as_mut()) {
-            (true, Some(w)) => waits(
-                ui,
-                tilt,
-                &mut w.rest_before_lift_s,
-                &mut w.rest_after_lift_s,
-                &mut w.light_off_delay_s,
-            ),
+            (true, Some(w)) => {
+                // The second set is the bottom layers': say so where it starts.
+                ui.label(
+                    egui::RichText::new("Bottom layers")
+                        .color(theme::MUTED)
+                        .small()
+                        .strong(),
+                );
+                ui.end_row();
+                waits(
+                    ui,
+                    tilt,
+                    &mut w.rest_before_lift_s,
+                    &mut w.rest_after_lift_s,
+                    &mut w.light_off_delay_s,
+                )
+            }
             (true, None) => s.bottom_waits = Some(s.normal_waits()),
             (false, _) => s.bottom_waits = None,
         }
@@ -236,7 +251,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
             .weak(),
         );
     } else {
-        form(ui, "set-lift", |ui| {
+        theme::form_with(ui, "set-lift", LABELS, |ui| {
             let mm = |ui: &mut egui::Ui, label: &str, hint: &str, v: &mut f32, max, suffix| {
                 ui.label(label).on_hover_text(hint);
                 ui.add(
@@ -276,7 +291,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     }
 
     section(ui, "Pixels");
-    form(ui, "set-pixels", |ui| {
+    theme::form_with(ui, "set-pixels", LABELS, |ui| {
         ui.label("Anti-aliasing")
             .on_hover_text("Grey pixels along edges, to soften the steps between pixels.");
         let name = |a: AntiAlias| match a {
