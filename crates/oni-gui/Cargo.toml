@@ -37,6 +37,7 @@ env_logger = { workspace = true }
 [dev-dependencies]
 # The version wgpu 30 already uses: validates the viewport shader in a test, without a GPU.
 naga = { version = "30.0.1", features = ["wgsl-in"] }
+serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { workspace = true }

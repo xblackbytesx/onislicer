@@ -344,6 +344,15 @@ pub struct App {
     /// The Prepare tool that owns clicks on the model.
     pub tool: Tool,
     pub drain_diameter_mm: f32,
+    /// The user's support presets (app settings, kept between sessions).
+    pub presets: crate::presets::SupportPresets,
+    /// The preset each object's supports were last set from, this session. Lets the panel say
+    /// "my-tips · modified" and offer Save; without it a changed shape reads as Custom.
+    pub support_origin: std::collections::HashMap<ObjectId, crate::presets::PresetRef>,
+    /// The support preset name being typed (Save as, Rename), while it is.
+    pub preset_naming: Option<crate::presets::Naming>,
+    /// The user's preset waiting on "Delete?" to be confirmed.
+    pub preset_deleting: Option<String>,
     /// The support being edited: its contact in the selected object's own frame, which is where
     /// it stays through a regeneration.
     pub support_sel: Option<Vec3>,
@@ -449,6 +458,12 @@ impl App {
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .collect();
+        if let Some(presets) = cc
+            .storage
+            .and_then(|s| eframe::get_value::<crate::presets::SupportPresets>(s, "support_presets"))
+        {
+            app.presets = presets.cleaned();
+        }
         if let Some(prefs) = cc
             .storage
             .and_then(|s| eframe::get_value::<Prefs>(s, "prefs"))
@@ -499,6 +514,10 @@ impl App {
             tool: Tool::Select,
             support_sel: None,
             drain_diameter_mm: 3.0,
+            presets: Default::default(),
+            support_origin: Default::default(),
+            preset_naming: None,
+            preset_deleting: None,
             clip_mm: None,
             cap: None,
             view2d: false,
@@ -2313,6 +2332,7 @@ impl eframe::App for App {
         eframe::set_value(storage, "recent", &recent);
         eframe::set_value(storage, "user_profiles", &self.reg.user_profiles());
         eframe::set_value(storage, "prefs", &self.prefs);
+        eframe::set_value(storage, "support_presets", &self.presets);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

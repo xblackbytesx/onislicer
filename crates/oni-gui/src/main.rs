@@ -8,12 +8,14 @@
 
 mod app;
 mod camera;
+mod diagram;
 mod draw;
 mod gizmo;
 mod layers;
 mod library;
 mod panels;
 mod pick;
+mod presets;
 mod render;
 mod settings;
 mod sim;

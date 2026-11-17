@@ -909,89 +909,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
 
     let mut c = cfg;
     if tool == P::Supports {
-        form(ui, "supports", |ui| {
-            use oni_geo::support::{SupportDensity, SupportStrength};
-            ui.label("Strength").on_hover_text(
-                "How thick the supports are. Light marks the model least and suits small, \
-                 fine parts; Heavy holds large or heavy parts. Single supports can still be \
-                 changed with Edit.",
-            );
-            ui.horizontal(|ui| {
-                let now = c.strength();
-                for s in SupportStrength::ALL {
-                    let (pillar, tip, _) = s.radii();
-                    if ui
-                        .selectable_label(now == Some(s), s.label())
-                        .on_hover_text(format!(
-                            "Pillars {:.1} mm, tips {:.2} mm across",
-                            pillar * 2.0,
-                            tip * 2.0
-                        ))
-                        .clicked()
-                    {
-                        c = c.with_strength(s);
-                    }
-                }
-                if now.is_none() {
-                    ui.label(RichText::new("Custom").weak())
-                        .on_hover_text("Sizes set by hand under Tips, pillars and bracing");
-                }
-            });
-            ui.end_row();
-            ui.label("Density").on_hover_text(
-                "How close together the supports stand. Independent of strength: many light \
-                 supports or a few heavy ones are both sound.",
-            );
-            ui.horizontal(|ui| {
-                let now = c.density();
-                for d in SupportDensity::ALL {
-                    if ui
-                        .selectable_label(now == Some(d), d.label())
-                        .on_hover_text(format!("Supports about {:.1} mm apart", d.spacing_mm()))
-                        .clicked()
-                    {
-                        c = c.with_density(d);
-                    }
-                }
-                if now.is_none() {
-                    ui.label(RichText::new("Custom").weak());
-                }
-            });
-            ui.end_row();
-            ui.label("Overhang").on_hover_text(
-                "Faces shallower than this from horizontal get supports. Higher supports more.",
-            );
-            ui.add(
-                egui::DragValue::new(&mut c.overhang_angle_deg)
-                    .speed(0.5)
-                    .range(10.0..=80.0)
-                    .suffix("°"),
-            );
-            ui.end_row();
-            ui.label("Spacing").on_hover_text(
-                "Distance between supports on an overhang: the density as a number, to fine-tune \
-                 it. Smaller is denser.",
-            );
-            ui.add(
-                egui::DragValue::new(&mut c.point_spacing_mm)
-                    .speed(0.05)
-                    .range(0.5..=10.0)
-                    .suffix(" mm"),
-            );
-            ui.end_row();
-            ui.label("Lift")
-                .on_hover_text("How far the object floats above the plate on its supports.");
-            ui.add(
-                egui::DragValue::new(&mut c.lift_mm)
-                    .speed(0.1)
-                    .range(0.0..=30.0)
-                    .suffix(" mm"),
-            );
-            ui.end_row();
-        });
-        egui::CollapsingHeader::new("Tips, pillars and bracing")
-            .id_salt("support-advanced")
-            .show(ui, |ui| support_details(ui, &mut c));
+        support_shape(app, ui, id, &mut c);
     }
     if tool == P::Raft {
         raft_settings(ui, &mut c);
@@ -1094,11 +1012,13 @@ fn selected_support(app: &mut App, ui: &mut egui::Ui) {
              Default follows the object's support settings.",
         );
         // "Default" says what the object's setting currently is.
-        let default = selected(app)
-            .and_then(|o| o.support_cfg().strength())
-            .map_or("Default (custom)".to_string(), |s| {
-                format!("Default ({})", s.label())
-            });
+        let default = match selected(app).map(|o| {
+            app.presets
+                .state(&o.support_cfg().shape(), app.support_origin.get(&o.id()))
+        }) {
+            Some(crate::presets::PresetState::Is(r)) => format!("Default ({})", r.name()),
+            _ => "Default (custom)".to_string(),
+        };
         let name =
             |s: Option<SupportStrength>| s.map_or(default.clone(), |s| s.label().to_string());
         egui::ComboBox::from_id_salt("support-strength")
@@ -1285,94 +1205,444 @@ fn raft_settings(ui: &mut egui::Ui, c: &mut oni_geo::support::SupportConfig) {
     });
 }
 
-fn support_details(ui: &mut egui::Ui, c: &mut oni_geo::support::SupportConfig) {
-    form(ui, "support-details", |ui| {
-        let mut tip_d = c.contact_radius_mm * 2.0;
-        number(
+/// The Supports tool: the preset, a picture of one support, its sizes, then where supports go.
+fn support_shape(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: ObjectId,
+    c: &mut oni_geo::support::SupportConfig,
+) {
+    use crate::diagram::{self, Part};
+    use oni_geo::support::SupportDensity;
+
+    preset_picker(app, ui, id, c);
+    ui.add_space(4.0);
+    let before = diagram::field_hot(ui.ctx());
+    let pictured = diagram::show(ui, c, before);
+    let hot = pictured.or(before);
+    let mut field = None;
+    ui.add_space(6.0);
+    form(ui, "support-shape", |ui| {
+        let mut f = Field {
+            hot,
+            field: &mut field,
+        };
+        f.diameter(
             ui,
             "Tip diameter",
-            "Diameter of the contact with the model. Smaller marks less, holds less.",
-            &mut tip_d,
+            &mut c.contact_radius_mm,
             0.1..=2.0,
-            " mm",
+            Part::TipDiameter,
         );
-        c.contact_radius_mm = tip_d * 0.5;
-        number(
+        f.size(
             ui,
             "Tip depth",
-            "How far the tip is buried in the model so it fuses.",
             &mut c.contact_depth_mm,
             0.05..=1.0,
-            " mm",
+            Part::TipDepth,
         );
-        number(
+        f.size(
             ui,
             "Tip length",
-            "Length of the thin tapered part below the contact.",
             &mut c.tip_length_mm,
             0.5..=10.0,
-            " mm",
+            Part::TipLength,
         );
-        let mut pillar_d = c.pillar_radius_mm * 2.0;
-        number(
+        f.diameter(
             ui,
             "Pillar diameter",
-            "Diameter of the column.",
-            &mut pillar_d,
+            &mut c.pillar_radius_mm,
             0.3..=5.0,
-            " mm",
+            Part::Pillar,
         );
-        c.pillar_radius_mm = pillar_d * 0.5;
-        let mut base_d = c.base_radius_mm * 2.0;
-        number(
+        f.diameter(
             ui,
             "Base diameter",
-            "Diameter of the foot on the plate.",
-            &mut base_d,
+            &mut c.base_radius_mm,
             0.5..=10.0,
-            " mm",
+            Part::Base,
         );
-        c.base_radius_mm = base_d * 0.5;
-        ui.label("On model")
-            .on_hover_text("Let supports stand on the model where they cannot reach the plate");
-        ui.checkbox(&mut c.allow_on_model, "");
-        ui.end_row();
-        ui.label("Inside hollows").on_hover_text(
-            "Support the roof of a hollowed cavity. Those supports can never be removed.",
-        );
-        ui.checkbox(&mut c.support_internal, "");
-        ui.end_row();
-        ui.label("Bracing")
-            .on_hover_text("Cross-brace tall neighbouring supports so they do not sway");
-        ui.checkbox(&mut c.bracing.enabled, "");
+        let r = f.label(ui, "Bracing", Part::Brace);
+        let r = r.union(ui.checkbox(&mut c.bracing.enabled, ""));
+        f.note(&r, Part::Brace);
         ui.end_row();
         if c.bracing.enabled {
-            number(
-                ui,
-                "Brace every",
-                "Height between braces on a tall support.",
-                &mut c.bracing.max_unbraced_height_mm,
-                1.0..=20.0,
-                " mm",
-            );
-            number(
-                ui,
-                "Brace span",
-                "Farthest apart two supports can be and still be braced.",
-                &mut c.bracing.max_span_mm,
-                1.0..=20.0,
-                " mm",
-            );
-            let mut brace_d = c.bracing.radius_mm * 2.0;
-            number(
+            f.diameter(
                 ui,
                 "Brace diameter",
-                "Thickness of a brace.",
-                &mut brace_d,
+                &mut c.bracing.radius_mm,
                 0.2..=3.0,
-                " mm",
+                Part::Brace,
             );
-            c.bracing.radius_mm = brace_d * 0.5;
+        }
+    });
+
+    section(ui, "Placement");
+    form(ui, "support-placement", |ui| {
+        ui.label("Density").on_hover_text(
+            "How close together the supports stand, whatever their shape: many light \
+             supports or a few heavy ones are both sound.",
+        );
+        let labels = SupportDensity::ALL.map(|d| d.label());
+        let hints =
+            SupportDensity::ALL.map(|d| format!("Supports about {:.1} mm apart", d.spacing_mm()));
+        let now = c
+            .density()
+            .and_then(|d| SupportDensity::ALL.iter().position(|x| *x == d));
+        if let Some(i) = theme::segmented(ui, "support-density", &labels, &hints, now) {
+            *c = c.with_density(SupportDensity::ALL[i]);
+        }
+        ui.end_row();
+        ui.label("Spacing").on_hover_text(
+            "Distance between supports on an overhang: the density as a number, to fine-tune \
+             it. Smaller is denser.",
+        );
+        ui.add(
+            egui::DragValue::new(&mut c.point_spacing_mm)
+                .speed(0.05)
+                .range(0.5..=10.0)
+                .suffix(" mm"),
+        );
+        ui.end_row();
+        ui.label("Overhang").on_hover_text(
+            "Faces shallower than this from horizontal get supports. Higher supports more.",
+        );
+        ui.add(
+            egui::DragValue::new(&mut c.overhang_angle_deg)
+                .speed(0.5)
+                .range(10.0..=80.0)
+                .suffix("°"),
+        );
+        ui.end_row();
+        let mut f = Field {
+            hot,
+            field: &mut field,
+        };
+        let r = f.label(ui, "Lift", Part::Lift);
+        let r = r.union(
+            ui.add(
+                egui::DragValue::new(&mut c.lift_mm)
+                    .speed(0.1)
+                    .range(0.0..=30.0)
+                    .suffix(" mm"),
+            )
+            .on_hover_text(Part::Lift.hint()),
+        );
+        f.note(&r, Part::Lift);
+        ui.end_row();
+    });
+    egui::CollapsingHeader::new("More placement and bracing")
+        .id_salt("support-advanced")
+        .show(ui, |ui| {
+            form(ui, "support-more", |ui| {
+                ui.label("On model").on_hover_text(
+                    "Let supports stand on the model where they cannot reach the plate",
+                );
+                ui.checkbox(&mut c.allow_on_model, "");
+                ui.end_row();
+                ui.label("Inside hollows").on_hover_text(
+                    "Support the roof of a hollowed cavity. Those supports can never be removed.",
+                );
+                ui.checkbox(&mut c.support_internal, "");
+                ui.end_row();
+                if c.bracing.enabled {
+                    number(
+                        ui,
+                        "Brace every",
+                        "Height between braces on a tall support. Part of the preset.",
+                        &mut c.bracing.max_unbraced_height_mm,
+                        1.0..=20.0,
+                        " mm",
+                    );
+                    number(
+                        ui,
+                        "Brace span",
+                        "Farthest apart two supports can be and still be braced. Part of the \
+                         preset.",
+                        &mut c.bracing.max_span_mm,
+                        1.0..=20.0,
+                        " mm",
+                    );
+                }
+            });
+        });
+    diagram::set_field_hot(ui.ctx(), field);
+}
+
+/// A form row that lights up with its part in the support picture, and lights the part up
+/// when hovered.
+struct Field<'a> {
+    hot: Option<crate::diagram::Part>,
+    field: &'a mut Option<crate::diagram::Part>,
+}
+
+impl Field<'_> {
+    fn label(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &str,
+        part: crate::diagram::Part,
+    ) -> egui::Response {
+        let t = RichText::new(text);
+        let t = if self.hot == Some(part) {
+            t.color(theme::ACCENT)
+        } else {
+            t
+        };
+        ui.label(t).on_hover_text(part.hint())
+    }
+
+    fn note(&mut self, r: &egui::Response, part: crate::diagram::Part) {
+        if r.hovered() || r.has_focus() || r.dragged() {
+            *self.field = Some(part);
+        }
+    }
+
+    fn size(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &str,
+        v: &mut f32,
+        range: std::ops::RangeInclusive<f32>,
+        part: crate::diagram::Part,
+    ) {
+        let r = self.label(ui, text, part);
+        let value = ui
+            .add(
+                egui::DragValue::new(v)
+                    .speed(0.01)
+                    .range(range)
+                    .suffix(" mm")
+                    .max_decimals(2),
+            )
+            .on_hover_text(part.hint());
+        self.note(&r.union(value), part);
+        ui.end_row();
+    }
+
+    /// A radius, shown and typed as a diameter.
+    fn diameter(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &str,
+        radius: &mut f32,
+        range: std::ops::RangeInclusive<f32>,
+        part: crate::diagram::Part,
+    ) {
+        let mut d = *radius * 2.0;
+        self.size(ui, text, &mut d, range, part);
+        *radius = d * 0.5;
+    }
+}
+
+/// The support preset: which one these sizes are, and saving them as one of the user's.
+fn preset_picker(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: ObjectId,
+    c: &mut oni_geo::support::SupportConfig,
+) {
+    use crate::presets::{PresetRef, PresetState};
+    use oni_geo::support::SupportStrength;
+    let state = app.presets.state(&c.shape(), app.support_origin.get(&id));
+    let mut pick: Option<PresetRef> = None;
+    form(ui, "support-preset", |ui| {
+        ui.label("Preset").on_hover_text(
+            "The shape of the supports: tip, pillar, base and bracing. Light, Medium and Heavy \
+             are built in. Tune the sizes and save them as a preset of your own to use it in \
+             every project.",
+        );
+        egui::ComboBox::from_id_salt("support-preset")
+            .width(ui.available_width())
+            .selected_text(state.label())
+            .show_ui(ui, |ui| {
+                ui.label(RichText::new("Built-in").small().color(theme::MUTED));
+                for s in SupportStrength::ALL {
+                    let r = PresetRef::Builtin(s);
+                    let (pillar, tip, _) = s.radii();
+                    if ui
+                        .selectable_label(state == PresetState::Is(r.clone()), s.label())
+                        .on_hover_text(format!(
+                            "Pillars {:.1} mm, tips {:.2} mm across",
+                            pillar * 2.0,
+                            tip * 2.0
+                        ))
+                        .clicked()
+                    {
+                        pick = Some(r);
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Yours").small().color(theme::MUTED));
+                if app.presets.mine.is_empty() {
+                    ui.label(
+                        RichText::new("None yet. Change the sizes, then Save as.")
+                            .weak()
+                            .small(),
+                    );
+                }
+                for p in &app.presets.mine {
+                    let r = PresetRef::Mine(p.name.clone());
+                    if ui
+                        .selectable_label(state == PresetState::Is(r.clone()), &p.name)
+                        .clicked()
+                    {
+                        pick = Some(r);
+                    }
+                }
+            });
+        ui.end_row();
+        ui.label("");
+        preset_actions(app, ui, id, c, &state);
+        ui.end_row();
+    });
+    if let Some(r) = pick {
+        if let Some(shape) = app.presets.shape(&r) {
+            *c = c.with_shape(shape);
+            app.support_origin.insert(id, r);
+        }
+    }
+}
+
+/// Save, Save as, Revert, Rename and Delete, by what the preset is; or the name being typed;
+/// or the delete being confirmed.
+fn preset_actions(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: ObjectId,
+    c: &mut oni_geo::support::SupportConfig,
+    state: &crate::presets::PresetState,
+) {
+    use crate::presets::{tidy, Naming, PresetRef, PresetState};
+    if let Some(naming) = app.preset_naming.as_mut() {
+        let problem = app
+            .presets
+            .name_problem(&naming.text, naming.renaming.as_deref());
+        let mut done: Option<bool> = None;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut naming.text)
+                        .hint_text("Preset name")
+                        .char_limit(crate::presets::MAX_NAME)
+                        .desired_width(140.0),
+                );
+                if ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                let (enter, escape) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                });
+                let label = if naming.renaming.is_some() {
+                    "Rename"
+                } else {
+                    "Save"
+                };
+                if ui
+                    .add_enabled(problem.is_none(), egui::Button::new(label))
+                    .clicked()
+                    || (r.lost_focus() && enter && problem.is_none())
+                {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || (r.lost_focus() && escape) {
+                    done = Some(false);
+                }
+            });
+            if let Some(p) = problem.filter(|_| !naming.text.trim().is_empty()) {
+                ui.label(RichText::new(p).small().color(theme::WARN));
+            }
+        });
+        match done {
+            Some(true) => {
+                let Some(n) = app.preset_naming.take() else {
+                    return;
+                };
+                match n.renaming {
+                    Some(old) => {
+                        let new = tidy(&n.text);
+                        app.presets.rename(&old, &new);
+                        let was = PresetRef::Mine(old);
+                        for r in app.support_origin.values_mut() {
+                            if *r == was {
+                                *r = PresetRef::Mine(new.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        let r = app.presets.save(&n.text, c.shape());
+                        app.support_origin.insert(id, r);
+                    }
+                }
+            }
+            Some(false) => app.preset_naming = None,
+            None => {}
+        }
+        return;
+    }
+    if let Some(name) = app.preset_deleting.clone() {
+        ui.horizontal(|ui| {
+            ui.label(format!("Delete “{name}”?"));
+            if ui.button("Delete").clicked() {
+                app.presets.remove(&name);
+                app.preset_deleting = None;
+            }
+            if ui.button("Cancel").clicked() {
+                app.preset_deleting = None;
+            }
+        });
+        return;
+    }
+    ui.horizontal(|ui| {
+        match state {
+            PresetState::Modified(r) => {
+                if r.is_mine()
+                    && ui
+                        .button("Save")
+                        .on_hover_text(format!("Overwrite “{}” with these sizes", r.name()))
+                        .clicked()
+                {
+                    app.presets.save(r.name(), c.shape());
+                }
+                if ui
+                    .button("Revert")
+                    .on_hover_text(format!("Back to “{}” as saved", r.name()))
+                    .clicked()
+                {
+                    if let Some(s) = app.presets.shape(r) {
+                        *c = c.with_shape(s);
+                    }
+                }
+            }
+            PresetState::Is(PresetRef::Mine(name)) => {
+                if ui.button("Rename…").clicked() {
+                    app.preset_naming = Some(Naming {
+                        text: name.clone(),
+                        renaming: Some(name.clone()),
+                    });
+                }
+                if ui
+                    .button("Delete…")
+                    .on_hover_text("Objects using it keep their sizes")
+                    .clicked()
+                {
+                    app.preset_deleting = Some(name.clone());
+                }
+            }
+            _ => {}
+        }
+        if ui
+            .button("Save as…")
+            .on_hover_text("Keep these sizes as a preset of your own, for every project")
+            .clicked()
+        {
+            app.preset_naming = Some(Naming {
+                text: String::new(),
+                renaming: None,
+            });
         }
     });
 }

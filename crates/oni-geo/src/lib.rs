@@ -30,7 +30,7 @@ pub use stl::{load_stl_bytes, StlError};
 pub use support::{
     Bracing, Bridge, ManualSupport, Pillar, Raft, RaftFootprint, RaftStyle, SupportConfig,
     SupportDensity, SupportEdits, SupportError, SupportGenerator, SupportPoint, SupportPointKind,
-    SupportStrength, SupportStructure, SupportTip,
+    SupportShape, SupportStrength, SupportStructure, SupportTip,
 };
 
 /// Errors produced by the geometry layer.

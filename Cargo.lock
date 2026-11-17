@@ -2191,6 +2191,7 @@ dependencies = [
  "oni-types",
  "rfd",
  "serde",
+ "serde_json",
  "wgpu",
  "winit",
 ]

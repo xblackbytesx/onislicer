@@ -341,3 +341,77 @@ pub fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
             .min_size(egui::vec2(88.0, 0.0)),
     )
 }
+
+/// One choice of several, as a single framed bar. Every segment keeps its size and the frame
+/// never changes; only the fill says which is chosen, so nothing moves on hover or click.
+/// `hints` gives each segment its hover text. Returns the segment clicked this frame.
+pub fn segmented(
+    ui: &mut egui::Ui,
+    id: &str,
+    labels: &[&str],
+    hints: &[String],
+    selected: Option<usize>,
+) -> Option<usize> {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galleys: Vec<_> = labels
+        .iter()
+        .map(|l| {
+            ui.painter()
+                .layout_no_wrap(l.to_string(), font.clone(), egui::Color32::PLACEHOLDER)
+        })
+        .collect();
+    let pad = 12.0;
+    let seg_w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 2.0 * pad;
+    let h = ui.spacing().interact_size.y;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(seg_w * labels.len() as f32, h),
+        egui::Sense::hover(),
+    );
+    let radius = 5.0;
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.rect_filled(rect, radius, FIELD);
+    let id = ui.make_persistent_id(id);
+    let mut clicked = None;
+    for (i, galley) in galleys.into_iter().enumerate() {
+        let seg = egui::Rect::from_min_size(
+            rect.min + egui::vec2(seg_w * i as f32, 0.0),
+            egui::vec2(seg_w, h),
+        );
+        let mut resp = ui.interact(seg, id.with(i), egui::Sense::click());
+        if let Some(hint) = hints.get(i) {
+            resp = resp.on_hover_text(hint);
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        let on = selected == Some(i);
+        let fill = if on {
+            ACCENT
+        } else if resp.hovered() {
+            BUTTON_HOVER
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        painter.rect_filled(seg.shrink(2.0), radius - 1.5, fill);
+        let color = if on { ON_ACCENT } else { TEXT };
+        let at = seg.center() - galley.size() * 0.5;
+        painter.galley(at, galley, color);
+        if i > 0 && !on && selected != Some(i - 1) {
+            let x = seg.left();
+            painter.line_segment(
+                [
+                    egui::pos2(x, seg.top() + 6.0),
+                    egui::pos2(x, seg.bottom() - 6.0),
+                ],
+                egui::Stroke::new(1.0, BORDER),
+            );
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    clicked
+}

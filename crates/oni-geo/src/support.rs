@@ -43,7 +43,7 @@ impl SupportPointKind {
 /// shared by the app's global preset (which copies these values into [`SupportConfig`]) and by
 /// per-support overrides (routing resolves a point's radii from its own class, falling back to
 /// the config). Absolute values, so "Heavy" means the same thing everywhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SupportStrength {
     Light,
     Medium,
@@ -526,7 +526,80 @@ impl Raft {
     }
 }
 
+/// What a support preset holds: the shape of one support, from the tip in the model down to
+/// the foot on the plate, and how tall supports are braced. Not where supports go (spacing,
+/// overhang) and not the lift: those stay per object, so one shape works at any density.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SupportShape {
+    pub contact_radius_mm: f32,
+    pub contact_depth_mm: f32,
+    pub tip_length_mm: f32,
+    pub pillar_radius_mm: f32,
+    pub base_radius_mm: f32,
+    pub bracing: Bracing,
+}
+
+impl Default for SupportShape {
+    fn default() -> Self {
+        SupportConfig::default().shape()
+    }
+}
+
+impl SupportShape {
+    /// The built-in shape of a strength class: its sizes and tip depth on the default tip
+    /// length and bracing.
+    pub fn builtin(strength: SupportStrength) -> Self {
+        SupportConfig::default().with_strength(strength).shape()
+    }
+
+    /// The same shape, within what a drag in millimetres can tell apart.
+    pub fn same(&self, other: &Self) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let (a, b) = (self.bracing, other.bracing);
+        near(self.contact_radius_mm, other.contact_radius_mm)
+            && near(self.contact_depth_mm, other.contact_depth_mm)
+            && near(self.tip_length_mm, other.tip_length_mm)
+            && near(self.pillar_radius_mm, other.pillar_radius_mm)
+            && near(self.base_radius_mm, other.base_radius_mm)
+            && a.enabled == b.enabled
+            && near(a.max_unbraced_height_mm, b.max_unbraced_height_mm)
+            && near(a.max_span_mm, b.max_span_mm)
+            && near(a.radius_mm, b.radius_mm)
+    }
+
+    /// Every size forced into the range a support config accepts (a preset file is user data).
+    pub fn clamped(self) -> Self {
+        SupportConfig::default().with_shape(self).clamped().shape()
+    }
+}
+
 impl SupportConfig {
+    /// The shape of these supports, as a preset holds it.
+    pub fn shape(&self) -> SupportShape {
+        SupportShape {
+            contact_radius_mm: self.contact_radius_mm,
+            contact_depth_mm: self.contact_depth_mm,
+            tip_length_mm: self.tip_length_mm,
+            pillar_radius_mm: self.pillar_radius_mm,
+            base_radius_mm: self.base_radius_mm,
+            bracing: self.bracing,
+        }
+    }
+
+    /// These settings with a preset's shape; spacing, overhang, lift and the rest are kept.
+    pub fn with_shape(self, shape: SupportShape) -> Self {
+        Self {
+            contact_radius_mm: shape.contact_radius_mm,
+            contact_depth_mm: shape.contact_depth_mm,
+            tip_length_mm: shape.tip_length_mm,
+            pillar_radius_mm: shape.pillar_radius_mm,
+            base_radius_mm: shape.base_radius_mm,
+            bracing: shape.bracing,
+            ..self
+        }
+    }
+
     /// Make every generated support this strong: the class's pillar, tip and base sizes and its
     /// tip depth. Supports given a class of their own keep it.
     pub fn with_strength(self, strength: SupportStrength) -> Self {
@@ -702,6 +775,42 @@ mod tests {
             .with_strength(SupportStrength::Heavy)
             .with_density(SupportDensity::Sparse);
         assert_eq!(heavy_sparse.clamped(), heavy_sparse);
+    }
+
+    /// A preset's shape goes on and comes back off; where supports go is never touched.
+    #[test]
+    fn a_shape_moves_between_settings_and_leaves_placement_alone() {
+        let d = SupportConfig::default();
+        assert!(d
+            .shape()
+            .same(&SupportShape::builtin(SupportStrength::Medium)));
+        let mine = SupportShape {
+            tip_length_mm: 2.7,
+            contact_radius_mm: 0.12,
+            bracing: Bracing {
+                enabled: false,
+                ..Bracing::default()
+            },
+            ..SupportShape::builtin(SupportStrength::Light)
+        };
+        let placed = SupportConfig {
+            point_spacing_mm: 2.0,
+            lift_mm: 7.0,
+            overhang_angle_deg: 50.0,
+            ..d
+        };
+        let c = placed.with_shape(mine);
+        assert!(c.shape().same(&mine));
+        assert_eq!(c.point_spacing_mm, 2.0);
+        assert_eq!(c.lift_mm, 7.0);
+        assert_eq!(c.overhang_angle_deg, 50.0);
+        assert!(!mine.same(&SupportShape::builtin(SupportStrength::Light)));
+        assert_eq!(mine.clamped(), mine, "real values survive clamping");
+        let wild = SupportShape {
+            pillar_radius_mm: f32::NAN,
+            ..mine
+        };
+        assert!(wild.clamped().pillar_radius_mm.is_finite());
     }
 
     /// Absurd numbers from a file are pulled back into range; values the app produces pass through.
