@@ -1327,6 +1327,14 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   `viewcube::looking_from` turns the camera without moving its target; straight up or down
   keeps the heading, squared to the nearest side. The named views stay in the View menu. The
   layer slider starts below the card.
+- **Room for the view** (2026-11-17, user): each sidebar folds to a 28 px strip with a button at
+  its top (`Prefs::left_collapsed` / `right_collapsed`, remembered); the folded right strip
+  still shows a count when the plate has issues, so folding it never hides a problem. **Focus
+  mode** (`App::focus`, `Act::Focus`, Tab, or the button under the view cube) hides both
+  sidebars, the job bar and the stage tabs; the menu and the status line stay so there is
+  always a way back; Tab or Esc leaves it. The simulator enters it on its own and leaves it
+  when it closes, unless the user had chosen focus themselves (`focus_by_sim`). Auto-hiding
+  panels were considered and rejected: the left panel is where numbers are dragged.
 - **The last project is offered, quietly** (`App::resume_offer`, `view3d::resume_offer`): at
   startup, a small "Last time: <name>" card in the corner of the empty plate, with a link to
   open it and a dismiss. It never asks: it is gone as soon as any edit is made, a project is

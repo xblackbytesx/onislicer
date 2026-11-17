@@ -307,10 +307,22 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
 
 /// The left panel: the tools of the current stage.
 pub fn tools(app: &mut App, ui: &mut egui::Ui) {
+    if app.prefs.left_collapsed {
+        return folded(
+            app,
+            ui,
+            egui::Panel::left("tools-folded"),
+            icon::CARET_DOUBLE_RIGHT,
+            "Tools and settings",
+            true,
+            |_, _| {},
+        );
+    }
     egui::Panel::left("tools")
         .min_size(300.0)
         .default_size(320.0)
         .show(ui, |ui| {
+            fold_button(app, ui, icon::CARET_DOUBLE_LEFT, true);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match app.stage {
@@ -1557,11 +1569,90 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The right panel: what is on the plate, and what is wrong with it.
+/// A folded sidebar: a thin strip with a button to open it again, and whatever `more` adds.
+fn folded(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    panel: egui::Panel,
+    open_icon: &str,
+    hint: &str,
+    left: bool,
+    more: impl FnOnce(&mut App, &mut egui::Ui),
+) {
+    panel.exact_size(28.0).resizable(false).show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(4.0);
+            if ui.small_button(open_icon).on_hover_text(hint).clicked() {
+                let mut prefs = app.prefs;
+                if left {
+                    prefs.left_collapsed = false;
+                } else {
+                    prefs.right_collapsed = false;
+                }
+                app.acts.push(Act::SetPrefs(prefs));
+            }
+            more(app, ui);
+        });
+    });
+}
+
+/// The button at the top of an open sidebar that folds it away.
+fn fold_button(app: &mut App, ui: &mut egui::Ui, icon: &str, left: bool) {
+    ui.with_layout(
+        egui::Layout::top_down(if left {
+            egui::Align::RIGHT
+        } else {
+            egui::Align::LEFT
+        }),
+        |ui| {
+            if ui
+                .small_button(icon)
+                .on_hover_text("Fold this panel away. Tab hides everything but the view.")
+                .clicked()
+            {
+                let mut prefs = app.prefs;
+                if left {
+                    prefs.left_collapsed = true;
+                } else {
+                    prefs.right_collapsed = true;
+                }
+                app.acts.push(Act::SetPrefs(prefs));
+            }
+        },
+    );
+}
+
 pub fn plate(app: &mut App, ui: &mut egui::Ui) {
+    if app.prefs.right_collapsed {
+        // Folded, the panel still says when the plate has problems.
+        return folded(
+            app,
+            ui,
+            egui::Panel::right("plate-folded"),
+            icon::CARET_DOUBLE_LEFT,
+            "Objects and issues",
+            false,
+            |app, ui| {
+                let issues = app.issues();
+                if issues.is_empty() {
+                    return;
+                }
+                let bad = issues
+                    .iter()
+                    .any(|i| matches!(i.kind, IssueKind::Island { .. } | IssueKind::Trap { .. }));
+                let color = if bad { theme::DANGER } else { theme::WARN };
+                ui.add_space(6.0);
+                ui.label(RichText::new(icon::WARN).color(color))
+                    .on_hover_text(format!("{} issue(s) on the plate", issues.len()));
+                ui.label(RichText::new(issues.len().to_string()).color(color).small());
+            },
+        );
+    }
     egui::Panel::right("plate")
         .min_size(240.0)
         .default_size(270.0)
         .show(ui, |ui| {
+            fold_button(app, ui, icon::CARET_DOUBLE_RIGHT, false);
             section(ui, "Objects");
             objects(app, ui);
             section(ui, "Issues");

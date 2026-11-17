@@ -84,6 +84,8 @@ pub enum Act {
     SetFormat(Option<oni_types::FormatId>),
     /// The user chose these in a file dialog.
     Picked(Asked, Vec<PathBuf>),
+    /// Focus mode on or off: nothing but the view, the menu and the status line.
+    Focus(bool),
     /// Turn the view to look from this direction (the view cube).
     ViewFrom(Vec3),
     /// Start or stop choosing the side to protect: the next click on a model marks it.
@@ -213,6 +215,9 @@ pub struct Prefs {
     pub auto_check: bool,
     /// Open the most recent project when the app starts.
     pub reopen_last: bool,
+    /// The left (tools) and right (objects and issues) panels folded away to a strip.
+    pub left_collapsed: bool,
+    pub right_collapsed: bool,
     /// When not opening it outright: offer the most recent project, quietly, on an empty plate.
     pub offer_last: bool,
     /// Seconds the simulator takes to play a whole print.
@@ -227,6 +232,8 @@ impl Default for Prefs {
             orient_quality: OrientQuality::Balanced,
             auto_check: true,
             reopen_last: false,
+            left_collapsed: false,
+            right_collapsed: false,
             offer_last: true,
             sim_play_seconds: 60.0,
         }
@@ -342,6 +349,10 @@ pub struct App {
     pub fake_pick: Vec<PathBuf>,
     /// The project offered for continuing, at startup, until something else happens.
     pub resume_offer: Option<PathBuf>,
+    /// Focus mode: the panels, the job bar and the stage tabs are hidden.
+    pub focus: bool,
+    /// Focus mode was turned on by the simulator, which turns it off again when it closes.
+    focus_by_sim: bool,
     /// The next click on a model marks its side to protect (Layout).
     pub protect_pick: bool,
     pub prefs: Prefs,
@@ -463,6 +474,8 @@ impl App {
             #[cfg(test)]
             fake_pick: Vec::new(),
             resume_offer: None,
+            focus: false,
+            focus_by_sim: false,
             protect_pick: false,
             prefs: Prefs::default(),
             show_prefs: false,
@@ -1691,6 +1704,14 @@ impl App {
                     None => self.say(failed),
                 }
             }
+            Act::Focus(on) => {
+                self.focus = on;
+                // Chosen by hand now, whoever turned it on: the simulator leaves it alone.
+                self.focus_by_sim = false;
+                if on {
+                    self.say("Focus mode. Tab or Esc brings the panels back.");
+                }
+            }
             Act::ViewFrom(dir) => {
                 let goal = crate::viewcube::looking_from(&self.cam, dir);
                 self.fly_to(goal, now);
@@ -1788,11 +1809,20 @@ impl App {
                 }
                 self.sim = Some(crate::sim::Sim::new(&job, layers, self.clip_mm));
                 self.tool = Tool::Select;
+                // The simulator is something to watch: give it the window.
+                if !self.focus {
+                    self.focus = true;
+                    self.focus_by_sim = true;
+                }
                 self.say("Simulating the print. Space plays and pauses, Esc closes.");
             }
             Act::StopSimulation => {
                 if let Some(sim) = self.sim.take() {
                     self.clip_mm = sim.saved_clip;
+                    if self.focus_by_sim {
+                        self.focus = false;
+                        self.focus_by_sim = false;
+                    }
                     self.say("");
                 }
             }
@@ -1890,6 +1920,7 @@ impl App {
         let (tool, stage) = (self.tool, self.stage);
         let simulating = self.sim.is_some();
         let picking = self.protect_pick;
+        let focus = self.focus;
         let gizmo_mode = &mut self.gizmo_mode;
         let acts = &mut self.acts;
         ctx.input_mut(|i| {
@@ -1937,6 +1968,10 @@ impl App {
                     acts.push(Act::StepLayer(by));
                 }
             }
+            // Tab would otherwise move the keyboard focus between widgets.
+            if i.consume_key(M::NONE, Key::Tab) {
+                acts.push(Act::Focus(!focus));
+            }
             if simulating && i.key_pressed(Key::Space) {
                 acts.push(Act::ToggleSimulation);
             }
@@ -1945,6 +1980,8 @@ impl App {
                     Act::StopSimulation
                 } else if picking {
                     Act::PickProtectedSide(false)
+                } else if focus && tool == Tool::Select {
+                    Act::Focus(false)
                 } else if tool != Tool::Select {
                     Act::SetTool(Tool::Select)
                 } else {
@@ -2041,11 +2078,15 @@ impl eframe::App for App {
         crate::panels::unsaved_prompt(self, &ctx, now);
 
         crate::panels::menu_bar(self, ui);
-        crate::panels::job_bar(self, ui);
-        crate::panels::stage_bar(self, ui);
+        if !self.focus {
+            crate::panels::job_bar(self, ui);
+            crate::panels::stage_bar(self, ui);
+        }
         crate::panels::status_bar(self, ui);
-        crate::panels::tools(self, ui);
-        crate::panels::plate(self, ui);
+        if !self.focus {
+            crate::panels::tools(self, ui);
+            crate::panels::plate(self, ui);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -2390,8 +2431,16 @@ mod tests {
         app.run(Act::ToggleSimulation, 0.0);
         app.tick_simulation(1000.0);
         assert_eq!(app.clip_mm, Some(20.0));
+        assert!(app.focus, "the simulator takes the window");
         app.run(Act::StopSimulation, 0.0);
         assert_eq!(app.clip_mm, Some(7.0), "the cut is where it was");
+        assert!(!app.focus, "and gives it back");
+        // Focus chosen by hand stays when the simulator closes.
+        app.run(Act::Focus(true), 0.0);
+        app.run(Act::Simulate, 0.0);
+        app.run(Act::StopSimulation, 0.0);
+        assert!(app.focus);
+        app.run(Act::Focus(false), 0.0);
 
         // The plate changes under it: it closes.
         app.run(Act::Simulate, 0.0);

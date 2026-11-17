@@ -282,19 +282,19 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     if app.sim.is_some() {
         return; // the simulator's own bar moves through the layers
     }
-    if top <= 0.0 || rect.height() < 360.0 {
+    if top <= 0.0 || rect.height() < 390.0 {
         app.clip_mm = None;
         return;
     }
     let layer_mm = app.editor.job().layer_height_um as f32 / 1000.0;
     egui::Area::new(egui::Id::new("clip-slider"))
-        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 196.0))
+        .fixed_pos(rect.right_top() + egui::vec2(-14.0, 226.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     let mut z = app.clip_mm.unwrap_or(top).min(top);
-                    ui.spacing_mut().slider_width = (rect.height() - 330.0).clamp(100.0, 520.0);
+                    ui.spacing_mut().slider_width = (rect.height() - 360.0).clamp(100.0, 520.0);
                     let r = ui
                         .add(
                             egui::Slider::new(&mut z, 0.0..=top)
@@ -349,14 +349,18 @@ pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         }
                     });
                     if app.view2d {
-                        if icon_button(
-                            ui,
-                            theme::icon::FRAME,
-                            false,
-                            "Fit the plate in view (double-click)",
-                        ) {
-                            app.layers.fit = true;
-                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if icon_button(
+                                ui,
+                                theme::icon::FRAME,
+                                false,
+                                "Fit the plate in view (double-click)",
+                            ) {
+                                app.layers.fit = true;
+                            }
+                            focus_button(app, ui);
+                        });
                         return;
                     }
                     match crate::viewcube::show(ui, &app.cam, CUBE) {
@@ -428,9 +432,25 @@ pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             }
                         }
                     });
+                    focus_button(app, ui);
                 });
             });
         });
+}
+
+/// Focus mode on and off: the view alone, or the view with its panels.
+fn focus_button(app: &mut App, ui: &mut egui::Ui) {
+    let (icon, hint) = if app.focus {
+        (theme::icon::CORNERS_IN, "Bring the panels back (Tab)")
+    } else {
+        (
+            theme::icon::CORNERS_OUT,
+            "Focus: hide the panels and bars and leave only the view (Tab)",
+        )
+    };
+    if icon_button(ui, icon, app.focus, hint) {
+        app.acts.push(Act::Focus(!app.focus));
+    }
 }
 
 /// A small square button that is only an icon; what it does is in its hover text.
