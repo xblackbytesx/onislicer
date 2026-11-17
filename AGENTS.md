@@ -1449,6 +1449,14 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   The project file keeps the first plate's job in its old top-level fields, so older builds still
   open it (as one plate, objects overlapping); `Meta::plates` (`resin`, `layer_height_um`) and
   `MetaObject::plate` are new and absent in older files, which open as one plate.
+- **Support strength and density** (2026-11-17, user): the Supports panel opens with Strength
+  (Light / Medium / Heavy) and Density (Sparse / Normal / Dense), the choices made before
+  generating. Both are views of `SupportConfig` numbers, never stored flags:
+  `with_strength` writes `SupportStrength::radii()` + `depth_mm()`, `with_density` writes
+  `SupportDensity::spacing_mm()` (4.5 / 3.0 / 2.0 mm), and `strength()` / `density()` read them
+  back, `None` = hand-set (shown as Custom). Defaults are Medium + Normal, unchanged from before,
+  so old projects read back as such. Spacing and the detailed sizes stay for fine-tuning. A
+  support's "Default" strength in Edit names the object's current class.
 - **Preferences** (`Prefs`, Edit menu, stored under `prefs`): orbit and zoom direction,
   auto-orient quality, automatic checks (off: `Check now` in Issues, and a slice still runs them
   first), reopen the last project at startup, simulator pace.

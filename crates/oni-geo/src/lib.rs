@@ -29,8 +29,8 @@ pub use slice_plane::{intersect_triangle_z, Segment2};
 pub use stl::{load_stl_bytes, StlError};
 pub use support::{
     Bracing, Bridge, ManualSupport, Pillar, Raft, RaftFootprint, RaftStyle, SupportConfig,
-    SupportEdits, SupportError, SupportGenerator, SupportPoint, SupportPointKind, SupportStrength,
-    SupportStructure, SupportTip,
+    SupportDensity, SupportEdits, SupportError, SupportGenerator, SupportPoint, SupportPointKind,
+    SupportStrength, SupportStructure, SupportTip,
 };
 
 /// Errors produced by the geometry layer.

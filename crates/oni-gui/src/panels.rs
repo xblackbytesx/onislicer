@@ -910,6 +910,54 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
     let mut c = cfg;
     if tool == P::Supports {
         form(ui, "supports", |ui| {
+            use oni_geo::support::{SupportDensity, SupportStrength};
+            ui.label("Strength").on_hover_text(
+                "How thick the supports are. Light marks the model least and suits small, \
+                 fine parts; Heavy holds large or heavy parts. Single supports can still be \
+                 changed with Edit.",
+            );
+            ui.horizontal(|ui| {
+                let now = c.strength();
+                for s in SupportStrength::ALL {
+                    let (pillar, tip, _) = s.radii();
+                    if ui
+                        .selectable_label(now == Some(s), s.label())
+                        .on_hover_text(format!(
+                            "Pillars {:.1} mm, tips {:.2} mm across",
+                            pillar * 2.0,
+                            tip * 2.0
+                        ))
+                        .clicked()
+                    {
+                        c = c.with_strength(s);
+                    }
+                }
+                if now.is_none() {
+                    ui.label(RichText::new("Custom").weak())
+                        .on_hover_text("Sizes set by hand under Tips, pillars and bracing");
+                }
+            });
+            ui.end_row();
+            ui.label("Density").on_hover_text(
+                "How close together the supports stand. Independent of strength: many light \
+                 supports or a few heavy ones are both sound.",
+            );
+            ui.horizontal(|ui| {
+                let now = c.density();
+                for d in SupportDensity::ALL {
+                    if ui
+                        .selectable_label(now == Some(d), d.label())
+                        .on_hover_text(format!("Supports about {:.1} mm apart", d.spacing_mm()))
+                        .clicked()
+                    {
+                        c = c.with_density(d);
+                    }
+                }
+                if now.is_none() {
+                    ui.label(RichText::new("Custom").weak());
+                }
+            });
+            ui.end_row();
             ui.label("Overhang").on_hover_text(
                 "Faces shallower than this from horizontal get supports. Higher supports more.",
             );
@@ -920,8 +968,10 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
                     .suffix("°"),
             );
             ui.end_row();
-            ui.label("Spacing")
-                .on_hover_text("Distance between supports on an overhang. Smaller is denser.");
+            ui.label("Spacing").on_hover_text(
+                "Distance between supports on an overhang: the density as a number, to fine-tune \
+                 it. Smaller is denser.",
+            );
             ui.add(
                 egui::DragValue::new(&mut c.point_spacing_mm)
                     .speed(0.05)
@@ -1043,7 +1093,14 @@ fn selected_support(app: &mut App, ui: &mut egui::Ui) {
             "Thickness of this one support: tip, pillar and foot. \
              Default follows the object's support settings.",
         );
-        let name = |s: Option<SupportStrength>| s.map_or("Default", |s| s.label());
+        // "Default" says what the object's setting currently is.
+        let default = selected(app)
+            .and_then(|o| o.support_cfg().strength())
+            .map_or("Default (custom)".to_string(), |s| {
+                format!("Default ({})", s.label())
+            });
+        let name =
+            |s: Option<SupportStrength>| s.map_or(default.clone(), |s| s.label().to_string());
         egui::ComboBox::from_id_salt("support-strength")
             .selected_text(name(info.strength))
             .show_ui(ui, |ui| {

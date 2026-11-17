@@ -87,6 +87,42 @@ impl SupportStrength {
     }
 }
 
+/// How close together the generated supports stand: the one number behind it is
+/// [`SupportConfig::point_spacing_mm`], the distance between support points on an overhang (and
+/// across a large island). Independent of [`SupportStrength`]: many light supports and a few heavy
+/// ones are both sound choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupportDensity {
+    Sparse,
+    Normal,
+    Dense,
+}
+
+impl SupportDensity {
+    pub const ALL: [SupportDensity; 3] = [
+        SupportDensity::Sparse,
+        SupportDensity::Normal,
+        SupportDensity::Dense,
+    ];
+
+    /// Distance between support points (mm). Normal is the long-standing default.
+    pub fn spacing_mm(self) -> f32 {
+        match self {
+            SupportDensity::Sparse => 4.5,
+            SupportDensity::Normal => 3.0,
+            SupportDensity::Dense => 2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SupportDensity::Sparse => "Sparse",
+            SupportDensity::Normal => "Normal",
+            SupportDensity::Dense => "Dense",
+        }
+    }
+}
+
 /// A contact point where the model needs support, in world (plate) coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SupportPoint {
@@ -491,6 +527,50 @@ impl Raft {
 }
 
 impl SupportConfig {
+    /// Make every generated support this strong: the class's pillar, tip and base sizes and its
+    /// tip depth. Supports given a class of their own keep it.
+    pub fn with_strength(self, strength: SupportStrength) -> Self {
+        let (pillar, contact, base) = strength.radii();
+        Self {
+            pillar_radius_mm: pillar,
+            contact_radius_mm: contact,
+            base_radius_mm: base,
+            contact_depth_mm: strength.depth_mm(),
+            ..self
+        }
+    }
+
+    /// The strength class these sizes are, or `None` when they were set by hand.
+    pub fn strength(&self) -> Option<SupportStrength> {
+        SupportStrength::ALL
+            .into_iter()
+            .find(|s| self.with_strength(*s).same_sizes(self))
+    }
+
+    /// Space the generated supports this far apart.
+    pub fn with_density(self, density: SupportDensity) -> Self {
+        Self {
+            point_spacing_mm: density.spacing_mm(),
+            ..self
+        }
+    }
+
+    /// The density these supports are spaced at, or `None` when the spacing was set by hand.
+    pub fn density(&self) -> Option<SupportDensity> {
+        SupportDensity::ALL
+            .into_iter()
+            .find(|d| (d.spacing_mm() - self.point_spacing_mm).abs() < 1e-3)
+    }
+
+    /// Same sizes, within what a drag in millimetres can tell apart.
+    fn same_sizes(&self, other: &Self) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        near(self.pillar_radius_mm, other.pillar_radius_mm)
+            && near(self.contact_radius_mm, other.contact_radius_mm)
+            && near(self.base_radius_mm, other.base_radius_mm)
+            && near(self.contact_depth_mm, other.contact_depth_mm)
+    }
+
     /// Every field forced into a sane range (see the module notes above). The identity for any
     /// value the app's own controls can produce.
     pub fn clamped(self) -> Self {
@@ -584,6 +664,45 @@ pub trait SupportGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The defaults are Medium supports at Normal density; choosing a class or a density sets
+    /// exactly what it says and leaves the rest alone, and hand-set sizes are no class.
+    #[test]
+    fn strength_and_density_are_read_back_from_the_settings() {
+        let d = SupportConfig::default();
+        assert_eq!(d.strength(), Some(SupportStrength::Medium));
+        assert_eq!(d.density(), Some(SupportDensity::Normal));
+
+        let light_dense = d
+            .with_strength(SupportStrength::Light)
+            .with_density(SupportDensity::Dense);
+        assert_eq!(light_dense.strength(), Some(SupportStrength::Light));
+        assert_eq!(light_dense.density(), Some(SupportDensity::Dense));
+        assert_eq!(light_dense.pillar_radius_mm, 0.4);
+        assert_eq!(
+            light_dense.contact_depth_mm,
+            SupportStrength::Light.depth_mm()
+        );
+        assert_eq!(light_dense.lift_mm, d.lift_mm, "nothing else changes");
+        assert_eq!(light_dense.tip_length_mm, d.tip_length_mm);
+
+        let custom = SupportConfig {
+            pillar_radius_mm: 0.75,
+            point_spacing_mm: 2.6,
+            ..d
+        };
+        assert_eq!(custom.strength(), None);
+        assert_eq!(custom.density(), None);
+        assert_eq!(
+            custom.clamped(),
+            custom,
+            "the app's choices survive clamping"
+        );
+        let heavy_sparse = d
+            .with_strength(SupportStrength::Heavy)
+            .with_density(SupportDensity::Sparse);
+        assert_eq!(heavy_sparse.clamped(), heavy_sparse);
+    }
 
     /// Absurd numbers from a file are pulled back into range; values the app produces pass through.
     #[test]
