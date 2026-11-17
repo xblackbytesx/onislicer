@@ -1333,6 +1333,34 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   view has play/pause (Space), a scrubber, the pace (whole print in 15 s to 5 min) and Close
   (Esc); arrow keys step. It closes itself when the layer count changes under it and puts the
   cut height back. Not modelled: the peel motion within a layer.
+- **Look and structure (redesign started 2026-11-17, user, from screenshots in `screenshots/`).**
+  The owner asked for the calm, structured look of Lychee and Elegoo's slicer. Decided: dark
+  only; amber stays the accent; a tool rail on the left (not built yet); one top bar. Rules now
+  in `theme.rs`, to be kept:
+  - **Three surface tones separate, not lines**: `PANEL` for bars and sidebars, `CARD` for what
+    is raised (windows, menus), `FIELD` (darker) for values. Section titles are small muted
+    capitals with air above, no rule.
+  - **A field does not look like a button.** Inside `theme::form` widgets are dark and hairlined
+    (a value to change); buttons elsewhere are the lighter `BUTTON`. The one action a panel is
+    for is `theme::primary_button`: accent fill, near-black text (`ON_ACCENT`, about 9:1; white
+    on amber was about 2:1).
+  - **One label column** (`theme::LABEL_WIDTH`) for every form, so fields line up down a panel.
+  - **One type scale** (18 / 14 / 11.5) and one spacing scale (8; 10 by 5 in a button).
+  - **Colour is never the only signal, and hues are chosen for colour-blind eyes**: status is
+    vermilion / yellow / bluish green, each with its icon; gizmo axes are vermilion, bluish green
+    and sky blue; the selected model is told apart by lightness and warmth (ivory against cool
+    grey), not by hue, which also frees the accent for the interface.
+  - **One top bar** (`panels::top_bar`): brand and menus, the stage steps centred, the job as
+    chips on the right (printer, resin, layer, the exposure in use, a gear menu for Print
+    settings / Printers and resins / Preferences). The origin of the settings moved into the
+    exposure chip's hover; a row that needs a test still shows a warning icon there.
+  - **Issues**: what fails a print gets a row each; points the supports could not reach are one
+    line that opens, since there can be dozens.
+  - **Viewport**: the build volume is drawn only when the plate is above three quarters of it.
+  Still to do, in order: the left tool rail with one tool's card at a time; objects and issues
+  as proper rows; viewport shading, selection outline and thicker gizmo handles; the windows as
+  dialogs with fixed footers. The sandbox has no GPU and no software renderer, so the owner's
+  screenshots are the only way this is checked.
 - **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the view controls in the
   top-right corner are a narrow card: 3D | Layers, the cube, and a row of icon buttons (home,
   fit, perspective, show supports) whose meaning is in their hover text. The cube turns with

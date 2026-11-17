@@ -52,7 +52,7 @@ fn wire_box(out: &mut Vec<LineVertex>, lo: Vec3, hi: Vec3, color: [f32; 3]) {
 
 /// The plate: a 10 mm grid with a brighter outline, the build volume above it, and a marker on
 /// the side that faces the front of the printer.
-fn plate(out: &mut Vec<LineVertex>, size: Vec3, volume: Option<bool>) {
+fn plate(out: &mut Vec<LineVertex>, size: Vec3, volume: Option<bool>, near_ceiling: bool) {
     let step = 10.0;
     let mut x = 0.0;
     while x < size.x {
@@ -83,8 +83,26 @@ fn plate(out: &mut Vec<LineVertex>, size: Vec3, volume: Option<bool>) {
     ] {
         line(out, a, b, view::GRID_EDGE);
     }
+    // Front of the printer: a chevron just outside the near edge, pointing at the plate.
+    let (mid, w) = (size.x * 0.5, (size.x * 0.06).clamp(4.0, 14.0));
+    let tip = Vec3::new(mid, -3.0, 0.0);
+    line(
+        out,
+        Vec3::new(mid - w, -3.0 - w * 0.6, 0.0),
+        tip,
+        view::FRONT,
+    );
+    line(
+        out,
+        tip,
+        Vec3::new(mid + w, -3.0 - w * 0.6, 0.0),
+        view::FRONT,
+    );
     // The simulator shows the plate alone: the volume above it means nothing upside-down.
     let Some(over_height) = volume else { return };
+    if !near_ceiling {
+        return;
+    }
     let volume = if over_height {
         view::VOLUME_OVER
     } else {
@@ -103,21 +121,6 @@ fn plate(out: &mut Vec<LineVertex>, size: Vec3, volume: Option<bool>) {
     line(out, top(size.x, 0.0), top(size.x, size.y), volume);
     line(out, top(size.x, size.y), top(0.0, size.y), volume);
     line(out, top(0.0, size.y), top(0.0, 0.0), volume);
-    // Front of the printer: a chevron just outside the near edge, pointing at the plate.
-    let (mid, w) = (size.x * 0.5, (size.x * 0.06).clamp(4.0, 14.0));
-    let tip = Vec3::new(mid, -3.0, 0.0);
-    line(
-        out,
-        Vec3::new(mid - w, -3.0 - w * 0.6, 0.0),
-        tip,
-        view::FRONT,
-    );
-    line(
-        out,
-        tip,
-        Vec3::new(mid + w, -3.0 - w * 0.6, 0.0),
-        view::FRONT,
-    );
 }
 
 /// Build this frame's draw list.
@@ -137,6 +140,9 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         &mut f.lines,
         size,
         (!simulating).then_some(app.plate_height_mm > size.z + 1e-3),
+        // The build volume is drawn only once the plate comes near its ceiling: four lines to
+        // the top of the window say nothing about a 40 mm part in a 220 mm printer.
+        app.plate_height_mm > size.z * 0.75,
     );
     if let Some(sim) = &app.sim {
         // As the printer holds it: hanging from the plate, the newest layer at the surface of
@@ -190,7 +196,9 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             }
         }
         // The side auto-orient protects: an arrow out of the model, the way that side looks.
-        if let (true, Stage::Layout, Some(side)) = (selected, app.stage, o.protected_side()) {
+        if let (true, false, Stage::Layout, Some(side)) =
+            (selected, simulating, app.stage, o.protected_side())
+        {
             let t = o.transform();
             // A normal goes through the transform by its inverse transpose.
             let dir =
@@ -219,7 +227,9 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             });
         }
         // Drain holes: a ring at each mouth, visible through the model.
-        for h in o.drain_holes() {
+        // Editing aids have no place in the simulator.
+        let holes = if simulating { &[][..] } else { o.drain_holes() };
+        for h in holes {
             let t = o.transform();
             let centre = t.transform_point3(h.point);
             let axis = t.transform_vector3(h.dir).normalize_or_zero();

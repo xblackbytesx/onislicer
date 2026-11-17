@@ -2077,11 +2077,7 @@ impl eframe::App for App {
         crate::panels::slice_prompt(self, &ctx);
         crate::panels::unsaved_prompt(self, &ctx, now);
 
-        crate::panels::menu_bar(self, ui);
-        if !self.focus {
-            crate::panels::job_bar(self, ui);
-            crate::panels::stage_bar(self, ui);
-        }
+        crate::panels::top_bar(self, ui);
         crate::panels::status_bar(self, ui);
         if !self.focus {
             crate::panels::tools(self, ui);

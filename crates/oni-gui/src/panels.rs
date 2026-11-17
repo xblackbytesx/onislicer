@@ -10,17 +10,38 @@ use egui::RichText;
 use oni_geo::Primitive;
 use oni_scene::{Command, HollowState, ObjectId, Placement};
 
-pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
-    egui::Panel::top("menubar").show(ui, |ui| {
+/// The one bar at the top: brand and menus on the left, the three stages in the middle, the
+/// print job (printer, resin, layer height, exposure) as compact chips on the right.
+pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::top("topbar")
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::PANEL)
+                .inner_margin(egui::Margin::symmetric(10, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                menus(app, ui);
+                if !app.focus {
+                    job_chips(app, ui);
+                }
+            });
+        });
+}
+
+/// Brand and menus. Scoped so that only they get the plain-text menu-bar look.
+fn menus(app: &mut App, ui: &mut egui::Ui) {
+    ui.scope(|ui| {
         // For the bar only (the menus that drop down keep the normal style): its entries are
         // plain text like any menu bar's, never boxes. They answer the pointer with their text
         // colour alone: brighter under it, the accent while their menu is open.
         {
             let style = ui.style_mut();
             if let Some(f) = style.text_styles.get_mut(&egui::TextStyle::Button) {
-                f.size = 12.5;
+                f.size = 13.5;
             }
-            style.spacing.button_padding = egui::vec2(6.0, 3.0);
+            style.spacing.button_padding = egui::vec2(7.0, 4.0);
             let v = &mut style.visuals.widgets;
             for w in [&mut v.inactive, &mut v.hovered, &mut v.active, &mut v.open] {
                 w.weak_bg_fill = egui::Color32::TRANSPARENT;
@@ -34,8 +55,8 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
             v.open.fg_stroke = egui::Stroke::new(1.0, theme::ACCENT);
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(icon::BRAND).size(13.0).color(theme::ACCENT));
-            ui.label(RichText::new("OniSlicer").size(12.5));
+            ui.label(RichText::new(icon::BRAND).size(17.0).color(theme::ACCENT));
+            ui.label(RichText::new("OniSlicer").size(14.0).strong());
             ui.add_space(6.0);
             ui.menu_button("File", |ui| {
                 fn item(app: &mut App, ui: &mut egui::Ui, label: &str, keys: &str, act: Act) {
@@ -139,192 +160,194 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// Printer, resin and layer height: the three choices of the print job, and what they resolve to.
-pub fn job_bar(app: &mut App, ui: &mut egui::Ui) {
-    egui::Panel::top("jobbar")
-        .frame(egui::Frame::NONE.fill(theme::BAR_FILL).inner_margin(6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let job = app.editor.job().clone();
+/// The print job as chips, laid out from the right edge, and the stage steps in what is left
+/// of the middle.
+fn job_chips(app: &mut App, ui: &mut egui::Ui) {
+    let bar = ui.max_rect();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let job = app.editor.job().clone();
+        let resolved = app.job();
 
-                ui.label(format!("{} Printer", icon::PRINTER));
-                let printer_name = job
-                    .printer
-                    .as_ref()
-                    .map(|id| {
-                        app.reg
-                            .printer(&id.0)
-                            .map_or_else(|| format!("{id} (missing)"), |p| p.meta.name.clone())
-                    })
-                    .unwrap_or_else(|| "Choose…".into());
-                egui::ComboBox::from_id_salt("job-printer")
-                    .selected_text(printer_name)
-                    .width(210.0)
-                    .height(420.0)
-                    .show_ui(ui, |ui| {
-                        let mut printers: Vec<_> = app.reg.printers().collect();
-                        printers.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-                        for p in printers {
-                            let on = job.printer.as_ref() == Some(&p.meta.id);
-                            if ui.selectable_label(on, &p.meta.name).clicked() && !on {
-                                app.acts.push(Act::SetPrinter(Some(p.meta.id.clone())));
-                            }
-                        }
-                    });
+        ui.menu_button(RichText::new(icon::GEAR).size(16.0), |ui| {
+            if ui.button("Print settings…").clicked() {
+                app.show_settings = true;
+                ui.close();
+            }
+            if ui.button("Printers and resins…").clicked() {
+                app.library.open = true;
+                ui.close();
+            }
+            if ui.button("Preferences…").clicked() {
+                app.show_prefs = true;
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Print settings, printers and resins, preferences");
 
-                ui.add_space(8.0);
-                ui.label(format!("{} Resin", icon::RESIN));
-                let resin = job
-                    .resin
-                    .as_ref()
-                    .and_then(|id| app.bottles.iter().find(|r| r.id == *id));
-                let resin_name = match (&job.resin, resin) {
-                    (_, Some(r)) => r.name.clone(),
-                    (Some(id), None) => format!("{id} (missing)"),
-                    (None, None) => "Choose…".into(),
+        // What the three choices resolve to: the exposure in use. Opens the settings.
+        match &resolved {
+            Ok(j) => {
+                let text = format!("{:.1} s", j.settings.exposure.normal_s);
+                let text = if j.needs_test {
+                    RichText::new(format!("{} {text}", icon::WARN)).color(theme::WARN)
+                } else {
+                    RichText::new(text)
                 };
-                egui::ComboBox::from_id_salt("job-resin")
-                    .selected_text(resin_name)
-                    .width(230.0)
-                    .height(420.0)
-                    .show_ui(ui, |ui| {
-                        let mut vendor = "";
-                        for r in &app.bottles {
-                            if r.vendor != vendor {
-                                vendor = &r.vendor;
-                                ui.label(RichText::new(vendor).weak().small());
-                            }
-                            let on = job.resin.as_ref() == Some(&r.id);
-                            if ui.selectable_label(on, &r.name).clicked() && !on {
-                                app.acts.push(Act::SetResin(Some(r.id.clone())));
-                            }
-                        }
-                    });
-
-                ui.add_space(8.0);
-                ui.label(format!("{} Layer", icon::LAYERS));
-                egui::ComboBox::from_id_salt("job-layer")
-                    .selected_text(format!("{} µm", job.layer_height_um))
-                    .width(80.0)
-                    .show_ui(ui, |ui| {
-                        for um in resin.map(|r| r.layer_heights()).unwrap_or_default() {
-                            let on = um == job.layer_height_um;
-                            if ui.selectable_label(on, format!("{um} µm")).clicked() && !on {
-                                app.acts.push(Act::SetLayerHeight(um));
-                            }
-                        }
-                    });
-
-                // What those three resolve to, always in view.
-                ui.add_space(10.0);
-                match app.job() {
-                    Ok(j) => {
-                        let text = format!("{} · {:.1} s", j.origin, j.settings.exposure.normal_s);
-                        let label = if j.needs_test {
-                            ui.label(
-                                RichText::new(format!("{} {text}", icon::WARN)).color(theme::WARN),
-                            )
-                        } else {
-                            ui.label(RichText::new(text).color(theme::MUTED))
-                        };
-                        label.on_hover_text(format!(
-                            "{}\n\nNormal exposure {:.2} s · bottom {:.1} s × {} layers",
-                            j.row.provenance.hint(),
-                            j.settings.exposure.normal_s,
-                            j.settings.exposure.bottom_s,
-                            j.settings.bottom_layers
-                        ));
-                    }
-                    Err(e) => {
-                        ui.label(RichText::new(e.to_string()).color(theme::WARN));
-                    }
-                }
                 if ui
-                    .selectable_label(app.show_settings, "Settings…")
-                    .on_hover_text(
-                        "See and change the exposure, waits and other print settings in use",
-                    )
+                    .add(egui::Button::new(text).selected(app.show_settings))
+                    .on_hover_text(format!(
+                        "{}\n\nNormal exposure {:.2} s · bottom {:.1} s × {} layers\n\n{}\n\nClick to see and change the print settings.",
+                        j.origin,
+                        j.settings.exposure.normal_s,
+                        j.settings.exposure.bottom_s,
+                        j.settings.bottom_layers,
+                        j.row.provenance.hint(),
+                    ))
                     .clicked()
                 {
                     app.show_settings = !app.show_settings;
                 }
-                if ui
-                    .selectable_label(app.library.open, "Library…")
-                    .on_hover_text("Printers and resins: prices, your own resins and printers, import and export")
-                    .clicked()
-                {
-                    app.library.open = !app.library.open;
-                }
+            }
+            Err(e) => {
+                ui.label(RichText::new(format!("{} {e}", icon::WARN)).color(theme::WARN));
+            }
+        }
 
+        let resin = job
+            .resin
+            .as_ref()
+            .and_then(|id| app.bottles.iter().find(|r| r.id == *id));
+        egui::ComboBox::from_id_salt("job-layer")
+            .selected_text(format!("{} {} µm", icon::LAYERS, job.layer_height_um))
+            .width(92.0)
+            .show_ui(ui, |ui| {
+                for um in resin.map(|r| r.layer_heights()).unwrap_or_default() {
+                    let on = um == job.layer_height_um;
+                    if ui.selectable_label(on, format!("{um} µm")).clicked() && !on {
+                        app.acts.push(Act::SetLayerHeight(um));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Layer height");
+
+        let resin_name = match (&job.resin, resin) {
+            (_, Some(r)) => r.name.clone(),
+            (Some(id), None) => format!("{id} (missing)"),
+            (None, None) => "Choose a resin".into(),
+        };
+        egui::ComboBox::from_id_salt("job-resin")
+            .selected_text(format!("{} {resin_name}", icon::RESIN))
+            .width(210.0)
+            .height(420.0)
+            .show_ui(ui, |ui| {
+                let mut vendor = "";
+                for r in &app.bottles {
+                    if r.vendor != vendor {
+                        vendor = &r.vendor;
+                        ui.label(RichText::new(vendor).color(theme::MUTED).small());
+                    }
+                    let on = job.resin.as_ref() == Some(&r.id);
+                    if ui.selectable_label(on, &r.name).clicked() && !on {
+                        app.acts.push(Act::SetResin(Some(r.id.clone())));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Resin");
+
+        let plate = app.plate();
+        let printer_name = job
+            .printer
+            .as_ref()
+            .map(|id| {
+                app.reg
+                    .printer(&id.0)
+                    .map_or_else(|| format!("{id} (missing)"), |p| p.meta.name.clone())
+            })
+            .unwrap_or_else(|| "Choose a printer".into());
+        egui::ComboBox::from_id_salt("job-printer")
+            .selected_text(format!("{} {printer_name}", icon::PRINTER))
+            .width(210.0)
+            .height(420.0)
+            .show_ui(ui, |ui| {
+                let mut printers: Vec<_> = app.reg.printers().collect();
+                printers.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+                for p in printers {
+                    let on = job.printer.as_ref() == Some(&p.meta.id);
+                    if ui.selectable_label(on, &p.meta.name).clicked() && !on {
+                        app.acts.push(Act::SetPrinter(Some(p.meta.id.clone())));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(format!(
+                "Printer. Builds {:.0} × {:.0} × {:.0} mm.",
+                plate.x, plate.y, plate.z
+            ));
+
+        if app.plate_height_mm > plate.z + 1e-3 {
+            ui.label(RichText::new(format!("{} Too tall", icon::WARN)).color(theme::DANGER))
+                .on_hover_text(format!(
+                    "The plate is {:.1} mm tall; this printer builds {:.0} mm.",
+                    app.plate_height_mm, plate.z
+                ));
+        }
+
+        // The stages, centred on the window when there is room, else in the gap that is left.
+        let gap = ui.available_rect_before_wrap();
+        let (w, h, between) = (104.0, 28.0, 4.0);
+        let total = w * Stage::ALL.len() as f32 + between * (Stage::ALL.len() as f32 - 1.0);
+        if gap.width() >= total {
+            let left = (bar.center().x - total * 0.5).clamp(gap.left(), gap.right() - total);
+            for (i, stage) in Stage::ALL.into_iter().enumerate() {
+                let on = app.stage == stage;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(left + i as f32 * (w + between), gap.center().y - h * 0.5),
+                    egui::vec2(w, h),
+                );
+                let text = RichText::new(stage.label()).size(14.0);
+                let button = if on {
+                    egui::Button::new(text.color(theme::ON_ACCENT).strong()).fill(theme::ACCENT)
+                } else {
+                    egui::Button::new(text).fill(egui::Color32::TRANSPARENT)
+                };
+                if ui.put(rect, button).clicked() {
+                    app.stage = stage;
+                }
+            }
+        }
+    });
+}
+
+pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::bottom("statusbar")
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::PANEL)
+                .inner_margin(egui::Margin::symmetric(10, 4)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&app.status).color(theme::MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let p = app.plate();
-                    ui.label(
-                        RichText::new(format!("{:.0} × {:.0} × {:.0} mm", p.x, p.y, p.z))
-                            .color(theme::MUTED),
-                    );
-                    if app.plate_height_mm > p.z + 1e-3 {
-                        ui.label(
-                            RichText::new(format!("{} Too tall for this printer", icon::WARN))
-                                .color(theme::DANGER),
-                        );
+                    if let Some(run) = &app.slice {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let (done, total) = (run.done.load(Relaxed), run.total.load(Relaxed));
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(format!("Slicing layer {done} of {total}"));
+                    } else if let Some(activity) = app.workers.activity() {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(RichText::new(activity).color(theme::MUTED));
+                    } else if app.tool != Tool::Select {
+                        ui.label(RichText::new(app.tool.hint()).color(theme::MUTED));
+                    } else if app.editor.has_unsaved_changes() {
+                        ui.label(RichText::new("Unsaved changes").color(theme::MUTED));
                     }
                 });
             });
         });
-}
-
-pub fn stage_bar(app: &mut App, ui: &mut egui::Ui) {
-    egui::Panel::top("stagebar")
-        .frame(egui::Frame::NONE.fill(theme::STAGE_FILL).inner_margin(4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Centre the tabs: measure them once, then pad.
-                let tab_w = 110.0;
-                let total = tab_w * Stage::ALL.len() as f32 + 8.0 * 2.0;
-                ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
-                for stage in Stage::ALL {
-                    let on = app.stage == stage;
-                    let text = RichText::new(stage.label()).size(14.5);
-                    let button = egui::Button::new(if on {
-                        text.color(egui::Color32::WHITE)
-                    } else {
-                        text
-                    })
-                    .fill(if on {
-                        theme::ACCENT.gamma_multiply(0.85)
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    })
-                    .min_size(egui::vec2(tab_w, 28.0));
-                    if ui.add(button).clicked() {
-                        app.stage = stage;
-                    }
-                }
-            });
-        });
-}
-
-pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
-    egui::Panel::bottom("statusbar").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(&app.status);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(run) = &app.slice {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    let (done, total) = (run.done.load(Relaxed), run.total.load(Relaxed));
-                    ui.add(egui::Spinner::new().size(12.0));
-                    ui.label(format!("Slicing layer {done} of {total}"));
-                } else if let Some(activity) = app.workers.activity() {
-                    ui.add(egui::Spinner::new().size(12.0));
-                    ui.label(RichText::new(activity).color(theme::MUTED));
-                } else if app.tool != Tool::Select {
-                    ui.label(RichText::new(app.tool.hint()).color(theme::MUTED));
-                } else if app.editor.has_unsaved_changes() {
-                    ui.label(RichText::new("Unsaved changes").color(theme::MUTED));
-                }
-            });
-        });
-    });
 }
 
 /// The left panel: the tools of the current stage.
@@ -1559,10 +1582,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
         });
     } else {
         let ready = job.is_ok() && !app.editor.scene().is_empty();
-        let slice = egui::Button::new(RichText::new("Slice…").size(15.0).strong())
-            .fill(theme::ACCENT.gamma_multiply(0.85))
-            .min_size(egui::vec2(ui.available_width(), 34.0));
-        if ui.add_enabled(ready, slice).clicked() {
+        if theme::primary_button(ui, "Slice…", ready).clicked() {
             app.acts.push(Act::Slice);
         }
         if islands + traps > 0 {
@@ -1797,72 +1817,99 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                 .small(),
         );
     }
+    // One row per finding: what it is, where and how big, and what to do about it.
+    let row =
+        |app: &mut App, ui: &mut egui::Ui, i: usize, issue: &crate::app::Issue, name: String| {
+            let (color, detail, fix) = match issue.kind {
+                IssueKind::Unreached => (
+                    theme::WARN,
+                    format!("at {:.1} mm", issue.pos.z),
+                    "Add a support on the surface at this spot",
+                ),
+                IssueKind::Island { layer, area_mm2 } => (
+                    theme::DANGER,
+                    match (layer, area_mm2) {
+                        (Some(l), Some(a)) => format!("layer {l} · {a:.2} mm²"),
+                        _ => format!("at {:.1} mm", issue.pos.z),
+                    },
+                    "Add a support on the surface at this spot",
+                ),
+                IssueKind::Trap { volume_mm3 } => (
+                    theme::DANGER,
+                    format!("{:.1} ml", volume_mm3 / 1000.0),
+                    "Drill a drain hole into it by the shortest way from outside, \
+                 with the diameter set under Drain holes",
+                ),
+                IssueKind::Cup { area_mm2 } => (
+                    theme::WARN,
+                    format!("{area_mm2:.0} mm²"),
+                    "Drill a vent hole into the top of the pocket, \
+                 with the diameter set under Drain holes",
+                ),
+            };
+            ui.horizontal(|ui| {
+                let on = app.focused_issue == Some(i);
+                if ui
+                    .selectable_label(on, RichText::new(name).color(color))
+                    .on_hover_text("Show in the view")
+                    .clicked()
+                {
+                    app.acts.push(Act::FocusIssue(i));
+                }
+                ui.label(RichText::new(detail).color(theme::MUTED).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Fix").on_hover_text(fix).clicked() {
+                        app.acts.push(Act::FixIssue(i));
+                    }
+                });
+            });
+        };
     egui::ScrollArea::vertical()
         .id_salt("issues")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            egui::Grid::new("issue-grid")
-                .num_columns(4)
-                .striped(true)
-                .spacing([12.0, 4.0])
+            // What will fail the print comes first, each on its own row.
+            for (i, issue) in issues.iter().enumerate() {
+                let name = match issue.kind {
+                    IssueKind::Unreached => continue,
+                    IssueKind::Island { .. } => format!("{} Island", icon::WARN),
+                    IssueKind::Trap { .. } => format!("{} Resin trap", icon::WARN),
+                    IssueKind::Cup { .. } => format!("{} Suction cup", icon::WARN),
+                };
+                row(app, ui, i, issue, name);
+            }
+            // Points the supports could not reach are many and alike: one line, opened on
+            // demand, so they never bury the rows above.
+            let unreached = issues
+                .iter()
+                .filter(|i| matches!(i.kind, IssueKind::Unreached))
+                .count();
+            if unreached > 0 {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{unreached} point{} the supports could not reach",
+                        if unreached == 1 { "" } else { "s" }
+                    ))
+                    .color(theme::WARN),
+                )
+                .id_salt("unreached")
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Type").weak());
-                    ui.label(RichText::new("Layer").weak());
-                    ui.label(RichText::new("Size").weak());
-                    ui.label("");
-                    ui.end_row();
+                    ui.label(
+                        RichText::new(
+                            "Overhangs the generator wanted to hold but found no clear way to. \
+                             They may sag; islands above are what will detach.",
+                        )
+                        .color(theme::MUTED)
+                        .small(),
+                    );
+                    let mut n = 0;
                     for (i, issue) in issues.iter().enumerate() {
-                        let (name, color, layer, size) = match issue.kind {
-                            IssueKind::Unreached => {
-                                ("No support", theme::WARN, "–".to_string(), "–".to_string())
-                            }
-                            IssueKind::Island { layer, area_mm2 } => (
-                                "Island",
-                                theme::DANGER,
-                                layer.map_or("–".into(), |l| l.to_string()),
-                                area_mm2.map_or("–".into(), |a| format!("{a:.2} mm²")),
-                            ),
-                            IssueKind::Trap { volume_mm3 } => (
-                                "Resin trap",
-                                theme::DANGER,
-                                "–".to_string(),
-                                format!("{:.1} ml", volume_mm3 / 1000.0),
-                            ),
-                            IssueKind::Cup { area_mm2 } => (
-                                "Suction cup",
-                                theme::WARN,
-                                "–".to_string(),
-                                format!("{area_mm2:.0} mm²"),
-                            ),
-                        };
-                        let on = app.focused_issue == Some(i);
-                        if ui
-                            .selectable_label(on, RichText::new(name).color(color))
-                            .on_hover_text("Show in the view")
-                            .clicked()
-                        {
-                            app.acts.push(Act::FocusIssue(i));
+                        if matches!(issue.kind, IssueKind::Unreached) {
+                            n += 1;
+                            row(app, ui, i, issue, format!("Point {n}"));
                         }
-                        ui.label(layer);
-                        ui.label(size);
-                        let fix = match issue.kind {
-                            IssueKind::Island { .. } | IssueKind::Unreached => {
-                                "Add a support on the surface at this spot"
-                            }
-                            IssueKind::Trap { .. } => {
-                                "Drill a drain hole into it by the shortest way from outside, \
-                                 with the diameter set under Drain holes"
-                            }
-                            IssueKind::Cup { .. } => {
-                                "Drill a vent hole into the top of the pocket, \
-                                 with the diameter set under Drain holes"
-                            }
-                        };
-                        if ui.small_button("Fix").on_hover_text(fix).clicked() {
-                            app.acts.push(Act::FixIssue(i));
-                        }
-                        ui.end_row();
                     }
                 });
+            }
         });
 }

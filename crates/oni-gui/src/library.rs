@@ -55,7 +55,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     egui::Window::new("Printers and resins")
         .open(&mut open)
         .collapsible(false)
-        .default_size([720.0, 520.0])
+        .default_size([920.0, 600.0])
+        .default_pos([120.0, 64.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (tab, label) in [(Tab::Resins, "Resins"), (Tab::Printers, "Printers")] {
@@ -89,6 +90,9 @@ fn columns(
     list: impl FnOnce(&mut egui::Ui),
     details: impl FnOnce(&mut egui::Ui),
 ) {
+    // The details get what the list leaves, as a fixed width: inside a horizontal layout a
+    // column has no width of its own, and text in it would run off the window unwrapped.
+    let details_width = (ui.available_width() - 230.0 - 24.0).max(260.0);
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(230.0);
@@ -100,6 +104,7 @@ fn columns(
         });
         ui.separator();
         ui.vertical(|ui| {
+            ui.set_width(details_width);
             egui::ScrollArea::vertical()
                 .id_salt("library-details")
                 .max_height(440.0)
@@ -239,9 +244,10 @@ fn resin_details(app: &mut App, ui: &mut egui::Ui, r: &Resin, in_use: bool) {
                 ui.label(format!("{from} · {}", row.provenance.label()))
                     .on_hover_text(row.provenance.hint());
                 ui.label(format!(
-                    "{:.2} s · bottom {:.0} s",
+                    "{:.2} s / {:.0} s",
                     row.settings.exposure.normal_s, row.settings.exposure.bottom_s
-                ));
+                ))
+                .on_hover_text("Normal exposure / bottom exposure");
                 ui.end_row();
             }
         });

@@ -310,7 +310,15 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     let layer = (z / layer_mm).round() as u32;
                     ui.label(egui::RichText::new(format!("{layer}")).small())
                         .on_hover_text("Layer at the cut");
-                    if app.clip_mm.is_some() && ui.small_button("All").clicked() {
+                    if app.clip_mm.is_some()
+                        && ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("All").small())
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .on_hover_text("Show the whole model again")
+                            .clicked()
+                    {
                         app.clip_mm = None;
                     }
                 });

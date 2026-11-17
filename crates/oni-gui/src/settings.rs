@@ -74,11 +74,16 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let mut open = true;
+    // Below the top bar, never taller than the window: the body scrolls when it has to.
+    let screen = ctx.content_rect();
     egui::Window::new("Print settings")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(360.0)
+        .default_width(380.0)
+        .default_pos([screen.center().x - 190.0, screen.top() + 56.0])
+        .max_height((screen.height() - 120.0).max(240.0))
+        .vscroll(true)
         .show(ctx, |ui| body(app, ui));
     app.show_settings = open;
 }

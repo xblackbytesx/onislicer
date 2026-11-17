@@ -17,7 +17,9 @@ const HANDLE_PX: f32 = 96.0;
 const GRAB_PX: f32 = 9.0;
 const RING_SEGMENTS: usize = 64;
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-const COLORS: [[f32; 3]; 3] = [[0.95, 0.30, 0.28], [0.40, 0.85, 0.35], [0.35, 0.55, 1.0]];
+// X, Y, Z in vermilion, bluish green and sky blue: the usual red, green, blue order, shifted to
+// hues that stay apart for red-green colour blindness.
+const COLORS: [[f32; 3]; 3] = [[0.95, 0.45, 0.20], [0.20, 0.78, 0.60], [0.40, 0.70, 1.0]];
 const HOT: [f32; 3] = [1.0, 0.90, 0.30];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

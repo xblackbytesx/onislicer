@@ -3,11 +3,29 @@
 
 use egui::Color32;
 
-pub const ACCENT: Color32 = Color32::from_rgb(240, 160, 40);
-pub const WARN: Color32 = Color32::from_rgb(235, 180, 70);
-pub const DANGER: Color32 = Color32::from_rgb(235, 90, 80);
-pub const OK: Color32 = Color32::from_rgb(110, 200, 130);
-pub const MUTED: Color32 = Color32::from_gray(150);
+// The palette. Three surface tones do the separating that lines used to do; one accent marks
+// what is active or primary. Status colours are chosen to stay apart for colour-blind eyes
+// (vermilion, yellow and bluish green rather than red, amber and green) and are never the only
+// signal: each comes with its own icon.
+pub const ACCENT: Color32 = Color32::from_rgb(242, 166, 46);
+/// Text and icons on an accent fill: near-black, about 9:1 against the accent.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(28, 20, 6);
+pub const WARN: Color32 = Color32::from_rgb(240, 208, 92);
+pub const DANGER: Color32 = Color32::from_rgb(244, 118, 86);
+pub const OK: Color32 = Color32::from_rgb(72, 204, 164);
+pub const TEXT: Color32 = Color32::from_rgb(226, 230, 236);
+pub const MUTED: Color32 = Color32::from_rgb(150, 158, 170);
+
+/// Bars and side panels.
+pub const PANEL: Color32 = Color32::from_rgb(22, 25, 30);
+/// Things raised off a panel: cards, windows, menus.
+pub const CARD: Color32 = Color32::from_rgb(30, 34, 41);
+/// Buttons at rest, and under the pointer.
+pub const BUTTON: Color32 = Color32::from_rgb(44, 49, 59);
+pub const BUTTON_HOVER: Color32 = Color32::from_rgb(58, 64, 77);
+/// Fields you type or drag a value in: set into the surface, darker than it.
+pub const FIELD: Color32 = Color32::from_rgb(13, 15, 19);
+pub const BORDER: Color32 = Color32::from_rgb(46, 52, 62);
 
 // The layer view: cured resin on an unlit panel.
 pub const LAYER_BACKGROUND: Color32 = Color32::from_rgb(10, 12, 16);
@@ -15,24 +33,26 @@ pub const LAYER_CURED: Color32 = Color32::from_rgb(170, 215, 255);
 pub const LAYER_PLATE: Color32 = Color32::from_gray(95);
 pub const LAYER_GRID: Color32 = Color32::from_rgba_premultiplied(40, 44, 52, 120);
 
-pub const BAR_FILL: Color32 = Color32::from_gray(27);
-pub const STAGE_FILL: Color32 = Color32::from_gray(20);
+pub const BAR_FILL: Color32 = PANEL;
 
 /// Viewport colours, linear RGB as the renderer wants them.
 pub mod view {
-    pub const BACKGROUND: [f64; 3] = [0.055, 0.065, 0.085];
-    pub const GRID: [f32; 3] = [0.26, 0.29, 0.36];
-    pub const GRID_EDGE: [f32; 3] = [0.42, 0.46, 0.56];
+    pub const BACKGROUND: [f64; 3] = [0.050, 0.058, 0.072];
+    pub const GRID: [f32; 3] = [0.17, 0.19, 0.24];
+    pub const GRID_EDGE: [f32; 3] = [0.38, 0.42, 0.50];
     pub const VOLUME: [f32; 3] = [0.30, 0.34, 0.44];
     pub const VOLUME_OVER: [f32; 3] = [0.90, 0.25, 0.20];
-    pub const FRONT: [f32; 3] = [0.94, 0.63, 0.16];
+    pub const FRONT: [f32; 3] = [0.52, 0.56, 0.64];
     /// The surface of the resin in the simulator.
     pub const VAT: [f32; 3] = [0.35, 0.60, 0.95];
-    pub const MODEL: [f32; 3] = [0.74, 0.76, 0.80];
-    pub const MODEL_SELECTED: [f32; 3] = [0.96, 0.66, 0.20];
+    // The selected model is told from the others by lightness and warmth, not by hue: pale
+    // ivory against cool grey holds for every kind of colour vision, and leaves the amber
+    // accent to the interface. Supports are a steel blue, far from both.
+    pub const MODEL: [f32; 3] = [0.56, 0.59, 0.65];
+    pub const MODEL_SELECTED: [f32; 3] = [0.93, 0.89, 0.80];
     pub const MODEL_BROKEN: [f32; 3] = [0.62, 0.26, 0.24];
     pub const MODEL_BROKEN_SELECTED: [f32; 3] = [0.90, 0.40, 0.30];
-    pub const SUPPORT: [f32; 3] = [0.22, 0.62, 0.60];
+    pub const SUPPORT: [f32; 3] = [0.27, 0.52, 0.68];
     pub const ISLAND: [f32; 3] = [1.0, 0.22, 0.18];
     pub const ISLAND_FOCUS: [f32; 3] = [1.0, 0.85, 0.30];
     pub const TRAP: [f32; 3] = [0.95, 0.25, 0.85];
@@ -52,9 +72,9 @@ pub mod icon {
     pub use egui_phosphor::regular::{
         ARROWS_OUT as FRAME, CARET_DOUBLE_LEFT, CARET_DOUBLE_RIGHT, CHECK_CIRCLE as OK,
         COMPASS as ORIENT, CORNERS_IN, CORNERS_OUT, CUBE as BRAND, CUBE as SHAPE, DROP as RESIN,
-        EYE, EYE_SLASH, GRID_FOUR as ARRANGE, HOUSE as HOME, LINK, LINK_BREAK, LOCK, LOCK_OPEN,
-        PERSPECTIVE, PLUS as ADD, PRINTER, STACK as LAYERS, TRASH, WARNING as WARN,
-        WRENCH as REPAIR,
+        EYE, EYE_SLASH, GEAR_SIX as GEAR, GRID_FOUR as ARRANGE, HOUSE as HOME, LINK, LINK_BREAK,
+        LOCK, LOCK_OPEN, PERSPECTIVE, PLUS as ADD, PRINTER, STACK as LAYERS, TRASH,
+        WARNING as WARN, WRENCH as REPAIR,
     };
 }
 
@@ -65,37 +85,110 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
         let mut v = egui::Visuals::dark();
-        v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+        v.override_text_color = None;
+        v.panel_fill = PANEL;
+        v.window_fill = CARD;
+        v.window_stroke = egui::Stroke::new(1.0, BORDER);
+        v.extreme_bg_color = FIELD;
+        v.faint_bg_color = Color32::from_rgb(26, 29, 35);
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.30);
         v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
         v.hyperlink_color = ACCENT;
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
-        v.window_corner_radius = egui::CornerRadius::same(6);
-        v.menu_corner_radius = egui::CornerRadius::same(6);
-        for w in [
-            &mut v.widgets.inactive,
-            &mut v.widgets.hovered,
-            &mut v.widgets.active,
-            &mut v.widgets.open,
-        ] {
-            w.corner_radius = egui::CornerRadius::same(4);
+        v.window_corner_radius = egui::CornerRadius::same(8);
+        v.menu_corner_radius = egui::CornerRadius::same(8);
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = PANEL;
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+        w.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        w.inactive.weak_bg_fill = BUTTON;
+        w.inactive.bg_fill = BUTTON;
+        w.inactive.bg_stroke = egui::Stroke::NONE;
+        w.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        w.hovered.weak_bg_fill = BUTTON_HOVER;
+        w.hovered.bg_fill = BUTTON_HOVER;
+        w.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.7));
+        w.hovered.fg_stroke = egui::Stroke::new(1.0, Color32::WHITE);
+        w.active.weak_bg_fill = BUTTON_HOVER;
+        w.active.bg_fill = BUTTON_HOVER;
+        w.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+        w.active.fg_stroke = egui::Stroke::new(1.0, Color32::WHITE);
+        w.open.weak_bg_fill = BUTTON_HOVER;
+        w.open.bg_fill = BUTTON_HOVER;
+        for w in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            w.corner_radius = egui::CornerRadius::same(5);
+            w.expansion = 0.0;
         }
         style.visuals = v;
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        // One type scale: body and buttons at 14, small print at 11.5, headings at 18.
+        use egui::{FontFamily::Proportional, FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(18.0, Proportional)),
+            (TextStyle::Body, FontId::new(14.0, Proportional)),
+            (TextStyle::Button, FontId::new(14.0, Proportional)),
+            (TextStyle::Small, FontId::new(11.5, Proportional)),
+            (
+                TextStyle::Monospace,
+                FontId::new(13.0, egui::FontFamily::Monospace),
+            ),
+        ]
+        .into();
+        // One spacing scale: 8 between things, 10 by 5 inside a button, rows 26 tall.
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
+        style.spacing.window_margin = egui::Margin::same(14);
+        style.spacing.menu_margin = egui::Margin::same(8);
     });
 }
 
-/// A section heading inside a panel.
+/// A section title in a panel: small capitals in the muted tone, with air above it. The air
+/// and the weight do the separating; there is no rule.
 pub fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(title).strong().size(13.0));
-    ui.separator();
+    ui.add_space(12.0);
+    ui.label(
+        egui::RichText::new(title.to_uppercase())
+            .size(11.5)
+            .strong()
+            .color(MUTED),
+    );
+    ui.add_space(2.0);
 }
 
-/// A label/control grid: labels line up in one column, controls in the next.
+/// Width of the label column of every form, so labels and fields line up down a whole panel
+/// and not just within one section.
+pub const LABEL_WIDTH: f32 = 104.0;
+
+/// A two-column form: labels left, fields right. Inside it, fields look set into the surface
+/// (dark, with a hairline), which is what tells a value you can change from a button you press.
 pub fn form(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Grid::new(id)
-        .num_columns(2)
-        .spacing([10.0, 6.0])
-        .show(ui, add);
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = FIELD;
+        w.inactive.bg_fill = FIELD;
+        w.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+        w.hovered.weak_bg_fill = FIELD;
+        w.hovered.bg_fill = FIELD;
+        w.active.weak_bg_fill = FIELD;
+        w.active.bg_fill = FIELD;
+        egui::Grid::new(id)
+            .num_columns(2)
+            .min_col_width(LABEL_WIDTH)
+            .spacing([10.0, 8.0])
+            .show(ui, add);
+    });
+}
+
+/// The one button on a panel that is the point of the panel: accent fill, full width.
+pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let button = egui::Button::new(
+        egui::RichText::new(text)
+            .size(15.0)
+            .strong()
+            .color(ON_ACCENT),
+    )
+    .fill(ACCENT);
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.add_sized([ui.available_width(), 36.0], button)
+    })
+    .inner
 }
