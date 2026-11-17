@@ -24,6 +24,7 @@ target/
 # Local only: screenshots for reviewing the app. Never committed (purged from history 2026-11-17).
 /screenshots/
 /feedback-screenshots/
+/feedback-data/
 
 # ---- Reference software ----
 # Other slicers' installers kept at the root for comparison. Local only (purged from history
