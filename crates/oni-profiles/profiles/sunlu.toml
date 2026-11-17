@@ -3,6 +3,13 @@
 # Exposures are manufacturer-range baselines for an 8K/mono panel (SUNLU publishes ranges, e.g.
 # Standard 1.5-3.5 s normal / 10-60 s bottom) — test on your printer. `standard-grey` and
 # `abs-like-black` keep their original ids (referenced by matched-print profiles).
+#
+# Fine layers (2026-11-17): every bottle has 50, 30 and 20 µm rows. The 30 and 20 µm rows are
+# estimates (`derived`): the 50 µm row carried down the curve exposure follows, which is
+# logarithmic in layer thickness. Normal exposure x0.77 at 30 µm and x0.67 at 20 µm, bottom
+# exposure x0.88 and x0.82, with two and four more bottom and transition layers. Where a bottle
+# has a 35 µm row of its own, its 50 to 35 µm step sets its curve instead. No vendor publishes
+# these heights for these resins: run an exposure test before a long print.
 
 [[resins]]
 meta = { id = "sunlu/standard-grey", schema_version = 1, name = "SUNLU Standard Grey — 50 µm", short_name = "sunlu-standard-grey", source = "bundled", license = "CC0-1.0" }
@@ -14,13 +21,23 @@ provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.4, bottom_s = 28.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "sunlu/standard-grey-35", schema_version = 1, name = "SUNLU Standard Grey — 35 µm", short_name = "sunlu-standard-grey", source = "bundled", license = "CC0-1.0" }
+meta = { id = "sunlu/standard-grey-30", schema_version = 1, name = "SUNLU Standard Grey — 30 µm", short_name = "sunlu-standard-grey", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
 material = "Standard"
 color = "Grey"
 density_g_ml = 1.10
 provenance = "derived"
-base = { layer_height_um = 35, bottom_layers = 6, exposure = { normal_s = 1.9, bottom_s = 25.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+base = { layer_height_um = 30, bottom_layers = 7, exposure = { normal_s = 1.75, bottom_s = 24.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sunlu/standard-grey-20", schema_version = 1, name = "SUNLU Standard Grey — 20 µm", short_name = "sunlu-standard-grey", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "Standard"
+color = "Grey"
+density_g_ml = 1.10
+provenance = "derived"
+base = { layer_height_um = 20, bottom_layers = 9, exposure = { normal_s = 1.5, bottom_s = 22.5, transition_layers = 7, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
 
 [[resins]]
 meta = { id = "sunlu/abs-like-grey", schema_version = 1, name = "SUNLU ABS-Like Grey — 50 µm", short_name = "sunlu-abs-grey", source = "bundled", license = "CC0-1.0" }
@@ -32,13 +49,23 @@ provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.7, bottom_s = 34.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "sunlu/abs-like-grey-35", schema_version = 1, name = "SUNLU ABS-Like Grey — 35 µm", short_name = "sunlu-abs-grey", source = "bundled", license = "CC0-1.0" }
+meta = { id = "sunlu/abs-like-grey-30", schema_version = 1, name = "SUNLU ABS-Like Grey — 30 µm", short_name = "sunlu-abs-grey", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
 material = "ABS-Like"
 color = "Grey"
 density_g_ml = 1.10
 provenance = "derived"
-base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.2, bottom_s = 31.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+base = { layer_height_um = 30, bottom_layers = 8, exposure = { normal_s = 2.05, bottom_s = 30.0, transition_layers = 6, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sunlu/abs-like-grey-20", schema_version = 1, name = "SUNLU ABS-Like Grey — 20 µm", short_name = "sunlu-abs-grey", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "ABS-Like"
+color = "Grey"
+density_g_ml = 1.10
+provenance = "derived"
+base = { layer_height_um = 20, bottom_layers = 10, exposure = { normal_s = 1.8, bottom_s = 28.5, transition_layers = 8, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
 
 [[resins]]
 meta = { id = "sunlu/abs-like-black", schema_version = 1, name = "SUNLU ABS-Like Black — 50 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
@@ -50,13 +77,23 @@ provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.9, bottom_s = 36.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "sunlu/abs-like-black-35", schema_version = 1, name = "SUNLU ABS-Like Black — 35 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
+meta = { id = "sunlu/abs-like-black-30", schema_version = 1, name = "SUNLU ABS-Like Black — 30 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
 material = "ABS-Like"
 color = "Black"
 density_g_ml = 1.10
 provenance = "derived"
-base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, bottom_s = 33.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+base = { layer_height_um = 30, bottom_layers = 8, exposure = { normal_s = 2.15, bottom_s = 32.0, transition_layers = 6, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sunlu/abs-like-black-20", schema_version = 1, name = "SUNLU ABS-Like Black — 20 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "ABS-Like"
+color = "Black"
+density_g_ml = 1.10
+provenance = "derived"
+base = { layer_height_um = 20, bottom_layers = 10, exposure = { normal_s = 1.8, bottom_s = 30.0, transition_layers = 8, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
 
 # Printer-tuned: SUNLU ABS-Like on the Elegoo Saturn 4 Ultra 12K, from **community profiles with a
 # real track record** (LycheeSlicer's shared library) rather than our own extrapolation — see
@@ -75,6 +112,11 @@ base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.3, b
 # behind it, so it **carries the 35 µm values over** (user decision, 2026-10-16): same resin, printer
 # and community, and the burn-in settle is about resin flowing back under the plate, not layer
 # height. An estimate, not a reading: replace it if a Lychee export of the 50 µm profile turns up.
+#
+# The 30 µm row uses 2.0 s and 28 s, the values researched for this printer and resin (the usual
+# curve gives 1.9 s from either the 50 or the 35 µm figure; the one community 30 µm profile uses
+# 2.2 s on thin evidence). The 20 µm row follows this bottle's own 50 to 35 µm step. Both keep the
+# community's six transition layers and its waits, and are estimates.
 
 [[resins]]
 # 500+ users, 13+ approvals, 100+ prints — the best-evidenced profile in the bundle.
@@ -86,6 +128,28 @@ tuned_for = "elegoo/saturn-4-ultra"
 density_g_ml = 1.10
 provenance = "community"
 base = { layer_height_um = 50, bottom_layers = 5, exposure = { normal_s = 2.5, bottom_s = 35.0, transition_layers = 8, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.0, rest_after_lift_s = 0.0 }, bottom_waits = { rest_before_lift_s = 3.0, rest_after_lift_s = 0.0, light_off_delay_s = 3.0 } }
+
+[[resins]]
+# 500+ users, 13+ approvals, 100+ prints — the best-evidenced profile in the bundle.
+meta = { id = "sunlu/abs-like-black-saturn4ultra-30", schema_version = 1, name = "SUNLU ABS-Like Black — Saturn 4 Ultra 12K · 30 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "ABS-Like"
+color = "Black"
+tuned_for = "elegoo/saturn-4-ultra"
+density_g_ml = 1.10
+provenance = "derived"
+base = { layer_height_um = 30, bottom_layers = 6, exposure = { normal_s = 2.0, bottom_s = 28.0, transition_layers = 6, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.0, rest_after_lift_s = 0.0 }, bottom_waits = { rest_before_lift_s = 3.0, rest_after_lift_s = 0.0, light_off_delay_s = 3.0 } }
+
+[[resins]]
+# 500+ users, 13+ approvals, 100+ prints — the best-evidenced profile in the bundle.
+meta = { id = "sunlu/abs-like-black-saturn4ultra-20", schema_version = 1, name = "SUNLU ABS-Like Black — Saturn 4 Ultra 12K · 20 µm", short_name = "sunlu-abs-black", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "ABS-Like"
+color = "Black"
+tuned_for = "elegoo/saturn-4-ultra"
+density_g_ml = 1.10
+provenance = "derived"
+base = { layer_height_um = 20, bottom_layers = 7, exposure = { normal_s = 1.75, bottom_s = 25.5, transition_layers = 6, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.0, rest_after_lift_s = 0.0 }, bottom_waits = { rest_before_lift_s = 3.0, rest_after_lift_s = 0.0, light_off_delay_s = 3.0 } }
 
 [[resins]]
 # 5+ users, 10+ prints. Less evidence behind it than the 50 µm entry above, but it is still the only
@@ -111,13 +175,23 @@ provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.3, bottom_s = 30.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "sunlu/water-washable-grey-35", schema_version = 1, name = "SUNLU Water-Washable Grey — 35 µm", short_name = "sunlu-water-washable-grey", source = "bundled", license = "CC0-1.0" }
+meta = { id = "sunlu/water-washable-grey-30", schema_version = 1, name = "SUNLU Water-Washable Grey — 30 µm", short_name = "sunlu-water-washable-grey", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
 material = "Water-Washable"
 color = "Grey"
 density_g_ml = 1.15
 provenance = "derived"
-base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 1.9, bottom_s = 27.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+base = { layer_height_um = 30, bottom_layers = 8, exposure = { normal_s = 1.8, bottom_s = 26.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sunlu/water-washable-grey-20", schema_version = 1, name = "SUNLU Water-Washable Grey — 20 µm", short_name = "sunlu-water-washable-grey", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "Water-Washable"
+color = "Grey"
+density_g_ml = 1.15
+provenance = "derived"
+base = { layer_height_um = 20, bottom_layers = 10, exposure = { normal_s = 1.55, bottom_s = 24.5, transition_layers = 7, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
 
 [[resins]]
 meta = { id = "sunlu/plant-based-grey", schema_version = 1, name = "SUNLU Plant-Based Grey — 50 µm", short_name = "sunlu-plant-based-grey", source = "bundled", license = "CC0-1.0" }
@@ -129,10 +203,20 @@ provenance = "vendor_range"
 base = { layer_height_um = 50, bottom_layers = 6, exposure = { normal_s = 2.5, bottom_s = 32.0, transition_layers = 3, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
 
 [[resins]]
-meta = { id = "sunlu/plant-based-grey-35", schema_version = 1, name = "SUNLU Plant-Based Grey — 35 µm", short_name = "sunlu-plant-based-grey", source = "bundled", license = "CC0-1.0" }
+meta = { id = "sunlu/plant-based-grey-30", schema_version = 1, name = "SUNLU Plant-Based Grey — 30 µm", short_name = "sunlu-plant-based-grey", source = "bundled", license = "CC0-1.0" }
 vendor = "SUNLU"
 material = "Plant-Based"
 color = "Grey"
 density_g_ml = 1.08
 provenance = "derived"
-base = { layer_height_um = 35, bottom_layers = 7, exposure = { normal_s = 2.0, bottom_s = 29.0, transition_layers = 4, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+base = { layer_height_um = 30, bottom_layers = 8, exposure = { normal_s = 1.85, bottom_s = 28.0, transition_layers = 5, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+[[resins]]
+meta = { id = "sunlu/plant-based-grey-20", schema_version = 1, name = "SUNLU Plant-Based Grey — 20 µm", short_name = "sunlu-plant-based-grey", source = "bundled", license = "CC0-1.0" }
+vendor = "SUNLU"
+material = "Plant-Based"
+color = "Grey"
+density_g_ml = 1.08
+provenance = "derived"
+base = { layer_height_um = 20, bottom_layers = 10, exposure = { normal_s = 1.6, bottom_s = 26.5, transition_layers = 7, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 6.0, lift_speed_mm_min = 65.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+

@@ -1190,12 +1190,13 @@ fn the_layer_height_is_kept_or_moved_openly() {
         "kept: the new resin has it too"
     );
 
-    let change = e.set_layer_height(&reg, 20);
+    // A height the resin has no row for: the nearest one, and it says so.
+    let change = e.set_layer_height(&reg, 40);
     assert_eq!(e.job().layer_height_um, 35);
     assert!(change
         .notice
         .unwrap()
-        .contains("no settings at 20 µm; using 35 µm"));
+        .contains("no settings at 40 µm; using 35 µm"));
 }
 
 /// The job is part of what a project saves.

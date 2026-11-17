@@ -1099,6 +1099,21 @@ anchor we have (Elegoo publishes 50 and 35, not 30). Relatedly, UVtools' "layer 
 decimal digits" warning is a **generic default in its Suggestions system**, not a machine limit —
 Elegoo themselves publish 35 µm settings for these printers, and our layer Z is exact integer
 micrometres (`z_um = (i+1)·layer_height_um`, `cpu.rs`) so nothing rounds on our side.
+**Fine tier re-based to 30 and 20 µm (2026-11-17, user).** This reverses the earlier refusal
+recorded above, on the user's call that 20 and 30 are the conventional fine steps. Every bottle
+now has 50, 30 and 20 µm rows on every printer it has settings for (pinned in
+`fine_layer_profiles_are_never_marked_published`). The 30 and 20 µm rows are `Derived`: the 50 µm
+row down the same logarithmic curve (normal x0.77 / x0.67, bottom x0.88 / x0.82; a bottle with a
+35 µm row of its own uses its own 50 to 35 step), two and four more bottom and transition layers.
+The merely estimated 35 µm rows were dropped (18 of them). 35 µm stays where it is more than our
+estimate of nothing: Elegoo Standard Grey (the height Elegoo publishes beside 50, and the anchor
+of the curve) and the SUNLU ABS-Like Black community row for the Saturn 4 Ultra. That SUNLU
+bottle's 30 µm row on the Saturn 4 Ultra uses the researched 2.0 s / 28 s
+(`/workspace/resin-profiles`). Added the same day: Anycubic ABS-Like Pro 2 Black (50 µm from the
+upper part of Anycubic's range for its own printers, 2.0 to 2.6 s). A project that stored a
+dropped 35 µm row still finds its bottle (`oni_project::print_job` falls back from
+`<id>-35` to the bottle that owns `<id>`) and opens at the nearest height the bottle has, 30 µm.
+
 **Retuned from community data (2026-07, user).** LycheeSlicer's shared library had vetted profiles for
 the exact Saturn 4 Ultra + SUNLU ABS-Like combination, and they showed our extrapolation ran **10–12 %
 hot**: 2.5 s at 50 µm where we had 2.8 (500+ users, 100+ prints), 2.1 s at 35 µm where we had 2.3.

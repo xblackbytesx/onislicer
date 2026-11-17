@@ -12,8 +12,30 @@ use oni_scene::{Command, HollowState, ObjectId, Placement};
 
 pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::top("menubar").show(ui, |ui| {
+        // For the bar only (the menus that drop down keep the normal style): its entries are
+        // plain text like any menu bar's, never boxes. They answer the pointer with their text
+        // colour alone: brighter under it, the accent while their menu is open.
+        {
+            let style = ui.style_mut();
+            if let Some(f) = style.text_styles.get_mut(&egui::TextStyle::Button) {
+                f.size = 12.5;
+            }
+            style.spacing.button_padding = egui::vec2(6.0, 3.0);
+            let v = &mut style.visuals.widgets;
+            for w in [&mut v.inactive, &mut v.hovered, &mut v.active, &mut v.open] {
+                w.weak_bg_fill = egui::Color32::TRANSPARENT;
+                w.bg_fill = egui::Color32::TRANSPARENT;
+                w.bg_stroke = egui::Stroke::NONE;
+                w.expansion = 0.0;
+            }
+            v.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(185));
+            v.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(245));
+            v.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(245));
+            v.open.fg_stroke = egui::Stroke::new(1.0, theme::ACCENT);
+        }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("OniSlicer").strong());
+            ui.label(RichText::new(icon::BRAND).size(13.0).color(theme::ACCENT));
+            ui.label(RichText::new("OniSlicer").size(12.5));
             ui.add_space(6.0);
             ui.menu_button("File", |ui| {
                 fn item(app: &mut App, ui: &mut egui::Ui, label: &str, keys: &str, act: Act) {

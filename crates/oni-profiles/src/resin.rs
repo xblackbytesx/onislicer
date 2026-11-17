@@ -555,10 +555,10 @@ mod tests {
         assert_eq!(grey.name, "Elegoo Standard Grey");
         assert_eq!(
             grey.rows.len(),
-            12,
-            "generic and five printers, at 50 and 35 µm"
+            24,
+            "generic and five printers, at 50, 35, 30 and 20 µm"
         );
-        assert_eq!(grey.layer_heights(), vec![35, 50]);
+        assert_eq!(grey.layer_heights(), vec![20, 30, 35, 50]);
         // Nothing is lost and nothing is counted twice.
         let rows: usize = resins.iter().map(|r| r.rows.len()).sum();
         assert_eq!(rows, reg.resins().count());
@@ -590,7 +590,12 @@ mod tests {
         let fine = grey.resolve("elegoo/saturn-4-ultra", 35).unwrap();
         assert_eq!(fine.matched, RowMatch::Tuned);
         assert!(fine.needs_test(), "the fine tier is extrapolated");
-        assert!(grey.resolve("elegoo/saturn-4-ultra", 20).is_none());
+        for um in [30, 20] {
+            let finer = grey.resolve("elegoo/saturn-4-ultra", um).unwrap();
+            assert_eq!(finer.matched, RowMatch::Tuned);
+            assert!(finer.needs_test());
+        }
+        assert!(grey.resolve("elegoo/saturn-4-ultra", 25).is_none());
         assert_eq!(
             tuned.describe(|_| None),
             "Tuned for this printer · manufacturer setting"
@@ -702,12 +707,12 @@ mod tests {
             id
         );
         let mut thin = mine;
-        thin.layer_height_um = 30;
+        thin.layer_height_um = 25;
         reg.set_user_row(&grey, &printer, thin, Provenance::Unknown)
             .unwrap();
         let resins = reg.resins_by_bottle();
         let after = find(&resins, "elegoo/standard-grey");
-        assert_eq!(after.layer_heights(), vec![30, 35, 50]);
+        assert_eq!(after.layer_heights(), vec![20, 25, 30, 35, 50]);
         assert!(after.resolve(&printer.0, 50).unwrap().needs_test());
 
         // Nonsense is refused and changes nothing.
@@ -766,7 +771,7 @@ mod tests {
             .unwrap();
         assert_eq!(row, found.row.profile, "the row that was in use");
         let mine = find(&reg.resins_by_bottle(), &id.0).clone();
-        assert_eq!(mine.rows.len(), 2);
+        assert_eq!(mine.rows.len(), grey.layer_heights().len());
         assert_eq!(
             mine.resolve("elegoo/mars-5-ultra", 50)
                 .unwrap()

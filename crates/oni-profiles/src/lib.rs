@@ -1386,11 +1386,11 @@ mod tests {
                 .filter(|r| r.meta.short_name.as_deref() == Some(want))
                 .count()
         };
-        // 50 µm + 35 µm, plus five printer-tuned pairs (Saturn 4 Ultra 12K/16K,
-        // Saturn 3 Ultra, Mars 4 Ultra, Mars 5 Ultra) at both layer heights.
-        assert_eq!(count("elegoo-standard-grey"), 12);
-        // 50 µm + 35 µm + two Saturn 4 Ultra-tuned variants.
-        assert_eq!(count("sunlu-abs-black"), 4);
+        // Generic plus five printers (Saturn 4 Ultra 12K/16K, Saturn 3 Ultra, Mars 4 Ultra,
+        // Mars 5 Ultra), each at 50, 35, 30 and 20 µm.
+        assert_eq!(count("elegoo-standard-grey"), 24);
+        // Generic at 50, 30 and 20 µm; the Saturn 4 Ultra at those and the community 35 µm.
+        assert_eq!(count("sunlu-abs-black"), 7);
         // Ids stay unique even though names are shared.
         let ids: Vec<&str> = reg.resins().map(|r| r.meta.id.0.as_str()).collect();
         let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
@@ -1424,16 +1424,29 @@ mod tests {
         let reg = ProfileRegistry::with_bundled();
         let fine: Vec<&ResinProfile> = reg
             .resins()
-            .filter(|r| r.base.layer_height_um == 35)
+            .filter(|r| r.base.layer_height_um < 50)
             .collect();
-        assert!(fine.len() >= 20, "expected the whole fine-layer tier");
+        assert!(fine.len() >= 55, "expected the whole fine-layer tier");
+        // Every bottle offers 50, 30 and 20 µm on every printer it has settings for.
+        for r in reg.resins().filter(|r| r.base.layer_height_um == 50) {
+            for um in [30, 20] {
+                assert!(
+                    reg.resins().any(|o| o.meta.short_name == r.meta.short_name
+                        && o.tuned_for == r.tuned_for
+                        && o.base.layer_height_um == um
+                        && o.base.exposure.normal_s < r.base.exposure.normal_s),
+                    "{}: no {um} µm row with a shorter exposure",
+                    r.meta.id
+                );
+            }
+        }
         for r in &fine {
             assert!(
                 matches!(
                     r.provenance,
                     Provenance::Derived | Provenance::Community | Provenance::Measured
                 ),
-                "{}: no vendor publishes a 35 µm figure for us to claim, got {:?}",
+                "{}: no vendor publishes a fine-layer figure for us to claim, got {:?}",
                 r.meta.id,
                 r.provenance
             );

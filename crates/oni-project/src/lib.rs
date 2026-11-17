@@ -244,11 +244,25 @@ pub fn project_objects(scene: &oni_scene::Scene) -> Vec<ProjectObject> {
 /// this install does not have leaves the resin unset and keeps the saved layer height; the job
 /// then reports the missing resin instead of slicing with something else.
 pub fn print_job(project: &Project, reg: &oni_profiles::ProfileRegistry) -> oni_scene::PrintJob {
+    let bottles = reg.resins_by_bottle();
     let row = project.resin_id.as_deref().and_then(|profile| {
-        reg.resins_by_bottle().into_iter().find_map(|resin| {
-            let um = resin.row_for_profile(profile)?.layer_height_um();
-            Some((resin.id, um))
-        })
+        bottles
+            .iter()
+            .find_map(|resin| {
+                let um = resin.row_for_profile(profile)?.layer_height_um();
+                Some((resin.id.clone(), um))
+            })
+            // A row that is no longer shipped (the estimated 35 µm rows were dropped for 30 and
+            // 20 µm): the same bottle, at the layer height the project was saved with. The job
+            // then moves to the nearest height the bottle has and says so.
+            .or_else(|| {
+                let base = profile.strip_suffix("-35")?;
+                let resin = bottles.iter().find(|r| {
+                    r.row_for_profile(base).is_some()
+                        || r.row_for_profile(&format!("{base}-50")).is_some()
+                })?;
+                Some((resin.id.clone(), project.settings.layer_height_um))
+            })
     });
     let printer = Some(project.printer_id.as_str())
         .filter(|id| !id.is_empty())
@@ -1099,6 +1113,23 @@ mod tests {
         let job = print_job(&foreign, &reg);
         assert_eq!(job.resin, None);
         assert_eq!(job.layer_height_um, 35);
+
+        // A project saved with one of the estimated 35 µm rows that are no longer shipped
+        // still finds its bottle; loading it into an editor then moves to a height it has.
+        for (old_row, bottle) in [
+            ("sunlu/abs-like-grey-35", "sunlu/abs-like-grey"),
+            ("sirayatech/blu-35", "sirayatech/blu"),
+        ] {
+            assert!(reg.resin(old_row).is_none(), "{old_row} is gone");
+            foreign.resin_id = Some(old_row.into());
+            let job = print_job(&foreign, &reg);
+            assert_eq!(job.resin.as_ref().map(|r| r.0.as_str()), Some(bottle));
+            assert_eq!(job.layer_height_um, 35);
+            let mut e = Editor::new();
+            e.load_job(&reg, job);
+            assert_eq!(e.job().layer_height_um, 30, "the nearest it has");
+            assert!(e.resolved_job(&reg).is_ok());
+        }
     }
 
     #[test]
