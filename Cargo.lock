@@ -2181,6 +2181,7 @@ dependencies = [
  "env_logger",
  "glam",
  "log",
+ "naga",
  "oni-core",
  "oni-geo",
  "oni-profiles",

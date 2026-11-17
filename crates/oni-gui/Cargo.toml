@@ -34,5 +34,9 @@ env_logger = { workspace = true }
 
 # Present only so feature unification turns on winit's client-side decorations for the winit that
 # eframe pulls in (see the workspace manifest). Linux-only; a no-op elsewhere.
+[dev-dependencies]
+# The version wgpu 30 already uses: validates the viewport shader in a test, without a GPU.
+naga = { version = "30.0.1", features = ["wgsl-in"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { workspace = true }

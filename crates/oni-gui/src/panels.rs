@@ -1447,6 +1447,11 @@ pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
                 "Turn the view the other way when dragging up and down",
             );
             ui.checkbox(&mut prefs.invert_zoom, "Zoom the other way when scrolling");
+            ui.checkbox(&mut prefs.soft_shading, "Soft shading in the 3D view")
+                .on_hover_text(
+                    "Light from above and to the side, darker undersides and an amber rim around \
+                     the selected object. Off: flat light from where you look.",
+                );
             section(ui, "Work");
             ui.checkbox(
                 &mut prefs.auto_check,

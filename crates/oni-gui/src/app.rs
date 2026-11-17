@@ -225,6 +225,9 @@ pub struct Prefs {
     pub offer_last: bool,
     /// Seconds the simulator takes to play a whole print.
     pub sim_play_seconds: f32,
+    /// Shade the 3D view with a key light, sky light and a rim around the selection. Off:
+    /// the plain light from the eye.
+    pub soft_shading: bool,
 }
 
 impl Default for Prefs {
@@ -239,6 +242,7 @@ impl Default for Prefs {
             right_collapsed: false,
             offer_last: true,
             sim_play_seconds: 60.0,
+            soft_shading: true,
         }
     }
 }

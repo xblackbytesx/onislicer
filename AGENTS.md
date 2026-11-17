@@ -1382,8 +1382,15 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
     destructive one on the left. Never taller than the window; Esc, the close button and a
     click outside close it, and the app's own shortcuts are off while one is open. Changes in
     Settings, Library and Preferences apply at once, so their main action is Done.
-  Still to do: viewport shading and a selection outline (the owner is unsure it will look
-  better; build it as a separate step that can be judged on its own). The sandbox has no GPU and no software renderer, so the owner's
+  - **Soft shading** (`Prefs::soft_shading`, on by default, 2026-11-17, to be judged by the
+    owner): a key light from above-left of the eye (`Frame::key_dir`, turned with the
+    simulator's hang), a sky/ground term so undersides are darker, a small broad highlight, a
+    faint light edge on faces seen edge-on, and an amber rim on the selected object
+    (`Shading::Selected`, `SELECTION_RIM`) in place of an outline pass: one shader branch, no
+    new pipeline. Off restores the plain light from the eye exactly. The shader is checked by
+    `render::tests::the_shader_is_valid_wgsl` with naga (the version wgpu already pulls in,
+    a dev-dependency), which also asserts the WGSL uniform block is the size of the Rust one,
+    since the sandbox has no GPU. The sandbox has no GPU and no software renderer, so the owner's
   screenshots are the only way this is checked.
 - **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the view controls in the
   top-right corner are a narrow card: 3D | Layers, the cube, and a row of icon buttons (home,

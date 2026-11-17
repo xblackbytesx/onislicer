@@ -116,6 +116,11 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
     let mut f = Frame {
         view_proj: app.cam.view_proj(aspect),
         light_dir: app.cam.eye_dir(),
+        key_dir: {
+            let (right, up) = app.cam.basis();
+            (app.cam.eye_dir() + up * 0.7 - right * 0.45).normalize()
+        },
+        soft: app.prefs.soft_shading,
         clip_z: (-1.0e6, app.clip_mm.unwrap_or(1.0e6)),
         background: view::BACKGROUND,
         ..Frame::default()
@@ -136,6 +141,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         let hang = sim.hanging(size.y);
         f.view_proj *= hang;
         f.light_dir = hang.inverse().transform_vector3(f.light_dir);
+        f.key_dir = hang.inverse().transform_vector3(f.key_dir);
         let (h, m) = (sim.height_mm(), 6.0);
         let corners = [
             Vec3::new(-m, -m, h),
@@ -163,7 +169,11 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                 (false, false) => view::MODEL_BROKEN,
                 (false, true) => view::MODEL_BROKEN_SELECTED,
             },
-            shading: Shading::Lit,
+            shading: if selected {
+                Shading::Selected
+            } else {
+                Shading::Lit
+            },
         });
         if !clean {
             // Show where the mesh is broken: hole rims and non-manifold edges, through the model.

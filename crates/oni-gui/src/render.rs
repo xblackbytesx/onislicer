@@ -15,18 +15,27 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The rim around the selected object in the soft shading: the accent, in linear colour, and
+/// how strong it is at the silhouette.
+const SELECTION_RIM: [f32; 4] = [0.95, 0.55, 0.10, 0.9];
 
 const SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
     // Object frame to world.
     object: mat4x4<f32>,
-    // Direction toward the light (the eye), world space.
+    // Direction toward the eye, world space: the light of the plain shading, and the view
+    // direction of the soft one.
     light_dir: vec4<f32>,
+    // Soft shading's key light: from the eye, raised and to the left. World space.
+    key_dir: vec4<f32>,
+    // Soft shading's rim around the selected object: rgb, and strength in w (0 = none).
+    rim: vec4<f32>,
     // x = lowest visible world z, y = highest; fragments outside are discarded when params.y > 0.
     clip: vec4<f32>,
     tint: vec4<f32>,
-    // x = ambient floor (how flat the shading is), y = 1 to apply the z clip.
+    // x = ambient floor (how flat the shading is), y = 1 to apply the z clip,
+    // z = 1 for the soft shading.
     params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -54,9 +63,32 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     }
     let n = normalize(in.normal);
     let l = normalize(u.light_dir.xyz);
-    // Two-sided: an inside-out or open mesh is still lit, so its shape stays readable.
-    let d = abs(dot(n, l)) * (1.0 - u.params.x) + u.params.x;
-    return vec4<f32>(u.tint.rgb * d, 1.0);
+    if (u.params.z < 0.5) {
+        // Plain: lit from the eye. Two-sided: an inside-out or open mesh is still lit, so its
+        // shape stays readable.
+        let d = abs(dot(n, l)) * (1.0 - u.params.x) + u.params.x;
+        return vec4<f32>(u.tint.rgb * d, 1.0);
+    }
+    // Soft: the side of the face that looks at the viewer, so open meshes still read.
+    var f = n;
+    if (dot(n, l) < 0.0) {
+        f = -n;
+    }
+    let key = normalize(u.key_dir.xyz);
+    // A key light from above-left of the eye gives faces different brightness at every angle,
+    // where light from the eye itself flattens what faces the viewer.
+    let diffuse = max(dot(f, key), 0.0);
+    // Sky from above, ground from below: undersides darker, the cue that a part is lifted.
+    let sky = mix(0.26, 0.48, f.z * 0.5 + 0.5);
+    // A small, broad highlight: enough to show curvature, not enough to look like plastic.
+    let half_vector = normalize(key + l);
+    let spec = pow(max(dot(f, half_vector), 0.0), 36.0) * 0.10;
+    var c = u.tint.rgb * (sky + diffuse * 0.62) + vec3<f32>(spec);
+    // Faces seen edge-on: a faint light edge on everything, and the rim colour around the
+    // selected object.
+    let edge = pow(1.0 - clamp(dot(f, l), 0.0, 1.0), 3.0);
+    c = c + vec3<f32>(edge * 0.05) + u.rim.rgb * (edge * u.rim.w);
+    return vec4<f32>(c, 1.0);
 }
 
 struct LineOut {
@@ -84,6 +116,8 @@ struct Uniforms {
     view_proj: [[f32; 4]; 4],
     object: [[f32; 4]; 4],
     light_dir: [f32; 4],
+    key_dir: [f32; 4],
+    rim: [f32; 4],
     clip: [f32; 4],
     tint: [f32; 4],
     params: [f32; 4],
@@ -144,6 +178,8 @@ impl Geometry {
 pub enum Shading {
     /// Normal lit surface, cut by the layer clip.
     Lit,
+    /// Lit, and the selected object: soft shading puts a rim around it.
+    Selected,
     /// Bright and nearly flat, never clipped: a marker that has to stand out against the model.
     Marker,
 }
@@ -168,6 +204,9 @@ pub struct Frame {
     pub view_proj: Mat4,
     /// Direction toward the eye, which is where the light is.
     pub light_dir: glam::Vec3,
+    /// The soft shading's key light, and whether it is on.
+    pub key_dir: glam::Vec3,
+    pub soft: bool,
     /// World z band left visible by the layer clip.
     pub clip_z: (f32, f32),
     pub background: [f64; 3],
@@ -419,6 +458,8 @@ impl Renderer {
             view_proj: frame.view_proj.to_cols_array_2d(),
             object: Mat4::IDENTITY.to_cols_array_2d(),
             light_dir: frame.light_dir.extend(0.0).to_array(),
+            key_dir: frame.key_dir.extend(0.0).to_array(),
+            rim: [0.0; 4],
             clip: [frame.clip_z.0, frame.clip_z.1, 0.0, 0.0],
             tint: [1.0; 4],
             params: [0.0; 4],
@@ -431,8 +472,14 @@ impl Renderer {
                 object: d.transform.to_cols_array_2d(),
                 tint: [d.color[0], d.color[1], d.color[2], 1.0],
                 params: match d.shading {
-                    Shading::Lit => [0.22, 1.0, 0.0, 0.0],
+                    Shading::Lit | Shading::Selected => {
+                        [0.22, 1.0, if frame.soft { 1.0 } else { 0.0 }, 0.0]
+                    }
                     Shading::Marker => [0.75, 0.0, 0.0, 0.0],
+                },
+                rim: match d.shading {
+                    Shading::Selected => SELECTION_RIM,
+                    _ => [0.0; 4],
                 },
                 ..base
             };
@@ -569,4 +616,35 @@ fn make_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The shader parses and validates as wgpu will see it, so a mistake in it is a failed test
+    /// here and not a window that never opens.
+    #[test]
+    fn the_shader_is_valid_wgsl() {
+        let module = naga::front::wgsl::parse_str(super::SHADER)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
+        for entry in ["vs_mesh", "fs_mesh", "vs_line", "fs_line"] {
+            assert!(
+                module.entry_points.iter().any(|p| p.name == entry),
+                "{entry}"
+            );
+        }
+        // The uniform block the shader reads is the one the app writes.
+        let size = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("Uniforms"))
+            .map(|(_, t)| t.inner.size(module.to_ctx()))
+            .unwrap();
+        assert_eq!(size as usize, std::mem::size_of::<super::Uniforms>());
+    }
 }
