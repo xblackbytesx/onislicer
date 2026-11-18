@@ -2102,6 +2102,7 @@ peel-cycle simulator, and being open (AGPL) with documented formats.
 - **Outside code:** only under a license compatible with AGPL-3.0-or-later, its notices kept and
   its source named in the commit. Every commit carries a DCO `Signed-off-by` line.
 - Every source file carries the `SPDX-License-Identifier: AGPL-3.0-or-later` header.
+- The app shows its Appropriate Legal Notices (AGPL section 5d) in Help > About.
 - Validate format output against **UVtools** before claiming a format works.
 - Keep the wasm-clean crates wasm-clean (run `make build-wasm`).
 - `cargo fmt` + `cargo clippy -D warnings` before pushing.

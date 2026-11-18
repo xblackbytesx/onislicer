@@ -404,6 +404,8 @@ pub struct App {
     pub protect_pick: bool,
     pub prefs: Prefs,
     pub show_prefs: bool,
+    /// The About dialog (license notices) is open.
+    pub show_about: bool,
     /// The simulator, while it is open.
     pub sim: Option<crate::sim::Sim>,
     /// The print settings editor is open.
@@ -539,6 +541,7 @@ impl App {
             protect_pick: false,
             prefs: Prefs::default(),
             show_prefs: false,
+            show_about: false,
             sim: None,
             name_prefix: String::new(),
             slice_wanted: false,
@@ -2231,6 +2234,7 @@ impl App {
         let dialog = self.show_settings
             || self.library.open
             || self.show_prefs
+            || self.show_about
             || self.pending.is_some()
             || self.slice_concerns.is_some();
         if ctx.egui_wants_keyboard_input() || dialog {
@@ -2396,6 +2400,7 @@ impl eframe::App for App {
         crate::settings::window(self, &ctx);
         crate::library::window(self, &ctx);
         crate::panels::prefs_window(self, &ctx);
+        crate::panels::about_window(self, &ctx);
         crate::panels::slice_prompt(self, &ctx);
         crate::panels::unsaved_prompt(self, &ctx, now);
 

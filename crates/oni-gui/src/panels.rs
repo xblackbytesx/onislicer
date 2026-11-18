@@ -162,6 +162,12 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
                     ui.close();
                 }
             });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About OniSlicer").clicked() {
+                    app.show_about = true;
+                    ui.close();
+                }
+            });
         });
     });
 }
@@ -1712,6 +1718,96 @@ fn pace(seconds: f32) -> String {
         format!("{:.0} min", seconds / 60.0)
     } else {
         format!("{seconds:.0} s")
+    }
+}
+
+/// The source of this program, as the license notices link to it.
+const SOURCE_URL: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Who made OniSlicer, its license and where its source is: the Appropriate Legal Notices
+/// the AGPL (section 5d) asks an interactive program to show, with the license text itself.
+pub fn about_window(app: &mut App, ctx: &egui::Context) {
+    if !app.show_about {
+        return;
+    }
+    let mut done = false;
+    let close = theme::dialog(
+        ctx,
+        &mut done,
+        theme::Dialog {
+            id: "about",
+            title: "About OniSlicer",
+            width: 520.0,
+            body: theme::DialogBody::Scroll,
+        },
+        |_, ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::BRAND).size(28.0).color(theme::ACCENT));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("OniSlicer").size(18.0).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "Version {} · an MSLA resin slicer",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .color(theme::MUTED),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.label("Copyright (C) 2026 The OniSlicer contributors");
+            ui.add_space(6.0);
+            ui.label(
+                "OniSlicer is free software: you can redistribute it and/or modify it under \
+                 the terms of the GNU Affero General Public License as published by the Free \
+                 Software Foundation, either version 3 of the License, or (at your option) any \
+                 later version.",
+            );
+            ui.add_space(6.0);
+            ui.label(
+                "It is distributed in the hope that it will be useful, but WITHOUT ANY \
+                 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR \
+                 A PARTICULAR PURPOSE. See the license for more details.",
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "A modified version must keep \"Based on OniSlicer\" and a link to this \
+                     source, mark itself as modified, and use its own name and logo (additional \
+                     terms in NOTICE).",
+                )
+                .color(theme::MUTED),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to("Source code", SOURCE_URL);
+                ui.label(RichText::new("·").color(theme::MUTED));
+                ui.hyperlink_to(
+                    "GNU AGPL, version 3",
+                    "https://www.gnu.org/licenses/agpl-3.0.html",
+                );
+            });
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("License text")
+                .id_salt("about-license")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(include_str!("../../../LICENSE"))
+                            .monospace()
+                            .small(),
+                    );
+                });
+        },
+        |done, ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::accent_button(ui, "Close").clicked() {
+                    *done = true;
+                }
+            });
+        },
+    );
+    if close || done {
+        app.show_about = false;
     }
 }
 
