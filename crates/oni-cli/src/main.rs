@@ -40,6 +40,10 @@ struct InspectArgs {
     /// Skip the print-resolution island scan (the slowest part).
     #[arg(long)]
     no_islands: bool,
+    /// Also compare the two files pixel by pixel and write an HTML page with the findings, the
+    /// score and pictures of every difference (needs --compare; FILE is ours, the other the reference).
+    #[arg(long, requires = "compare", value_name = "HTML")]
+    report: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -303,10 +307,62 @@ fn run_inspect(a: InspectArgs) -> Result<()> {
         println!();
         print_comparison(&first, &second);
         undecodable |= second.1.has_undecodable_layers();
+        if let (Some(out), Some(other)) = (&a.report, &a.compare) {
+            write_report(out, (&a.file, &first), (other, &second))?;
+        }
     }
     if undecodable {
         return Err(anyhow!("layers that don't decode: do not print this file"));
     }
+    Ok(())
+}
+
+/// Pixel-compare ours with the reference and write the HTML page.
+fn write_report(
+    out: &PathBuf,
+    (ours_path, ours): (&PathBuf, &(String, oni_core::inspect::InspectReport)),
+    (theirs_path, theirs): (&PathBuf, &(String, oni_core::inspect::InspectReport)),
+) -> Result<()> {
+    use oni_core::compare::{add_island_snapshots, compare_goo, score};
+    use oni_core::report::{html, ReportInput};
+    let a =
+        std::fs::read(ours_path).with_context(|| format!("reading `{}`", ours_path.display()))?;
+    let b = std::fs::read(theirs_path)
+        .with_context(|| format!("reading `{}`", theirs_path.display()))?;
+    let mut cmp = compare_goo(&a, &b).context("comparing the files pixel by pixel")?;
+    add_island_snapshots(&mut cmp, &a, &b, [&ours.1, &theirs.1], 3)?;
+    let sc = score(&ours.1, &theirs.1, &cmp);
+    let page = html(&ReportInput {
+        ours_name: &ours.0,
+        theirs_name: &theirs.0,
+        ours: &ours.1,
+        theirs: &theirs.1,
+        cmp: &cmp,
+        score: &sc,
+    });
+    std::fs::write(out, page).with_context(|| format!("writing `{}`", out.display()))?;
+    println!();
+    let al = &cmp.alignment;
+    println!(
+        "Pixels       {} of {} layers match within {} px; reference lines up {} ({:.2} % overlap{})",
+        cmp.matching_layers(),
+        cmp.layers.len(),
+        oni_core::compare::FAR_PX,
+        al.flip.label(),
+        al.iou * 100.0,
+        if !al.decisive() {
+            ", too symmetric to judge handedness"
+        } else if al.flip.mirrors() {
+            ": the files are MIRROR IMAGES of each other"
+        } else {
+            ""
+        }
+    );
+    match &sc.not_comparable {
+        Some(why) => println!("Score        not comparable: {why}"),
+        None => println!("Score        {:.1} / 10", sc.value),
+    }
+    println!("Report       {}", out.display());
     Ok(())
 }
 
@@ -535,11 +591,12 @@ fn print_comparison(
         format!("{:.2}", a.cured_volume_mm3 / 1000.0),
         format!("{:.2}", b.cured_volume_mm3 / 1000.0),
     );
-    // A mirror in X vs one in Y is not a disagreement about chirality: the two images differ by a
-    // 180° rotation, so neither prints a mirror image. Only "none" vs a flip would.
-    if (ha.mirror_x || ha.mirror_y) != (hb.mirror_x || hb.mirror_y) {
+    // The mirror flags describe each slicer's own convention, not the pixels underneath: Lychee
+    // writes Y and we write X while lighting exact mirror images (2026-12-04). Only comparing the
+    // pixels settles handedness, which is what --report does.
+    if (ha.mirror_x, ha.mirror_y) != (hb.mirror_x, hb.mirror_y) {
         println!(
-            "    note: one file is mirrored and the other is not; one of them prints mirror-imaged"
+            "    note: the mirror flags differ, which proves nothing either way; --report compares the pixels"
         );
     }
 

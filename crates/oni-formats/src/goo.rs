@@ -19,8 +19,8 @@
 //! `MirrorX = 1` (we shipped "none", so prints would have come out mirrored), the transition ramp
 //! belongs in the **per-layer table** (the header only *declares* it), `total_volume` is **mm³** not
 //! ml, and `exposure_delay_mode = 1` with the settle time in *after-retract*. It also showed the
-//! Saturn 4 Ultra writes a lift distance of one layer height at **speed 0** — it peels by tilting the
-//! vat — which is why motion now comes from the printer's [`PeelMode`] rather than the resin's lift
+//! Saturn 4 Ultra writes one layer height as lift and retract distance and speed (0.05 at 50 µm) —
+//! it peels by tilting the vat — which is why motion now comes from the printer's [`PeelMode`] rather than the resin's lift
 //! settings. Anti-aliasing is off in the vendor file (`aa`/`grey`/`blur` all 0).
 
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
@@ -228,16 +228,21 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
 /// The `(lift_distance, lift_speed, retract_speed)` this machine actually performs.
 ///
 /// A [`PeelMode::Tilt`] printer separates by tilting the vat, so the plate only steps to the next
-/// layer: Elegoo's own file writes a distance of exactly one layer height and **speed 0**, and we
-/// match it rather than inventing a lift cycle the machine will not run. A conventional printer gets
-/// the resin's lift settings, which are the motion it really performs.
+/// layer: Elegoo's own `ROOK.goo` (50 µm) writes 0.05 in the lift and retract distance **and**
+/// speed fields, header and every layer alike, and we match it with our layer height rather than
+/// inventing a lift cycle the machine will not run. (One vendor file cannot tell "speed = layer
+/// height" from a fixed 0.05; the printer ignores both. Lychee writes all zeros.) A conventional
+/// printer gets the resin's lift settings, which are the motion it really performs.
 fn peel_motion(
     printer: &oni_profiles::PrinterProfile,
     s: &oni_profiles::PrintSettings,
     layer_height_um: u32,
 ) -> (f32, f32, f32) {
     match printer.peel {
-        oni_profiles::PeelMode::Tilt => (layer_height_um as f32 / 1000.0, 0.0, 0.0),
+        oni_profiles::PeelMode::Tilt => {
+            let h = layer_height_um as f32 / 1000.0;
+            (h, h, h)
+        }
         oni_profiles::PeelMode::Lift => (
             s.lift.lift_height_mm,
             s.lift.lift_speed_mm_min,
@@ -613,6 +618,49 @@ mod tests {
         );
         assert!((exposure_at(8) - 2.5).abs() < 1e-4, "then normal");
         assert!((exposure_at(19) - 2.5).abs() < 1e-4);
+    }
+
+    /// A tilt printer gets Elegoo's own motion fields: one layer height as lift and retract distance
+    /// and speed, in the header and in every layer record (`ROOK.goo`: 0.05 everywhere at 50 µm).
+    #[test]
+    fn tilt_printers_write_the_vendor_motion_fields() {
+        let mut meta = sample_meta(3);
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        meta.printer = reg.printer("elegoo/saturn-4-ultra").unwrap().clone();
+        assert_eq!(meta.printer.peel, oni_profiles::PeelMode::Tilt);
+        meta.resolution = oni_types::Resolution::new(16, 8);
+        let mut out = Vec::new();
+        let mut wr = GooWriter::new();
+        wr.begin(&meta, &mut out).unwrap();
+        for i in 0..3 {
+            let layer = SlicedLayer {
+                index: i,
+                z_um: (i + 1) * 50,
+                bitmap: LayerBitmap::new(16, 8),
+            };
+            wr.write_layer(&layer, &mut out).unwrap();
+        }
+        wr.finish(&mut out).unwrap();
+        let f = crate::goo_read::GooFile::parse(&out).unwrap();
+        for pair in [
+            f.header.bottom_lift,
+            f.header.lift,
+            f.header.bottom_retract,
+            f.header.retract,
+        ] {
+            assert_eq!(pair, [0.05, 0.05]);
+        }
+        for r in &f.layers {
+            assert_eq!(
+                [
+                    r.lift_distance_mm,
+                    r.lift_speed,
+                    r.retract_distance_mm,
+                    r.retract_speed
+                ],
+                [0.05; 4]
+            );
+        }
     }
 
     /// Bottom layers get their own waits in the header's bottom slots **and** in their per-layer

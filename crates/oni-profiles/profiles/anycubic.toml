@@ -184,3 +184,22 @@ color = "Black"
 density_g_ml = 1.13
 provenance = "derived"
 base = { layer_height_um = 20, bottom_layers = 9, exposure = { normal_s = 1.7, bottom_s = 24.5, transition_layers = 8, light_off_delay_s = 0.5 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_after_lift_s = 0.5 } }
+
+# Printer-tuned and print-verified: ABS-Like Pro 2 Black on the Elegoo Saturn 4 Ultra 12K at 20 µm.
+# The LycheeSlicer community profile for this exact printer + resin (10+ users, 1+ approvals, 1+
+# prints when read on 2026-11-29), taken verbatim from its Lychee "Community Profile Details" page:
+# 3 x 18.5 s bottom, 6 transition layers, bottom waits 3 s before / 0 s after exposure, normal
+# 1.8 s, normal waits 1 s before / 0 s after, light intensity 100 %, lift/retract distances off.
+# Lychee's "wait before print" is `light_off_delay_s`, "wait after print" is `rest_before_lift_s`.
+# The project prints with it on this printer and has found it very reliable (confirmed 2026-12-02),
+# hence `verified` rather than `community`.
+
+[[resins]]
+meta = { id = "anycubic/abs-like-pro-2-black-saturn4ultra-20", schema_version = 1, name = "Anycubic ABS-Like Pro 2 Black — Saturn 4 Ultra 12K · 20 µm", short_name = "anycubic-abs-pro2-black", source = "bundled", license = "CC0-1.0" }
+vendor = "Anycubic"
+material = "ABS-Like"
+color = "Black"
+tuned_for = "elegoo/saturn-4-ultra"
+density_g_ml = 1.13
+provenance = "verified"
+base = { layer_height_um = 20, bottom_layers = 3, exposure = { normal_s = 1.8, bottom_s = 18.5, transition_layers = 6, light_off_delay_s = 1.0 }, lift = { lift_height_mm = 7.0, lift_speed_mm_min = 60.0, retract_speed_mm_min = 150.0, rest_before_lift_s = 0.0, rest_after_lift_s = 0.0 }, bottom_waits = { rest_before_lift_s = 0.0, rest_after_lift_s = 0.0, light_off_delay_s = 3.0 } }

@@ -157,6 +157,12 @@ pub enum Provenance {
     /// Record the sample size in a comment beside the profile; it's context for a human reading the
     /// TOML, not something the slicer reasons about.
     Community,
+    /// **Print-proven by the project**: a bundled row the maintainers print with on this exact
+    /// printer, resin and layer height, reliably, across real parts (not only calibration prints).
+    /// Ranked above every other bundled provenance; only the user's own [`Self::Measured`] beats it.
+    ///
+    /// Record what was printed and when in a comment beside the profile.
+    Verified,
     /// Measured with an exposure test. The only value that is ground truth for *your* setup.
     Measured,
 }
@@ -170,6 +176,7 @@ impl Provenance {
             Provenance::VendorRange => "vendor range baseline",
             Provenance::Derived => "estimated",
             Provenance::Community => "community-proven",
+            Provenance::Verified => "print-verified",
             Provenance::Measured => "measured by you",
         }
     }
@@ -204,6 +211,11 @@ impl Provenance {
                  printer' attached. Still worth confirming on yours; vats, temperature and LCD age \
                  all shift the answer."
             }
+            Provenance::Verified => {
+                "Printed with on this exact printer and resin, reliably, across real parts: tested \
+                 and verified by the OniSlicer project. Still worth one exposure test on yours; \
+                 vats, temperature and LCD age all shift the answer."
+            }
             Provenance::Measured => {
                 "You calibrated these on your own printer. The only settings here that are ground \
                  truth for your setup."
@@ -215,7 +227,7 @@ impl Provenance {
     /// Whether the UI should flag these settings as wanting an exposure test.
     ///
     /// The line sits between numbers grounded in *this* combination working — `Published`,
-    /// `Community`, `Measured` — and numbers that are somebody's starting point: an unattributed
+    /// `Community`, `Verified`, `Measured` — and numbers that are somebody's starting point: an unattributed
     /// profile, the middle of a vendor's range, or our own extrapolation.
     pub fn needs_test(self) -> bool {
         matches!(
@@ -1444,7 +1456,10 @@ mod tests {
             assert!(
                 matches!(
                     r.provenance,
-                    Provenance::Derived | Provenance::Community | Provenance::Measured
+                    Provenance::Derived
+                        | Provenance::Community
+                        | Provenance::Verified
+                        | Provenance::Measured
                 ),
                 "{}: no vendor publishes a fine-layer figure for us to claim, got {:?}",
                 r.meta.id,

@@ -208,13 +208,13 @@ fn measure_layer(
 }
 
 #[cfg(feature = "parallel")]
-fn map_layers<T: Send>(idx: &[usize], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn map_layers<T: Send>(idx: &[usize], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     use rayon::prelude::*;
     idx.par_iter().map(|&i| f(i)).collect()
 }
 
 #[cfg(not(feature = "parallel"))]
-fn map_layers<T>(idx: &[usize], f: impl Fn(usize) -> T) -> Vec<T> {
+pub(crate) fn map_layers<T>(idx: &[usize], f: impl Fn(usize) -> T) -> Vec<T> {
     idx.iter().map(|&i| f(i)).collect()
 }
 

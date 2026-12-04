@@ -15,7 +15,9 @@ use oni_slice::{
 use oni_types::FormatId;
 use std::io::Write;
 
+pub mod compare;
 pub mod inspect;
+pub mod report;
 
 // Re-export the bits shells need so they can depend on `oni-core` alone.
 pub use oni_slice::{CancelToken, PrintIsland, SliceSummary};

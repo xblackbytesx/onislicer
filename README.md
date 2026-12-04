@@ -12,6 +12,24 @@ to be performant and welcoming to contributions.
 > **Status: early Phase 1.** The CLI slices an STL to Elegoo `.goo` (and `.svg` for inspection).
 > The desktop GUI and more formats are landing next.
 
+## Screenshots
+
+<p align="center"><img src="docs/screenshots/supports.png" alt="Generated supports in the Prepare stage" width="900"></p>
+
+| | |
+|---|---|
+| <img src="docs/screenshots/layout.png" alt="Layout stage"> | <img src="docs/screenshots/orient.png" alt="Auto-orient with a side kept clean"> |
+| **Layout.** The model on the plate, the print job in the top bar, print-resolution checks on the right. | **Orient.** Mark the side to keep clean; auto-orient tilts for the fewest supports and keeps them off it. |
+| <img src="docs/screenshots/hollow.png" alt="Hollowed and cut open"> | <img src="docs/screenshots/layers.png" alt="Layer view"> |
+| **Hollow.** A 2 mm wall, a drain hole from the Fix button, and the layer as it will print where the view is cut. | **Layers.** Any layer from above, sliced by the same code as the export. |
+| <img src="docs/screenshots/settings.png" alt="Print settings"> | <img src="docs/screenshots/export.png" alt="Export stage"> |
+| **Print settings.** Per bottle, printer and layer height, with where the numbers come from. | **Export.** Resin, weight and print time, the checks, and the file. |
+| <img src="docs/screenshots/simulator.png" alt="Print simulator"> | |
+| **Simulator.** The print played back as the printer holds it. | |
+
+<sub>Model: Sukuna by Bulkamancer, not included in this repository. The pictures are rendered from
+the app itself by `make screenshots`, the same way on every machine.</sub>
+
 ## Features (Phase 1)
 
 - Load binary/ASCII **STL**, place it on the build plate, set layer height + exposure.
@@ -70,6 +88,8 @@ oni slice model.stl --format svg -o model.svg     # inspect cross-sections
 oni profiles list                                  # show bundled printers/resins
 oni inspect print.goo                              # settings, layer table, supports, islands, integrity
 oni inspect ours.goo --compare lychee.goo          # the same model from two slicers, side by side
+oni inspect ours.goo --compare lychee.goo --report cmp.html  # pixel-by-pixel, with pictures and a score
+make compare OURS=ours.goo REF=lychee.goo                       # the same, inside the builder image
 ```
 
 ## Contributing

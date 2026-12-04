@@ -64,11 +64,12 @@ impl SettingsRow {
         };
         let provenance = match self.provenance {
             Provenance::Measured => 0,
-            Provenance::Published => 1,
-            Provenance::Community => 2,
-            Provenance::VendorRange => 3,
-            Provenance::Derived => 4,
-            Provenance::Unknown => 5,
+            Provenance::Verified => 1,
+            Provenance::Published => 2,
+            Provenance::Community => 3,
+            Provenance::VendorRange => 4,
+            Provenance::Derived => 5,
+            Provenance::Unknown => 6,
         };
         (source, provenance)
     }
@@ -569,6 +570,35 @@ mod tests {
         let mut ids: Vec<&str> = resins.iter().map(|r| r.id.0.as_str()).collect();
         ids.dedup();
         assert_eq!(ids.len(), resins.len());
+    }
+
+    /// The project's print-verified row: ABS-Like Pro 2 Black on the Saturn 4 Ultra at 20 µm is
+    /// the Lychee community profile verbatim, and it is chosen there by default; other printers
+    /// and heights keep the generic rows.
+    #[test]
+    fn the_verified_pro2_black_row_is_the_default_on_the_saturn_4_ultra() {
+        let resins = bundled();
+        let pro2 = find(&resins, "anycubic/abs-like-pro-2-black");
+        let r = pro2.resolve("elegoo/saturn-4-ultra", 20).unwrap();
+        assert_eq!(r.matched, RowMatch::Tuned);
+        assert_eq!(r.row.provenance, Provenance::Verified);
+        assert!(!r.needs_test());
+        let s = &r.row.settings;
+        assert_eq!((s.bottom_layers, s.exposure.transition_layers), (3, 6));
+        assert_eq!((s.exposure.normal_s, s.exposure.bottom_s), (1.8, 18.5));
+        assert_eq!(
+            (
+                s.normal_waits().light_off_delay_s,
+                s.normal_waits().rest_before_lift_s
+            ),
+            (1.0, 0.0)
+        );
+        assert_eq!(s.bottom_layer_waits().light_off_delay_s, 3.0);
+
+        let other = pro2.resolve("phrozen/sonic-mini-8k", 20).unwrap();
+        assert_eq!(other.matched, RowMatch::Generic);
+        let coarse = pro2.resolve("elegoo/saturn-4-ultra", 50).unwrap();
+        assert_eq!(coarse.matched, RowMatch::Generic);
     }
 
     /// A row tuned on the selected printer wins; otherwise the generic one; and the answer says

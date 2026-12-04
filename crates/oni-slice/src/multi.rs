@@ -81,7 +81,7 @@ impl Slicer for MultiSlicer {
         if params.layer_height_um == 0 {
             return Err(SliceError::InvalidParams("layer height is zero".into()));
         }
-        let plane_z = (z_index as f32 + 0.5) * params.layer_height_mm();
+        let plane_z = params.plane_z_mm(z_index);
         // Every object ORs straight into one frame: one panel-sized buffer per layer however many
         // objects share the plate.
         let mut bitmap = LayerBitmap::new(params.resolution.x, params.resolution.y);

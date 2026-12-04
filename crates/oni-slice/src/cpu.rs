@@ -427,7 +427,7 @@ impl Slicer for CpuSlicer {
         if params.layer_height_um == 0 {
             return Err(SliceError::InvalidParams("layer height is zero".into()));
         }
-        let plane_z = (z_index as f32 + 0.5) * params.layer_height_mm();
+        let plane_z = params.plane_z_mm(z_index);
         let mut bitmap = LayerBitmap::new(params.resolution.x, params.resolution.y);
         self.rasterize_into(plane_z, params, &mut bitmap);
         // Mirror once, after every group has composited.
@@ -496,6 +496,36 @@ mod tests {
             mirror: Mirror::None,
             antialias: AntiAlias::None,
         }
+    }
+
+    /// A flat face lying exactly on a layer's middle breaks the tie Lychee's way: a face where
+    /// material ends is still cured on that layer, a face where material starts waits for the next.
+    #[test]
+    fn faces_on_the_cutting_height_break_ties_like_lychee() {
+        let p = params(40, 100.0); // 0.1 mm layers: layer 2 is cut at its middle, 0.25 mm
+        let lit = |m: &PositionedModel, layer: u32| {
+            CpuSlicer::new(m)
+                .slice_layer(layer, &p)
+                .unwrap()
+                .bitmap
+                .pixels
+                .iter()
+                .any(|&v| v > 0)
+        };
+        // Ends exactly at 0.25 mm: layer 2 still cures it.
+        let ends = PositionedModel::new(box_mesh(2.0, 2.0, 0.25));
+        assert!(lit(&ends, 2));
+        assert!(!lit(&ends, 3));
+        // Starts exactly at 0.25 mm: layer 2 stays empty, layer 3 cures it.
+        let mut raised = box_mesh(2.0, 2.0, 1.0);
+        for t in &mut raised.triangles {
+            for v in &mut t.vertices {
+                v.z += 0.25;
+            }
+        }
+        let starts = PositionedModel::new(raised);
+        assert!(!lit(&starts, 2));
+        assert!(lit(&starts, 3));
     }
 
     /// The lattice must actually add material inside the cavity — and only inside it.

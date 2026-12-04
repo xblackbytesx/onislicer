@@ -15,6 +15,8 @@ oni-profiles = { workspace = true }
 oni-formats = { workspace = true }
 glam = { workspace = true }
 thiserror = { workspace = true }
+# PNG pictures in `compare` and `report` (pure Rust, wasm-clean; already in the tree via oni-formats).
+png = "0.18"
 rayon = { workspace = true, optional = true }
 
 [features]

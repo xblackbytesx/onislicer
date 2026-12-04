@@ -38,6 +38,9 @@ env_logger = { workspace = true }
 # The version wgpu 30 already uses: validates the viewport shader in a test, without a GPU.
 naga = { version = "30.0.1", features = ["wgsl-in"] }
 serde_json = "1"
+# Renders the app without a window for the README screenshots (`make screenshots`).
+egui_kittest = { version = "0.36", features = ["wgpu", "eframe"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { workspace = true }

@@ -831,6 +831,11 @@ longer discards hollowing and supports.
   1. **`MirrorX = 1`.** Every Elegoo profile shipped `mirror = "none"`; every print would have come
      out **mirrored**. Now `mirror = "x"` vendor-wide (evidence is the Saturn 4 Ultra 12K; the rest is
      same-vendor inference, flagged as such in `elegoo.toml`).
+     **Open (2026-12-04):** the evidence was the header flag only; a rook has no lettering, so its
+     pixels never showed handedness. Lychee 8.0.5's cones file for the Saturn 4 Ultra lights the exact
+     mirror image of ours (99.98 % overlap only after an X flip), i.e. what we would write with
+     `mirror = "none"`. Not changed: the owner prints our cones file first; its engraved
+     SUCCESS/FAILURE lettering reads backwards if ours is the mirrored one.
   2. **The transition ramp lives in the per-layer table.** Elegoo's table steps 35 → 32.0 → 29.1 →
      26.1 → 23.2 → 20.2 → 2.5 s; the header only *declares* `transition_layers`. We wrote a hard
      bottom→normal step, i.e. declared a transition and delivered none — a 12× exposure cliff exactly
@@ -1093,6 +1098,7 @@ good the numbers are**. They're independent, and conflating them hid a real prob
 setting and our own extrapolation looked *identically authoritative* in the picker. `Published` (the
 vendor's own figure for this resin+printer+height) · `Community` (a shared profile with a real track
 record) · `VendorRange` (the baseline of a published range) · `Derived` (extrapolated by us) ·
+`Verified` (print-proven by the project on this exact printer + resin + height, see below) ·
 `Measured` (you ran an exposure test — the only ground truth for your setup) · `Unknown`
 (`#[serde(default)]`, the honest answer for a third-party file).
 **`Community` deliberately outranks `VendorRange`** — the surprising bit, and the point: a vendor's
@@ -1126,7 +1132,13 @@ estimate of nothing: Elegoo Standard Grey (the height Elegoo publishes beside 50
 of the curve) and the SUNLU ABS-Like Black community row for the Saturn 4 Ultra. That SUNLU
 bottle's 30 µm row on the Saturn 4 Ultra uses the researched 2.0 s / 28 s
 (`/workspace/resin-profiles`). Added the same day: Anycubic ABS-Like Pro 2 Black (50 µm from the
-upper part of Anycubic's range for its own printers, 2.0 to 2.6 s). A project that stored a
+upper part of Anycubic's range for its own printers, 2.0 to 2.6 s). **Print-verified row (2026-12-02, user):** Anycubic ABS-Like Pro 2 Black on the Saturn 4
+Ultra 12K at 20 µm is `Provenance::Verified`, `tuned_for` that printer: the Lychee community
+profile verbatim (3 x 18.5 s bottom, 6 transition, 1.8 s, waits 1/0 s, bottom 3/0 s), which the
+owner prints with and found very reliable. `Verified` exists so a bundled row can say "tested"
+without reusing `Measured` ("measured by you", which would be false for other users); it ranks
+just under the user's own `Measured` and never asks for a test. Pinned by
+`the_verified_pro2_black_row_is_the_default_on_the_saturn_4_ultra`. A project that stored a
 dropped 35 µm row still finds its bottle (`oni_project::print_job` falls back from
 `<id>-35` to the bottle that owns `<id>`) and opens at the nearest height the bottle has, 30 µm.
 
@@ -1556,6 +1568,17 @@ The host needs **only Docker** — no local Rust. Everything runs in the builder
 - `make build` — cross-compile the CLI (Linux x86_64+arm64, Windows x86_64) + wasm gate → `./dist`.
 - `make app` — build the native GUI for this host.
 - `make test` / `make clippy` / `make fmt` / `make clean`.
+- `make screenshots` — the README pictures (`docs/screenshots/*.png`, 2026-12-02, user). An
+  ignored test, `crates/oni-gui/src/app/shots.rs`, drives the real `oni-gui` app through
+  `egui_kittest` at a fixed size, job (Saturn 4 Ultra 12K, Anycubic ABS-Like Pro 2 Black, 20 µm),
+  camera and order of steps, waits for all background work, and renders through wgpu on **Mesa's
+  lavapipe** (CPU Vulkan, in the builder image): no GPU involved, so the pixels are the same on
+  every machine and change only when the app does. The model is Sukuna by Bulkamancer, which is
+  not ours to ship: read from the ignored `screenshots/option_1_torso_grin.stl` (unsupported,
+  exported Y-up, stood up by the script), else the built-in daruma. A full run takes tens of
+  minutes, almost all of it the print-resolution island scans at 20 µm on a 3 M-triangle mesh.
+  `ONI_SHOTS_STOP_AFTER=<name>` stops after one picture, `ONI_SHOTS_OUT` / `_MODEL`
+  redirect. Outside Docker it needs lavapipe on the loader path (`VK_ICD_FILENAMES`).
 
 Cross-compilation uses **cargo-zigbuild** (Zig as the cross C linker). macOS caveat:
 we can *build* mac binaries from Linux, but **cannot codesign/notarize** without Apple tooling
@@ -1699,13 +1722,48 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   print-resolution islands by our own `IslandScanner`. Layers decode in parallel batches (1 GiB
   budget, like the slice driver). About 17 s for a 1075-layer 12K file (9 s with `--no-islands`).
 - `--compare` prints both reports and a side-by-side table: settings, the per-layer
-  exposure/wait table for every common layer, mirror (X vs Y is fine, a flip vs none is not),
+  exposure/wait table for every common layer, the mirror flags (informational only: see `--report`),
   volume, islands.
 - **Learned from Lychee's own `Cali-Dragon_v1.goo`:** its header says anti-aliasing ×8 while every
   layer is pure black and white (supports `supports_anti_aliasing = false` on the Saturn 4); our
   scanner finds 8 tiny islands (0.06 to 0.13 mm²) + 59 specks in it, a calibration point for how
   seriously to take islands that small; its volume field matches its layers exactly (mm³), and it
   writes the volume into the weight field too.
+- **`--report <html>` (2026-12-04, owner asked for it as part of the project):** `oni_core::compare`
+  decodes every layer of both files and compares lit pixels (grey >= 128) after **lining them up**:
+  each of the four flips with the centroid shift refined +/-2 px over three probe layers. The winning
+  flip is the handedness verdict (one flip = mirror images; both = a half turn), called only when it
+  beats the runner-up by > 2 points of overlap. Differences within `FAR_PX` (2) of the other file
+  are edge rounding; farther ones form bands of consecutive layers; a short band that vanishes
+  when one file is read a layer later is a one-layer offset (a flat face on a layer boundary).
+  `oni_core::report` writes one self-contained HTML page (PNG data URIs, inline CSS + chart
+  script, every file string escaped, light/dark, validated colour pair: orange = only ours, blue =
+  only the reference). Pictures are drawn in our file's panel frame, at true pixel aspect, and a
+  shrink keeps differences visible (priority max, not averaging). **Score**: starts at 10, fixed
+  deductions (undecodable 10; Z 3; exposure >5 % 3, else 1; waits 1; LED power 2; inspect problems
+  0.5 each up to 2; far-difference volume 0.5 per 1 % up to 2; 0.25 per extra island up to 2;
+  lift/retract and orientation unscored). It scores print success only and is shown with its
+  working, never as a measurement.
+- **Learned from Lychee's V3 Cones of Calibration (2026-12-04, 20 um, S4U):** settings and every
+  per-layer instruction identical; pixels identical to +/-2 px except (1) the mirror above, (2)
+  lettering and dots buried in the base's top (layers 49-76), which Lychee fills solid and we cut
+  as 0.56 mm pockets (our winding fill treats them as cavities), leaving 4 small floating specks
+  (0.07-0.19 mm2) in our file where a base bump pokes into a pocket, (3) four flat faces timed one
+  layer apart. The owner's verdict on which lettering is right is pending.
+- **Tie-break follows Lychee (2026-12-04, owner's call):** the four one-layer faces sat exactly on
+  our mid-layer cut (5.25/5.35/5.45/5.65 mm at 20 µm), and Lychee broke all four the same way. A
+  face on the cut covers exactly half the layer, so neither side is more correct; agreement with
+  the slicer most owners have printed with for years decides. `SliceParams::plane_z_mm` cuts
+  `TIE_NUDGE_MM` (0.5 µm) below the middle: material that ends on the cut is cured, material that
+  starts on it waits a layer. Both slicers use it; pinned by
+  `faces_on_the_cutting_height_break_ties_like_lychee`. Untested against a re-slice (no STL).
+- **Tilt motion fields follow Elegoo, not Lychee (2026-12-04, owner's call):** re-reading the raw
+  bytes showed `ROOK.goo` writes 0.05 in lift and retract distance **and speed** (header and every
+  layer; second-stage fields 0); our old "speed 0" reading was wrong. We now write the layer height
+  in all four; Lychee writes zeros. One vendor file cannot separate "speed = layer height" from a
+  fixed 0.05; the printer ignores both. CHITUBOX has no Linux build, so no second sample is coming.
+  Pinned by `tilt_printers_write_the_vendor_motion_fields`. Anti-aliasing: Lychee's header says ×8
+  with no grey pixels; Elegoo's says off, as do we. Not copied (a header claim with no effect).
 
 ## Format notes & gotchas
 
@@ -1724,7 +1782,7 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   reference encoder; neither vendor file we have uses anti-aliasing, so no vendor file shows one. `printing_time` carries a real estimate as of 2026-07 (see the
   print-time-model bullet); `total_volume`/`weight`/`price` are still 0. **Still confirm on hardware
   / in UVtools**: the per-layer `data_len` convention (currently marker+data+checksum), lift-speed
-  units (mm/min vs mm/s; moot on tilt machines, which write speed 0) are the likely tweaks. The
+  units (mm/min vs mm/s; moot on tilt machines, which write one layer height there) are the likely tweaks. The
   transition ramp question is settled: the per-layer table carries it (see the `ROOK.goo` bullet).
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.

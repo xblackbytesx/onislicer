@@ -14,8 +14,10 @@ FROM rust:1.99-bookworm
 
 ARG ZIG_VERSION=0.13.0
 
+# mesa-vulkan-drivers + libvulkan1: lavapipe, the CPU Vulkan driver `make screenshots` renders on.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends xz-utils curl ca-certificates \
+    mesa-vulkan-drivers libvulkan1 \
  && rm -rf /var/lib/apt/lists/*
 
 # Zig (cross linker used by cargo-zigbuild)

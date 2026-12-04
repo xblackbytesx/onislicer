@@ -10,6 +10,8 @@
 #   make bundle-macos     assemble dist/OniSlicer.app (run on macOS)
 #   make icons     regenerate the app icons (png/ico/icns) after changing the artwork
 #   make test      run the test suite inside the builder
+#   make screenshots  render the README pictures into docs/screenshots (software GPU, reproducible)
+#   make compare OURS=a.goo REF=b.goo [REPORT=page.html]  pixel-compare two slices into an HTML page
 #   make clippy    lint
 #   make fmt       format
 #   make clean     remove target/ and dist/
@@ -32,7 +34,7 @@ RUN = $(DOCKER) run --rm -t \
 
 WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-support -p oni-hollow -p oni-scene -p oni-profiles -p oni-formats -p oni-core
 
-.PHONY: image build build-linux build-windows build-wasm app app-next install-desktop uninstall-desktop bundle-macos icons test test-goo clippy fmt fmt-check clean clean-cache dist-dirs
+.PHONY: image build build-linux build-windows build-wasm app app-next install-desktop uninstall-desktop bundle-macos icons test test-goo screenshots compare clippy fmt fmt-check clean clean-cache dist-dirs
 
 image:
 	$(DOCKER) build -t $(IMAGE) -f docker/builder.Dockerfile .
@@ -119,6 +121,31 @@ icons:
 
 test:
 	$(RUN) cargo test --workspace --features oni-core/parallel
+
+# The README pictures: the real app, scripted and rendered without a window on Mesa's lavapipe
+# (a CPU Vulkan driver), so they come out the same on every machine. Uses the Sukuna torso in the
+# ignored screenshots/ folder when present, the built-in daruma otherwise.
+screenshots:
+	$(RUN) sh -c 'icd=$$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -n1); \
+		[ -n "$$icd" ] || { echo "No lavapipe in the builder image: run make image first."; exit 1; }; \
+		VK_ICD_FILENAMES=$$icd cargo test --release -p oni-gui readme_screenshots -- --ignored --nocapture && \
+		chown -R $$HOST_UID:$$HOST_GID docs/screenshots Cargo.lock'
+
+# Compare our slice with another slicer's of the same plate and write an HTML page (verdicts,
+# score, pictures). Both files must sit inside the repo (it is all the container sees), e.g. the
+# ignored feedback-data/. The page lands next to OURS unless REPORT says otherwise.
+REPORT ?= $(basename $(OURS))-comparison.html
+compare:
+	@[ -n "$(OURS)" ] && [ -n "$(REF)" ] || { \
+		echo "Usage: make compare OURS=ours.goo REF=reference.goo [REPORT=page.html]"; \
+		ls feedback-data/*.goo >/dev/null 2>&1 && { echo "Files in feedback-data/:"; ls -1 feedback-data/*.goo | sed 's/^/  /'; }; \
+		exit 1; }
+	@for f in "$(OURS)" "$(REF)"; do [ -f "$$f" ] || { echo "No such file: $$f"; exit 1; }; done
+	@for f in "$(OURS)" "$(REF)" "$(REPORT)"; do \
+		case "$$(realpath -m "$$f")/" in "$(PWD_DIR)"/*) ;; \
+		*) echo "$$f is outside $(PWD_DIR): only the repo is mounted in the builder."; exit 1;; esac; done
+	$(RUN) sh -c 'cargo run --release -q -p oni-cli -- inspect "$(OURS)" --compare "$(REF)" --report "$(REPORT)" && \
+		chown $$HOST_UID:$$HOST_GID "$(REPORT)"'
 
 # Byte-diff the GOO encoder against the MIT reference `goo` crate (dev-dependency).
 test-goo:
