@@ -5,10 +5,6 @@ use crate::bitmap::LayerBitmap;
 use glam::Vec2;
 use oni_types::{AntiAlias, Mirror, Resolution};
 
-/// How far below the middle of each layer it is cut (mm): half a micron, far above f32 noise at
-/// any build height and far below anything a printer can show. See [`SliceParams::plane_z_mm`].
-pub const TIE_NUDGE_MM: f32 = 0.0005;
-
 /// Everything a slicer needs to rasterize a layer, independent of the model.
 #[derive(Debug, Clone, Copy)]
 pub struct SliceParams {
@@ -41,16 +37,12 @@ impl SliceParams {
         self.layer_height_um as f32 / 1000.0
     }
 
-    /// The height (mm) at which layer `z_index` is cut: the middle of the layer, lowered by
-    /// [`TIE_NUDGE_MM`].
-    ///
-    /// The nudge only matters for a flat face lying *exactly* on the middle, which CAD models hit
-    /// often (a face at 5.65 mm is the middle of a 20 µm layer). Such a face covers exactly half the
-    /// layer, so neither choice is more correct; cutting just below it breaks the tie the way
-    /// Lychee does: a face where material starts is left for the next layer, a face where it ends
-    /// is still cured. Measured on Lychee 8.0.5's own file, 4 of 4 ties (2026-12-04).
+    /// The height (mm) at which layer `z_index` is cut: exactly the middle of the layer, the same
+    /// height Lychee cuts at (its layers matched ours pixel for pixel, 2026-12-04). A flat face
+    /// lying exactly on it is decided by `oni_geo::intersect_triangle_z`'s on-plane rule, never
+    /// by moving the cut: even a half-micron offset shifts every sloped outline.
     pub fn plane_z_mm(&self, z_index: u32) -> f32 {
-        (z_index as f32 + 0.5) * self.layer_height_mm() - TIE_NUDGE_MM
+        (z_index as f32 + 0.5) * self.layer_height_mm()
     }
 
     /// Pixel pitch in millimetres `(x, y)`.

@@ -454,6 +454,14 @@ pub struct PrinterProfile {
     pub pixel_size_um: [f32; 2],
     #[serde(default)]
     pub mirror: Mirror,
+    /// The mirror flags a printer file's header **declares**, when they differ from what is done to
+    /// the pixels ([`Self::mirror`]). Absent = the same as `mirror`. Each slicer has its own panel
+    /// convention, so the flag is a label, not an instruction we can reason from: the Elegoo
+    /// profiles copy the file proven on the printer (Lychee's, whose prints read correctly):
+    /// pixels unflipped, header `MirrorY`. Whether the firmware reads the flag is unknown, which is
+    /// exactly why we write what the proven file writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_mirror: Option<Mirror>,
     /// How this machine separates each cured layer from the film — see [`PeelMode`]. Hardware, so it
     /// lives here rather than on the resin, even though the *tuning* of a lift cycle is resin-ish.
     #[serde(default)]
@@ -1276,17 +1284,24 @@ mod tests {
         assert!(p.layer_peel_seconds(&s).abs() < 1e-4);
     }
 
-    /// Verified against Elegoo's own `ROOK.goo`: the Saturn 4 Ultras mirror in X and peel by tilting.
-    /// Both were wrong before that file was read — a mirrored print is six wasted hours.
+    /// The Saturn 4 Ultras peel by tilting (Elegoo's `ROOK.goo`) and are sliced the way Lychee's
+    /// proven file is: pixels unflipped, header `MirrorY` (its prints read correctly; ours,
+    /// mirrored in X from ROOK's header flag, were the mirror image). A mirrored print is six
+    /// wasted hours.
     #[test]
-    fn saturn_4_ultra_matches_the_vendor_reference_file() {
+    fn saturn_4_ultra_matches_the_proven_files() {
         let reg = ProfileRegistry::with_bundled();
         for id in ["elegoo/saturn-4-ultra", "elegoo/saturn-4-ultra-16k"] {
             let p = reg.printer(id).unwrap_or_else(|| panic!("{id} missing"));
             assert_eq!(
                 p.mirror,
-                Mirror::X,
-                "{id}: ROOK.goo has MirrorX=1, MirrorY=0"
+                Mirror::None,
+                "{id}: Lychee's pixels are unflipped"
+            );
+            assert_eq!(
+                p.file_mirror,
+                Some(Mirror::Y),
+                "{id}: Lychee's header says MirrorY"
             );
             assert_eq!(p.peel, PeelMode::Tilt, "{id}: tilt release, not a Z lift");
             assert!(
@@ -1294,12 +1309,13 @@ mod tests {
                 "{id}: tilt needs a characterised cycle"
             );
         }
-        // Every Elegoo panel mirrors in X — verified on the Saturn 4 Ultra, applied vendor-wide.
+        // Verified on the Saturn 4 Ultra, applied vendor-wide.
         for p in reg
             .printers()
             .filter(|p| p.meta.id.0.starts_with("elegoo/"))
         {
-            assert_eq!(p.mirror, Mirror::X, "{}", p.meta.id);
+            assert_eq!(p.mirror, Mirror::None, "{}", p.meta.id);
+            assert_eq!(p.file_mirror, Some(Mirror::Y), "{}", p.meta.id);
         }
     }
 

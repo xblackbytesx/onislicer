@@ -7,7 +7,7 @@ use crate::bitmap::LayerBitmap;
 use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
 use crate::timings::SliceTimings;
 use glam::{Vec2, Vec3};
-use oni_geo::{intersect_triangle_z, FillRule, PositionedModel};
+use oni_geo::{intersect_triangle_z, PositionedModel};
 use oni_types::AntiAlias;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,8 +25,8 @@ struct Edge {
 impl Edge {
     /// `a → b` is the segment as [`intersect_triangle_z`] oriented it (by the face's winding), so
     /// whether it runs up or down the image says whether a scanline enters or leaves the surface
-    /// here. `carve` marks an edge of the hollow shell.
-    fn new(a: Vec2, b: Vec2, carve: bool) -> Option<Edge> {
+    /// here. `carve` marks an edge of the hollow shell, `parity` one of a surface filled even-odd.
+    fn new(a: Vec2, b: Vec2, carve: bool, parity: bool) -> Option<Edge> {
         let (lo, hi) = if a.y <= b.y { (a, b) } else { (b, a) };
         let dy = hi.y - lo.y;
         if dy.abs() < 1e-9 {
@@ -34,6 +34,8 @@ impl Edge {
         }
         let step = if carve {
             Crossing::CARVE
+        } else if parity {
+            Crossing::PARITY
         } else if a.y <= b.y {
             1
         } else {
@@ -59,23 +61,105 @@ struct Crossing {
     x: f32,
     /// `+1` / `-1`: a body edge, signed by the direction the surface runs (the winding-number
     /// contribution). [`Crossing::CARVE`]: an edge of the hollow shell, which toggles "inside the
-    /// cavity" instead.
+    /// cavity" instead. [`Crossing::PARITY`]: an edge of a surface filled even-odd, which toggles
+    /// "inside by parity".
     step: i8,
 }
 
 impl Crossing {
     const CARVE: i8 = 0;
+    const PARITY: i8 = 2;
+}
+
+/// Which of a group's surfaces are filled by parity (even-odd) rather than winding number.
+enum Parity {
+    /// Every surface by winding number.
+    None,
+    /// Every surface by parity: support solids, which are our own clean, non-overlapping
+    /// manifolds, so the orientation-free rule is exact for them.
+    All,
+    /// Per shell of the model, by height: a shell is filled by parity on the layers that cross
+    /// one of its faces whose orientation disagrees with the rest (see
+    /// [`oni_geo::WindingFaults`]), by winding number elsewhere. The hollow shell, after the
+    /// body triangles, is never in it.
+    Layers {
+        /// Shell of every body triangle.
+        shell: Vec<u32>,
+        /// Per shell, the merged world-Z ranges of its suspect faces (inclusive).
+        ranges: Vec<Vec<(f32, f32)>>,
+    },
+}
+
+impl Parity {
+    /// For the model's own mesh: suspect faces' heights are taken from `body`, its world-space
+    /// triangles.
+    fn for_body(faults: Option<&oni_geo::WindingFaults>, body: &[[Vec3; 3]]) -> Self {
+        let Some(f) = faults else {
+            return Parity::None;
+        };
+        if f.everywhere {
+            return Parity::All;
+        }
+        let shells = f.shell.iter().map(|&s| s as usize + 1).max().unwrap_or(0);
+        let mut ranges: Vec<Vec<(f32, f32)>> = vec![Vec::new(); shells];
+        for &i in &f.suspect {
+            let t = &body[i as usize];
+            let lo = t[0].z.min(t[1].z).min(t[2].z);
+            let hi = t[0].z.max(t[1].z).max(t[2].z);
+            ranges[f.shell[i as usize] as usize].push((lo, hi));
+        }
+        for r in &mut ranges {
+            r.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged: Vec<(f32, f32)> = Vec::with_capacity(r.len());
+            for &(lo, hi) in r.iter() {
+                match merged.last_mut() {
+                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            *r = merged;
+        }
+        Parity::Layers {
+            shell: f.shell.clone(),
+            ranges,
+        }
+    }
+
+    /// Which shells are on parity at `plane_z`; empty unless [`Parity::Layers`].
+    fn shells_at(&self, plane_z: f32, out: &mut Vec<bool>) {
+        out.clear();
+        if let Parity::Layers { ranges, .. } = self {
+            out.extend(
+                ranges
+                    .iter()
+                    .map(|r| r.iter().any(|&(lo, hi)| lo <= plane_z && plane_z <= hi)),
+            );
+        }
+    }
+
+    /// Whether body triangle `ti` is filled by parity, given [`Self::shells_at`] for this layer.
+    fn of(&self, ti: usize, hot: &[bool]) -> bool {
+        match self {
+            Parity::None => false,
+            Parity::All => true,
+            Parity::Layers { shell, .. } => shell
+                .get(ti)
+                .is_some_and(|&s| hot.get(s as usize).copied().unwrap_or(false)),
+        }
+    }
 }
 
 /// One fill region: a set of world-space triangles with its Z extent (for per-layer culling).
 ///
-/// Region 0 is the model: its own mesh, filled by `rule`, with the hollow shell (triangles from
+/// Region 0 is the model: its own mesh, filled as `parity` says, with the hollow shell (triangles from
 /// `carve_from` on) cut back out of it. Each realized support solid is a further region. Regions
 /// are **ORed** together, so anything that overlaps across regions unions.
 ///
-/// Within the model, what unions depends on the rule (see [`PositionedModel::body_fill_rule`]):
+/// Within the model, what unions depends on the rule (see [`PositionedModel::body_winding_faults`]):
 /// by winding number, shells that overlap or nest inside one mesh stay solid; even-odd, the
-/// fallback for a mesh whose faces disagree about which side is outside, cancels them.
+/// fallback on the layers where a shell's faces disagree about which side is outside, cancels
+/// them. The two are tracked side by side and unioned, so a clean shell on a broken one still
+/// prints solid.
 ///
 /// The shell is cut out by its **own** parity, whatever the body's rule and independent of the
 /// body's winding number. Adding its winding to the body's would leave the cavity filled wherever
@@ -85,14 +169,14 @@ struct TriGroup {
     tris: Vec<[Vec3; 3]>,
     /// Index of the first hollow-shell triangle; `tris.len()` when there is no shell.
     carve_from: usize,
-    rule: FillRule,
+    parity: Parity,
     z_min: f32,
     z_max: f32,
 }
 
 impl TriGroup {
     /// `None` when there is nothing to fill.
-    fn new(tris: Vec<[Vec3; 3]>, carve_from: usize, rule: FillRule) -> Option<Self> {
+    fn new(tris: Vec<[Vec3; 3]>, carve_from: usize, parity: Parity) -> Option<Self> {
         if tris.is_empty() {
             return None;
         }
@@ -106,7 +190,7 @@ impl TriGroup {
         Some(Self {
             tris,
             carve_from,
-            rule,
+            parity,
             z_min,
             z_max,
         })
@@ -133,18 +217,17 @@ impl CpuSlicer {
         let mut body = model.outer_world_triangles();
         let carve_from = body.len();
         body.extend(model.shell_world_triangles());
-        let mut groups: Vec<TriGroup> = TriGroup::new(body, carve_from, model.body_fill_rule())
+        let parity = Parity::for_body(model.body_winding_faults(), &body[..carve_from]);
+        let mut groups: Vec<TriGroup> = TriGroup::new(body, carve_from, parity)
             .into_iter()
             .collect();
-        // Support solids are surfaces we generate, each a clean closed manifold with no
-        // self-overlap, so the orientation-free rule is exact for them.
         groups.extend(
             model
                 .support_solid_triangles()
                 .into_iter()
                 .filter_map(|tris| {
                     let n = tris.len();
-                    TriGroup::new(tris, n, FillRule::EvenOdd)
+                    TriGroup::new(tris, n, Parity::All)
                 }),
         );
         let (mut z_min, mut z_max) = (0.0, 0.0);
@@ -162,8 +245,7 @@ impl CpuSlicer {
             (Some(infill), Some(shell)) if !shell.is_empty() => {
                 let tris = model.shell_world_triangles();
                 let n = tris.len();
-                TriGroup::new(tris, n, FillRule::EvenOdd)
-                    .map(|g| (g, infill, model.transform.inverse()))
+                TriGroup::new(tris, n, Parity::All).map(|g| (g, infill, model.transform.inverse()))
             }
             _ => None,
         };
@@ -204,6 +286,7 @@ impl CpuSlicer {
         let mut active: Vec<usize> = Vec::new();
         let mut xs: Vec<Crossing> = Vec::new();
         let mut cov = vec![0f32; w];
+        let mut hot: Vec<bool> = Vec::new();
 
         // Each group is an independent fill region, ORed into the layer (pixel max — the same
         // composite `MultiSlicer` uses across objects). That's what makes overlapping support
@@ -229,6 +312,7 @@ impl CpuSlicer {
 
             // --- Phase 1: triangle scan — build cross-section edges in pixel space. ---
             let t_scan = Instant::now();
+            group.parity.shells_at(plane_z, &mut hot);
             edges.clear();
             // Pixel bbox of the cross-section, so we only zero/scan the content region (the plate
             // is mostly empty). Tracked from every segment endpoint, so it conservatively covers
@@ -248,7 +332,8 @@ impl CpuSlicer {
                     max_x = max_x.max(a.x).max(b.x);
                     min_y = min_y.min(a.y).min(b.y);
                     max_y = max_y.max(a.y).max(b.y);
-                    if let Some(e) = Edge::new(a, b, ti >= group.carve_from) {
+                    let carve = ti >= group.carve_from;
+                    if let Some(e) = Edge::new(a, b, carve, !carve && group.parity.of(ti, &hot)) {
                         edges.push(e);
                     }
                 }
@@ -296,18 +381,15 @@ impl CpuSlicer {
                         }
                         // Retire edges fully below the scanline.
                         active.retain(|&e| edges[e].y_hi > scan_y);
-                        let (mut wind, mut carves) = (0i32, 0u32);
+                        let (mut wind, mut carves, mut flips) = (0i32, 0u32, 0u32);
                         for &e in &active {
                             match edges[e].step {
                                 Crossing::CARVE => carves += 1,
+                                Crossing::PARITY => flips += 1,
                                 s => wind += s as i32,
                             }
                         }
-                        let balanced = carves % 2 == 0
-                            && match group.rule {
-                                FillRule::NonZero => wind == 0,
-                                FillRule::EvenOdd => wind % 2 == 0,
-                            };
+                        let balanced = carves % 2 == 0 && flips % 2 == 0 && wind == 0;
                         if balanced || attempt == SCAN_RETRIES {
                             break;
                         }
@@ -325,24 +407,22 @@ impl CpuSlicer {
                         });
                     }
                     xs.sort_by(|a, b| a.x.total_cmp(&b.x));
-                    // Walk the crossings left to right, tracking the body's winding number (or
-                    // just its parity, under the even-odd rule) and whether we are inside the
-                    // hollow shell; emit a span for each stretch that is body and not cavity.
+                    // Walk the crossings left to right, tracking the winding number of the shells
+                    // filled by it, the parity of those filled even-odd, and whether we are
+                    // inside the hollow shell; emit a span for each stretch that is body (either
+                    // rule) and not cavity.
                     // Nothing is filled past the last crossing, so an open or damaged surface
                     // can at worst mis-fill between two of its own edges, never across the plate.
-                    let (mut winding, mut in_cavity, mut solid) = (0i32, false, false);
+                    let (mut winding, mut in_parity, mut in_cavity, mut solid) =
+                        (0i32, false, false, false);
                     let mut span_start = 0.0f32;
                     for c in &xs {
-                        if c.step == Crossing::CARVE {
-                            in_cavity = !in_cavity;
-                        } else {
-                            winding += c.step as i32;
+                        match c.step {
+                            Crossing::CARVE => in_cavity = !in_cavity,
+                            Crossing::PARITY => in_parity = !in_parity,
+                            s => winding += s as i32,
                         }
-                        let body = match group.rule {
-                            FillRule::NonZero => winding != 0,
-                            FillRule::EvenOdd => winding & 1 != 0,
-                        };
-                        let now = body && !in_cavity;
+                        let now = (winding != 0 || in_parity) && !in_cavity;
                         if now && !solid {
                             span_start = c.x;
                         } else if solid && !now {
@@ -727,24 +807,31 @@ mod tests {
         }
     }
 
-    /// A mesh with a flipped face has no trustworthy winding number: counted by sign, the row
-    /// through the flipped face leaves the first box at +2 and bridges the gap to the second.
-    /// Such a mesh is filled even-odd instead, which is what it always got.
-    #[test]
-    fn a_mesh_with_a_flipped_face_falls_back_to_even_odd() {
-        let mut a = moved(&box_mesh(4.0, 10.0, 10.0), 5.0, 5.0, 0.0);
-        let b = moved(&box_mesh(4.0, 10.0, 10.0), 15.0, 5.0, 0.0);
-        // Reverse both triangles of the first box's +X face (the one facing the second box).
-        let face: Vec<usize> = (0..a.triangles.len())
-            .filter(|&i| a.triangles[i].vertices.iter().all(|v| v.x > 8.9))
-            .collect();
-        assert_eq!(face.len(), 2);
-        let mut tris = a.triangles.clone();
-        for i in face {
-            let v = tris[i].vertices;
-            tris[i] = Triangle::new(v[0], v[2], v[1]);
+    /// `mesh` with both triangles of the face whose corners all satisfy `on_face` reversed.
+    fn flip_face(mesh: &Mesh, on_face: impl Fn(Vec3) -> bool) -> Mesh {
+        let mut tris = mesh.triangles.clone();
+        let mut n = 0;
+        for t in &mut tris {
+            if t.vertices.iter().all(|&v| on_face(v)) {
+                let v = t.vertices;
+                *t = Triangle::new(v[0], v[2], v[1]);
+                n += 1;
+            }
         }
-        a = Mesh::new(tris);
+        assert_eq!(n, 2, "one box face is two triangles");
+        Mesh::new(tris)
+    }
+
+    /// A shell with a flipped face has no trustworthy winding number: counted by sign, the row
+    /// through the flipped face leaves the first box at +2 and bridges the gap to the second.
+    /// That shell, and only that shell, is filled even-odd instead.
+    #[test]
+    fn a_shell_with_a_flipped_face_falls_back_to_even_odd() {
+        // The first box's +X face (the one facing the second box) is reversed.
+        let a = flip_face(&moved(&box_mesh(4.0, 10.0, 10.0), 5.0, 5.0, 0.0), |v| {
+            v.x > 8.9
+        });
+        let b = moved(&box_mesh(4.0, 10.0, 10.0), 15.0, 5.0, 0.0);
         let mesh = soup(&[a, b]);
         assert!(!mesh.is_consistently_wound());
         let p = SliceParams {
@@ -752,7 +839,14 @@ mod tests {
             ..params(1, 100.0)
         };
         let pm = PositionedModel::new(mesh);
-        assert_eq!(pm.body_fill_rule(), FillRule::EvenOdd);
+        let faults = pm.body_winding_faults().expect("a flipped face");
+        assert_eq!(
+            faults.suspect,
+            [8, 9],
+            "the flipped face, not its neighbours"
+        );
+        assert_ne!(faults.shell[0], faults.shell[12], "two shells");
+        assert!(!faults.everywhere);
         let layer = CpuSlicer::new(&pm).slice_layer(50, &p).unwrap();
         assert_eq!(layer.bitmap.get(70, 100), 255, "first box");
         assert_eq!(layer.bitmap.get(170, 100), 255, "second box");
@@ -760,6 +854,70 @@ mod tests {
             assert_eq!(layer.bitmap.get(120, y), 0, "gap bridged on row {y}");
         }
         assert_eq!(layer.bitmap.lit_pixels(), 2 * 40 * 100);
+    }
+
+    /// The V3 Cones of Calibration bug: raised letters (clean shells) overlap a base whose own
+    /// surface has a flipped face somewhere else. Deciding the rule for the whole mesh put the
+    /// letters on parity too, and every overlap with the base cancelled into a sealed pocket.
+    #[test]
+    fn a_clean_shell_overlapping_a_broken_one_stays_solid() {
+        // Base x 5..15, with its far (-Y) face flipped; a letter x 12..18 sunk into its side.
+        let base = flip_face(&moved(&box_mesh(10.0, 10.0, 10.0), 5.0, 5.0, 0.0), |v| {
+            v.y < 5.1
+        });
+        let letter = moved(&box_mesh(6.0, 4.0, 10.0), 12.0, 8.0, 0.0);
+        let mesh = soup(&[base, letter]);
+        // Mirrored (every shell's volume changes sign), the letter is still not a cavity.
+        let mirror = glam::Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let mirrored = Mesh::new(mesh.transformed(&mirror).triangles);
+        for m in [&mesh, &mirrored] {
+            let faults = m.winding_faults().expect("a flipped face");
+            assert!(!faults.everywhere, "the letter is not a cavity");
+            assert!(
+                faults.suspect.iter().all(|&i| i < 12),
+                "the base's face only"
+            );
+        }
+        let (lit, row) = mid_row(mesh, 50);
+        assert_eq!(row[100], 255, "base alone");
+        assert_eq!(row[135], 255, "the overlap must stay solid");
+        assert_eq!(row[165], 255, "letter alone");
+        assert_eq!(lit, 100 * 100 + 30 * 40, "exactly the union's footprint");
+    }
+
+    /// What the cones actually had: the base's only flipped faces sit high up, far from the
+    /// letters. A flipped face breaks the winding count only on layers crossing it, so every
+    /// other layer keeps the union, inside the broken shell too.
+    #[test]
+    fn a_flipped_face_only_costs_the_layers_it_crosses() {
+        // Base x 5..15 with its top (z = 10) flipped; a letter x 12..18 sunk into its side.
+        let base = flip_face(&moved(&box_mesh(10.0, 10.0, 10.0), 5.0, 5.0, 0.0), |v| {
+            v.z > 9.9
+        });
+        let letter = moved(&box_mesh(6.0, 4.0, 4.0), 12.0, 8.0, 3.0);
+        let mesh = soup(&[base, letter]);
+        let faults = mesh.winding_faults().expect("a flipped face");
+        assert_eq!(faults.suspect, [2, 3], "the top face only");
+        let (lit, row) = mid_row(mesh, 50);
+        assert_eq!(row[135], 255, "the overlap must stay solid");
+        assert_eq!(lit, 100 * 100 + 30 * 40, "exactly the union's footprint");
+    }
+
+    /// The exception: a cleanly wound inward-facing shell is a modelled cavity. Once the body
+    /// around it has a flipped face, only parity can carve it (filled by winding number alone,
+    /// -1 is solid), so the whole mesh stays on parity, as before.
+    #[test]
+    fn a_modelled_cavity_in_a_broken_body_stays_empty() {
+        let outer = flip_face(&moved(&box_mesh(10.0, 10.0, 10.0), 5.0, 5.0, 0.0), |v| {
+            v.y < 5.1
+        });
+        let void = inside_out(&moved(&box_mesh(4.0, 4.0, 4.0), 8.0, 8.0, 3.0));
+        let mesh = soup(&[outer, void]);
+        let pm = PositionedModel::new(mesh.clone());
+        assert!(pm.body_winding_faults().unwrap().everywhere);
+        let (lit, row) = mid_row(mesh, 50);
+        assert_eq!(row[100], 0, "the cavity");
+        assert_eq!(lit, 100 * 100 - 40 * 40);
     }
 
     /// A scanline that lands exactly on a contour vertex can lose a crossing: the two triangles

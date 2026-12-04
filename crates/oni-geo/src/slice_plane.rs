@@ -27,15 +27,18 @@ pub struct Segment2 {
 /// Decided from the vertex order alone, never from a computed normal, so a sliver whose normal is
 /// numerically noise still gets the right direction.
 ///
-/// Convention: a vertex with `d == 0` is treated as *below* the plane, which keeps the
-/// even-odd fill consistent in general position. Callers sample at mid-layer `z` to make exact
-/// vertex hits rare. (Robust handling of coplanar faces / shared-vertex touches is a documented
-/// refinement — see AGENTS.md.)
+/// Convention: a vertex with `d == 0` counts as *above* the plane. Every caller uses the same
+/// rule, so a fill stays consistent; what it decides is a flat face lying exactly on the cut
+/// (common in CAD: at 20 µm layers 5.65 mm is a layer's middle). Material that **ends** on the cut
+/// is cured on that layer, material that **starts** on it waits for the next: the way Lychee
+/// breaks the tie, measured on its own file (4 of 4 faces, 2026-12-04). It is the limit of cutting
+/// an infinitesimal distance lower, without moving the cut itself: a real offset, even half a
+/// micron, shifts every sloped outline and cost more agreement than the ties gained.
 pub fn intersect_triangle_z(v: &[Vec3; 3], plane_z: f32) -> Option<Segment2> {
     let d = [v[0].z - plane_z, v[1].z - plane_z, v[2].z - plane_z];
 
     // Quick reject: entirely above or entirely below.
-    if (d[0] > 0.0 && d[1] > 0.0 && d[2] > 0.0) || (d[0] <= 0.0 && d[1] <= 0.0 && d[2] <= 0.0) {
+    if (d[0] >= 0.0 && d[1] >= 0.0 && d[2] >= 0.0) || (d[0] < 0.0 && d[1] < 0.0 && d[2] < 0.0) {
         return None;
     }
 
@@ -45,8 +48,8 @@ pub fn intersect_triangle_z(v: &[Vec3; 3], plane_z: f32) -> Option<Segment2> {
     let mut up: Option<Vec2> = None;
 
     for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
-        let above_i = d[i] > 0.0;
-        let above_j = d[j] > 0.0;
+        let above_i = d[i] >= 0.0;
+        let above_j = d[j] >= 0.0;
         if above_i != above_j {
             // Edge crosses the plane.
             let t = d[i] / (d[i] - d[j]);
@@ -106,6 +109,28 @@ mod tests {
         let flipped = [v[0], v[2], v[1]];
         let s = intersect_triangle_z(&flipped, 0.5).unwrap();
         assert!((s.a - seg.b).length() < 1e-6 && (s.b - seg.a).length() < 1e-6);
+    }
+
+    /// Walls that end exactly on the cut are cut (their top vertex counts as above); walls that
+    /// start on it are not (all three vertices count as above).
+    #[test]
+    fn a_vertex_on_the_plane_counts_as_above() {
+        let ends = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.5),
+        ];
+        let seg = intersect_triangle_z(&ends, 0.5).expect("a wall ending on the cut is cut");
+        assert!(
+            (seg.a - seg.b).length() < 1e-6,
+            "it touches in one point: {seg:?}"
+        );
+        let starts = [
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(1.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        assert!(intersect_triangle_z(&starts, 0.5).is_none());
     }
 
     #[test]

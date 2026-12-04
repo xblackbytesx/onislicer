@@ -401,7 +401,8 @@ mod tests {
         assert_eq!(f.header.software, "OniSlicer");
         assert_eq!(f.header.layer_count, 12);
         assert_eq!(f.header.resolution, Resolution::new(w, h));
-        assert!(f.header.mirror_x && !f.header.mirror_y);
+        // The Saturn 4 Ultra declares what Lychee's proven file declares.
+        assert!(!f.header.mirror_x && f.header.mirror_y);
         assert_eq!(f.header.bottom_waits_s, [3.0, 0.0, 3.0]);
         assert_eq!(f.header.waits_s, [0.5, 0.0, 1.0]);
         assert_eq!(f.header.volume_mm3, 123.0);

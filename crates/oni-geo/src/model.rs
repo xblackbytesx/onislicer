@@ -106,17 +106,6 @@ impl Infill {
 /// whole-scene snapshots; owning the triangle data would deep-copy every mesh each time (hundreds
 /// of MB per copy on a detailed sculpt). Anything that does need to change geometry builds a new
 /// mesh, or goes through `Arc::make_mut`, which copies only when the data is actually shared.
-/// How a closed surface's cross-section is turned into filled area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FillRule {
-    /// Solid wherever the winding number is non-zero: overlapping and nested shells union. Needs a
-    /// consistently wound surface.
-    NonZero,
-    /// Solid wherever a ray crosses the surface an odd number of times: needs no orientation, but
-    /// overlapping shells cancel each other out.
-    EvenOdd,
-}
-
 #[derive(Debug, Clone)]
 pub struct PositionedModel {
     pub mesh: Arc<Mesh>,
@@ -265,21 +254,20 @@ impl PositionedModel {
             .collect()
     }
 
-    /// How the slicer must fill the model's own mesh ([`outer_world_triangles`](Self::outer_world_triangles)).
+    /// How the slicer must fill the model's own mesh ([`outer_world_triangles`](Self::outer_world_triangles)):
+    /// `None` = everywhere by winding number.
     ///
-    /// A consistently wound mesh is filled by **winding number**: a point is solid when the
+    /// A consistently wound surface is filled by **winding number**: a point is solid when the
     /// surfaces around it do not cancel out, so shells that overlap or nest (kitbashed parts, an
-    /// eye inside a head, supports baked into a pre-supported file) union into solid material,
-    /// while a cavity modelled with inward-facing walls still comes out empty. A mesh with flipped
-    /// faces has no meaningful winding number, so it is filled **even-odd**, which ignores
-    /// orientation; there overlapping shells cancel into voids, and repairing the mesh (which
-    /// unifies the winding) is what restores the union.
-    pub fn body_fill_rule(&self) -> FillRule {
-        if self.mesh.is_consistently_wound() {
-            FillRule::NonZero
-        } else {
-            FillRule::EvenOdd
-        }
+    /// eye inside a head, raised lettering on a base, supports baked into a pre-supported file)
+    /// union into solid material, while a cavity modelled with inward-facing walls still comes out
+    /// empty. Where a shell's faces disagree about which side is outside, there is no meaningful
+    /// winding number, so on the layers crossing such faces that shell is filled **even-odd**,
+    /// which ignores orientation (overlaps within it cancel there; repairing the mesh unifies the
+    /// winding). The two rules are combined by union. See
+    /// [`WindingFaults`](crate::repair::WindingFaults).
+    pub fn body_winding_faults(&self) -> Option<&crate::repair::WindingFaults> {
+        self.mesh.winding_faults()
     }
 
     /// Every realized support solid in world space, one triangle list per solid. The slicer fills

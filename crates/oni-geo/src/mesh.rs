@@ -67,6 +67,9 @@ pub struct Mesh {
     /// Code that edits `triangles` in place on a mesh that may already have been asked must build a
     /// new mesh with [`Mesh::new`] instead.
     wound: OnceLock<bool>,
+    /// Cached answer to [`Mesh::winding_faults`]; computed only for a mesh that is not
+    /// consistently wound, under the same immutability rule as `wound`.
+    faults: OnceLock<Option<crate::repair::WindingFaults>>,
 }
 
 /// Two meshes are equal when their triangles are; whether the winding answer happens to be cached
@@ -82,16 +85,29 @@ impl Mesh {
         Self {
             triangles,
             wound: OnceLock::new(),
+            faults: OnceLock::new(),
         }
+    }
+
+    /// Where the slicer cannot trust this mesh's winding number: the shells with faces that
+    /// disagree about which side is outside, and those faces (see
+    /// [`WindingFaults`](crate::repair::WindingFaults)). `None` when the whole mesh is consistently
+    /// wound. Computed on first use and cached.
+    pub fn winding_faults(&self) -> Option<&crate::repair::WindingFaults> {
+        if self.is_consistently_wound() {
+            return None;
+        }
+        self.faults
+            .get_or_init(|| crate::repair::winding_faults(self))
+            .as_ref()
     }
 
     /// Whether every pair of neighbouring faces agrees on which side is outside (no flipped
     /// faces). Computed on first use and cached.
     ///
-    /// This decides how the slicer fills the mesh. A consistently wound mesh is filled by
-    /// **winding number**, so shells that overlap or sit inside one another union into solid
-    /// material. A mesh with flipped faces has no trustworthy winding number, so it falls back to
-    /// an even-odd fill, which needs no orientation at all (see `oni_slice::CpuSlicer`).
+    /// A consistently wound mesh is filled by **winding number**, so shells that overlap or sit
+    /// inside one another union into solid material. Otherwise [`Mesh::winding_faults`] says where
+    /// the winding number is lost and the slicer fills even-odd (see `oni_slice::CpuSlicer`).
     pub fn is_consistently_wound(&self) -> bool {
         *self
             .wound
@@ -129,6 +145,8 @@ impl Mesh {
             triangles: self.triangles.iter().map(|t| t.transformed(m)).collect(),
             // An affine map keeps neighbours agreeing (a mirror flips every face together).
             wound: self.wound.clone(),
+            // Shells and their orientation relative to each other survive it too.
+            faults: self.faults.clone(),
         }
     }
 

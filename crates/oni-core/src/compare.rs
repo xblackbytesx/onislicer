@@ -49,7 +49,7 @@ impl Flip {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Flip::None => "none",
+            Flip::None => "unflipped",
             Flip::X => "mirrored in X",
             Flip::Y => "mirrored in Y",
             Flip::Both => "turned 180°",

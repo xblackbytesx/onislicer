@@ -258,6 +258,148 @@ pub(crate) fn consistently_wound(mesh: &Mesh) -> bool {
     !winding_inconsistent(&good, &edge_faces(&good))
 }
 
+/// Where a mesh's winding number cannot be trusted, for the slicer: see [`Mesh::winding_faults`].
+///
+/// A flipped face only breaks the winding count on a cross-section that passes through it, so the
+/// answer is **per shell and per height**, not per mesh: the slicer fills a shell by parity only on
+/// the layers that cross one of its `suspect` faces, and by winding number everywhere else. Deciding
+/// for the whole mesh let a fold a few faces wide on a cone, 6 mm up, turn raised lettering on
+/// the base below into sealed hollow pockets (overlapping shells cancel under parity).
+///
+/// Indices are into `Mesh::triangles`, so the answer holds in any placement; heights are the
+/// slicer's to work out, in world space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindingFaults {
+    /// Shell (faces connected through welded vertices) of every triangle, numbered from 0.
+    pub shell: Vec<u32>,
+    /// Triangles whose orientation disagrees with their shell: every face outside the largest
+    /// consistent patch of its shell (patches meet where neighbours traverse their shared edge the
+    /// same way), and both faces of such an edge inside one patch, where it loops back onto
+    /// itself flipped. A layer crossing none of these sees one consistent orientation per
+    /// shell, so its winding number is sound even if that orientation is inside out.
+    pub suspect: Vec<u32>,
+    /// Fill the whole mesh by parity at every height. Set when a cleanly wound shell faces the
+    /// other way from the largest shell: a modelled cavity, whose body is unknown once some
+    /// shell's winding is not trusted. Filled by winding number on its own it would print solid.
+    pub everywhere: bool,
+}
+
+pub(crate) fn winding_faults(mesh: &Mesh) -> Option<WindingFaults> {
+    if mesh.triangles.is_empty() {
+        return None;
+    }
+    let (positions, faces, _) = weld(mesh, weld_tol(mesh));
+    fn find(p: &mut [u32], mut a: u32) -> u32 {
+        while p[a as usize] != a {
+            p[a as usize] = p[p[a as usize] as usize];
+            a = p[a as usize];
+        }
+        a
+    }
+    // The faces `consistently_wound` judges (no collapsed or repeated ones), keeping their index.
+    let mut seen: HashSet<[u32; 3]> = HashSet::new();
+    let mut kept: Vec<usize> = Vec::with_capacity(faces.len());
+    for (i, f) in faces.iter().enumerate() {
+        if f[0] == f[1] || f[1] == f[2] || f[0] == f[2] {
+            continue;
+        }
+        let mut sorted = *f;
+        sorted.sort_unstable();
+        if seen.insert(sorted) {
+            kept.push(i);
+        }
+    }
+    let good: Vec<[u32; 3]> = kept.iter().map(|&i| faces[i]).collect();
+    // Orientation patches: faces joined across manifold edges they traverse in opposite directions.
+    let mut patch: Vec<u32> = (0..faces.len() as u32).collect();
+    let mut clashes: Vec<(usize, usize)> = Vec::new();
+    for ((p, q), fs) in edge_faces(&good) {
+        if fs.len() != 2 {
+            continue;
+        }
+        let (a, b) = (kept[fs[0]], kept[fs[1]]);
+        if let (Some(x), Some(y)) = (dir_of(&faces[a], p, q), dir_of(&faces[b], p, q)) {
+            if x == y {
+                clashes.push((a, b));
+            } else {
+                let (ra, rb) = (find(&mut patch, a as u32), find(&mut patch, b as u32));
+                patch[rb as usize] = ra;
+            }
+        }
+    }
+    if clashes.is_empty() {
+        return None;
+    }
+    // A clash inside one patch (it loops back onto itself flipped) cannot say which face is wrong.
+    let mut suspect: HashSet<usize> = HashSet::new();
+    for (a, b) in clashes {
+        if find(&mut patch, a as u32) == find(&mut patch, b as u32) {
+            suspect.extend([a, b]);
+        }
+    }
+    // Shells: union-find over welded vertex ids.
+    let mut parent: Vec<u32> = (0..positions.len() as u32).collect();
+    for f in &faces {
+        for k in 1..3 {
+            let (a, b) = (find(&mut parent, f[0]), find(&mut parent, f[k]));
+            parent[b as usize] = a;
+        }
+    }
+    let mut number: HashMap<u32, u32> = HashMap::new();
+    let shell: Vec<u32> = faces
+        .iter()
+        .map(|f| {
+            let r = find(&mut parent, f[0]);
+            let n = number.len() as u32;
+            *number.entry(r).or_insert(n)
+        })
+        .collect();
+    let shells = number.len();
+    // The largest patch of each shell sets its orientation; faces of every other patch are suspect.
+    let mut patch_size: HashMap<u32, usize> = HashMap::new();
+    for &i in &kept {
+        *patch_size.entry(find(&mut patch, i as u32)).or_default() += 1;
+    }
+    let mut largest: Vec<(usize, u32)> = vec![(0, u32::MAX); shells];
+    for (&root, &size) in &patch_size {
+        let s = shell[root as usize] as usize;
+        if size > largest[s].0 {
+            largest[s] = (size, root);
+        }
+    }
+    for &i in &kept {
+        if find(&mut patch, i as u32) != largest[shell[i] as usize].1 {
+            suspect.insert(i);
+        }
+    }
+    let mut broken = vec![false; shells];
+    for &i in &suspect {
+        broken[shell[i] as usize] = true;
+    }
+    let mut volume = vec![0f64; shells];
+    for (t, &s) in mesh.triangles.iter().zip(&shell) {
+        let [a, b, c] = t.vertices.map(|v| v.as_dvec3());
+        volume[s as usize] += a.dot(b.cross(c)) / 6.0;
+    }
+    // "Facing the other way" is relative to the largest shell, so a mirrored placement (every
+    // sign flipped) or a mesh exported inside out reads the same. A tolerance, so flat debris
+    // (volume ~0 either sign) does not count as a cavity.
+    let outward = volume
+        .iter()
+        .copied()
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(1.0)
+        .signum();
+    let everywhere = (0..shells).any(|s| !broken[s] && volume[s] * outward < -1e-6);
+    let mut suspect: Vec<u32> = suspect.into_iter().map(|i| i as u32).collect();
+    suspect.sort_unstable();
+    Some(WindingFaults {
+        shell,
+        suspect,
+        everywhere,
+    })
+}
+
 /// The edge `p→q` as an overlay segment, lifted off the surface along the (normalized) average of
 /// its incident faces' normals. On flat spots the average is a true surface normal; where incident
 /// normals cancel (e.g. a fin meeting a wall) the offset shrinks toward zero, which is harmless.

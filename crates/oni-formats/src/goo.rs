@@ -16,7 +16,8 @@
 //!
 //! **Validated against Elegoo's own `ROOK.goo`** (Saturn 4 Ultra 12K, 2026-07) — reading the vendor's
 //! file byte-for-byte settled every field that had been guesswork, and corrected four:
-//! `MirrorX = 1` (we shipped "none", so prints would have come out mirrored), the transition ramp
+//! `MirrorX = 1` (since reversed: that was the header flag only, and the owner's prints of
+//! Lychee's file proved our pixels mirrored; see `PrinterProfile::file_mirror`), the transition ramp
 //! belongs in the **per-layer table** (the header only *declares* it), `total_volume` is **mm³** not
 //! ml, and `exposure_delay_mode = 1` with the settle time in *after-retract*. It also showed the
 //! Saturn 4 Ultra writes one layer height as lift and retract distance and speed (0.05 at 50 µm) —
@@ -169,8 +170,10 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     u32be(out, meta.layer_count)?;
     u16be(out, meta.resolution.x as u16)?;
     u16be(out, meta.resolution.y as u16)?;
-    boolb(out, p.mirror.flip_x())?;
-    boolb(out, p.mirror.flip_y())?;
+    // What the header declares, which may differ from what was done to the pixels.
+    let flags = p.file_mirror.unwrap_or(p.mirror);
+    boolb(out, flags.flip_x())?;
+    boolb(out, flags.flip_y())?;
     f32be(out, bx)?;
     f32be(out, by)?;
     f32be(out, bz)?;
