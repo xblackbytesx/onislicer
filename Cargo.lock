@@ -2578,6 +2578,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "oni-types",
+ "rustc-hash 2.1.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

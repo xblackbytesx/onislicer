@@ -1415,6 +1415,26 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   UI-thread stretch 28 ms (add), 106 ms (save), 26 ms (open). Any frame that still holds the
   window over a second prints one line to stderr with the status text, so a remaining cause
   names itself.
+  **Then the work itself got faster** (2026-12-06, owner: opening "still takes a LONG time").
+  On the torso, total time for open 32 s to 4 s, save 16 s to 6 s, add 20 s to 5 s, with the
+  same results bit for bit:
+  - **Mesh analysis** 10.5 s to 3 s. Every step was waiting on cache misses in hash maps with
+    millions of entries (the torso STL stores triangles in no spatial order). The weld keeps
+    its exact rule, but points with no other point within tolerance (nearly all of them),
+    found by a sorted sweep (`lonely_points`), take the rule's answer directly; only the rest
+    use the grid. Duplicate faces are found by sorting, adjacency is a counted and sorted
+    `EdgeTable`, and one pass gives every count. Defect segments now come out in edge order
+    instead of hash order. The old code is kept in the tests as `*_reference` and pinned
+    (`the_fast_analysis_matches_the_reference_*`, ignored `real_mesh_analysis_*` on a real
+    STL). A mutation of the lonely shortcut or the scan order fails them.
+  - **Project files** store each distinct vertex once (`Mesh::indexed`), so the torso's XML
+    is 255 MB instead of 696 MB and its file 54 MB instead of 131 MB. Older builds read these
+    files unchanged. The model part is deflated at level 3 (same size, under half the time).
+    Our own layout is read line by line on several threads (`parse_own_meshes`), and anything
+    else (other tools' 3MF, any deviation) goes through `roxmltree` as before. It is pinned to
+    the tree reader, including in many pieces and with signed zeros, subnormals, inf and NaN.
+  - Opening prepares a project's objects on a thread each. Phase timings:
+    `oni-project` `project_phases` and the open phases in `file_handling_ui_thread_cost`.
 - **Simulator** (`sim`, tested; `Act::Simulate`, View menu and Export): the print played back
   layer by layer. Its clock is print time from `PrinterProfile::layer_seconds`, the same model as
   the estimate and the file, so bottom layers take their real share. In the 3D view the scene is

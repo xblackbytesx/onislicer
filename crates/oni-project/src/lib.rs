@@ -523,7 +523,10 @@ pub fn save<W: Write + Seek>(project: &Project, writer: W) -> Result<(), Project
     write_part(&mut zip, "_rels/.rels", RELS.as_bytes(), opts)?;
     // Streamed into the zip rather than built as one String first: the XML for a detailed mesh runs
     // to hundreds of MB, which used to exist in memory in full before compression even started.
-    zip.start_file("3D/3dmodel.model", opts)
+    // Level 3 rather than the default 6 for the big part: 54 MB instead of 53 for a 3-million-
+    // triangle sculpt, in under half the time (2 s instead of 4.4). The bytes stored are the same
+    // either way.
+    zip.start_file("3D/3dmodel.model", opts.compression_level(Some(3)))
         .map_err(|e| ProjectError::Zip(e.to_string()))?;
     {
         let mut w = std::io::BufWriter::new(&mut zip);
@@ -576,32 +579,30 @@ fn write_part<W: Write + Seek>(
     Ok(())
 }
 
+/// The first lines of the model part as [`write_model_xml`] writes it; [`parse_own_meshes`]
+/// expects exactly these.
+const MODEL_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+    <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n \
+    <resources>\n";
+
 fn write_model_xml(project: &Project, s: &mut impl Write) -> std::io::Result<()> {
-    writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
-    writeln!(s, "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">")?;
-    writeln!(s, " <resources>")?;
+    s.write_all(MODEL_HEAD.as_bytes())?;
     for (i, obj) in project.objects.iter().enumerate() {
         writeln!(s, "  <object id=\"{}\" type=\"model\">", i + 1)?;
         writeln!(s, "   <mesh>\n    <vertices>")?;
-        for t in &obj.mesh.triangles {
-            for v in t.vertices {
-                writeln!(
-                    s,
-                    "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>",
-                    v.x, v.y, v.z
-                )?;
-            }
-        }
-        writeln!(s, "    </vertices>\n    <triangles>")?;
-        for k in 0..obj.mesh.triangles.len() {
-            let b = k * 3;
+        // Each distinct point once, the triangles indexing them: about a sixth of the vertices
+        // a copy per corner took on a sculpt, and the same mesh, bit for bit, when read back.
+        let (points, corners) = obj.mesh.indexed();
+        for v in &points {
             writeln!(
                 s,
-                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>",
-                b,
-                b + 1,
-                b + 2
+                "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>",
+                v.x, v.y, v.z
             )?;
+        }
+        writeln!(s, "    </vertices>\n    <triangles>")?;
+        for [a, b, c] in corners.as_chunks::<3>().0 {
+            writeln!(s, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"/>")?;
         }
         writeln!(s, "    </triangles>\n   </mesh>\n  </object>")?;
     }
@@ -799,22 +800,166 @@ fn object_to_mesh(object: &roxmltree::Node<'_, '_>, mm_per_unit: f32) -> Option<
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "triangle")
         {
-            let (a, b, c) = (
-                attr_usize(&t, "v1"),
-                attr_usize(&t, "v2"),
-                attr_usize(&t, "v3"),
+            push_triangle(
+                &mut tris,
+                &verts,
+                [
+                    attr_usize(&t, "v1"),
+                    attr_usize(&t, "v2"),
+                    attr_usize(&t, "v3"),
+                ],
             );
-            if let (Some(va), Some(vb), Some(vc)) = (verts.get(a), verts.get(b), verts.get(c)) {
-                if va.is_finite() && vb.is_finite() && vc.is_finite() {
-                    tris.push(Triangle::new(*va, *vb, *vc));
-                }
-            }
         }
     }
     Some(Mesh::new(tris))
 }
 
+/// Add the triangle on `corners`, unless one is out of range or not finite.
+fn push_triangle(tris: &mut Vec<Triangle>, verts: &[Vec3], corners: [usize; 3]) {
+    let [a, b, c] = corners;
+    if let (Some(va), Some(vb), Some(vc)) = (verts.get(a), verts.get(b), verts.get(c)) {
+        if va.is_finite() && vb.is_finite() && vc.is_finite() {
+            tris.push(Triangle::new(*va, *vb, *vc));
+        }
+    }
+}
+
+/// [`parse_meshes`] for a model part laid out exactly as [`write_model_xml`] writes it, line by
+/// line, without building an XML tree: a sculpt's part runs to hundreds of MB and millions of
+/// elements, and the tree took most of the time opening a project. `None` for anything else,
+/// which then goes through the XML parser as before.
+///
+/// Equal to the XML parser's answer on every part it accepts: it accepts only that one layout,
+/// with values made of letters, digits, `.`, `+` and `-` (which XML passes through unchanged),
+/// read with the same `str::parse` and the same rules as [`object_to_mesh`].
+fn parse_own_meshes(xml: &str) -> Option<Vec<Mesh>> {
+    /// A value XML reads exactly as written.
+    fn plain(v: &str) -> bool {
+        v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    }
+    /// The values between `parts`, in a line that is exactly `parts` joined by them.
+    fn values<'a, const N: usize>(line: &'a str, parts: [&str; N]) -> Option<[&'a str; N]> {
+        let mut rest = line.strip_prefix(parts[0])?;
+        let mut out = [""; N];
+        for (i, part) in parts.iter().enumerate().skip(1) {
+            let end = rest.find(part)?;
+            out[i - 1] = &rest[..end];
+            if !plain(out[i - 1]) {
+                return None;
+            }
+            rest = &rest[end + part.len()..];
+        }
+        rest.is_empty().then_some(out)
+    }
+    /// The next line of `rest` (without its newline), and what follows it.
+    fn line(rest: &str) -> Option<(&str, &str)> {
+        rest.split_once('\n')
+    }
+    /// The lines of `rest` up to the line `close`, and what follows that line.
+    fn block<'a>(rest: &'a str, close: &str) -> Option<(&'a str, &'a str)> {
+        let close = format!("{close}\n");
+        if let Some(after) = rest.strip_prefix(close.as_str()) {
+            return Some(("", after));
+        }
+        let at = rest.find(&format!("\n{close}"))? + 1;
+        Some((&rest[..at], &rest[at + close.len()..]))
+    }
+    /// Every line of `block` (each ending in a newline) through `each`, in order, on several
+    /// threads: the same answer as one pass, sooner. `None` if any line is refused.
+    fn lines<T: Send>(block: &str, each: impl Fn(&str) -> Option<T> + Sync) -> Option<Vec<T>> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(16);
+        let mut pieces = Vec::new();
+        let mut rest = block;
+        while !rest.is_empty() {
+            let mut at = (block.len() / threads).max(1 << 16).min(rest.len());
+            at = match rest[at - 1..].find('\n') {
+                Some(i) => at + i,
+                None => rest.len(),
+            };
+            pieces.push(&rest[..at]);
+            rest = &rest[at..];
+        }
+        let each = &each;
+        let parsed: Vec<Option<Vec<T>>> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = pieces
+                .iter()
+                .map(|piece| {
+                    scope.spawn(move || {
+                        piece
+                            .strip_suffix('\n')?
+                            .split('\n')
+                            .map(each)
+                            .collect::<Option<Vec<T>>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or(None)).collect()
+        });
+        let mut out = Vec::new();
+        for piece in parsed {
+            out.extend(piece?);
+        }
+        Some(out)
+    }
+    let f = |v: &str| v.parse::<f32>().unwrap_or(0.0);
+    let u = |v: &str| v.parse::<usize>().unwrap_or(0);
+    let mut rest = xml.strip_prefix(MODEL_HEAD)?;
+    let mut meshes = Vec::new();
+    loop {
+        let (open, after) = line(rest)?;
+        rest = after;
+        if open == " </resources>" {
+            break;
+        }
+        values(open, ["  <object id=\"", "\" type=\"model\">", ""])?;
+        rest = rest.strip_prefix("   <mesh>\n    <vertices>\n")?;
+        let (vertex_lines, after) = block(rest, "    </vertices>")?;
+        let verts = lines(vertex_lines, |l| {
+            let [x, y, z, _] = values(l, ["     <vertex x=\"", "\" y=\"", "\" z=\"", "\"/>"])?;
+            Some(Vec3::new(f(x), f(y), f(z)) * 1.0)
+        })?;
+        rest = after.strip_prefix("    <triangles>\n")?;
+        let (triangle_lines, after) = block(rest, "    </triangles>")?;
+        let corners = lines(triangle_lines, |l| {
+            let [a, b, c, _] = values(l, ["     <triangle v1=\"", "\" v2=\"", "\" v3=\"", "\"/>"])?;
+            Some([u(a), u(b), u(c)])
+        })?;
+        let mut tris = Vec::with_capacity(corners.len());
+        for c in corners {
+            push_triangle(&mut tris, &verts, c);
+        }
+        rest = after.strip_prefix("   </mesh>\n  </object>\n")?;
+        meshes.push(Mesh::new(tris));
+    }
+    rest = rest.strip_prefix(" <build>\n")?;
+    loop {
+        let (item, after) = line(rest)?;
+        rest = after;
+        if item == " </build>" {
+            break;
+        }
+        // The transform is numbers separated by single spaces.
+        let (id, transform) = item
+            .strip_prefix("  <item objectid=\"")?
+            .strip_suffix("\"/>")?
+            .split_once("\" transform=\"")?;
+        (plain(id) && transform.split(' ').all(plain)).then_some(())?;
+    }
+    (rest == "</model>\n").then_some(meshes)
+}
+
 fn parse_meshes(xml: &str) -> Result<Vec<Mesh>, ProjectError> {
+    match parse_own_meshes(xml) {
+        Some(meshes) => Ok(meshes),
+        None => parse_meshes_tree(xml),
+    }
+}
+
+/// [`parse_meshes`] through an XML tree: any 3MF model part.
+fn parse_meshes_tree(xml: &str) -> Result<Vec<Mesh>, ProjectError> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| ProjectError::Xml(e.to_string()))?;
     let scale = unit_scale(&doc)?;
     Ok(doc
@@ -1396,5 +1541,246 @@ mod tests {
         let c = bb.center();
         assert!(c.x > 30.0, "expected baked X near 50, got {}", c.x);
         assert!(c.y > 10.0, "expected baked Y near 30, got {}", c.y);
+    }
+
+    /// Triangles as bits, so -0.0 and NaN compare as stored.
+    fn mesh_bits(meshes: &[Mesh]) -> Vec<Vec<[u32; 9]>> {
+        meshes
+            .iter()
+            .map(|m| {
+                m.triangles
+                    .iter()
+                    .map(|t| {
+                        let [a, b, c] = t.vertices;
+                        [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z].map(f32::to_bits)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn model_xml(project: &Project) -> String {
+        let mut out = Vec::new();
+        write_model_xml(project, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A project whose meshes hold the awkward values: signed zeros, the smallest subnormal,
+    /// extremes, infinities and NaN (dropped on reading, either way), shared and repeated corners.
+    fn awkward_project() -> Project {
+        let mut p = sample_project();
+        let odd = [
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::MIN,
+            1e-7,
+            123456.79,
+            -2.5,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let mut tris = Vec::new();
+        for (i, &a) in odd.iter().enumerate() {
+            for &b in &odd[i..] {
+                tris.push(Triangle::new(
+                    Vec3::new(a, b, 1.0),
+                    Vec3::new(b, a, 1.0),
+                    Vec3::new(a, a, b),
+                ));
+            }
+        }
+        tris.push(tris[0]);
+        p.objects[0].mesh = Arc::new(Mesh::new(tris));
+        let mut second = p.objects[0].clone();
+        second.mesh = sample_project().objects[0].mesh.clone();
+        p.objects.push(second);
+        p
+    }
+
+    /// The line reader gives what the XML tree gives on every part we write, and the mesh read
+    /// back is the one written, bit for bit.
+    #[test]
+    fn own_parts_read_fast_and_exactly() {
+        for project in [sample_project(), awkward_project()] {
+            let xml = model_xml(&project);
+            let fast = parse_own_meshes(&xml).expect("our own layout is recognised");
+            let tree = parse_meshes_tree(&xml).unwrap();
+            assert_eq!(mesh_bits(&fast), mesh_bits(&tree));
+            // Written meshes come back whole, minus triangles with a corner that is not finite.
+            let finite: Vec<Mesh> = project
+                .objects
+                .iter()
+                .map(|o| {
+                    Mesh::new(
+                        o.mesh
+                            .triangles
+                            .iter()
+                            .filter(|t| t.vertices.iter().all(|v| v.is_finite()))
+                            .copied()
+                            .collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(mesh_bits(&fast), mesh_bits(&finite));
+        }
+    }
+
+    /// A part big enough to be read in many pieces reads the same as through the tree.
+    #[test]
+    fn big_parts_read_in_pieces_exactly() {
+        let mut project = sample_project();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / 1e3 - 8000.0
+        };
+        let tris = (0..60_000)
+            .map(|_| {
+                let mut v = || Vec3::new(next(), next(), next());
+                Triangle::new(v(), v(), v())
+            })
+            .collect();
+        project.objects[0].mesh = Arc::new(Mesh::new(tris));
+        let xml = model_xml(&project);
+        assert!(xml.len() > 16 << 16, "spans many pieces");
+        let fast = parse_own_meshes(&xml).expect("recognised");
+        assert_eq!(
+            mesh_bits(&fast),
+            mesh_bits(&parse_meshes_tree(&xml).unwrap())
+        );
+        assert_eq!(
+            mesh_bits(&fast),
+            mesh_bits(&[(*project.objects[0].mesh).clone()])
+        );
+    }
+
+    /// The layout written before vertices were shared (three per triangle) reads the same way.
+    #[test]
+    fn parts_with_a_vertex_per_corner_read_fast_and_exactly() {
+        let project = awkward_project();
+        let mut xml = String::from(MODEL_HEAD);
+        for (i, o) in project.objects.iter().enumerate() {
+            xml += &format!(
+                "  <object id=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n",
+                i + 1
+            );
+            for t in &o.mesh.triangles {
+                for v in t.vertices {
+                    xml += &format!("     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", v.x, v.y, v.z);
+                }
+            }
+            xml += "    </vertices>\n    <triangles>\n";
+            for k in 0..o.mesh.triangles.len() {
+                let b = k * 3;
+                xml += &format!(
+                    "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
+                    b,
+                    b + 1,
+                    b + 2
+                );
+            }
+            xml += "    </triangles>\n   </mesh>\n  </object>\n";
+        }
+        xml += " </resources>\n <build>\n  <item objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 0 0 0\"/>\n </build>\n</model>\n";
+        let fast = parse_own_meshes(&xml).expect("recognised");
+        assert_eq!(
+            mesh_bits(&fast),
+            mesh_bits(&parse_meshes_tree(&xml).unwrap())
+        );
+    }
+
+    /// Anything but our exact layout is left to the XML tree, which reads it as before.
+    #[test]
+    fn other_parts_go_through_the_xml_tree() {
+        let xml = model_xml(&awkward_project());
+        let first_vertex = xml.find("<vertex x=\"").unwrap() + "<vertex x=\"".len();
+        let variants = [
+            // An entity in a value: "&#49;" is "1".
+            format!("{}&#49;{}", &xml[..first_vertex], &xml[first_vertex + 1..]),
+            xml.replace("<vertex x=", "<vertex  x="),
+            xml.replace("\n", "\r\n"),
+            xml.replace(" <build>", " <!-- note -->\n <build>"),
+            xml.replace("unit=\"millimeter\"", "unit=\"inch\""),
+            xml.replace("v3=", "v4="),
+            xml.replace("</model>\n", "</model>\n\n"),
+            xml[..xml.len() / 2].to_string(),
+            xml.replace("<triangles>", "<triangles color=\"red\">"),
+        ];
+        for v in &variants {
+            assert!(parse_own_meshes(v).is_none(), "not our exact layout");
+            match (parse_meshes(v), parse_meshes_tree(v)) {
+                (Ok(a), Ok(b)) => assert_eq!(mesh_bits(&a), mesh_bits(&b)),
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!("differ: {:?} vs {:?}", a.is_ok(), b.is_ok()),
+            }
+        }
+    }
+
+    /// Where saving and opening a heavy project spend their time: `ONI_PROJECT_STL=path
+    /// ONI_PERF_DIR=dir cargo test --release -p oni-project project_phases -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn project_phases() {
+        let stl = std::env::var("ONI_PROJECT_STL").expect("ONI_PROJECT_STL");
+        let dir = std::env::var_os("ONI_PERF_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let mesh = oni_geo::load_stl_bytes(&std::fs::read(stl).unwrap()).unwrap();
+        let mut project = sample_project();
+        project.objects[0].mesh = Arc::new(mesh);
+        project.objects[0].support = None;
+        let path = dir.join("phases.onislicer");
+        let t = std::time::Instant::now();
+        save_path(&project, &path).unwrap();
+        println!(
+            "save {:.0} ms, {:.0} MB",
+            ms(t),
+            std::fs::metadata(&path).unwrap().len() as f64 / 1e6
+        );
+        let t = std::time::Instant::now();
+        let mut archive = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let model = read_part(&mut archive, "3D/3dmodel.model").unwrap();
+        println!(
+            "inflate {:.0} ms, {:.0} MB of XML",
+            ms(t),
+            model.len() as f64 / 1e6
+        );
+        let t = std::time::Instant::now();
+        let fast = parse_own_meshes(&model).unwrap();
+        println!("line reader {:.0} ms", ms(t));
+        drop(fast);
+        let t = std::time::Instant::now();
+        let (points, _) = project.objects[0].mesh.indexed();
+        println!("indexed {:.0} ms ({} points)", ms(t), points.len());
+        let t = std::time::Instant::now();
+        let mut sink = std::io::BufWriter::new(std::io::sink());
+        write_model_xml(&project, &mut sink).unwrap();
+        println!("model xml to nowhere {:.0} ms", ms(t));
+        let t = std::time::Instant::now();
+        let doc = roxmltree::Document::parse(&model).unwrap();
+        println!("xml tree {:.0} ms", ms(t));
+        let t = std::time::Instant::now();
+        let n: usize = doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "object")
+            .filter_map(|o| object_to_mesh(&o, 1.0))
+            .map(|m| m.triangles.len())
+            .sum();
+        println!("meshes from the tree {:.0} ms ({n} triangles)", ms(t));
+        drop(doc);
+        let t = std::time::Instant::now();
+        let loaded = load_path(&path).unwrap();
+        println!("load_path {:.0} ms", ms(t));
+        assert_eq!(
+            loaded.objects[0].mesh.triangles,
+            project.objects[0].mesh.triangles
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

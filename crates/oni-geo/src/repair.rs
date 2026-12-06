@@ -16,6 +16,7 @@
 
 use crate::mesh::{Aabb, Mesh, Triangle};
 use glam::{Vec2, Vec3};
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Summary of printability problems found in a mesh. A `Default` (all-zero) value is [`is_clean`].
@@ -219,28 +220,35 @@ pub fn analyze_with_defects(mesh: &Mesh) -> (MeshHealth, DefectEdges) {
     if good.is_empty() {
         return (h, d);
     }
-    let edges = edge_faces(&good);
     // Overlay lift: enough that the segment wins the depth test over the faces it lies on, small
     // enough to still read as "on" the edge (max_dim · 1e-3, i.e. 0.1 mm on a 100 mm model).
     let lift = weld_tol(mesh) * 100.0;
-    for ((p, q), fs) in &edges {
-        match fs.len() {
+    // One pass over the edges for every count. Defects come out in edge order (lowest vertex
+    // first), the same every run.
+    let mut rim = vec![false; good.len() * 3];
+    let mut shells = UnionFind::new(good.len());
+    EdgeTable::new(&good, positions.len()).for_each(|p, q, sides| {
+        let fs = || sides.iter().map(|&s| s as usize / 3).collect::<Vec<_>>();
+        match sides.len() {
             1 => {
                 h.boundary_edges += 1;
+                rim[sides[0] as usize] = true;
                 d.boundary
-                    .push(defect_segment(*p, *q, fs, &good, &positions, lift));
+                    .push(defect_segment(p, q, &fs(), &good, &positions, lift));
             }
-            n if n > 2 => {
+            2 => h.inconsistent_winding |= winding_clash(&good, p, q, sides),
+            _ => {
                 h.non_manifold_edges += 1;
                 d.non_manifold
-                    .push(defect_segment(*p, *q, fs, &good, &positions, lift));
+                    .push(defect_segment(p, q, &fs(), &good, &positions, lift));
             }
-            _ => {}
         }
-    }
-    h.holes = boundary_loops(&good, &edges).len();
-    h.shells = count_shells(good.len(), &edges);
-    h.inconsistent_winding = winding_inconsistent(&good, &edges);
+        for w in sides.windows(2) {
+            shells.union(w[0] as usize / 3, w[1] as usize / 3);
+        }
+    });
+    h.holes = walk_rims(rim_successors(&good, |fi, k| rim[fi * 3 + k])).len();
+    h.shells = (0..good.len()).filter(|&i| shells.find(i) == i).count();
     // The slicer picks its fill rule from this same answer; hand it over while it is free.
     mesh.seed_consistently_wound(!h.inconsistent_winding);
     (h, d)
@@ -255,7 +263,79 @@ pub(crate) fn consistently_wound(mesh: &Mesh) -> bool {
     }
     let (positions, faces, _) = weld(mesh, weld_tol(mesh));
     let good = classify_faces(&faces, &positions).kept;
-    !winding_inconsistent(&good, &edge_faces(&good))
+    let mut clash = false;
+    EdgeTable::new(&good, positions.len()).for_each(|p, q, sides| {
+        clash = clash || (sides.len() == 2 && winding_clash(&good, p, q, sides));
+    });
+    !clash
+}
+
+/// A mesh's undirected edges with the faces on them, for the analysis: built by counting and
+/// sorting rather than in a hash map with a list per edge, which on millions of edges spent its
+/// time on cache misses and small allocations.
+struct EdgeTable {
+    /// Per vertex `a`, where its edges `(a, b)` with `a < b` start in `sides`.
+    start: Vec<u32>,
+    /// `(b, side)` sorted by `b`, then by face; `side` is `face * 3 + k` for the face's edge from
+    /// corner `k` to corner `k + 1`.
+    sides: Vec<(u32, u32)>,
+}
+
+impl EdgeTable {
+    /// `faces` must have three distinct corners each, all below `vertices`.
+    fn new(faces: &[[u32; 3]], vertices: usize) -> Self {
+        assert!(faces.len() < (u32::MAX / 3) as usize, "too many faces");
+        let mut start = vec![0u32; vertices + 1];
+        for f in faces {
+            for k in 0..3 {
+                start[f[k].min(f[(k + 1) % 3]) as usize + 1] += 1;
+            }
+        }
+        for i in 0..vertices {
+            start[i + 1] += start[i];
+        }
+        let mut fill = start.clone();
+        let mut sides = vec![(0u32, 0u32); faces.len() * 3];
+        for (fi, f) in faces.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = undirected(f[k], f[(k + 1) % 3]);
+                sides[fill[a as usize] as usize] = (b, (fi * 3 + k) as u32);
+                fill[a as usize] += 1;
+            }
+        }
+        // Filled in face order; a stable sort by `b` keeps each edge's faces in that order.
+        for a in 0..vertices {
+            sides[start[a] as usize..start[a + 1] as usize].sort_by_key(|s| s.0);
+        }
+        Self { start, sides }
+    }
+
+    /// Every edge `(p, q)`, `p < q`, in that order, with its sides (in face order).
+    fn for_each(&self, mut f: impl FnMut(u32, u32, &[u32])) {
+        let mut sides: Vec<u32> = Vec::new();
+        for p in 0..self.start.len() - 1 {
+            let run = &self.sides[self.start[p] as usize..self.start[p + 1] as usize];
+            let mut i = 0;
+            while i < run.len() {
+                let q = run[i].0;
+                sides.clear();
+                while i < run.len() && run[i].0 == q {
+                    sides.push(run[i].1);
+                    i += 1;
+                }
+                f(p as u32, q, &sides);
+            }
+        }
+    }
+}
+
+/// Whether the two faces on a manifold edge traverse it the same way (one of them is flipped).
+fn winding_clash(faces: &[[u32; 3]], p: u32, q: u32, sides: &[u32]) -> bool {
+    let (a, b) = (sides[0] as usize / 3, sides[1] as usize / 3);
+    matches!(
+        (dir_of(&faces[a], p, q), dir_of(&faces[b], p, q)),
+        (Some(x), Some(y)) if x == y
+    )
 }
 
 /// Where a mesh's winding number cannot be trusted, for the slicer: see [`Mesh::winding_faults`].
@@ -524,6 +604,18 @@ fn weld_tol(mesh: &Mesh) -> f32 {
 /// the same point that fall either side of a cell boundary still merge (plain grid-snapping misses
 /// those, which is the classic source of phantom boundary edges). Returns deduplicated positions,
 /// faces as canonical id triples (vertex order preserved), and how many duplicate corners merged away.
+///
+/// The rule: corner by corner, in order, each corner takes the **first** earlier vertex within
+/// tolerance, cells scanned home cell first and then the 26 neighbours in a fixed order, each cell
+/// in insertion order; if there is none it becomes a new vertex.
+///
+/// Followed literally, that is a hash lookup per corner and 27 for each new vertex, and on a
+/// sculpt whose triangles are not stored near their neighbours nearly every lookup is a cache
+/// miss (7 s for 3 million triangles). Most points, though, have no other point within tolerance at
+/// all: the rule makes such a point's first copy a new vertex and joins every later copy to it, and
+/// no other corner can ever join it. Those points are found up front by a sorted sweep with no
+/// hashing ([`lonely_points`]) and take that answer directly; only the others go through the grid,
+/// in the same order as before. The result is the same, vertex for vertex.
 fn weld(mesh: &Mesh, tol: f32) -> (Vec<Vec3>, Vec<[u32; 3]>, usize) {
     let inv = 1.0_f64 / tol as f64;
     let cell = |v: Vec3| -> [i64; 3] {
@@ -534,15 +626,33 @@ fn weld(mesh: &Mesh, tol: f32) -> (Vec<Vec3>, Vec<[u32; 3]>, usize) {
         ]
     };
     let tol2 = tol * tol;
-    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
-    let mut positions: Vec<Vec3> = Vec::new();
+    let (points, point_of) = mesh.indexed();
+    let lonely = lonely_points(&points, &cell, tol2);
+    // Per distinct point that is lonely: its vertex id once its first copy has been seen.
+    let mut id_of = vec![u32::MAX; points.len()];
+    let mut grid = Grid {
+        cells: FxHashMap::default(),
+        next: Vec::new(),
+    };
+    let mut positions: Vec<Vec3> = Vec::with_capacity(points.len());
     let mut faces: Vec<[u32; 3]> = Vec::with_capacity(mesh.triangles.len());
-    for t in &mesh.triangles {
+    for (ti, t) in mesh.triangles.iter().enumerate() {
         let mut ids = [0u32; 3];
         for (i, &v) in t.vertices.iter().enumerate() {
+            let p = point_of[ti * 3 + i] as usize;
+            if lonely[p] {
+                if id_of[p] == u32::MAX {
+                    id_of[p] = positions.len() as u32;
+                    positions.push(v);
+                    // Not in the grid: no other corner could ever join it there.
+                    grid.next.push(Grid::NONE);
+                }
+                ids[i] = id_of[p];
+                continue;
+            }
             let c = cell(v);
             // Fast path: the home cell (where bit-identical copies land); then the 26 neighbours.
-            let mut id = nearest_vertex(&grid, &positions, v, &[c], tol2);
+            let mut id = grid.nearest(&positions, v, &[c], tol2);
             if id.is_none() {
                 let mut neigh = [[0i64; 3]; 26];
                 let mut n = 0;
@@ -557,12 +667,12 @@ fn weld(mesh: &Mesh, tol: f32) -> (Vec<Vec3>, Vec<[u32; 3]>, usize) {
                         }
                     }
                 }
-                id = nearest_vertex(&grid, &positions, v, &neigh, tol2);
+                id = grid.nearest(&positions, v, &neigh, tol2);
             }
             let id = id.unwrap_or_else(|| {
                 let new = positions.len() as u32;
                 positions.push(v);
-                grid.entry(c).or_default().push(new);
+                grid.push(c, new);
                 new
             });
             ids[i] = id;
@@ -573,24 +683,94 @@ fn weld(mesh: &Mesh, tol: f32) -> (Vec<Vec3>, Vec<[u32; 3]>, usize) {
     (positions, faces, merged)
 }
 
-/// Find an existing welded vertex within `√tol2` of `v`, scanning `cells` in order.
-fn nearest_vertex(
-    grid: &HashMap<[i64; 3], Vec<u32>>,
-    positions: &[Vec3],
-    v: Vec3,
-    cells: &[[i64; 3]],
-    tol2: f32,
-) -> Option<u32> {
-    for key in cells {
-        if let Some(list) = grid.get(key) {
-            for &id in list {
-                if (positions[id as usize] - v).length_squared() <= tol2 {
-                    return Some(id);
+/// Per point, whether no other point passes the weld's test against it (within `√tol2`, looked for
+/// in the 27 cells around it, exactly as [`Grid::nearest`] would). Points are swept in cell order;
+/// for each of the nine rows of cells around a point a cursor only ever moves forward, so the whole
+/// sweep reads memory in order. A point that is not finite, or so far out that its cell cannot be
+/// stepped from, is never lonely: the grid handles it as it always did.
+fn lonely_points(points: &[Vec3], cell: &impl Fn(Vec3) -> [i64; 3], tol2: f32) -> Vec<bool> {
+    const FAR: i64 = 1 << 62;
+    // Keyed (z, y, x) so a row of cells along x is contiguous.
+    let mut order: Vec<([i64; 3], u32)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let [x, y, z] = cell(v);
+            ([z, y, x], i as u32)
+        })
+        .collect();
+    order.sort_unstable();
+    let mut lonely = vec![false; points.len()];
+    let mut cursors = [0usize; 9];
+    for &([z, y, x], i) in &order {
+        let v = points[i as usize];
+        if !v.is_finite() || [x, y, z].iter().any(|c| c.abs() >= FAR) {
+            continue;
+        }
+        let mut alone = true;
+        'rows: for (r, cursor) in cursors.iter_mut().enumerate() {
+            let (dz, dy) = (r as i64 / 3 - 1, r as i64 % 3 - 1);
+            let (from, to) = ([z + dz, y + dy, x - 1], [z + dz, y + dy, x + 1]);
+            while *cursor < order.len() && order[*cursor].0 < from {
+                *cursor += 1;
+            }
+            for &(key, j) in &order[*cursor..] {
+                if key > to {
+                    break;
+                }
+                if j != i && (points[j as usize] - v).length_squared() <= tol2 {
+                    alone = false;
+                    break 'rows;
                 }
             }
         }
+        lonely[i as usize] = alone;
     }
-    None
+    lonely
+}
+
+/// The weld's spatial hash: per cell the first and last vertex id, and per vertex the next id in
+/// its cell (`NONE` at the end). A chain per cell rather than a `Vec`: the same order without a
+/// small allocation per cell.
+struct Grid {
+    cells: FxHashMap<[i64; 3], (u32, u32)>,
+    next: Vec<u32>,
+}
+
+impl Grid {
+    const NONE: u32 = u32::MAX;
+
+    /// Append vertex `id` (the newest) to `cell`'s chain.
+    fn push(&mut self, cell: [i64; 3], id: u32) {
+        debug_assert_eq!(id as usize, self.next.len());
+        self.next.push(Self::NONE);
+        match self.cells.entry(cell) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (first, last) = *e.get();
+                self.next[last as usize] = id;
+                e.insert((first, id));
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((id, id));
+            }
+        }
+    }
+
+    /// Find an existing welded vertex within `√tol2` of `v`, scanning `cells` in order.
+    fn nearest(&self, positions: &[Vec3], v: Vec3, cells: &[[i64; 3]], tol2: f32) -> Option<u32> {
+        for key in cells {
+            if let Some(&(first, _)) = self.cells.get(key) {
+                let mut id = first;
+                while id != Self::NONE {
+                    if (positions[id as usize] - v).length_squared() <= tol2 {
+                        return Some(id);
+                    }
+                    id = self.next[id as usize];
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Outcome of classifying a mesh's welded faces.
@@ -608,17 +788,15 @@ struct Classified {
 }
 
 fn classify_faces(faces: &[[u32; 3]], positions: &[Vec3]) -> Classified {
+    let repeat = repeated_faces(faces);
     let mut kept = Vec::with_capacity(faces.len());
-    let mut seen: HashSet<[u32; 3]> = HashSet::new();
     let (mut collapsed, mut slivers, mut duplicate) = (0, 0, 0);
-    for f in faces {
+    for (i, f) in faces.iter().enumerate() {
         if f[0] == f[1] || f[1] == f[2] || f[0] == f[2] {
             collapsed += 1; // welding fused two corners → no triangle here
             continue;
         }
-        let mut sorted = *f;
-        sorted.sort_unstable();
-        if !seen.insert(sorted) {
+        if repeat[i] {
             duplicate += 1;
             continue;
         }
@@ -633,6 +811,31 @@ fn classify_faces(faces: &[[u32; 3]], positions: &[Vec3]) -> Classified {
         slivers,
         duplicate,
     }
+}
+
+/// Per face, whether an earlier face that is not collapsed has the same corners (in any order).
+/// Found by sorting rather than with a set of seen faces: on millions of faces each set lookup
+/// was a cache miss.
+fn repeated_faces(faces: &[[u32; 3]]) -> Vec<bool> {
+    let mut order: Vec<([u32; 3], u32)> = faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f[0] != f[1] && f[1] != f[2] && f[0] != f[2])
+        .map(|(i, f)| {
+            let mut sorted = *f;
+            sorted.sort_unstable();
+            (sorted, i as u32)
+        })
+        .collect();
+    // Equal corners sort together, earliest face first; every later one repeats it.
+    order.sort_unstable();
+    let mut repeat = vec![false; faces.len()];
+    for w in order.windows(2) {
+        if w[0].0 == w[1].0 {
+            repeat[w[1].1 as usize] = true;
+        }
+    }
+    repeat
 }
 
 /// A real triangle (3 distinct corners) is a sliver when it's near-collinear: area tiny relative to
@@ -690,34 +893,37 @@ fn dir_of(f: &[u32; 3], p: u32, q: u32) -> Option<bool> {
     None
 }
 
-fn winding_inconsistent(faces: &[[u32; 3]], edges: &HashMap<(u32, u32), Vec<usize>>) -> bool {
-    for ((p, q), fs) in edges {
-        if fs.len() != 2 {
-            continue;
-        }
-        if let (Some(x), Some(y)) = (dir_of(&faces[fs[0]], *p, *q), dir_of(&faces[fs[1]], *p, *q)) {
-            if x == y {
-                return true; // both traverse the shared edge the same way → one is flipped
-            }
-        }
-    }
-    false
-}
-
 /// Ordered vertex loops around each hole (directed as the single incident face traverses the edge).
 fn boundary_loops(faces: &[[u32; 3]], edges: &HashMap<(u32, u32), Vec<usize>>) -> Vec<Vec<u32>> {
+    walk_rims(rim_successors(faces, |fi, k| {
+        let (a, b) = (faces[fi][k], faces[fi][(k + 1) % 3]);
+        edges.get(&undirected(a, b)).map(|v| v.len()) == Some(1)
+    }))
+}
+
+/// Per rim vertex, the vertices its rim edges lead to: the edge from corner `k` to `k + 1` of
+/// face `fi` counts when `on_rim(fi, k)`, faces and corners taken in order.
+fn rim_successors(
+    faces: &[[u32; 3]],
+    on_rim: impl Fn(usize, usize) -> bool,
+) -> HashMap<u32, Vec<u32>> {
     let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
-    for f in faces {
+    for (fi, f) in faces.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (f[k], f[(k + 1) % 3]);
             if a == b {
                 continue;
             }
-            if edges.get(&undirected(a, b)).map(|v| v.len()) == Some(1) {
+            if on_rim(fi, k) {
                 next.entry(a).or_default().push(b);
             }
         }
     }
+    next
+}
+
+/// The loops around the holes, from [`rim_successors`].
+fn walk_rims(mut next: HashMap<u32, Vec<u32>>) -> Vec<Vec<u32>> {
     // Walk from each rim vertex in id order: deterministic (a HashMap's iteration order is random
     // per process, which made repair output differ run to run) and a single pass over the starts,
     // where re-scanning the whole map for the next unvisited edge cost O(loops × rim vertices).
@@ -744,20 +950,6 @@ fn boundary_loops(faces: &[[u32; 3]], edges: &HashMap<(u32, u32), Vec<usize>>) -
         }
     }
     loops
-}
-
-fn count_shells(n_faces: usize, edges: &HashMap<(u32, u32), Vec<usize>>) -> usize {
-    let mut uf = UnionFind::new(n_faces);
-    for fs in edges.values() {
-        for w in fs.windows(2) {
-            uf.union(w[0], w[1]);
-        }
-    }
-    let mut roots: HashSet<usize> = HashSet::new();
-    for i in 0..n_faces {
-        roots.insert(uf.find(i));
-    }
-    roots.len()
 }
 
 /// Flood-fill winding across manifold (exactly-two-face) edges so neighbours agree; flip a neighbour
@@ -1115,6 +1307,329 @@ impl UnionFind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- the analysis as it was, to pin the fast one against ----------------------------------
+
+    /// The weld as it was: a `Vec` of vertex ids per cell, every corner looked up.
+    fn weld_reference(mesh: &Mesh, tol: f32) -> (Vec<Vec3>, Vec<[u32; 3]>, usize) {
+        let inv = 1.0_f64 / tol as f64;
+        let cell = |v: Vec3| -> [i64; 3] {
+            [
+                (v.x as f64 * inv).floor() as i64,
+                (v.y as f64 * inv).floor() as i64,
+                (v.z as f64 * inv).floor() as i64,
+            ]
+        };
+        let tol2 = tol * tol;
+        let nearest = |grid: &HashMap<[i64; 3], Vec<u32>>,
+                       positions: &[Vec3],
+                       v: Vec3,
+                       cells: &[[i64; 3]]| {
+            for key in cells {
+                if let Some(list) = grid.get(key) {
+                    for &id in list {
+                        if (positions[id as usize] - v).length_squared() <= tol2 {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+        let mut positions: Vec<Vec3> = Vec::new();
+        let mut faces: Vec<[u32; 3]> = Vec::new();
+        for t in &mesh.triangles {
+            let mut ids = [0u32; 3];
+            for (i, &v) in t.vertices.iter().enumerate() {
+                let c = cell(v);
+                let mut id = nearest(&grid, &positions, v, &[c]);
+                if id.is_none() {
+                    let mut neigh = Vec::new();
+                    for dz in -1..=1 {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                if dx == 0 && dy == 0 && dz == 0 {
+                                    continue;
+                                }
+                                neigh.push([c[0] + dx, c[1] + dy, c[2] + dz]);
+                            }
+                        }
+                    }
+                    id = nearest(&grid, &positions, v, &neigh);
+                }
+                ids[i] = id.unwrap_or_else(|| {
+                    let new = positions.len() as u32;
+                    positions.push(v);
+                    grid.entry(c).or_default().push(new);
+                    new
+                });
+            }
+            faces.push(ids);
+        }
+        let merged = mesh.triangles.len() * 3 - positions.len();
+        (positions, faces, merged)
+    }
+
+    /// Face classification as it was: a set of the faces seen.
+    fn classify_reference(faces: &[[u32; 3]], positions: &[Vec3]) -> (Vec<[u32; 3]>, [usize; 3]) {
+        let mut kept = Vec::new();
+        let mut seen: HashSet<[u32; 3]> = HashSet::new();
+        let (mut collapsed, mut slivers, mut duplicate) = (0, 0, 0);
+        for f in faces {
+            if f[0] == f[1] || f[1] == f[2] || f[0] == f[2] {
+                collapsed += 1;
+                continue;
+            }
+            let mut sorted = *f;
+            sorted.sort_unstable();
+            if !seen.insert(sorted) {
+                duplicate += 1;
+                continue;
+            }
+            if is_sliver(f, positions) {
+                slivers += 1;
+            }
+            kept.push(*f);
+        }
+        (kept, [collapsed, slivers, duplicate])
+    }
+
+    fn winding_inconsistent(faces: &[[u32; 3]], edges: &HashMap<(u32, u32), Vec<usize>>) -> bool {
+        for ((p, q), fs) in edges {
+            if fs.len() != 2 {
+                continue;
+            }
+            if let (Some(x), Some(y)) =
+                (dir_of(&faces[fs[0]], *p, *q), dir_of(&faces[fs[1]], *p, *q))
+            {
+                if x == y {
+                    return true; // both traverse the shared edge the same way → one is flipped
+                }
+            }
+        }
+        false
+    }
+
+    fn count_shells(n_faces: usize, edges: &HashMap<(u32, u32), Vec<usize>>) -> usize {
+        let mut uf = UnionFind::new(n_faces);
+        for fs in edges.values() {
+            for w in fs.windows(2) {
+                uf.union(w[0], w[1]);
+            }
+        }
+        let mut roots: HashSet<usize> = HashSet::new();
+        for i in 0..n_faces {
+            roots.insert(uf.find(i));
+        }
+        roots.len()
+    }
+
+    /// The analysis as it was: the reference weld, a hash map of edges, separate passes.
+    fn analyze_reference(mesh: &Mesh) -> (MeshHealth, DefectEdges) {
+        let mut h = MeshHealth {
+            triangles: mesh.triangles.len(),
+            ..Default::default()
+        };
+        let mut d = DefectEdges::default();
+        if mesh.triangles.is_empty() {
+            return (h, d);
+        }
+        let (positions, faces, _) = weld_reference(mesh, weld_tol(mesh));
+        let (good, [collapsed, slivers, duplicate]) = classify_reference(&faces, &positions);
+        h.degenerate_tris = collapsed + slivers;
+        h.duplicate_tris = duplicate;
+        if good.is_empty() {
+            return (h, d);
+        }
+        let edges = edge_faces(&good);
+        let lift = weld_tol(mesh) * 100.0;
+        for ((p, q), fs) in &edges {
+            match fs.len() {
+                1 => {
+                    h.boundary_edges += 1;
+                    d.boundary
+                        .push(defect_segment(*p, *q, fs, &good, &positions, lift));
+                }
+                n if n > 2 => {
+                    h.non_manifold_edges += 1;
+                    d.non_manifold
+                        .push(defect_segment(*p, *q, fs, &good, &positions, lift));
+                }
+                _ => {}
+            }
+        }
+        h.holes = boundary_loops(&good, &edges).len();
+        h.shells = count_shells(good.len(), &edges);
+        h.inconsistent_winding = winding_inconsistent(&good, &edges);
+        (h, d)
+    }
+
+    /// Segments as sortable bits (the reference produced them in hash-map order).
+    fn segment_bits(segs: &[[Vec3; 2]]) -> Vec<[u32; 6]> {
+        let mut v: Vec<[u32; 6]> = segs
+            .iter()
+            .map(|[a, b]| [a.x, a.y, a.z, b.x, b.y, b.z].map(f32::to_bits))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The fast weld, classification and analysis give exactly what the reference gives.
+    fn assert_same_as_reference(mesh: &Mesh) {
+        let tol = weld_tol(mesh);
+        let (pa, fa, ma) = weld(mesh, tol);
+        let (pb, fb, mb) = weld_reference(mesh, tol);
+        assert_eq!(
+            pa.iter()
+                .map(|v| v.to_array().map(f32::to_bits))
+                .collect::<Vec<_>>(),
+            pb.iter()
+                .map(|v| v.to_array().map(f32::to_bits))
+                .collect::<Vec<_>>(),
+            "welded positions"
+        );
+        assert_eq!(fa, fb, "welded faces");
+        assert_eq!(ma, mb);
+        let c = classify_faces(&fa, &pa);
+        let (kept, [collapsed, slivers, duplicate]) = classify_reference(&fb, &pb);
+        assert_eq!(c.kept, kept);
+        assert_eq!(
+            [c.collapsed, c.slivers, c.duplicate],
+            [collapsed, slivers, duplicate]
+        );
+        let (ha, da) = analyze_with_defects(mesh);
+        let (hb, db) = analyze_reference(mesh);
+        assert_eq!(ha, hb, "health");
+        assert_eq!(segment_bits(&da.boundary), segment_bits(&db.boundary));
+        assert_eq!(
+            segment_bits(&da.non_manifold),
+            segment_bits(&db.non_manifold)
+        );
+        assert_eq!(consistently_wound(mesh), !hb.inconsistent_winding);
+    }
+
+    /// A small deterministic generator for the meshes below.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    /// Meshes built to trip the weld: points a hair apart on either side of cell boundaries, chains
+    /// of points each within tolerance of the next but not of the one after (where the weld's
+    /// order decides), exact copies, signed zeros, collapsed, repeated, flipped and dangling faces.
+    #[test]
+    fn the_fast_analysis_matches_the_reference_exactly() {
+        for seed in 1..=60u64 {
+            let mut rng = Rng((seed * 0x9e37_79b9_7f4a_7c15) | 1);
+            // A 10 mm model: the weld tolerance is 1e-4 mm.
+            let tol = 1e-4f32;
+            let mut base: Vec<Vec3> = (0..40)
+                .map(|_| Vec3::new(rng.unit(), rng.unit(), rng.unit()) * 10.0)
+                .collect();
+            base.push(Vec3::ZERO);
+            base.push(Vec3::new(10.0, 10.0, 10.0));
+            base.push(Vec3::new(-0.0, 0.0, 0.0));
+            let mut points = base.clone();
+            for &b in &base {
+                // Near copies: inside, at and beyond the tolerance, in every direction.
+                for _ in 0..rng.below(4) {
+                    let dir = Vec3::new(rng.unit() - 0.5, rng.unit() - 0.5, rng.unit() - 0.5)
+                        .normalize_or_zero();
+                    let r = tol * [0.3, 0.9, 1.0, 1.1, 1.7][rng.below(5) as usize];
+                    points.push(b + dir * r);
+                }
+                // A chain along x, each link just under the tolerance.
+                if rng.below(4) == 0 {
+                    for k in 1..4 {
+                        points.push(b + Vec3::X * tol * 0.95 * k as f32);
+                    }
+                }
+            }
+            // A point on a cell boundary and its neighbours across it.
+            let edge = (1.0f64 / tol as f64).recip() as f32 * 1234.0;
+            points.extend([
+                Vec3::splat(edge),
+                Vec3::splat(f32::from_bits(edge.to_bits() - 1)),
+                Vec3::splat(f32::from_bits(edge.to_bits() + 1)),
+            ]);
+            let mut tris = Vec::new();
+            for _ in 0..300 {
+                let pick = |rng: &mut Rng| points[rng.below(points.len() as u64) as usize];
+                let (a, b, c) = (pick(&mut rng), pick(&mut rng), pick(&mut rng));
+                tris.push(Triangle::new(a, b, c));
+                match rng.below(6) {
+                    0 => tris.push(Triangle::new(c, b, a)), // flipped twin
+                    1 => tris.push(Triangle::new(b, c, a)), // repeated, rotated
+                    2 => tris.push(Triangle::new(a, a, b)), // collapsed
+                    _ => {}
+                }
+            }
+            // Keep the extremes so the tolerance stays put.
+            tris.push(Triangle::new(Vec3::ZERO, Vec3::splat(10.0), Vec3::X));
+            assert_same_as_reference(&Mesh::new(tris));
+        }
+    }
+
+    /// Closed and nearly closed shapes, where the adjacency counts (holes, shells, winding) matter.
+    #[test]
+    fn the_fast_analysis_matches_the_reference_on_shapes() {
+        let mut shapes = vec![cube(), Mesh::new(Vec::new())];
+        let mut open = cube();
+        open.triangles.pop();
+        shapes.push(open);
+        let mut flipped = cube();
+        let t = flipped.triangles[3];
+        flipped.triangles[3] = Triangle::new(t.vertices[0], t.vertices[2], t.vertices[1]);
+        shapes.push(flipped);
+        let mut two = cube();
+        two.triangles.extend(cube().triangles.iter().map(|t| {
+            Triangle::new(
+                t.vertices[0] + Vec3::splat(3.0),
+                t.vertices[1] + Vec3::splat(3.0),
+                t.vertices[2] + Vec3::splat(3.0),
+            )
+        }));
+        shapes.push(two);
+        let mut fin = cube();
+        fin.triangles.push(Triangle::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.5, -1.0, 0.5),
+        ));
+        shapes.push(fin);
+        for shape in shapes {
+            assert_same_as_reference(&shape);
+        }
+    }
+
+    /// The same on a real sculpt: `ONI_EXTENT_STL=path cargo test --release -p oni-geo
+    /// real_mesh_analysis -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_mesh_analysis_matches_the_reference() {
+        let path = std::env::var("ONI_EXTENT_STL").expect("ONI_EXTENT_STL");
+        let mesh = crate::load_stl_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        let _ = analyze_reference(&mesh);
+        let slow = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let _ = analyze_with_defects(&mesh);
+        let fast = t.elapsed().as_secs_f64();
+        println!("analysis: reference {slow:.1} s, now {fast:.1} s");
+        assert_same_as_reference(&mesh);
+    }
 
     /// A unit cube with consistent, outward-facing winding (12 triangles).
     fn cube() -> Mesh {

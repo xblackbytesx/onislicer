@@ -223,5 +223,26 @@ fn file_handling_ui_thread_cost() {
         "open the project",
         Act::Picked(Asked::OpenProject, vec![project.clone()]),
     );
+    open_phases(&project);
     let _ = std::fs::remove_file(&project);
+}
+
+/// Where opening a project spends its time, phase by phase (all on the file thread).
+fn open_phases(project: &Path) {
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let mut p = oni_project::load_path(project).unwrap();
+    println!("  open: read and parse {:.0} ms", ms(t));
+    let t = Instant::now();
+    let records = oni_project::scene_records(std::mem::take(&mut p.objects));
+    println!("  open: records {:.0} ms", ms(t));
+    for r in records {
+        let t = Instant::now();
+        let asset = oni_scene::MeshAsset::new(r.mesh.clone());
+        println!("  open: mesh analysis {:.0} ms", ms(t));
+        drop(asset);
+        let t = Instant::now();
+        let _ = r.prepare();
+        println!("  open: prepare (analysis + supports) {:.0} ms", ms(t));
+    }
 }

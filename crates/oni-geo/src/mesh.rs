@@ -85,6 +85,40 @@ impl PartialEq for Mesh {
 }
 
 impl Mesh {
+    /// The mesh's distinct corner positions (equal bit for bit), and for every corner, triangle by
+    /// triangle, which of them it is: `points[corners[t * 3 + k]] == triangles[t].vertices[k]`,
+    /// bit for bit. Points come in order of their bits. A corner that is not finite gets a point
+    /// of its own: it never equals anything, not even a copy of itself.
+    pub fn indexed(&self) -> (Vec<Vec3>, Vec<u32>) {
+        let n = self.triangles.len() * 3;
+        assert!(n <= u32::MAX as usize, "too many corners");
+        let corner = |i: usize| self.triangles[i / 3].vertices[i % 3];
+        // One integer per corner, its bits then its index, so the sort compares single integers.
+        let mut order: Vec<u128> = (0..n)
+            .map(|i| {
+                let v = corner(i);
+                (v.x.to_bits() as u128) << 96
+                    | (v.y.to_bits() as u128) << 64
+                    | (v.z.to_bits() as u128) << 32
+                    | i as u128
+            })
+            .collect();
+        order.sort_unstable();
+        let mut points = Vec::new();
+        let mut corners = vec![0u32; n];
+        let mut last: Option<u128> = None;
+        for key in order {
+            let (bits, i) = (key >> 32, key as u32 as usize);
+            let v = corner(i);
+            if last != Some(bits) || !v.is_finite() {
+                points.push(v);
+                last = Some(bits);
+            }
+            corners[i] = points.len() as u32 - 1;
+        }
+        (points, corners)
+    }
+
     pub fn new(triangles: Vec<Triangle>) -> Self {
         Self {
             triangles,

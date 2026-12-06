@@ -137,10 +137,17 @@ impl App {
             let opened = oni_project::load_path(&p)
                 .map(|mut project| {
                     let objects = std::mem::take(&mut project.objects);
-                    let records = oni_project::scene_records(objects)
-                        .into_iter()
-                        .map(oni_scene::ObjectRecord::prepare)
-                        .collect();
+                    // Each object's mesh analysis and supports on a thread of its own; the
+                    // records come back in order.
+                    let records = std::thread::scope(|scope| {
+                        let jobs: Vec<_> = oni_project::scene_records(objects)
+                            .into_iter()
+                            .map(|r| scope.spawn(move || r.prepare()))
+                            .collect();
+                        jobs.into_iter()
+                            .map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                            .collect()
+                    });
                     Opened { project, records }
                 })
                 .map_err(|e| e.to_string());
