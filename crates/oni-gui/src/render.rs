@@ -6,13 +6,31 @@
 //! being drawn. Moving, rotating or scaling an object, selecting it or recolouring it changes a
 //! 100-byte uniform, never a vertex. That is what keeps a drag on a million-triangle model at
 //! frame rate without any special "moving layer".
+//!
+//! **Positions only, indexed.** Each distinct corner is stored once (12 bytes) and triangles
+//! index into it; the flat normal is worked out per pixel in the shader from how the position
+//! changes across the screen. About a quarter of the memory and vertex traffic of a vertex per
+//! corner with a stored normal, and the normal is right under any scale. The shading never
+//! depends on which way a normal points (it faces it toward the viewer), so a normal that does
+//! not know the mesh's winding loses nothing.
+//!
+//! **Large geometry is prepared off the UI thread.** Welding the corners of a few million
+//! triangles takes long enough to freeze the window, so anything over [`INLINE_TRIANGLES`] is
+//! prepared on a thread, which also builds the mesh's ray index for picking. Until it lands, a
+//! draw shows what its [`Draw::owner`] showed last (supports before an edit, the cut face before
+//! the slider moved), or nothing for something new.
 
 use glam::Mat4;
 use oni_geo::support::SupportStructure;
 use oni_geo::Mesh;
 use std::collections::HashMap;
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Instant;
 use wgpu::util::DeviceExt;
+
+/// Geometry up to this many triangles is prepared inline: a few milliseconds at most.
+const INLINE_TRIANGLES: usize = 100_000;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The rim around the selected object in the soft shading: the accent, in linear colour, and
@@ -42,27 +60,32 @@ struct Uniforms {
 
 struct MeshOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) world_z: f32,
+    @location(0) world: vec3<f32>,
 };
 
 @vertex
-fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+fn vs_mesh(@location(0) pos: vec3<f32>) -> MeshOut {
     var o: MeshOut;
     let wp = u.object * vec4<f32>(pos, 1.0);
     o.clip = u.view_proj * wp;
-    o.normal = (u.object * vec4<f32>(normal, 0.0)).xyz;
-    o.world_z = wp.z;
+    o.world = wp.xyz;
     return o;
 }
 
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
-    if (u.params.y > 0.5 && (in.world_z < u.clip.x || in.world_z > u.clip.y)) {
+    // The face's plane from how the world position changes between neighbouring pixels: the flat
+    // normal, up to its sign, which the shading below does not use. Taken before the discard, in
+    // uniform control flow, as derivatives must be.
+    let across = cross(dpdx(in.world), dpdy(in.world));
+    let l = normalize(u.light_dir.xyz);
+    if (u.params.y > 0.5 && (in.world.z < u.clip.x || in.world.z > u.clip.y)) {
         discard;
     }
-    let n = normalize(in.normal);
-    let l = normalize(u.light_dir.xyz);
+    var n = l;
+    if (dot(across, across) > 0.0) {
+        n = normalize(across);
+    }
     if (u.params.z < 0.5) {
         // Plain: lit from the eye. Two-sided: an inside-out or open mesh is still lit, so its
         // shape stays readable.
@@ -123,13 +146,6 @@ struct Uniforms {
     params: [f32; 4],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MeshVertex {
-    pos: [f32; 3],
-    normal: [f32; 3],
-}
-
 /// A coloured line endpoint, world space.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -154,23 +170,44 @@ impl Geometry {
         }
     }
 
-    fn vertices(&self) -> Vec<MeshVertex> {
-        fn push(out: &mut Vec<MeshVertex>, mesh: &Mesh) {
-            for t in &mesh.triangles {
-                let normal = t.normal.to_array();
-                out.extend(t.vertices.iter().map(|v| MeshVertex {
-                    pos: v.to_array(),
-                    normal,
-                }));
-            }
-        }
-        let mut out = Vec::new();
+    fn triangles(&self) -> usize {
         match self {
-            Geometry::Mesh(m) => push(&mut out, m),
-            Geometry::Supports(s) => s.solids.iter().for_each(|m| push(&mut out, m)),
+            Geometry::Mesh(m) => m.triangles.len(),
+            Geometry::Supports(s) => s.solids.iter().map(|m| m.triangles.len()).sum(),
         }
-        out
     }
+
+    /// Each distinct corner once, and the triangles as indices into them. Corners are shared
+    /// when their positions are bit-identical, which is how an STL repeats them.
+    fn prepare(&self) -> Prepared {
+        let n = self.triangles();
+        let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n / 2 + 3);
+        let mut indices: Vec<u32> = Vec::with_capacity(n * 3);
+        let mut seen: HashMap<[u32; 3], u32> = HashMap::with_capacity(n / 2 + 3);
+        let mut push = |mesh: &Mesh| {
+            for t in &mesh.triangles {
+                for v in t.vertices {
+                    let key = [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+                    let i = *seen.entry(key).or_insert_with(|| {
+                        positions.push(v.to_array());
+                        positions.len() as u32 - 1
+                    });
+                    indices.push(i);
+                }
+            }
+        };
+        match self {
+            Geometry::Mesh(m) => push(m),
+            Geometry::Supports(s) => s.solids.iter().for_each(&mut push),
+        }
+        Prepared { positions, indices }
+    }
+}
+
+/// Geometry ready to upload.
+struct Prepared {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
 }
 
 /// How a draw is shaded.
@@ -186,6 +223,9 @@ pub enum Shading {
 
 /// One thing to draw this frame.
 pub struct Draw {
+    /// What this draw stands for, stable while its geometry is replaced: a new version that is
+    /// still being prepared shows the owner's last one in the meantime. 0 = none.
+    pub owner: u64,
     pub geometry: Geometry,
     /// The geometry's frame to the world.
     pub transform: Mat4,
@@ -213,8 +253,11 @@ pub struct Frame {
 }
 
 struct GpuMesh {
-    buffer: wgpu::Buffer,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    /// Index count.
     count: u32,
+    bytes: u64,
     /// Keeps the allocation alive, so its address cannot come to mean other geometry while
     /// this entry exists.
     _source: Geometry,
@@ -234,6 +277,15 @@ pub struct Renderer {
     line_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     meshes: HashMap<usize, GpuMesh>,
+    /// Geometry being prepared on a thread, by key.
+    pending: HashMap<usize, Geometry>,
+    done_tx: mpsc::Sender<(usize, Prepared)>,
+    done_rx: mpsc::Receiver<(usize, Prepared)>,
+    /// What each owner drew last that was ready: its key and transform.
+    shown: HashMap<u64, (usize, Mat4)>,
+    /// Asks for a frame when prepared geometry is waiting to be uploaded.
+    wake: Arc<dyn Fn() + Send + Sync>,
+    stats: RenderStats,
     /// One uniform buffer per draw, reused frame to frame; grows to the most draws seen.
     slots: Vec<Slot>,
     color_view: Option<wgpu::TextureView>,
@@ -244,7 +296,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(rs: &egui_wgpu::RenderState) -> Self {
+    pub fn new(rs: &egui_wgpu::RenderState, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let device = rs.device.clone();
         let format = rs.target_format;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -269,32 +321,39 @@ impl Renderer {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let attrs = |second: u32| {
-            [
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x3,
-                    offset: 0,
-                    shader_location: 0,
-                },
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x3,
-                    offset: 12,
-                    shader_location: second,
-                },
-            ]
-        };
-        let attributes = attrs(1);
+        // Lines: position and colour. Meshes: position only.
+        let line_attributes = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+        ];
         let vbl = || wgpu::VertexBufferLayout {
             array_stride: 24,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &attributes,
+            attributes: &line_attributes,
         };
+        let mesh_attributes = [wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        }];
         let mesh_pipeline = make_pipeline(
             &device,
             &layout,
             &shader,
             ("vs_mesh", "fs_mesh"),
-            vbl(),
+            wgpu::VertexBufferLayout {
+                array_stride: 12,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &mesh_attributes,
+            },
             wgpu::PrimitiveTopology::TriangleList,
             format,
             true,
@@ -319,6 +378,7 @@ impl Renderer {
             format,
             false,
         );
+        let (done_tx, done_rx) = mpsc::channel();
         Self {
             device,
             queue: rs.queue.clone(),
@@ -327,6 +387,12 @@ impl Renderer {
             line_pipeline,
             overlay_pipeline,
             meshes: HashMap::new(),
+            pending: HashMap::new(),
+            done_tx,
+            done_rx,
+            shown: HashMap::new(),
+            wake: Arc::new(wake),
+            stats: RenderStats::default(),
             slots: Vec::new(),
             color_view: None,
             depth_view: None,
@@ -421,38 +487,82 @@ impl Renderer {
         }
         self.ensure_targets(renderer, w, h);
 
-        // Upload what is new, note what is in use, drop what was not drawn this frame.
+        let started = Instant::now();
+        // Take in what threads have prepared since the last frame.
+        while let Ok((key, prepared)) = self.done_rx.try_recv() {
+            if let Some(geometry) = self.pending.remove(&key) {
+                self.upload(key, geometry, &prepared);
+            }
+        }
+        // Prepare what is new, note what is in use, drop what was not drawn this frame. `chosen`
+        // is what each draw actually shows: its own geometry when ready, else its owner's last.
         for m in self.meshes.values_mut() {
             m.used = false;
         }
+        let mut chosen: Vec<Option<(usize, Mat4)>> = Vec::with_capacity(frame.draws.len());
         for d in &frame.draws {
             let key = d.geometry.key();
-            if let Some(m) = self.meshes.get_mut(&key) {
-                m.used = true;
-                continue;
+            if !self.meshes.contains_key(&key) && !self.pending.contains_key(&key) {
+                if d.geometry.triangles() <= INLINE_TRIANGLES {
+                    let prepared = d.geometry.prepare();
+                    self.upload(key, d.geometry.clone(), &prepared);
+                } else {
+                    self.pending.insert(key, d.geometry.clone());
+                    let (geometry, tx, wake) =
+                        (d.geometry.clone(), self.done_tx.clone(), self.wake.clone());
+                    std::thread::spawn(move || {
+                        let prepared = geometry.prepare();
+                        // Picking wants the ray index of every model on screen; this thread
+                        // is already paying for a pass over it.
+                        if let Geometry::Mesh(m) = &geometry {
+                            m.build_ray_index();
+                        }
+                        if tx.send((key, prepared)).is_ok() {
+                            wake();
+                        }
+                        // Then, with the model already on screen, the index that seats it
+                        // on the plate in microseconds during a tilt or scale drag (same
+                        // answer as the walk it replaces; until it is there, the walk).
+                        if let Geometry::Mesh(m) = &geometry {
+                            m.build_extent_index();
+                        }
+                    });
+                }
             }
-            let vertices = d.geometry.vertices();
-            if vertices.is_empty() {
-                continue;
+            let pick = if self.meshes.contains_key(&key) {
+                if d.owner != 0 {
+                    self.shown.insert(d.owner, (key, d.transform));
+                }
+                Some((key, d.transform))
+            } else {
+                (d.owner != 0)
+                    .then(|| self.shown.get(&d.owner).copied())
+                    .flatten()
+                    .filter(|(k, _)| self.meshes.contains_key(k))
+            };
+            if let Some((k, _)) = pick {
+                if let Some(m) = self.meshes.get_mut(&k) {
+                    m.used = true;
+                }
             }
-            let buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("viewport-mesh"),
-                    contents: bytemuck::cast_slice(&vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-            self.meshes.insert(
-                key,
-                GpuMesh {
-                    buffer,
-                    count: vertices.len() as u32,
-                    _source: d.geometry.clone(),
-                    used: true,
-                },
-            );
+            chosen.push(pick);
         }
         self.meshes.retain(|_, m| m.used);
+        let live: std::collections::HashSet<u64> = frame
+            .draws
+            .iter()
+            .map(|d| d.owner)
+            .filter(|&o| o != 0)
+            .collect();
+        self.shown.retain(|owner, _| live.contains(owner));
+        self.stats.triangles = chosen
+            .iter()
+            .flatten()
+            .filter_map(|(k, _)| self.meshes.get(k))
+            .map(|m| u64::from(m.count / 3))
+            .sum();
+        self.stats.gpu_bytes = self.meshes.values().map(|m| m.bytes).sum();
+        self.stats.preparing = self.pending.len();
 
         let base = Uniforms {
             view_proj: frame.view_proj.to_cols_array_2d(),
@@ -468,8 +578,9 @@ impl Renderer {
         let queue = self.queue.clone();
         queue.write_buffer(&self.slot(0).buffer, 0, bytemuck::bytes_of(&base));
         for (i, d) in frame.draws.iter().enumerate() {
+            let transform = chosen[i].map_or(d.transform, |(_, t)| t);
             let u = Uniforms {
-                object: d.transform.to_cols_array_2d(),
+                object: transform.to_cols_array_2d(),
                 tint: [d.color[0], d.color[1], d.color[2], 1.0],
                 params: match d.shading {
                     Shading::Lit | Shading::Selected => {
@@ -537,13 +648,14 @@ impl Renderer {
                 pass.draw(0..frame.lines.len() as u32, 0..1);
             }
             pass.set_pipeline(&self.mesh_pipeline);
-            for (i, d) in frame.draws.iter().enumerate() {
-                let Some(m) = self.meshes.get(&d.geometry.key()) else {
+            for (i, pick) in chosen.iter().enumerate() {
+                let Some(m) = pick.and_then(|(k, _)| self.meshes.get(&k)) else {
                     continue;
                 };
                 pass.set_bind_group(0, &self.slots[i + 1].bind_group, &[]);
-                pass.set_vertex_buffer(0, m.buffer.slice(..));
-                pass.draw(0..m.count, 0..1);
+                pass.set_vertex_buffer(0, m.vertices.slice(..));
+                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.count, 0, 0..1);
             }
             if let Some(vb) = &overlay {
                 pass.set_pipeline(&self.overlay_pipeline);
@@ -553,8 +665,59 @@ impl Renderer {
             }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
+        self.stats.cpu_ms = started.elapsed().as_secs_f32() * 1000.0;
         self.tex_id
     }
+
+    /// What the last frame drew and what it cost (see [`RenderStats`]).
+    pub fn stats(&self) -> RenderStats {
+        self.stats
+    }
+
+    fn upload(&mut self, key: usize, geometry: Geometry, p: &Prepared) {
+        if p.indices.is_empty() {
+            return;
+        }
+        let vertices = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("viewport-mesh"),
+                contents: bytemuck::cast_slice(&p.positions),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let indices = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("viewport-mesh-indices"),
+                contents: bytemuck::cast_slice(&p.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+        self.meshes.insert(
+            key,
+            GpuMesh {
+                vertices,
+                indices,
+                count: p.indices.len() as u32,
+                bytes: (p.positions.len() * 12 + p.indices.len() * 4) as u64,
+                _source: geometry,
+                // Uploaded between frames, it is kept until a frame does not draw it.
+                used: true,
+            },
+        );
+    }
+}
+
+/// The renderer's side of the frame-time readout.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    /// Triangles drawn in the last frame.
+    pub triangles: u64,
+    /// GPU memory held by mesh geometry.
+    pub gpu_bytes: u64,
+    /// Geometry still being prepared on threads.
+    pub preparing: usize,
+    /// CPU time the last frame spent in the renderer, uploads included (not the GPU's own time).
+    pub cpu_ms: f32,
 }
 
 #[allow(clippy::too_many_arguments)]

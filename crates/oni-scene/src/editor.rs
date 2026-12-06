@@ -191,6 +191,13 @@ impl Default for Editor {
     }
 }
 
+/// A state of the scene, as written by a save (see [`Editor::save_point`]).
+#[derive(Clone, Debug)]
+pub struct SavePoint {
+    stamp: Stamp,
+    jobs: Vec<PrintJob>,
+}
+
 impl Editor {
     pub fn new() -> Self {
         Self::default()
@@ -353,8 +360,23 @@ impl Editor {
 
     /// Record that the scene as it stands is what is on disk.
     pub fn mark_saved(&mut self) {
-        self.saved = self.scene.stamp;
-        self.saved_jobs = self.plate_jobs();
+        self.mark_saved_at(self.save_point());
+    }
+
+    /// The scene as it stands, for [`mark_saved_at`](Self::mark_saved_at) once a save of it made
+    /// in the background is on disk.
+    pub fn save_point(&self) -> SavePoint {
+        SavePoint {
+            stamp: self.scene.stamp,
+            jobs: self.plate_jobs(),
+        }
+    }
+
+    /// Record that the scene as it stood at `point` is what is on disk. Anything changed since
+    /// stays unsaved; stamps never repeat, so an edit that was undone back to it reads as saved.
+    pub fn mark_saved_at(&mut self, point: SavePoint) {
+        self.saved = point.stamp;
+        self.saved_jobs = point.jobs;
     }
 
     /// Whether the scene or a plate's print job differs from what was last saved. Undoing back

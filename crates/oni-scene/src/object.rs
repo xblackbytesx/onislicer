@@ -305,6 +305,21 @@ pub struct Object {
     pub(crate) voids: Option<(PrintKey, Arc<VoidReport>)>,
     /// Islands found at print resolution, with the key and grid they were found for.
     pub(crate) scan: Option<(PrintKey, PrintGrid, Arc<IslandReport>)>,
+    /// How far the placement frame is raised to sit on the plate, and what it was worked out
+    /// for. Finding it walks every vertex, and a drag changes the placement every frame without
+    /// ever changing the answer: moving or turning about Z cannot change the lowest point.
+    seat: Option<Seat>,
+}
+
+/// A cached [`oni_geo::seat_drop`], valid for exactly this mesh, scale and rotation.
+#[derive(Clone)]
+struct Seat {
+    /// Held, not just compared by address: the allocation cannot be reused for another mesh
+    /// while this entry exists.
+    mesh: Arc<Mesh>,
+    scale: Vec3,
+    rot_deg: [f32; 3],
+    drop: f32,
 }
 
 impl Object {
@@ -340,6 +355,7 @@ impl Object {
             session: None,
             voids: None,
             scan: None,
+            seat: None,
         };
         o.refresh_transform();
         o
@@ -601,11 +617,24 @@ impl Object {
     }
 
     pub(crate) fn refresh_transform(&mut self) {
-        let p = &self.placement;
-        self.transform = oni_geo::placement_transform(
-            &self.asset.mesh,
-            p.scale(),
-            p.rot_deg.map(f32::to_radians),
+        let p = self.placement;
+        let frame =
+            oni_geo::placement_frame(self.asset.center, p.scale(), p.rot_deg.map(f32::to_radians));
+        let fresh = self.seat.as_ref().is_some_and(|s| {
+            Arc::ptr_eq(&s.mesh, &self.asset.mesh) && s.scale == p.scale() && s.rot_deg == p.rot_deg
+        });
+        if !fresh {
+            self.seat = Some(Seat {
+                mesh: self.asset.mesh.clone(),
+                scale: p.scale(),
+                rot_deg: p.rot_deg,
+                drop: oni_geo::seat_drop(&self.asset.mesh, &frame),
+            });
+        }
+        let drop = self.seat.as_ref().map_or(0.0, |s| s.drop);
+        self.transform = oni_geo::seated(
+            frame,
+            drop,
             Vec3::new(p.pos_mm[0], p.pos_mm[1], p.pos_mm[2] + self.lift_mm),
         );
     }

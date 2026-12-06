@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Reading and writing files without stopping the window.
+//!
+//! The file dialogs already ran on their own thread, but what followed the answer did not:
+//! reading, parsing and analysing a 3-million-triangle model (24 s on the UI thread), writing its
+//! project (22 s) and opening it again (33 s). A window that does not answer for that long is
+//! offered to be killed by the desktop. Now every one of those runs on a thread of its own; the
+//! UI thread only installs the result, which takes milliseconds. One file task at a time;
+//! models asked for meanwhile wait their turn.
+
+use super::*;
+use oni_scene::{MeshAsset, PreparedRecord, SavePoint};
+
+/// File work on its own thread (see the module docs).
+pub struct FileTask {
+    /// What the status line says while it runs.
+    pub what: String,
+    rx: Receiver<FileDone>,
+}
+
+/// One model file read: its meshes ready to add (several for a 3MF), or why not.
+type ModelRead = Result<Vec<(String, Arc<MeshAsset>)>, String>;
+
+/// What a file task brings back.
+enum FileDone {
+    /// Per file, in the order asked: its name, and its meshes ready to add (several for a 3MF).
+    Models(Vec<(PathBuf, ModelRead)>),
+    Opened(PathBuf, Result<Opened, String>),
+    Saved(PathBuf, SavePoint, Result<(), String>),
+}
+
+/// A project read and prepared, ready to replace the scene.
+struct Opened {
+    /// Without its objects: they are in `records`.
+    project: oni_project::Project,
+    records: Vec<PreparedRecord>,
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Read one model file into meshes ready for the scene. Runs on the file thread.
+fn read_model(path: &Path) -> ModelRead {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".into());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let meshes = if ext == "stl" {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        vec![oni_geo::load_stl_bytes(&bytes).map_err(|e| e.to_string())?]
+    } else {
+        oni_project::import_3mf_path(path)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|m| m.mesh)
+            .collect()
+    };
+    let many = meshes.len() > 1;
+    Ok(meshes
+        .into_iter()
+        .enumerate()
+        .map(|(i, mesh)| {
+            let name = if many {
+                format!("{stem} {}", i + 1)
+            } else {
+                stem.clone()
+            };
+            // The mesh analysis (welding, defects) is the slow part of adding a model.
+            (name, Arc::new(MeshAsset::new(mesh)))
+        })
+        .collect())
+}
+
+impl App {
+    /// Start `work` on its own thread; `what` is shown in the status line until it is done.
+    fn start_file_task(&mut self, what: String, work: impl FnOnce() -> FileDone + Send + 'static) {
+        let (tx, rx) = channel();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            wake();
+        });
+        self.file_task = Some(FileTask { what, rx });
+    }
+
+    /// Whether a project is being written right now (the window must not close under it).
+    pub fn saving(&self) -> bool {
+        self.file_task
+            .as_ref()
+            .is_some_and(|t| t.what.starts_with("Saving"))
+    }
+
+    /// Add model files to the plate. Read in the background; files asked for while another file
+    /// task runs are added after it.
+    pub(super) fn add_model_file(&mut self, path: &Path) {
+        self.models_waiting.push(path.to_path_buf());
+        self.start_waiting_models();
+    }
+
+    fn start_waiting_models(&mut self) {
+        if self.file_task.is_some() || self.models_waiting.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.models_waiting);
+        let what = match paths.as_slice() {
+            [one] => format!("Reading {}", file_name(one)),
+            many => format!("Reading {} files", many.len()),
+        };
+        self.start_file_task(what, move || {
+            FileDone::Models(
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let read = read_model(&p);
+                        (p, read)
+                    })
+                    .collect(),
+            )
+        });
+    }
+
+    /// Open a project: read and prepared in the background, then it replaces the scene.
+    pub(super) fn open_project(&mut self, path: PathBuf) {
+        self.resume_offer = None;
+        if let Some(task) = &self.file_task {
+            return self.say(format!("{} first; open again when it is done.", task.what));
+        }
+        let p = path.clone();
+        self.start_file_task(format!("Opening {}", file_name(&path)), move || {
+            let opened = oni_project::load_path(&p)
+                .map(|mut project| {
+                    let objects = std::mem::take(&mut project.objects);
+                    let records = oni_project::scene_records(objects)
+                        .into_iter()
+                        .map(oni_scene::ObjectRecord::prepare)
+                        .collect();
+                    Opened { project, records }
+                })
+                .map_err(|e| e.to_string());
+            FileDone::Opened(p, opened)
+        });
+    }
+
+    /// Save the project. The scene is captured now; the file is written in the background, and
+    /// only the state captured counts as saved.
+    pub(super) fn save_project(&mut self, path: PathBuf) {
+        if let Some(task) = &self.file_task {
+            return self.say(format!("{} first; save again when it is done.", task.what));
+        }
+        if !self.editor.is_settled() {
+            self.say("Still computing; save again in a moment so the supports are included.");
+            return;
+        }
+        let project = match oni_project::project_from_editor(
+            &self.editor,
+            &self.reg,
+            Some(self.name_prefix.clone()),
+        ) {
+            Ok(p) => p,
+            Err(e) if self.editor.scene().plates().len() > 1 => {
+                return self.say(format!("Cannot save yet: on plate 1, {e}."));
+            }
+            Err(e) => return self.say(format!("Cannot save yet: {e}.")),
+        };
+        let point = self.editor.save_point();
+        let p = path.clone();
+        self.start_file_task(format!("Saving {}", file_name(&path)), move || {
+            let saved = oni_project::save_path(&project, &p).map_err(|e| e.to_string());
+            FileDone::Saved(p, point, saved)
+        });
+    }
+
+    /// Once per frame: install what a finished file task brought back. Returns true when the
+    /// scene changed.
+    pub fn poll_files(&mut self, now: f64) -> bool {
+        let Some(task) = &self.file_task else {
+            return false;
+        };
+        let done = match task.rx.try_recv() {
+            Ok(done) => done,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.file_task = None;
+                self.after_save = None;
+                self.say("A file task stopped without an answer.");
+                return false;
+            }
+        };
+        self.file_task = None;
+        match done {
+            FileDone::Models(files) => {
+                for (path, read) in files {
+                    match read {
+                        Ok(meshes) => {
+                            // One undo step per file, as before.
+                            self.editor.begin();
+                            for (name, asset) in meshes {
+                                self.add_asset(&name, asset);
+                            }
+                            self.editor.commit();
+                        }
+                        Err(e) => self.say(format!("Could not read {}: {e}.", path.display())),
+                    }
+                }
+            }
+            FileDone::Opened(path, Ok(Opened { project, records })) => {
+                self.name_prefix = project
+                    .slice_name_prefix
+                    .clone()
+                    // Projects used to store the placeholder itself.
+                    .filter(|p| !p.trim().is_empty() && p.as_str() != DEFAULT_NAME_PREFIX)
+                    .unwrap_or_default();
+                let jobs = oni_project::print_jobs(&project, &self.reg);
+                let ids = self.editor.load_prepared(jobs.len(), records);
+                self.editor.load_jobs(&self.reg, jobs);
+                self.editor.select(ids.first().copied());
+                self.focused_issue = None;
+                self.frame_plate();
+                self.say(match self.job() {
+                    Ok(_) => format!("Opened {}.", path.display()),
+                    Err(e) => format!("Opened {}, but {e}.", path.display()),
+                });
+                self.remember(&path);
+                self.project_path = Some(path);
+            }
+            FileDone::Opened(path, Err(e)) => {
+                self.say(format!("Could not open {}: {e}.", path.display()))
+            }
+            FileDone::Saved(path, point, Ok(())) => {
+                self.editor.mark_saved_at(point);
+                self.say(format!("Saved {}.", path.display()));
+                self.remember(&path);
+                self.project_path = Some(path);
+                // "Save" from the unsaved-changes prompt: now do what it held back.
+                match self.after_save.take() {
+                    Some(what) if !self.editor.has_unsaved_changes() => self.carry_out(what, now),
+                    _ => {}
+                }
+            }
+            FileDone::Saved(_, _, Err(e)) => {
+                self.after_save = None;
+                self.say(format!("Could not save: {e}."));
+            }
+        }
+        self.start_waiting_models();
+        true
+    }
+}

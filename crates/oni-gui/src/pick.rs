@@ -16,28 +16,7 @@ pub struct Hit {
     pub t: f32,
 }
 
-/// Möller–Trumbore: distance along the ray to the triangle, if it is hit from either side.
-pub fn ray_triangle(o: Vec3, d: Vec3, tri: &[Vec3; 3]) -> Option<f32> {
-    let (e1, e2) = (tri[1] - tri[0], tri[2] - tri[0]);
-    let p = d.cross(e2);
-    let det = e1.dot(p);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let s = o - tri[0];
-    let u = s.dot(p) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let q = s.cross(e1);
-    let v = d.dot(q) * inv;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let t = e2.dot(q) * inv;
-    (t > 1e-6).then_some(t)
-}
+pub use oni_geo::ray_triangle;
 
 /// Slab test against an axis-aligned box.
 fn ray_hits_box(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> bool {
@@ -68,26 +47,29 @@ pub fn pick<'a>(objects: impl IntoIterator<Item = &'a Object>, o: Vec3, d: Vec3)
         if !ray_hits_box(lo, ld, bb.0, bb.1) {
             continue;
         }
-        for tri in &obj.mesh().triangles {
-            if let Some(hit_t) = ray_triangle(lo, ld, &tri.vertices) {
-                if best.is_none_or(|b| hit_t < b.t) {
-                    // The normal from the triangle as placed, so it is right under any scale.
-                    let w = tri.vertices.map(|v| t.transform_point3(v));
-                    let mut normal = (w[1] - w[0]).cross(w[2] - w[0]).normalize_or_zero();
-                    if !obj.asset().health.inconsistent_winding && normal.dot(d) > 0.0 {
-                        // Hit from behind (looking out through a wall): still report the side
-                        // that faces the viewer, which is the side a tool acts on.
-                        normal = -normal;
-                    }
-                    best = Some(Hit {
-                        object: obj.id(),
-                        point: o + d * hit_t,
-                        normal,
-                        t: hit_t,
-                    });
-                }
-            }
+        // Through the mesh's ray index once the renderer has built it; every triangle until then.
+        let Some((hit_t, ti)) = obj.mesh().ray_nearest(lo, ld) else {
+            continue;
+        };
+        if best.is_some_and(|b| b.t <= hit_t) {
+            continue;
         }
+        // The normal from the triangle as placed, so it is right under any scale.
+        let w = obj.mesh().triangles[ti]
+            .vertices
+            .map(|v| t.transform_point3(v));
+        let mut normal = (w[1] - w[0]).cross(w[2] - w[0]).normalize_or_zero();
+        if !obj.asset().health.inconsistent_winding && normal.dot(d) > 0.0 {
+            // Hit from behind (looking out through a wall): still report the side that faces
+            // the viewer, which is the side a tool acts on.
+            normal = -normal;
+        }
+        best = Some(Hit {
+            object: obj.id(),
+            point: o + d * hit_t,
+            normal,
+            t: hit_t,
+        });
     }
     best
 }

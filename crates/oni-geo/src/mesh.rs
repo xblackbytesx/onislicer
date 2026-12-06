@@ -70,6 +70,10 @@ pub struct Mesh {
     /// Cached answer to [`Mesh::winding_faults`]; computed only for a mesh that is not
     /// consistently wound, under the same immutability rule as `wound`.
     faults: OnceLock<Option<crate::repair::WindingFaults>>,
+    /// The ray index, once someone has built it (see [`Mesh::build_ray_index`]).
+    pub(crate) rays: OnceLock<crate::bvh::Bvh>,
+    /// The lowest-point index, once someone has built it (see [`Mesh::build_extent_index`]).
+    pub(crate) extent: OnceLock<crate::extent::ExtentIndex>,
 }
 
 /// Two meshes are equal when their triangles are; whether the winding answer happens to be cached
@@ -86,6 +90,8 @@ impl Mesh {
             triangles,
             wound: OnceLock::new(),
             faults: OnceLock::new(),
+            rays: OnceLock::new(),
+            extent: OnceLock::new(),
         }
     }
 
@@ -147,6 +153,9 @@ impl Mesh {
             wound: self.wound.clone(),
             // Shells and their orientation relative to each other survive it too.
             faults: self.faults.clone(),
+            // Positions changed: the index is for the old ones.
+            rays: OnceLock::new(),
+            extent: OnceLock::new(),
         }
     }
 

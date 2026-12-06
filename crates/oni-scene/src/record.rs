@@ -42,7 +42,34 @@ pub struct StoredSupports {
     pub structure: SupportStructure,
 }
 
+/// An [`ObjectRecord`] with the slow half of loading done: the mesh analysed and stored supports
+/// rebuilt into solids. Made by [`ObjectRecord::prepare`] on any thread, so a host can keep its
+/// window answering while a large project opens; [`Editor::load_prepared`] puts it in the scene.
+pub struct PreparedRecord {
+    /// `supports` is already checked, put into range and realized.
+    record: ObjectRecord,
+    asset: Arc<MeshAsset>,
+}
+
 impl ObjectRecord {
+    /// Do the slow half of loading this record (see [`PreparedRecord`]). Seconds for a model of
+    /// millions of triangles. Loading prepared records gives exactly what
+    /// [`Editor::load_plates`] gives for the records themselves.
+    pub fn prepare(mut self) -> PreparedRecord {
+        let asset = Arc::new(MeshAsset::new(self.mesh.clone()));
+        self.supports = self.supports.filter(|s| s.structure.is_sane()).map(|s| {
+            let cfg = s.cfg.clamped();
+            let mut structure = s.structure;
+            structure.raft = structure.raft.map(|raft| raft.clamped());
+            structure.solids = oni_support::realize(&structure, &cfg);
+            StoredSupports { cfg, structure }
+        });
+        PreparedRecord {
+            record: self,
+            asset,
+        }
+    }
+
     /// A record for a bare mesh, everything else at its default.
     pub fn new(name: impl Into<String>, mesh: impl Into<Arc<Mesh>>) -> Self {
         Self {
@@ -131,10 +158,17 @@ impl Editor {
 
     /// [`load`](Self::load), with at least `plates` plates.
     pub fn load_plates(&mut self, plates: usize, records: Vec<ObjectRecord>) -> Vec<ObjectId> {
+        let prepared = records.into_iter().map(ObjectRecord::prepare).collect();
+        self.load_prepared(plates, prepared)
+    }
+
+    /// [`load_plates`](Self::load_plates) for records already prepared
+    /// ([`ObjectRecord::prepare`]): quick, whatever the size of the meshes.
+    pub fn load_prepared(&mut self, plates: usize, records: Vec<PreparedRecord>) -> Vec<ObjectId> {
         self.reset();
         let wanted = records
             .iter()
-            .map(|r| r.plate + 1)
+            .map(|r| r.record.plate + 1)
             .chain([plates])
             .max()
             .unwrap_or(1)
@@ -145,7 +179,7 @@ impl Editor {
         }
         self.after_plates_changed();
         let mut ids = Vec::with_capacity(records.len());
-        for r in records {
+        for PreparedRecord { record: r, asset } in records {
             let plate = self.scene.plates[r.plate.min(wanted - 1)];
             let id = self.counters.next_object();
             let placement = if r.placement.is_finite() {
@@ -153,13 +187,7 @@ impl Editor {
             } else {
                 Placement::default()
             };
-            let mut o = Object::new(
-                id,
-                r.name,
-                Arc::new(MeshAsset::new(r.mesh)),
-                placement,
-                self.counters.tick(),
-            );
+            let mut o = Object::new(id, r.name, asset, placement, self.counters.tick());
             o.locked = r.locked;
             o.scale_locked = r.scale_locked;
             o.protected_side = r.protected_side.and_then(oni_geo::ProtectedSide::sanitized);
@@ -178,11 +206,8 @@ impl Editor {
             o.drains_stamp = self.counters.tick();
             o.support_cfg = r.support_cfg.clamped();
             o.support_edits = r.support_edits.sanitized();
-            if let Some(s) = r.supports.filter(|s| s.structure.is_sane()) {
-                let cfg = s.cfg.clamped();
-                let mut structure = s.structure;
-                structure.raft = structure.raft.map(|raft| raft.clamped());
-                structure.solids = oni_support::realize(&structure, &cfg);
+            // Checked, put into range and realized by `prepare`.
+            if let Some(StoredSupports { cfg, structure }) = r.supports {
                 // The stored primitives are world positions at the saved placement plus the
                 // lift the supports were generated with; restoring that lift reproduces it.
                 o.supports_on = true;

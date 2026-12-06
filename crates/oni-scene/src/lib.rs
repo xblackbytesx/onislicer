@@ -34,7 +34,7 @@ mod work;
 
 pub use arrange::{Arranged, ARRANGE_GAP_MM};
 pub use check::{IslandFinding, IslandReport, PrintGrid, VoidReport};
-pub use editor::{Command, CommandError, Editor, Scene, HISTORY_CAP};
+pub use editor::{Command, CommandError, Editor, SavePoint, Scene, HISTORY_CAP};
 pub use job::{JobChange, JobProblem, PrintJob, ResolvedJob, DEFAULT_LAYER_HEIGHT_UM};
 pub use object::{
     DrainDepth, DrainHoleLocal, HollowKey, HollowState, MeshAsset, Object, ObjectId, Placement,
@@ -42,7 +42,7 @@ pub use object::{
     SCALE_MIN_PCT,
 };
 pub use oni_geo::{OrientQuality, ProtectedSide, RepairReport};
-pub use record::{ObjectRecord, StoredSupports, MAX_PLATES};
+pub use record::{ObjectRecord, PreparedRecord, StoredSupports, MAX_PLATES};
 pub use work::{
     CheckWork, Delivery, HollowWork, ProtectedOutcome, RequestedWork, SupportResult, SupportWork,
     Work, WorkResult,

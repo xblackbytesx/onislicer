@@ -244,6 +244,8 @@ pub struct Prefs {
     /// Shade the 3D view with a key light, sky light and a rim around the selection. Off:
     /// the plain light from the eye.
     pub soft_shading: bool,
+    /// Show frame times and what the 3D view draws, in its corner: for measuring, not for use.
+    pub show_frame_stats: bool,
 }
 
 impl Default for Prefs {
@@ -259,6 +261,7 @@ impl Default for Prefs {
             offer_last: true,
             sim_play_seconds: 60.0,
             soft_shading: true,
+            show_frame_stats: false,
         }
     }
 }
@@ -334,6 +337,10 @@ pub struct App {
     pub marker: Arc<Mesh>,
     /// Height of the tallest thing on the plate (mm), refreshed when the plate changes.
     pub plate_height_mm: f32,
+    /// The top of each support structure seen by the last height measurement, so a frame of a
+    /// drag does not walk every support solid again. Holding the structure keeps the entry true:
+    /// a structure is changed in place only while nothing else holds it.
+    support_tops: std::cell::RefCell<Vec<(Arc<oni_geo::SupportStructure>, f32)>>,
     /// Wall thickness offered in the Hollow panel.
     pub wall_mm: f32,
     /// Aspect ratio of the 3D view, kept from the last frame for framing.
@@ -384,6 +391,12 @@ pub struct App {
     pub library: crate::library::Library,
     /// The file dialog that is open, if one is: its answer arrives here.
     dialog: Option<Receiver<(Asked, Vec<PathBuf>)>>,
+    /// Reading or writing a file on its own thread (see `app::files`).
+    pub file_task: Option<files::FileTask>,
+    /// Model files waiting for the file task before them.
+    models_waiting: Vec<PathBuf>,
+    /// The window was closed while a project was being written: close once it is on disk.
+    close_after_save: bool,
     /// What to carry on with once "Save" from the unsaved-changes prompt has a file to save to.
     after_save: Option<Pending>,
     /// Wakes the UI from another thread.
@@ -404,6 +417,9 @@ pub struct App {
     pub protect_pick: bool,
     pub prefs: Prefs,
     pub show_prefs: bool,
+    /// Frame times for the readout (see [`Prefs::show_frame_stats`]); always measured, it costs
+    /// two clock reads a frame.
+    pub frame_stats: crate::view3d::FrameStats,
     /// The About dialog (license notices) is open.
     pub show_about: bool,
     /// The simulator, while it is open.
@@ -427,10 +443,11 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        let mut app = Self::with(
-            cc.wgpu_render_state.as_ref().map(Renderer::new),
-            move || ctx.request_repaint(),
-        );
+        let renderer = cc.wgpu_render_state.as_ref().map(|rs| {
+            let ctx = ctx.clone();
+            Renderer::new(rs, move || ctx.request_repaint())
+        });
+        let mut app = Self::with(renderer, move || ctx.request_repaint());
         // The user's own profiles and settings rows, before the job that may point at them.
         let stored = cc
             .storage
@@ -511,6 +528,7 @@ impl App {
             last_slice: None,
             marker: Arc::new(marker),
             plate_height_mm: 0.0,
+            support_tops: Default::default(),
             wall_mm: oni_scene::DEFAULT_WALL_MM,
             view_aspect: 1.6,
             gizmo_mode: Mode::Move,
@@ -533,6 +551,9 @@ impl App {
             wake: wake.clone(),
             #[cfg(test)]
             fake_pick: Vec::new(),
+            file_task: None,
+            models_waiting: Vec::new(),
+            close_after_save: false,
             resume_offer: None,
             layout_tool: Default::default(),
             prepare_tool: Default::default(),
@@ -541,6 +562,7 @@ impl App {
             protect_pick: false,
             prefs: Prefs::default(),
             show_prefs: false,
+            frame_stats: Default::default(),
             show_about: false,
             sim: None,
             name_prefix: String::new(),
@@ -690,15 +712,41 @@ impl App {
         self.plate_height_mm = self.height_of(self.editor.plate());
     }
 
-    /// How tall the print on a plate is (mm).
+    /// How tall the print on a plate is (mm): the highest point of every model, hollow shell and
+    /// support solid on it, exactly as a walk over `world_triangles` finds it. It runs on every
+    /// frame of a drag, so the models are read through their extent index when it is built
+    /// (`oni_geo::top_z`, the same f32 as the walk) and each support structure's top is kept.
     fn height_of(&self, plate: PlateId) -> f32 {
-        self.editor
-            .scene()
-            .on_plate(plate)
-            .flat_map(|o| o.positioned_for_slice().world_triangles())
-            .flatten()
-            .map(|v| v.z)
-            .fold(0.0, f32::max)
+        let mut kept = self.support_tops.borrow_mut();
+        // Let go of structures nothing else holds any more (replaced, or undone past).
+        kept.retain(|(s, _)| Arc::strong_count(s) > 1);
+        let mut top = 0.0f32;
+        for o in self.editor.scene().on_plate(plate) {
+            let pm = o.positioned_for_slice();
+            top = top.max(oni_geo::top_z(&pm.mesh, &pm.transform));
+            if let Some(shell) = &pm.hollow_shell {
+                top = top.max(oni_geo::top_z(shell, &pm.transform));
+            }
+            if let Some(sup) = pm.supports {
+                let known = kept
+                    .iter()
+                    .find(|(s, _)| Arc::ptr_eq(s, &sup))
+                    .map(|(_, z)| *z);
+                let z = known.unwrap_or_else(|| {
+                    sup.solids
+                        .iter()
+                        .flat_map(|m| &m.triangles)
+                        .flat_map(|t| t.vertices)
+                        .map(|v| v.z)
+                        .fold(f32::NEG_INFINITY, f32::max)
+                });
+                top = top.max(z);
+                if known.is_none() {
+                    kept.push((sup, z));
+                }
+            }
+        }
+        top
     }
 
     /// "Plate 2", for messages.
@@ -740,6 +788,11 @@ impl App {
 
     /// Put a mesh on the plate, centred, and lay the plate out again so nothing stacks.
     fn add_mesh(&mut self, name: &str, mesh: Mesh) {
+        self.add_asset(name, Arc::new(oni_scene::MeshAsset::new(mesh)));
+    }
+
+    /// [`add_mesh`](Self::add_mesh) for a mesh already analysed (on a file thread).
+    fn add_asset(&mut self, name: &str, asset: Arc<oni_scene::MeshAsset>) {
         let plate = self.plate();
         let placement = Placement {
             pos_mm: [plate.x * 0.5, plate.y * 0.5, 0.0],
@@ -747,7 +800,12 @@ impl App {
         };
         let was_open = self.editor.in_transaction();
         self.editor.begin();
-        match self.editor.add_mesh(name, mesh, placement) {
+        let added = self.editor.apply(Command::Add {
+            name: name.into(),
+            asset,
+            placement,
+        });
+        match added.map(|id| id.expect("Add returns the new object's id")) {
             Ok(id) => {
                 if self.editor.plate_objects().count() > 1 {
                     self.editor.arrange((plate.x, plate.y));
@@ -766,72 +824,6 @@ impl App {
         }
         if !was_open {
             self.editor.commit();
-        }
-    }
-
-    fn add_model_file(&mut self, path: &Path) {
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "model".into());
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if ext == "stl" {
-            let loaded = std::fs::read(path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| oni_geo::load_stl_bytes(&b).map_err(|e| e.to_string()));
-            match loaded {
-                Ok(mesh) => self.add_mesh(&stem, mesh),
-                Err(e) => self.say(format!("Could not read {}: {e}.", path.display())),
-            }
-        } else {
-            match oni_project::import_3mf_path(path) {
-                Ok(meshes) => {
-                    self.editor.begin();
-                    let many = meshes.len() > 1;
-                    for (i, m) in meshes.into_iter().enumerate() {
-                        let name = if many {
-                            format!("{stem} {}", i + 1)
-                        } else {
-                            stem.clone()
-                        };
-                        self.add_mesh(&name, m.mesh);
-                    }
-                    self.editor.commit();
-                }
-                Err(e) => self.say(format!("Could not read {}: {e}.", path.display())),
-            }
-        }
-    }
-
-    fn open_project(&mut self, path: PathBuf) {
-        self.resume_offer = None;
-        match oni_project::load_path(&path) {
-            Ok(project) => {
-                self.name_prefix = project
-                    .slice_name_prefix
-                    .clone()
-                    // Projects used to store the placeholder itself.
-                    .filter(|p| !p.trim().is_empty() && p.as_str() != DEFAULT_NAME_PREFIX)
-                    .unwrap_or_default();
-                let jobs = oni_project::print_jobs(&project, &self.reg);
-                let ids = self
-                    .editor
-                    .load_plates(jobs.len(), oni_project::scene_records(project.objects));
-                self.editor.load_jobs(&self.reg, jobs);
-                self.editor.select(ids.first().copied());
-                self.focused_issue = None;
-                self.frame_plate();
-                self.say(match self.job() {
-                    Ok(_) => format!("Opened {}.", path.display()),
-                    Err(e) => format!("Opened {}, but {e}.", path.display()),
-                });
-                self.remember(&path);
-                self.project_path = Some(path);
-            }
-            Err(e) => self.say(format!("Could not open {}: {e}.", path.display())),
         }
     }
 
@@ -876,7 +868,7 @@ impl App {
             if self.editor.has_unsaved_changes() {
                 // Not saved yet. If that is because the dialog asking where to is still open,
                 // carry on when it answers; if the save failed, keep everything.
-                if self.dialog.is_some() {
+                if self.dialog.is_some() || self.saving() {
                     self.after_save = Some(what);
                 }
                 return;
@@ -941,33 +933,6 @@ impl App {
                 self.dialog = None;
                 self.after_save = None;
             }
-        }
-    }
-
-    fn save_project(&mut self, path: PathBuf) {
-        if !self.editor.is_settled() {
-            self.say("Still computing; save again in a moment so the supports are included.");
-            return;
-        }
-        let project = match oni_project::project_from_editor(
-            &self.editor,
-            &self.reg,
-            Some(self.name_prefix.clone()),
-        ) {
-            Ok(p) => p,
-            Err(e) if self.editor.scene().plates().len() > 1 => {
-                return self.say(format!("Cannot save yet: on plate 1, {e}."));
-            }
-            Err(e) => return self.say(format!("Cannot save yet: {e}.")),
-        };
-        match oni_project::save_path(&project, &path) {
-            Ok(()) => {
-                self.editor.mark_saved();
-                self.say(format!("Saved {}.", path.display()));
-                self.remember(&path);
-                self.project_path = Some(path);
-            }
-            Err(e) => self.say(format!("Could not save: {e}.")),
         }
     }
 
@@ -1602,12 +1567,10 @@ impl App {
                     Asked::OpenProject => self.open_project(first),
                     Asked::SaveProject => {
                         self.save_project(first);
-                        // "Save" from the unsaved-changes prompt: now do what it held back.
-                        match self.after_save.take() {
-                            Some(what) if !self.editor.has_unsaved_changes() => {
-                                self.carry_out(what, now)
-                            }
-                            _ => {}
+                        // What "Save" in the unsaved-changes prompt held back goes ahead once
+                        // the file is written (`poll_files`); not at all if no save started.
+                        if !self.saving() {
+                            self.after_save = None;
                         }
                     }
                     Asked::Slice(plate) => self.slice_plate(plate, first, None),
@@ -2343,6 +2306,24 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let started = std::time::Instant::now();
+        self.ui_frame(ui, frame);
+        self.frame_stats.end(started);
+        // A frame this long is what makes the desktop offer to kill the window. Nothing should
+        // take it any more (files are read and written on their own thread); if something
+        // does, the terminal says when, and the status line says what was going on.
+        let held = started.elapsed().as_secs_f32();
+        if held > 1.0 {
+            eprintln!(
+                "onislicer: one frame held the window {held:.1} s (status: {:?})",
+                self.status
+            );
+        }
+    }
+}
+
+impl App {
+    fn ui_frame(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
@@ -2355,6 +2336,7 @@ impl eframe::App for App {
         }
         self.poll_slice();
         self.poll_dialog(now);
+        let files_landed = self.poll_files(now);
         self.tick_simulation(ctx.input(|i| i.stable_dt));
         if self.sim.as_ref().is_some_and(|s| s.playing) {
             ctx.request_repaint();
@@ -2379,13 +2361,28 @@ impl eframe::App for App {
             self.add_model_file(&path);
         }
 
-        // Closing the window with unsaved changes asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed {
+        // Closing the window with unsaved changes asks first. While a project is being written
+        // the window stays until it is on disk, then closes as asked.
+        let close_asked = ctx.input(|i| i.viewport().close_requested());
+        if self.saving() {
+            if close_asked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if !self.quit_confirmed && !self.close_after_save {
+                    self.close_after_save = true;
+                    self.say("Closing once the project is saved.");
+                }
+            }
+        } else if close_asked && !self.quit_confirmed {
             if self.editor.has_unsaved_changes() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.pending = Some(Pending::Quit);
             }
         } else if self.quit_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.close_after_save {
+            // Asks again, so work left unsaved (an edit made during the save, a failed save)
+            // still gets the prompt.
+            self.close_after_save = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.stage != Stage::Layout {
@@ -2432,7 +2429,7 @@ impl eframe::App for App {
 
         // Apply what the user asked for, in the order they asked.
         let acts = std::mem::take(&mut self.acts);
-        let changed = landed || !acts.is_empty();
+        let changed = landed || files_landed || !acts.is_empty();
         for act in acts {
             self.run(act, now);
         }
@@ -2458,6 +2455,9 @@ impl eframe::App for App {
     }
 }
 
+mod files;
+#[cfg(test)]
+mod perf;
 #[cfg(test)]
 mod shots;
 
@@ -2607,11 +2607,13 @@ mod tests {
         assert_eq!(app.editor.scene().get(ball).unwrap().plate(), first);
     }
 
-    /// Let the (faked) file dialog answer, as the frame loop would.
+    /// Let the (faked) file dialog answer and the file work after it finish, as the frame loop
+    /// would.
     fn answer(app: &mut App) {
-        for _ in 0..2000 {
+        for _ in 0..20_000 {
             app.poll_dialog(0.0);
-            if app.dialog.is_none() {
+            app.poll_files(0.0);
+            if app.dialog.is_none() && app.file_task.is_none() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));

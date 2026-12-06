@@ -160,6 +160,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         let selected = selection == Some(o.id());
         let clean = o.asset().health.is_clean();
         f.draws.push(Draw {
+            owner: owner(o.id(), 0),
             geometry: Geometry::Mesh(o.mesh().clone()),
             transform: o.transform(),
             color: match (clean, selected) {
@@ -220,6 +221,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         // Seen only through the cut: the inside wall of a hollowed model.
         if let (Some(shell), true) = (o.hollow_shell(), app.clip_mm.is_some()) {
             f.draws.push(Draw {
+                owner: owner(o.id(), 1),
                 geometry: Geometry::Mesh(shell.clone()),
                 transform: o.transform(),
                 color: view::SHELL,
@@ -269,6 +271,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                 {
                     let is_chosen = chosen == Some(tip.contact);
                     f.draws.push(Draw {
+                        owner: 0,
                         geometry: Geometry::Mesh(app.marker.clone()),
                         transform: Mat4::from_translation(tip.contact)
                             * Mat4::from_scale(Vec3::splat(if is_chosen { 1.4 } else { 0.8 })),
@@ -297,6 +300,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         if app.show_supports {
             if let Some((structure, at)) = o.supports_drawn() {
                 f.draws.push(Draw {
+                    owner: owner(o.id(), 2),
                     geometry: Geometry::Supports(structure.clone()),
                     transform: at,
                     color: view::SUPPORT,
@@ -309,6 +313,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
     // The cross-section at the cut: what is cured on the layer the cut exposes.
     if let Some(cap) = app.cap.as_ref().filter(|m| !m.triangles.is_empty()) {
         f.draws.push(Draw {
+            owner: CUT_OWNER,
             geometry: Geometry::Mesh(cap.clone()),
             transform: Mat4::IDENTITY,
             color: view::CUT,
@@ -329,6 +334,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             // else dozens of them only hide the model.
             IssueKind::Unreached if !(focused || app.stage == Stage::Prepare) => {}
             IssueKind::Unreached => f.draws.push(Draw {
+                owner: 0,
                 geometry: Geometry::Mesh(app.marker.clone()),
                 transform: Mat4::from_translation(issue.pos)
                     * Mat4::from_scale(Vec3::splat(1.3 * MARKER_MM)),
@@ -340,6 +346,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                 shading: Shading::Marker,
             }),
             IssueKind::Island { .. } => f.draws.push(Draw {
+                owner: 0,
                 geometry: Geometry::Mesh(app.marker.clone()),
                 // The marker mesh is a sphere of diameter 1.
                 transform: Mat4::from_translation(issue.pos)
@@ -371,3 +378,12 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
     }
     f
 }
+
+/// A [`Draw::owner`] for one of an object's parts: 0 the model, 1 its hollow shell, 2 its supports.
+fn owner(id: oni_scene::ObjectId, part: u64) -> u64 {
+    // Never 0 (no owner) and never `CUT_OWNER`.
+    1 + id.0 * 4 + part
+}
+
+/// The cross-section at the cut, which is rebuilt as the slider moves.
+const CUT_OWNER: u64 = u64::MAX;

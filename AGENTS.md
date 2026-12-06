@@ -1262,13 +1262,55 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   per support structure, in its own frame, kept while it keeps being drawn; a uniform per draw
   carries transform and colour. Moving, selecting or recolouring an object uploads no vertices,
   so there is no "moving layer". Supports during a drag are drawn through
-  `Object::supports_drawn`.
+  `Object::supports_drawn`. **Buffers are positions only, indexed** (corners welded by exact
+  bits, 12 B each + u32 indices, ~1/4 of the old 72 B per triangle); the flat normal is
+  `cross(dpdx, dpdy)` of the world position in `fs_mesh`, taken **before** the clip `discard`
+  (derivatives need uniform control flow), and its sign is irrelevant because both shadings
+  face it toward the viewer. **Geometry over `INLINE_TRIANGLES` (100k) is prepared on a
+  thread** (weld + the mesh's ray index), uploaded when it lands; meanwhile a draw shows what
+  its `Draw::owner` showed last (`draw::owner(id, part)`, `CUT_OWNER`; 0 = none, e.g. markers),
+  so a support edit or a clip-slider step never flickers. Measured on the 1.1M-triangle cones:
+  the per-corner build took 23 ms and 81 MB on the UI thread (2026-12-05).
+- **The plate seat is cached** (`Object::seat`): `placement_transform` is split into
+  `placement_frame` / `seat_drop` / `seated`, and `refresh_transform` re-walks the vertices for
+  the lowest point only when the mesh (held `Arc`, compared by pointer), scale or rotation
+  changed. A drag used to re-walk the whole mesh every frame (7.8 ms per 1.1M triangles) for an
+  answer a move cannot change. Pinned by `the_cached_seat_matches_a_fresh_one_after_every_change`.
+- **Lowest and highest points through an extent index** (`oni_geo::ExtentIndex`, 2026-12-05,
+  owner's frame-time shots: 30 ms app time per frame of a tilt drag, 16 ms of a move drag, on
+  the 3.1M-triangle torso). **Golden rule (owner): a speed-up never changes a result, on any
+  machine.** The index holds the mesh's distinct vertices in spatial clusters with bounding
+  spheres; a query skips a cluster only when its sphere proves no vertex in it can beat the best
+  so far (margin ~40× the f32 rounding), and puts every other vertex through the same
+  `transform_point3(v).z` as the walk, so `seat_drop` and `top_z` return **the same f32, bit
+  for bit**. A convex hull was rejected for exactly that reason: a floating-point hull can drop
+  a near-coplanar vertex whose rounded value is the lowest. Max is min of the negated z row
+  (negation flips rounding exactly). Built once per mesh on the renderer's thread after the
+  model is on screen (1.5 s for the torso); the walk serves until then. Torso: 10.75 ms → 0.04
+  ms per query; pinned against the walk by `the_index_finds_exactly_the_brute_force_minimum`
+  (min and max, scaled and tilted), `axis_aligned_flats_with_ties_agree`, and the opt-in
+  `real_mesh_agrees_and_is_fast` (`ONI_EXTENT_STL`).
+  The move-drag cost was `App::height_of`, run on every changed frame: it built
+  `world_triangles()` for the whole plate (~100 MB) to read one number. It now reads each model
+  and shell through `top_z` and keeps each support structure's top per `Arc` (the cache holds
+  the structure, so `Arc::make_mut` can never change one under it). `app::perf::move_drag_frame_cost`
+  (opt-in, the torso with supports, the real frame without a GPU) asserts the height equals the
+  old walk bit for bit on every frame: move drag 13.7 → 0.7 ms, tilt drag 0.7 ms.
+- **Frame-time readout** (Preferences > View, `Prefs::show_frame_stats`, `view3d::FrameStats`):
+  frame interval and app time (mean/worst over 120 frames, gaps over 500 ms dropped since the view
+  only redraws on change), the renderer's CPU time, triangles drawn, GPU bytes, geometry still
+  preparing. For measuring before/after, not a user feature.
 - **Camera** (`camera`, tested): turntable, Z up. Orbit turns the view **about the point of the
   model under the cursor** when the drag starts (then the selection, then the look-at point) and
   that point stays fixed on screen; zoom closes in on the point under the cursor; pan follows the
   pointer exactly. Named views, fit-to-view (`F`), orthographic toggle, short eased transitions.
   Mouse: left-drag orbit, right/middle-drag pan, scroll zoom, click select, double-click centre.
-- **Selection is by ray against the mesh** (`pick`), not its bounding box.
+- **Selection is by ray against the mesh** (`pick`), not its bounding box. Through the mesh's
+  **ray index** (`oni_geo::Bvh`, median-split BVH, leaves of 8, cached on `Mesh::rays` and
+  dropped by `transformed`) once built: the renderer's preparation thread builds it for every
+  large mesh it shows; until then `Mesh::ray_nearest` tests every triangle (12.6 ms per 1.1M,
+  paid per zoom tick and orbit start before the index). Pinned against brute force by
+  `the_index_agrees_with_testing_every_triangle`.
 - **The job bar** shows printer, resin (grouped by vendor, one entry per bottle) and layer height,
   and next to them which settings row is in use and whether it needs an exposure test.
 - **Issues panel** (right, every stage): each island, trap and suction cup as a row with layer and
@@ -1352,8 +1394,27 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   chosen (`slice_to`), and "Save" from the unsaved-changes prompt remembers what it held back
   (`after_save`) and carries on once the file is chosen, or drops it if the dialog is cancelled.
   Never call `rfd` outside a closure passed to `ask`. Tests set `App::fake_pick` in place of a
-  dialog. Still on the UI thread: reading and parsing the chosen file (a very large STL or
-  project is a short hitch, not a dialog-long freeze).
+  dialog.
+  **That was half the fix, and the half that mattered least** (2026-12-06, owner: the "not
+  responding" prompt still came on every add, open and save). The "short hitch" this bullet
+  used to promise was measured on the 3.1M-triangle torso at **24 s** (add: parse + mesh
+  analysis), **22 s** (save: 131 MB zip) and **33 s** (open: parse + analysis + realizing the
+  supports), all on the UI thread after the dialog had closed. **Everything after the answer
+  now runs on a file thread too** (`app::files`, one `FileTask` at a time, shown with a spinner
+  in the status line): models are read and analysed there (`MeshAsset::new`), and the UI thread
+  only adds the ready asset (`Command::Add`); a project is read and prepared there
+  (`ObjectRecord::prepare`: mesh analysis + `realize`), then installed by
+  `Editor::load_prepared` (`load_plates` is now prepare + that, so both give the same scene);
+  a save captures the project on the UI thread and writes it there, and only the captured
+  state counts as saved (`Editor::save_point` / `mark_saved_at`), so an edit made during the
+  write stays unsaved. Models picked or dropped during a task wait their turn; opening or
+  saving during one is refused with a message. The window will not close while a project is
+  being written: it waits, then closes as asked, through the unsaved-changes check again.
+  What "Save" in the unsaved-changes prompt held back goes ahead when the write lands.
+  Measured after (`app::perf::file_handling_ui_thread_cost`, opt-in, asserts < 1 s): longest
+  UI-thread stretch 28 ms (add), 106 ms (save), 26 ms (open). Any frame that still holds the
+  window over a second prints one line to stderr with the status text, so a remaining cause
+  names itself.
 - **Simulator** (`sim`, tested; `Act::Simulate`, View menu and Export): the print played back
   layer by layer. Its clock is print time from `PrinterProfile::layer_seconds`, the same model as
   the estimate and the file, so bottom layers take their real share. In the 3D view the scene is

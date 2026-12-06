@@ -237,6 +237,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
                 egui::Color32::WHITE,
             );
         }
+        if app.prefs.show_frame_stats {
+            frame_readout(ui, rect, &app.frame_stats, renderer.stats());
+        }
     } else {
         ui.painter().text(
             rect.center(),
@@ -668,4 +671,87 @@ fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool, hint: &str) -> bool {
     )
     .on_hover_text(hint)
     .clicked()
+}
+
+/// Frames remembered for the readout: two seconds at 60 fps.
+const FRAMES_KEPT: usize = 120;
+
+/// Frame times for the readout (see `Prefs::show_frame_stats`).
+#[derive(Default)]
+pub struct FrameStats {
+    /// Per frame: time since the previous frame ended, and time the app spent in it (ms).
+    frames: std::collections::VecDeque<(f32, f32)>,
+    last_end: Option<std::time::Instant>,
+}
+
+impl FrameStats {
+    /// Record a frame that began at `started` and ends now.
+    pub fn end(&mut self, started: std::time::Instant) {
+        let now = std::time::Instant::now();
+        let ui_ms = (now - started).as_secs_f32() * 1000.0;
+        let interval = self
+            .last_end
+            .map_or(ui_ms, |t| (now - t).as_secs_f32() * 1000.0);
+        self.last_end = Some(now);
+        // A pause between bursts of activity is not a slow frame: the view only redraws when
+        // something changes. Leave such gaps out of the interval figures.
+        if interval > 500.0 {
+            self.frames.clear();
+            return;
+        }
+        if self.frames.len() == FRAMES_KEPT {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((interval, ui_ms));
+    }
+
+    /// Mean and worst of (interval, app time) over the remembered frames.
+    fn summary(&self) -> Option<((f32, f32), (f32, f32))> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let n = self.frames.len() as f32;
+        let (mut sum, mut worst) = ((0.0, 0.0), (0.0f32, 0.0f32));
+        for &(i, u) in &self.frames {
+            sum = (sum.0 + i, sum.1 + u);
+            worst = (worst.0.max(i), worst.1.max(u));
+        }
+        Some(((sum.0 / n, sum.1 / n), worst))
+    }
+}
+
+/// The frame-time readout, in the view's bottom-left corner.
+fn frame_readout(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    stats: &FrameStats,
+    r: crate::render::RenderStats,
+) {
+    let mut text = match stats.summary() {
+        Some(((interval, app), (worst_interval, worst_app))) => format!(
+            "frame {interval:5.1} ms ({:3.0} fps)  worst {worst_interval:5.1}\n\
+             app   {app:5.1} ms  worst {worst_app:5.1}\n",
+            1000.0 / interval.max(0.001),
+        ),
+        None => "frame  idle\n".to_string(),
+    };
+    text.push_str(&format!(
+        "3D    {:5.1} ms CPU\n{:.2} M triangles  {:.0} MB on the GPU",
+        r.cpu_ms,
+        r.triangles as f64 / 1e6,
+        r.gpu_bytes as f64 / 1e6,
+    ));
+    if r.preparing > 0 {
+        text.push_str(&format!("\npreparing {}", r.preparing));
+    }
+    let painter = ui.painter_at(rect);
+    let font = egui::FontId::monospace(11.0);
+    let galley = painter.layout_no_wrap(text, font, theme::TEXT);
+    let at = egui::pos2(rect.left() + 10.0, rect.bottom() - 10.0 - galley.size().y);
+    painter.rect_filled(
+        egui::Rect::from_min_size(at, galley.size()).expand(6.0),
+        4.0,
+        egui::Color32::from_black_alpha(150),
+    );
+    painter.galley(at, galley, theme::TEXT);
 }

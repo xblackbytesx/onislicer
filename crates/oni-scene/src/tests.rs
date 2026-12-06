@@ -1426,3 +1426,37 @@ fn plates_survive_records_and_load() {
     g.load(vec![wild]);
     assert_eq!(g.scene().plates().len(), MAX_PLATES);
 }
+
+/// The plate seat is cached across moves, so it must always equal the uncached answer: after a
+/// slide, a turn about Z, a tilt that changes the lowest point, a rescale, and back.
+#[test]
+fn the_cached_seat_matches_a_fresh_one_after_every_change() {
+    let mut e = builds_only();
+    let id = cube(&mut e);
+    let changes: [fn(&mut Placement); 5] = [
+        |p| p.pos_mm = [20.0, 30.0, 0.0],
+        |p| p.rot_deg[2] = 37.0,
+        |p| p.rot_deg[0] = 50.0,
+        |p| p.scale_pct = [150.0, 80.0, 120.0],
+        |p| p.rot_deg = [0.0; 3],
+    ];
+    for change in changes {
+        let cmd = moved(&e, id, change);
+        e.apply(cmd).unwrap();
+        let o = e.scene().get(id).unwrap();
+        let p = o.placement();
+        let fresh = oni_geo::placement_transform(
+            o.mesh(),
+            p.scale(),
+            p.rot_deg.map(f32::to_radians),
+            Vec3::new(p.pos_mm[0], p.pos_mm[1], p.pos_mm[2]),
+        );
+        assert!(
+            o.transform().abs_diff_eq(fresh, 1e-4),
+            "{:?}: {:?} vs {:?}",
+            p,
+            o.transform(),
+            fresh
+        );
+    }
+}

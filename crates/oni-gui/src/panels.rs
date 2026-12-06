@@ -354,6 +354,9 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                             }
                             None => ui.label(format!("Slicing layer {done} of {total}")),
                         };
+                    } else if let Some(task) = &app.file_task {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(RichText::new(format!("{}…", task.what)).color(theme::MUTED));
                     } else if let Some(activity) = app.workers.activity() {
                         ui.add(egui::Spinner::new().size(12.0));
                         ui.label(RichText::new(activity).color(theme::MUTED));
@@ -1840,6 +1843,15 @@ pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
                     "Light from above and to the side, darker undersides and an amber rim around \
                      the selected object. Off: flat light from where you look.",
                 );
+            ui.checkbox(
+                &mut prefs.show_frame_stats,
+                "Show frame times in the 3D view",
+            )
+            .on_hover_text(
+                "For measuring: how long frames take, how much of that is the app and the 3D \
+                     view, and how many triangles it draws. Drag or orbit while reading it; \
+                     the view only redraws when something changes.",
+            );
             section(ui, "Work");
             ui.checkbox(
                 &mut prefs.auto_check,

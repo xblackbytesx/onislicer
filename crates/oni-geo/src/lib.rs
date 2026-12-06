@@ -5,6 +5,8 @@
 //!
 //! Pure math + parsing, no I/O beyond an optional filesystem STL helper. `wasm32`-clean.
 
+pub mod bvh;
+pub mod extent;
 pub mod mesh;
 pub mod model;
 pub mod orient;
@@ -14,10 +16,13 @@ pub mod slice_plane;
 pub mod stl;
 pub mod support;
 
+pub use bvh::{ray_triangle, Bvh};
+pub use extent::{top_z, ExtentIndex};
 pub use glam::{Mat4, Quat, Vec2, Vec3};
 pub use mesh::{Aabb, Mesh, Triangle};
 pub use model::{
-    place_on_plate, placement_transform, DrainHole, Infill, InfillPattern, PositionedModel,
+    place_on_plate, placement_frame, placement_transform, seat_drop, seated, DrainHole, Infill,
+    InfillPattern, PositionedModel,
 };
 pub use orient::{
     best_orientation, best_orientation_protecting, OrientQuality, OrientResult, ProtectedSide,

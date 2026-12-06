@@ -363,20 +363,47 @@ pub fn placement_transform(mesh: &Mesh, scale: Vec3, rot_rad: [f32; 3], offset: 
     // Center the bounding-box center at the origin so scale/rotate pivot about the object's center.
     // The local box is the right one to read: nothing has been applied yet.
     let center = mesh.aabb().map(|bb| bb.center()).unwrap_or(Vec3::ZERO);
+    let m = placement_frame(center, scale, rot_rad);
+    seated(m, seat_drop(mesh, &m), offset)
+}
+
+/// [`placement_transform`] before it is dropped onto the plate and moved: scale and rotate about
+/// `center` (the mesh's bounding-box centre, in its own frame).
+pub fn placement_frame(center: Vec3, scale: Vec3, rot_rad: [f32; 3]) -> Mat4 {
     let rot = Quat::from_euler(glam::EulerRot::XYZ, rot_rad[0], rot_rad[1], rot_rad[2]);
-    let m = Mat4::from_quat(rot)
+    Mat4::from_quat(rot)
         * Mat4::from_scale(scale.max(Vec3::splat(0.0001)))
-        * Mat4::from_translation(-center);
-    // Drop onto the plate: the lowest *transformed vertex* goes to z = 0 (see `world_aabb` for why
-    // the corners of the local box would seat a rotated model too high).
-    let min_z = mesh
-        .triangles
-        .iter()
-        .flat_map(|t| t.vertices)
-        .map(|v| m.transform_point3(v).z)
-        .fold(f32::INFINITY, f32::min);
-    let drop = if min_z.is_finite() { -min_z } else { 0.0 };
-    Mat4::from_translation(offset + Vec3::new(0.0, 0.0, drop)) * m
+        * Mat4::from_translation(-center)
+}
+
+/// How far `frame` (from [`placement_frame`]) must be raised to put the mesh's lowest
+/// **transformed vertex** at z = 0 (see `world_aabb` for why the corners of the local box would
+/// seat a rotated model too high). Walks every vertex, so callers that move a model often cache
+/// it: it depends only on the mesh, scale and rotation, never on where the model is moved to.
+///
+/// With the mesh's extent index built ([`Mesh::build_extent_index`]) the answer is the same f32,
+/// found in microseconds instead of a walk over every vertex.
+pub fn seat_drop(mesh: &Mesh, frame: &Mat4) -> f32 {
+    let min_z = match mesh.extent_index() {
+        Some(index) => index.min_z(frame),
+        None => mesh
+            .triangles
+            .iter()
+            .flat_map(|t| t.vertices)
+            .map(|v| frame.transform_point3(v).z)
+            .fold(f32::INFINITY, f32::min),
+    };
+    if min_z.is_finite() {
+        -min_z
+    } else {
+        0.0
+    }
+}
+
+/// The full placement from its parts: `frame`, raised by `drop` (see [`seat_drop`]), moved by
+/// `offset`.
+pub fn seated(frame: Mat4, drop: f32, offset: Vec3) -> Mat4 {
+    Mat4::from_translation(offset + Vec3::new(0.0, 0.0, drop)) * frame
 }
 
 #[cfg(test)]
