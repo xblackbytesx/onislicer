@@ -252,6 +252,17 @@ pub(crate) struct SessionCache {
     pub(crate) mesh: Stamp,
     pub(crate) placement: Placement,
     pub(crate) lift_mm: f32,
+    pub(crate) seen: SupportInputs,
+}
+
+/// What support detection depends on beyond the mesh, its placement and the support settings.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct SupportInputs {
+    /// The plate's layer height, when it has a print grid: loose pieces are looked for at it.
+    pub(crate) layer_um: Option<u32>,
+    /// The cavity, whose roof is supported and whose floor supports stand on.
+    pub(crate) hollow: Option<HollowKey>,
+    pub(crate) infill: Option<Infill>,
 }
 
 /// One object on the plate.
@@ -480,11 +491,16 @@ impl Object {
     /// what it prints as is final and worth checking.
     pub fn is_built(&self) -> bool {
         self.support_wanted.is_none()
+            && self.is_hollowed()
             && self
                 .support
                 .as_ref()
                 .is_none_or(|b| b.placement == self.placement)
-            && self.hollow_key() == self.shell.as_ref().map(|b| b.key)
+    }
+
+    /// True when hollowing has nothing left to do: solid, or carved as asked (or found too thin).
+    pub(crate) fn is_hollowed(&self) -> bool {
+        self.hollow_key() == self.shell.as_ref().map(|b| b.key)
     }
 
     /// Resin traps and suction cups, if they have been checked for the object as it stands.
@@ -593,6 +609,20 @@ impl Object {
                 .collect(),
             manual_only: e.manual_only,
         }
+    }
+
+    /// The marked side in world space, when the user supports that one by hand.
+    pub(crate) fn side_by_hand(&self) -> Option<ProtectedSide> {
+        let side = self
+            .protected_side
+            .filter(|_| self.support_cfg.skip_marked_side)?;
+        // A direction faces look in goes through a transform by its inverse transpose.
+        let dir = self
+            .transform
+            .inverse()
+            .transpose()
+            .transform_vector3(side.dir);
+        ProtectedSide { dir, ..side }.sanitized()
     }
 
     /// The mesh at its placement, nothing attached. Shares the mesh.

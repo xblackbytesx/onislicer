@@ -11,13 +11,15 @@
 //! - a flat underside gets supports a spacing apart and a slope fewer the steeper it is, since
 //!   each layer earns some of its reach back; past the overhang angle it gets none;
 //! - the lowest point of a shape is an **island**, a piece with nothing below it at all, and is
-//!   anchored first, at 0.05 mm rather than on a coarse grid.
+//!   anchored first, at 0.05 mm rather than on a coarse grid. Pieces thinner than a layer here
+//!   come from [`flakes`](crate::flakes).
 //!
 //! The spot is chosen together with its support. Around the place that needs one, the first
 //! contact a support can really reach is taken; only when there is none is the point kept as it
 //! is, for routing to report.
 
 use crate::fine::FineSolid;
+use crate::flakes::Flake;
 use crate::route::{reachable, surface_below, MIN_GAP_MM};
 use glam::{Vec2, Vec3};
 use oni_geo::support::{SupportConfig, SupportPoint, SupportPointKind};
@@ -71,6 +73,7 @@ impl Limits {
 pub(crate) fn contacts(
     model: &PositionedModel,
     solid: &FineSolid,
+    flakes: &[Flake],
     cfg: &SupportConfig,
 ) -> Vec<SupportPoint> {
     let (nx, ny, nz) = solid.dims();
@@ -91,8 +94,14 @@ pub(crate) fn contacts(
         queue: BinaryHeap::new(),
         points: Vec::new(),
     };
+    // From the plate up, like the layers.
+    let mut flakes = flakes.iter().peekable();
     for k in 0..nz {
-        walk.layer(k);
+        let mut here = Vec::new();
+        while let Some(f) = flakes.next_if(|f| f.layer <= k) {
+            here.push(f);
+        }
+        walk.layer(k, &here);
     }
     walk.points
 }
@@ -152,7 +161,7 @@ impl Walk<'_> {
         self.since[i] = k as u16;
     }
 
-    fn layer(&mut self, k: usize) {
+    fn layer(&mut self, k: usize, flakes: &[&Flake]) {
         let (nx, dz) = (self.nx, self.solid.layer_height());
         let on_plate = k as f32 * dz <= PLATE_EPS_MM;
         let mut fresh: Vec<usize> = Vec::new();
@@ -194,6 +203,9 @@ impl Walk<'_> {
         }
         self.spread(k);
         self.anchor_islands(k, &fresh);
+        for f in flakes {
+            self.anchor_flake(f, k);
+        }
 
         // Farthest first, looking again at what the last support has already seen to.
         let over = |r: f32| r > self.limits.span;
@@ -280,9 +292,10 @@ impl Walk<'_> {
                 }
                 at += 1;
             }
-            let anchor = self
-                .beside(&piece, k)
-                .unwrap_or_else(|| (self.anchor(&piece, k), 0.0));
+            let anchor = self.beside(&piece, k).unwrap_or_else(|| {
+                let z = k as f32 * self.solid.layer_height();
+                (self.anchor(&piece, z), 0.0)
+            });
             self.offer(anchor.0, k, anchor.1);
             self.spread(k);
         }
@@ -324,8 +337,29 @@ impl Walk<'_> {
             .min_by(f32::total_cmp)
     }
 
-    /// Anchors an island: at its middle, or the nearest spot to it a support can reach.
-    fn anchor(&mut self, piece: &[usize], k: usize) -> usize {
+    /// Anchors a piece that is loose for less than a layer here, unless a support is under it.
+    fn anchor_flake(&mut self, flake: &Flake, k: usize) {
+        let near = self.cfg.contact_radius_mm + self.solid.pixel();
+        let held = self.points.iter().rev().any(|p| {
+            (p.pos.z - flake.z).abs() < 1.5 * self.solid.layer_height()
+                && flake
+                    .pixels
+                    .iter()
+                    .any(|&i| self.xy(i).distance(p.pos.truncate()) < near)
+        });
+        if held {
+            return;
+        }
+        let at = self.anchor(&flake.pixels, flake.z);
+        if self.filled[at] {
+            self.offer(at, k, 0.0);
+            self.spread(k);
+        }
+    }
+
+    /// Anchors an island whose underside is at `z`: at its middle, or the nearest spot to it a
+    /// support can reach.
+    fn anchor(&mut self, piece: &[usize], z: f32) -> usize {
         let n = piece.len() as f32;
         let mid = piece.iter().map(|&i| self.xy(i)).sum::<Vec2>() / n;
         let mut order: Vec<Reach> = piece
@@ -333,18 +367,25 @@ impl Walk<'_> {
             .map(|&i| Reach(self.xy(i).distance_squared(mid), i))
             .collect();
         order.sort_unstable();
-        let point = |i: usize| self.contact(i, SupportPointKind::Island).0;
+        let point = |i: usize| self.contact_at(i, z, SupportPointKind::Island).0;
         // A few dozen tries spread from the middle out is plenty on any size of piece.
         let every = order.len().div_ceil(32);
-        let (i, p) = order
+        let tries: Vec<_> = order
             .iter()
             .step_by(every)
             .map(|r| (r.1, point(r.1)))
-            .find(|(_, p)| reachable(self.solid, p, self.cfg))
-            .unwrap_or_else(|| (order[0].1, point(order[0].1)));
+            .collect();
+        let (i, p) = self.pick(&tries).unwrap_or(tries[0]);
         self.points.push(p);
-        debug_assert_eq!(self.first[i] as usize, k);
         i
+    }
+
+    /// The first of these a support can reach. A plain one anywhere here beats an arm.
+    fn pick(&self, tries: &[(usize, SupportPoint)]) -> Option<(usize, SupportPoint)> {
+        [false, true].into_iter().find_map(|arms| {
+            let reach = |t: &&(usize, SupportPoint)| reachable(self.solid, &t.1, self.cfg, arms);
+            tries.iter().find(reach).copied()
+        })
     }
 
     /// Puts a support where pixel `i` needs one and returns the pixel it is at.
@@ -375,13 +416,13 @@ impl Walk<'_> {
         };
         // Preferably with the whole tip on the model, not half over its edge.
         let inset = |c: &&(usize, _)| self.covered(c.0);
-        let (at, p) = near
+        let tries: Vec<_> = near
             .iter()
             .filter(inset)
             .chain(near.iter().filter(|c| !inset(c)))
             .map(|&(j, (p, _))| (j, p))
-            .find(|(_, p)| reachable(self.solid, p, self.cfg))
-            .unwrap_or((first, fallback));
+            .collect();
+        let (at, p) = self.pick(&tries).unwrap_or((first, fallback));
         self.points.push(p);
         at
     }
@@ -433,9 +474,12 @@ impl Walk<'_> {
     /// The contact on the underside at pixel `i`, moved onto the exact face there. Also which
     /// surface that is: `Some(true)` for a hollow's wall, `None` when no face is near.
     fn contact(&self, i: usize, kind: SupportPointKind) -> (SupportPoint, Option<bool>) {
-        let at = self
-            .xy(i)
-            .extend(self.first[i] as f32 * self.solid.layer_height());
+        self.contact_at(i, self.first[i] as f32 * self.solid.layer_height(), kind)
+    }
+
+    /// [`Self::contact`] for an underside at a height known better than that.
+    fn contact_at(&self, i: usize, z: f32, kind: SupportPointKind) -> (SupportPoint, Option<bool>) {
+        let at = self.xy(i).extend(z);
         let Some(hit) = self.faces.nearest(at) else {
             return (SupportPoint::new(at, kind), None);
         };
@@ -644,7 +688,7 @@ mod tests {
     }
 
     fn found(model: &PositionedModel, cfg: &SupportConfig) -> Vec<SupportPoint> {
-        contacts(model, &FineSolid::build(model), cfg)
+        contacts(model, &FineSolid::build(model), &[], cfg)
     }
 
     fn auto(model: &PositionedModel) -> Vec<SupportPoint> {
@@ -695,6 +739,30 @@ mod tests {
                 "nothing under the piece at x = {x}: {points:?}"
             );
         }
+    }
+
+    /// A nub under a ledge short enough to hold itself. It starts 0.04 mm below the ledge, between
+    /// two layers of the raster here, but prints loose for two layers of 20 um.
+    #[test]
+    fn a_piece_loose_for_a_layer_or_two_of_the_print_is_anchored() {
+        let model = scene(&[
+            ([0.0, 0.0, 0.0], [10.0, 10.0, 20.0]),
+            ([9.0, 0.0, 12.1], [1.9, 10.0, 2.0]),
+            ([10.3, 5.0, 12.06], [0.4, 0.4, 0.5]),
+        ]);
+        let cfg = SupportConfig::default();
+        let tips = |layer_um| {
+            SupportSession::for_print(&model, &cfg, layer_um)
+                .unwrap()
+                .build(&Default::default(), &[])
+                .tips
+        };
+        assert!(tips(None).is_empty());
+        let found = tips(Some(20));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contact.distance(Vec3::new(10.5, 5.2, 12.06)) < 0.05);
+        // In 100 um layers it prints joined to the ledge.
+        assert!(tips(Some(100)).is_empty());
     }
 
     #[test]

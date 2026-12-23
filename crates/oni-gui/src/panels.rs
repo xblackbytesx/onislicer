@@ -1239,6 +1239,11 @@ fn support_shape(
     id: ObjectId,
     c: &mut oni_geo::support::SupportConfig,
 ) {
+    let marked = app
+        .editor
+        .scene()
+        .get(id)
+        .is_some_and(|o| o.protected_side().is_some());
     use crate::diagram::{self, Legend, Part};
     use oni_geo::support::SupportDensity;
 
@@ -1376,6 +1381,14 @@ fn support_shape(
                         "Support the roof of a hollowed cavity. Those supports can never be removed.",
                     );
                     ui.checkbox(&mut c.support_internal, "");
+                    ui.end_row();
+                    ui.label("Skip marked side").on_hover_text(
+                        "Support the side marked to come out clean yourself. No automatic support \
+                         touches it, and every spot there that needs one is listed under Issues. \
+                         Off: it is supported like the rest, because a mark beats a failed print.",
+                    );
+                    ui.add_enabled(marked, egui::Checkbox::new(&mut c.skip_marked_side, ""))
+                        .on_disabled_hover_text("No side is marked: see Orient in Layout.");
                     ui.end_row();
                 });
             }
@@ -2525,7 +2538,7 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
             if unreached > 0 {
                 egui::CollapsingHeader::new(
                     RichText::new(format!(
-                        "{unreached} point{} the supports could not reach",
+                        "{unreached} point{} left without a support",
                         if unreached == 1 { "" } else { "s" }
                     ))
                     .color(theme::WARN),

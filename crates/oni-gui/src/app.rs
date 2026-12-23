@@ -1178,7 +1178,7 @@ impl App {
         let n = count(|k| matches!(k, IssueKind::Unreached));
         if n > 0 {
             out.push(format!(
-                "{} the supports could not reach.",
+                "{} left without a support.",
                 plural(n, "point", "points")
             ));
         }
@@ -1484,7 +1484,7 @@ impl App {
                 }
                 if unplaced > 0 {
                     s += &format!(
-                        "; {unplaced} point(s) could not be reached and need a manual support"
+                        "; {unplaced} point(s) were left without one and need a manual support"
                     );
                 }
                 s + "."

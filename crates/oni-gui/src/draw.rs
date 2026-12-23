@@ -290,8 +290,8 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                             tip.base,
                             view::TIP_SELECTED,
                         );
-                        if let Some(p) = b.structure.pillars.iter().find(|p| p.top == tip.base) {
-                            line(&mut f.overlay_lines, p.top, p.base, view::TIP_SELECTED);
+                        if let Some(p) = b.structure.pillar_under(tip) {
+                            line(&mut f.overlay_lines, tip.base, p.base, view::TIP_SELECTED);
                         }
                     }
                 }

@@ -92,6 +92,14 @@ impl ProtectedSide {
     }
 }
 
+impl ProtectedSide {
+    /// Does a face looking along the unit vector `outward` belong to this side? Both in the same
+    /// frame.
+    pub fn includes(&self, outward: Vec3) -> bool {
+        outward.dot(self.dir) >= self.reach_deg.to_radians().cos()
+    }
+}
+
 /// Find the orientation minimizing supported overhang area. `overhang_deg` is the same angle the
 /// support generator uses; `current_euler_deg` is the object's present rotation (so `before` is
 /// measured against what the user sees). `None` for an empty/degenerate mesh.

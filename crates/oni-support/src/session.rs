@@ -15,17 +15,21 @@
 use crate::brace;
 use crate::fine::FineSolid;
 use crate::route;
-use crate::{avoid_holes, place, realize};
+use crate::{avoid_holes, flakes, place, realize};
 use glam::Vec3;
 use oni_geo::support::{
     SupportConfig, SupportEdits, SupportError, SupportPoint, SupportPointKind, SupportStructure,
+    SupportTip,
 };
-use oni_geo::{DrainHole, PositionedModel};
+use oni_geo::{DrainHole, PositionedModel, ProtectedSide};
 use oni_slice::CpuSlicer;
 
 /// How close to a generated point a removal or override marker must be to mean it: enough for a
 /// contact that shifted a little on regenerating, too little to reach another support.
 const MATCH_RADIUS_MM: f32 = 0.6;
+
+/// Within this share of the spacing, a hand-placed support holds a spot that was left without one.
+const HELD_BY_HAND: f32 = 0.6;
 
 /// Cached detection state for one placed model + config; see the module docs.
 pub struct SupportSession {
@@ -38,6 +42,16 @@ pub struct SupportSession {
 
 impl SupportSession {
     pub fn new(model: &PositionedModel, cfg: &SupportConfig) -> Result<Self, SupportError> {
+        Self::for_print(model, cfg, None)
+    }
+
+    /// [`Self::new`] for a print in layers of `layer_um`: also anchors the pieces that only print
+    /// loose at that layer height.
+    pub fn for_print(
+        model: &PositionedModel,
+        cfg: &SupportConfig,
+        layer_um: Option<u32>,
+    ) -> Result<Self, SupportError> {
         if model.mesh.is_empty() {
             return Err(SupportError::EmptyModel);
         }
@@ -46,8 +60,9 @@ impl SupportSession {
         // Sliced rather than read off the triangles, so imperfect meshes hold up.
         let slicer = CpuSlicer::new(model);
         let solid = FineSolid::from_slicer(model, &slicer);
+        let loose = layer_um.map_or_else(Vec::new, |um| flakes::find(&slicer, &solid, um));
         drop(slicer);
-        let auto_points = place::contacts(model, &solid, cfg);
+        let auto_points = place::contacts(model, &solid, &loose, cfg);
         Ok(Self {
             solid,
             cfg: *cfg,
@@ -70,6 +85,17 @@ impl SupportSession {
     /// deletes manual placements from `edits.added` directly, so a leftover removal marker near a
     /// later manual placement must not eat it.
     pub fn build(&self, edits: &SupportEdits, drain_holes: &[DrainHole]) -> SupportStructure {
+        self.build_beside(edits, drain_holes, None)
+    }
+
+    /// [`Self::build`], leaving `by_hand` (world frame) to the user: contacts chosen on that side
+    /// are reported instead of supported. Hand-placed ones stand anywhere.
+    pub fn build_beside(
+        &self,
+        edits: &SupportEdits,
+        drain_holes: &[DrainHole],
+        by_hand: Option<ProtectedSide>,
+    ) -> SupportStructure {
         // `manual_only` drops the auto layer: the user is supporting this object by hand from
         // scratch, so an added point must not surprise-spawn the whole auto set alongside it.
         let mut pts = if edits.manual_only {
@@ -109,12 +135,38 @@ impl SupportSession {
             }
         }
 
+        // After the edits, so one removed there by the user is not reported as missing.
+        let left: Vec<SupportPoint> = match by_hand.and_then(ProtectedSide::sanitized) {
+            Some(side) => {
+                let theirs = |p: &SupportPoint| {
+                    p.kind != SupportPointKind::Manual
+                        && !p.internal
+                        && p.normal.length_squared() > 0.5
+                        && side.includes(-p.normal)
+                };
+                let left = pts.iter().filter(|p| theirs(p)).copied().collect();
+                pts.retain(|p| !theirs(p));
+                left
+            }
+            None => Vec::new(),
+        };
+
         let mut routed = route::route(&self.solid, &pts, &self.cfg);
         // Bracing is always-live: this seam is the one funnel for Generate, transform regen,
         // project load AND every manual-edit click, so braces re-knit with each change and are
         // never stale (deliberately no separate "create bracings" action).
         routed.bridges = brace::brace(&self.solid, &routed.pillars, &self.cfg);
         routed.unsupported.extend(hole_blocked);
+        routed.unsupported.extend(left);
+        // Held by hand is held.
+        let by_hand: Vec<Vec3> = edits.added.iter().map(|a| a.pos).collect();
+        let near = HELD_BY_HAND * self.cfg.point_spacing_mm;
+        let holds = |t: &SupportTip, p: &SupportPoint| {
+            t.contact.distance(p.pos) < near && by_hand.contains(&t.contact)
+        };
+        routed
+            .unsupported
+            .retain(|p| !routed.tips.iter().any(|t| holds(t, p)));
         let mut structure = SupportStructure {
             points: pts,
             tips: routed.tips,
@@ -411,5 +463,43 @@ mod tests {
         };
         let (ba, bb) = (bbox(&modern), bbox(&old));
         assert!((ba.min - bb.min).length() < 1e-4 && (ba.max - bb.max).length() < 1e-4);
+    }
+
+    /// With a side left to the user nothing automatic touches it, what hangs there is reported,
+    /// and a support placed there by hand takes its spot off the list.
+    #[test]
+    fn a_side_left_to_the_user_is_reported_until_held() {
+        let slab = box_mesh(Vec3::new(0.0, 0.0, 10.0), Vec3::new(8.0, 8.0, 2.0));
+        let model = PositionedModel::new(slab);
+        let cfg = SupportConfig::default();
+        let session = SupportSession::new(&model, &cfg).unwrap();
+        let none = SupportEdits::default();
+        let all = session.build(&none, &[]);
+        let side = |dir: Vec3| {
+            Some(ProtectedSide {
+                dir,
+                reach_deg: 60.0,
+            })
+        };
+        let top = session.build_beside(&none, &[], side(Vec3::Z));
+        assert_eq!(
+            top.tips.len(),
+            all.tips.len(),
+            "the other side is not theirs"
+        );
+        let below = session.build_beside(&none, &[], side(-Vec3::Z));
+        assert!(below.tips.is_empty());
+        assert_eq!(below.unsupported.len(), all.tips.len());
+        let by_hand = SupportEdits {
+            added: vec![ManualSupport {
+                pos: below.unsupported[0].pos,
+                strength: None,
+                depth_mm: None,
+            }],
+            ..none
+        };
+        let held = session.build_beside(&by_hand, &[], side(-Vec3::Z));
+        assert_eq!(held.tips.len(), 1);
+        assert!(held.unsupported.len() < below.unsupported.len());
     }
 }

@@ -239,8 +239,8 @@ pub fn pick_support(o: &Object, ray_o: Vec3, ray_d: Vec3) -> Option<(Vec3, f32)>
     let mut best: Option<(Vec3, f32)> = None;
     for tip in &s.tips {
         let tip_r = tip.pillar_radius_mm.max(tip.radius_mm);
-        // The pillar under a tip starts exactly where the tip ends.
-        let pillar = s.pillars.iter().find(|p| p.top == tip.base);
+        // A column several arms share picks one of them.
+        let pillar = s.pillar_under(tip);
         let segments = [
             Some((tip.contact, tip.base, tip_r)),
             pillar.map(|p| (p.top, p.base, p.radius_mm)),

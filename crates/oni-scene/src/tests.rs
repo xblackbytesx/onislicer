@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::*;
 use glam::Vec3;
-use oni_geo::support::{ManualSupport, SupportEdits};
+use oni_geo::support::{ManualSupport, SupportConfig, SupportEdits};
 use oni_geo::Primitive;
 
 /// An editor with automatic checks off, for tests about edits and builds: `take_work` then
@@ -860,6 +860,104 @@ fn a_supported_island_is_no_longer_reported() {
     assert!(e.scene().get(a).unwrap().supports().is_some());
     let report = e.islands(a).unwrap();
     assert!(report.islands.is_empty(), "left: {:?}", report.islands);
+}
+
+/// Supports stand inside a hollow, so they wait for the shell, are placed with it, and are made
+/// again when it changes.
+#[test]
+fn supports_are_placed_with_the_hollow_they_stand_in() {
+    let mut e = builds_only();
+    let a = cube(&mut e);
+    let inside = |e: &Editor| {
+        let built = e.scene().get(a).unwrap().supports().unwrap();
+        built.structure.points.iter().filter(|p| p.internal).count()
+    };
+    e.apply(Command::SetHollow(a, Some(2.0))).unwrap();
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let shell = e.take_work();
+    assert!(matches!(shell[..], [Work::Hollow(_)]), "the shell first");
+    for w in shell {
+        e.deliver(w.run());
+    }
+    assert!(matches!(
+        e.run_to_completion()[..],
+        [Delivery::Supported { .. }]
+    ));
+    assert!(inside(&e) > 0, "the roof of the hollow is supported");
+
+    // Lattice struts are solid too, so infill is part of what detection looked at.
+    e.apply(Command::SetInfill(a, Some(oni_geo::Infill::default())))
+        .unwrap();
+    let work = e.take_work().pop().unwrap();
+    assert!(!work.is_quick());
+    e.deliver(work.run());
+
+    e.apply(Command::SetHollow(a, None)).unwrap();
+    assert!(!e.is_settled());
+    e.run_to_completion();
+    assert_eq!(inside(&e), 0, "none are left buried in the solid part");
+}
+
+/// The marked side turns with the model, and is supported unless the user asked to do it.
+#[test]
+fn the_marked_side_is_skipped_only_when_asked() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    // Upside down: the side marked on top of the mesh is the one that hangs.
+    let turned = moved(&e, a, |p| p.rot_deg = [180.0, 0.0, 0.0]);
+    e.apply(turned).unwrap();
+    let mark = |dir| {
+        Some(ProtectedSide {
+            dir,
+            reach_deg: 90.0,
+        })
+    };
+    e.apply(Command::SetProtectedSide(a, mark(Vec3::Z)))
+        .unwrap();
+    let count = |e: &Editor| {
+        let s = e.scene().get(a).unwrap().supports().unwrap();
+        (s.structure.tips.len(), s.structure.unsupported.len())
+    };
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    let (tips, _) = count(&e);
+    assert!(tips > 0, "a mark alone skips nothing");
+
+    let cfg = SupportConfig {
+        skip_marked_side: true,
+        ..*e.scene().get(a).unwrap().support_cfg()
+    };
+    e.apply(Command::SetSupportConfig(a, cfg)).unwrap();
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    let (left, reported) = count(&e);
+    assert!(left == 0 && reported >= tips, "{left} {reported}");
+
+    // Marking another side applies on its own.
+    e.apply(Command::SetProtectedSide(a, mark(-Vec3::Z)))
+        .unwrap();
+    e.run_to_completion();
+    assert_eq!(count(&e).0, tips);
+}
+
+/// A print in other layers has other loose pieces, so detection is not reused for it.
+#[test]
+fn another_layer_height_looks_for_loose_pieces_again() {
+    let mut e = builds_only();
+    e.set_print_grid(Some(grid()));
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let same = e.take_work().pop().unwrap();
+    assert!(same.is_quick());
+    e.deliver(same.run());
+    e.set_print_grid(Some(PrintGrid {
+        layer_height_um: 20,
+        ..grid()
+    }));
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    assert!(!e.take_work().pop().unwrap().is_quick());
 }
 
 /// Saving and reopening gives back the same scene: same supports where they stood, the hollow

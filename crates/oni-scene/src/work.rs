@@ -11,7 +11,7 @@ use crate::check::{self, IslandReport, PrintGrid, VoidReport};
 use crate::editor::{Command, CommandError, Editor};
 use crate::object::{
     HollowKey, MeshAsset, ObjectId, Placement, PrintKey, SessionCache, ShellBuild, Stamp,
-    SupportBuild,
+    SupportBuild, SupportInputs,
 };
 use glam::Mat4;
 use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
@@ -74,13 +74,17 @@ pub struct SupportWork {
     id: ObjectId,
     stamp: Stamp,
     mesh: Stamp,
-    /// The mesh at its placement, with its drain holes (tips keep off the hole mouths).
+    /// What prints, without supports: hollow, with its infill and drain holes (tips keep off the
+    /// hole mouths).
     model: PositionedModel,
     /// Manual edits, in world space.
     edits: SupportEdits,
     cfg: SupportConfig,
+    /// The side the user supports by hand, in world space.
+    by_hand: Option<oni_geo::ProtectedSide>,
     placement: Placement,
     lift_mm: f32,
+    seen: SupportInputs,
     /// A detection session that is still valid for these inputs, when the object has one.
     session: Option<Arc<SupportSession>>,
 }
@@ -138,6 +142,7 @@ impl Work {
             Work::Supports(w) => {
                 let (id, stamp, mesh, cfg) = (w.id, w.stamp, w.mesh, w.cfg);
                 let (placement, lift_mm, transform) = (w.placement, w.lift_mm, w.model.transform);
+                let seen = w.seen;
                 Box::new(move |error| {
                     WorkResult::Supports(Box::new(SupportResult {
                         id,
@@ -146,6 +151,7 @@ impl Work {
                         cfg,
                         placement,
                         lift_mm,
+                        seen,
                         transform,
                         built: Err(error),
                     }))
@@ -251,12 +257,12 @@ impl Work {
                 let w = *w;
                 let session = match w.session {
                     Some(s) => Ok(s),
-                    None => SupportSession::new(&w.model, &w.cfg)
+                    None => SupportSession::for_print(&w.model, &w.cfg, w.seen.layer_um)
                         .map(Arc::new)
                         .map_err(|e| e.to_string()),
                 };
                 let built = session.map(|s| {
-                    let structure = s.build(&w.edits, &w.model.drain_holes);
+                    let structure = s.build_beside(&w.edits, &w.model.drain_holes, w.by_hand);
                     (s, structure)
                 });
                 WorkResult::Supports(Box::new(SupportResult {
@@ -266,6 +272,7 @@ impl Work {
                     cfg: w.cfg,
                     placement: w.placement,
                     lift_mm: w.lift_mm,
+                    seen: w.seen,
                     transform: w.model.transform,
                     built,
                 }))
@@ -340,6 +347,7 @@ pub struct SupportResult {
     cfg: SupportConfig,
     placement: Placement,
     lift_mm: f32,
+    seen: SupportInputs,
     transform: Mat4,
     built: Result<(Arc<SupportSession>, SupportStructure), String>,
 }
@@ -460,13 +468,21 @@ impl Editor {
                     }
                 }
             }
-            if let Some(stamp) = o.support_wanted {
+            // Supports are placed in the hollow too, so they wait for it.
+            if let Some(stamp) = o.support_wanted.filter(|_| o.is_hollowed()) {
                 let t = Ticket::Supports(o.id, stamp);
                 live.push(t);
                 if !self.in_flight.contains(&t) {
-                    let mut model = o.positioned();
-                    model.drain_holes = o.world_drain_holes();
+                    let model = PositionedModel {
+                        supports: None,
+                        ..o.positioned_for_slice()
+                    };
                     let cfg = o.support_cfg;
+                    let seen = SupportInputs {
+                        layer_um: self.grid_of(o.plate).map(|g| g.layer_height_um),
+                        hollow: o.hollow_key(),
+                        infill: o.infill,
+                    };
                     let session = o
                         .session
                         .as_ref()
@@ -474,6 +490,7 @@ impl Editor {
                             c.mesh == o.mesh_stamp
                                 && c.placement == o.placement
                                 && c.lift_mm == o.lift_mm
+                                && c.seen == seen
                                 && *c.session.cfg() == cfg.clamped()
                         })
                         .map(|c| c.session.clone());
@@ -484,8 +501,10 @@ impl Editor {
                         edits: o.world_support_edits(),
                         model,
                         cfg,
+                        by_hand: o.side_by_hand(),
                         placement: o.placement,
                         lift_mm: o.lift_mm,
+                        seen,
                         session,
                     })));
                 }
@@ -631,11 +650,11 @@ impl Editor {
     /// Slice only when this holds, or the export silently misses what is still computing.
     pub fn is_settled(&self) -> bool {
         !self.in_transaction()
-            && self.scene.objects.iter().all(|o| {
-                o.mesh().is_empty()
-                    || (o.support_wanted.is_none()
-                        && o.hollow_key() == o.shell.as_ref().map(|b| b.key))
-            })
+            && self
+                .scene
+                .objects
+                .iter()
+                .all(|o| o.mesh().is_empty() || (o.support_wanted.is_none() && o.is_hollowed()))
     }
 
     /// Hand a finished result back. Applying one is not an undo step of its own: it completes the
@@ -831,6 +850,7 @@ impl Editor {
                     mesh: r.mesh,
                     placement: r.placement,
                     lift_mm: r.lift_mm,
+                    seen: r.seen,
                 });
                 o.support = Some(SupportBuild {
                     structure: Arc::new(structure),

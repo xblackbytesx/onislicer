@@ -10,6 +10,13 @@
 //! material. Routed columns angle the tip up to the contact, capped at 45° from vertical so the
 //! strut can't become an unprintable overhang itself. No downward struts, no tip points down.
 //!
+//! Where the model fills everything nearby, a longer **arm** reaches over to a column beyond it:
+//! the usual tip cone, then a full-width strut, still at 45° or steeper. The pull on the tip bends
+//! an arm at its column, so arm and column thicken with the reach. Only when nothing closer works.
+//!
+//! Arms **share columns**: an arm ends on a column that already stands, thickened to carry the bend
+//! of everything on it, whenever that takes less resin than a column of its own.
+//!
 //! A contact close above other model surface gets a **stub**: the top part of a normal tip,
 //! standing on that surface. It is only ever used across a real gap of at least [`MIN_GAP_MM`].
 //!
@@ -19,7 +26,7 @@
 //! feature printing detached in the vat. Even then the axis is clear, so nothing goes *through*
 //! the model.
 
-use crate::fine::FineSolid;
+use crate::fine::{for_each_index, FineSolid};
 use crate::tessellate::{bury_dir, FOOT_HEIGHT_MM};
 use glam::Vec3;
 use oni_geo::support::{Bridge, Pillar, SupportConfig, SupportPoint, SupportStrength, SupportTip};
@@ -29,6 +36,16 @@ const TIP_MAX_RUN_PER_DROP: f32 = 1.0;
 /// The narrowest gap worth a support. Closer surfaces all but touch, and a stub that short is a
 /// blob fusing them.
 pub(crate) const MIN_GAP_MM: f32 = 0.3;
+/// Run per unit of drop of an arm: at the limit, and steeper to pass under what is in the way.
+const ARM_LEANS: [f32; 2] = [TIP_MAX_RUN_PER_DROP, 0.7];
+/// The farthest an arm reaches sideways.
+const MAX_ARM_MM: f32 = 20.0;
+/// Reach is tried in steps of this.
+const ARM_STEP_MM: f32 = 1.0;
+/// Space between an arm and the model it passes, so it neither fuses to it nor cannot be cut out.
+const ARM_CLEARANCE_MM: f32 = 0.15;
+/// A shared column gets at most this many times the thickness of a plain one.
+const MAX_THICKENING: f32 = 2.0;
 /// How far an on-model base sinks into the surface it stands on.
 const EMBED_MM: f32 = 0.2;
 /// The most of a wall's thickness a tip or an embedded base may use up, so neither comes out the
@@ -62,60 +79,303 @@ struct Landing {
     joint_z: f32,
     /// Radius at the joint: the pillar's, or less for a stub.
     joint_r: f32,
+    /// See [`SupportTip::cone_mm`].
+    cone: f32,
+}
+
+/// A pillar, and what decides how thick it is.
+struct Column {
+    landing: Landing,
+    /// Its own radii, before anything else leaned on it.
+    radii: Radii,
+    pillar: Pillar,
+    /// The tip standing on top, by point.
+    owner: usize,
+    /// Sum over its arms of the cube of the radius each needs.
+    bend: f32,
+    /// Others may end on it: it stands on the plate and its size is not one the user chose.
+    shared: bool,
 }
 
 pub fn route(solid: &FineSolid, points: &[SupportPoint], cfg: &SupportConfig) -> Routed {
-    let mut tips = Vec::with_capacity(points.len());
-    let mut pillars = Vec::new();
-    let mut unsupported = Vec::new();
+    // Each point's search stands alone, and the ones that end in an arm or nowhere are long.
+    let landings = for_each_index(points.len(), |i| landing_for(solid, &points[i], cfg));
+    let mut placed: Vec<Option<SupportTip>> = points.iter().map(|_| None).collect();
+    let mut columns: Vec<Column> = Vec::new();
+    let is_arm = |i: &usize| landings[*i].is_some_and(|(l, _)| l.cone > 0.0);
 
-    for p in points {
-        let Some((l, radii)) = landing_for(solid, p, cfg) else {
-            // Couldn't reach without piercing: report it instead of planting a bad support.
-            unsupported.push(*p);
-            continue;
-        };
-
-        let tip_base = Vec3::new(l.x, l.y, l.joint_z);
-        let mut tip = SupportTip {
-            contact: p.pos,
-            base: tip_base,
-            radius_mm: radii.contact,
-            pillar_radius_mm: l.joint_r,
-            depth_mm: depth_for(p, cfg),
-            normal: p.normal,
-        };
-        if p.depth_mm.is_none() {
-            tip.depth_mm = depth_within_wall(solid, &tip);
+    for i in (0..points.len()).filter(|i| !is_arm(i)) {
+        if let Some((l, radii)) = landings[i] {
+            placed[i] = Some(place(solid, &points[i], i, l, radii, cfg, &mut columns));
         }
-        tips.push(tip);
-        if l.joint_z > l.z + 0.05 {
-            let base = Vec3::new(l.x, l.y, l.z);
-            pillars.push(Pillar {
-                base,
-                top: tip_base,
-                radius_mm: radii.pillar,
-                foot_radius_mm: if l.on_plate {
-                    clear_foot(solid, base, radii)
-                } else {
-                    radii.foot
-                },
-                on_plate: l.on_plate,
-            });
+    }
+    // From the top down, so a column is as tall as anything that may still join it.
+    let mut arms: Vec<usize> = (0..points.len())
+        .filter(|i| is_arm(i) || landings[*i].is_none())
+        .collect();
+    arms.sort_by(|a, b| points[*b].pos.z.total_cmp(&points[*a].pos.z));
+    for i in arms {
+        let p = &points[i];
+        let own = landings[i].map(|(l, radii)| (resin(&l, &radii, p.pos), l, radii));
+        let most = own.map_or(f32::MAX, |(cost, ..)| cost);
+        if let Some(join) = best_join(solid, p, cfg, &columns, &placed, most) {
+            let c = &mut columns[join.column];
+            c.bend = join.bend;
+            thicken(solid, c, join.radius);
+            if let Some(host) = placed[c.owner].as_mut() {
+                // A leaned or straight tip widens from its pillar; an arm keeps its own size.
+                if host.cone_mm == 0.0 {
+                    host.pillar_radius_mm = join.radius;
+                }
+            }
+            placed[i] = Some(tip_for(solid, p, cfg, join.at, join.arm));
+        } else if let Some((_, l, radii)) = own {
+            placed[i] = Some(place(solid, p, i, l, radii, cfg, &mut columns));
         }
     }
 
+    // Couldn't reach without piercing: reported instead of planting a bad support.
+    let unsupported = points
+        .iter()
+        .zip(&placed)
+        .filter(|(_, t)| t.is_none())
+        .map(|(p, _)| *p)
+        .collect();
     Routed {
-        tips,
-        pillars,
+        tips: placed.into_iter().flatten().collect(),
+        pillars: columns.into_iter().map(|c| c.pillar).collect(),
         bridges: Vec::new(),
         unsupported,
     }
 }
 
-/// Would [`route`] find a way to hold this point up?
-pub(crate) fn reachable(solid: &FineSolid, p: &SupportPoint, cfg: &SupportConfig) -> bool {
-    landing_for(solid, p, cfg).is_some()
+/// The tip of a support for `p` starting at `base` with body radius `body_r`.
+fn tip_for(
+    solid: &FineSolid,
+    p: &SupportPoint,
+    cfg: &SupportConfig,
+    base: Vec3,
+    arm: Arm,
+) -> SupportTip {
+    let mut tip = SupportTip {
+        contact: p.pos,
+        base,
+        radius_mm: arm.contact_r,
+        pillar_radius_mm: arm.body_r,
+        depth_mm: depth_for(p, cfg),
+        normal: p.normal,
+        cone_mm: arm.cone,
+    };
+    if p.depth_mm.is_none() {
+        tip.depth_mm = depth_within_wall(solid, &tip);
+    }
+    tip
+}
+
+/// The sizes a tip is built with.
+#[derive(Clone, Copy)]
+struct Arm {
+    contact_r: f32,
+    body_r: f32,
+    cone: f32,
+}
+
+/// Builds the support for point `i` on a landing of its own.
+fn place(
+    solid: &FineSolid,
+    p: &SupportPoint,
+    i: usize,
+    l: Landing,
+    radii: Radii,
+    cfg: &SupportConfig,
+    columns: &mut Vec<Column>,
+) -> SupportTip {
+    let top = Vec3::new(l.x, l.y, l.joint_z);
+    let arm = Arm {
+        contact_r: radii.contact,
+        body_r: l.joint_r,
+        cone: l.cone,
+    };
+    let tip = tip_for(solid, p, cfg, top, arm);
+    if l.joint_z <= l.z + 0.05 {
+        return tip;
+    }
+    let base = Vec3::new(l.x, l.y, l.z);
+    columns.push(Column {
+        landing: l,
+        radii,
+        pillar: Pillar {
+            base,
+            top,
+            radius_mm: radii.pillar,
+            foot_radius_mm: if l.on_plate {
+                clear_foot(solid, base, radii)
+            } else {
+                radii.foot
+            },
+            on_plate: l.on_plate,
+        },
+        owner: i,
+        bend: if l.cone > 0.0 {
+            radii.pillar.powi(3)
+        } else {
+            0.0
+        },
+        shared: l.on_plate && p.strength.is_none(),
+    });
+    tip
+}
+
+fn disc_area(r: f32) -> f32 {
+    std::f32::consts::PI * r * r
+}
+
+/// Resin (mm³) in a support on its own column, tip taper aside.
+fn resin(l: &Landing, radii: &Radii, contact: Vec3) -> f32 {
+    let top = Vec3::new(l.x, l.y, l.joint_z);
+    disc_area(radii.pillar) * (l.joint_z - l.z + contact.distance(top))
+}
+
+/// An arm ending on a column that is already there.
+struct Join {
+    column: usize,
+    at: Vec3,
+    arm: Arm,
+    /// What the column then carries, and the radius that takes.
+    bend: f32,
+    radius: f32,
+}
+
+/// The column that holds `p` for the least resin, below `most`.
+fn best_join(
+    solid: &FineSolid,
+    p: &SupportPoint,
+    cfg: &SupportConfig,
+    columns: &[Column],
+    placed: &[Option<SupportTip>],
+    most: f32,
+) -> Option<Join> {
+    let radii = radii_for(p, cfg);
+    let (near, cone) = (max_lean(cfg), cone_of(cfg));
+    let mut options: Vec<(f32, Join)> = Vec::new();
+    for (column, c) in columns.iter().enumerate().filter(|(_, c)| c.shared) {
+        let run = p.pos.truncate().distance(c.pillar.base.truncate());
+        if run > MAX_ARM_MM {
+            continue;
+        }
+        let body_r = radii.pillar * (run / near).cbrt().max(1.0);
+        // Every arm is taken to bend the column the same way, as they mostly do: they come from
+        // the same part of the model.
+        let bend = c.bend + (radii.pillar.powi(3) * run / near);
+        let radius = bend.cbrt().max(c.pillar.radius_mm).max(body_r);
+        if radius > MAX_THICKENING * c.radii.pillar.min(cfg.pillar_radius_mm) {
+            continue;
+        }
+        let highest = (p.pos.z - run / TIP_MAX_RUN_PER_DROP).min(c.pillar.top.z - body_r);
+        for at_z in [highest, p.pos.z - run / ARM_LEANS[1]] {
+            let at = Vec3::new(c.pillar.base.x, c.pillar.base.y, at_z);
+            let length = p.pos.distance(at);
+            // Room for the whole cone outside the column, and a joint above its foot.
+            let fits = run > radius + 0.5 * cone && length > cone + radius;
+            if at_z > highest || at_z < c.pillar.base.z + FOOT_HEIGHT_MM + body_r || !fits {
+                continue;
+            }
+            let height = c.pillar.top.z - c.pillar.base.z;
+            let cost = disc_area(body_r) * length
+                + (disc_area(radius) - disc_area(c.pillar.radius_mm)) * height;
+            if cost < most {
+                let arm = Arm {
+                    contact_r: radii.contact,
+                    body_r,
+                    cone,
+                };
+                options.push((
+                    cost,
+                    Join {
+                        column,
+                        at,
+                        arm,
+                        bend,
+                        radius,
+                    },
+                ));
+            }
+        }
+    }
+    options.sort_by(|a, b| a.0.total_cmp(&b.0));
+    options.into_iter().map(|(_, join)| join).find(|join| {
+        let c = &columns[join.column];
+        let arm = Landing {
+            x: join.at.x,
+            y: join.at.y,
+            joint_z: join.at.z,
+            joint_r: join.arm.body_r,
+            cone,
+            ..c.landing
+        };
+        arm_clear(solid, p.pos, join.at, cone, join.arm.body_r)
+            && tip_clear(solid, p.pos, &arm, radii.contact)
+            && can_thicken(solid, c, placed[c.owner].as_ref(), join.radius)
+    })
+}
+
+/// Is there room for this column, and the tip on it, at radius `r`?
+fn can_thicken(solid: &FineSolid, c: &Column, owner: Option<&SupportTip>, r: f32) -> bool {
+    if r <= c.pillar.radius_mm {
+        return true;
+    }
+    let (l, wide) = (&c.landing, r + ARM_CLEARANCE_MM);
+    let top = shared_top(c);
+    let stands =
+        !solid.disc_touches(top, wide) && solid.highest_below(l.x, l.y, top.z, wide).is_none();
+    stands
+        && owner.is_none_or(|o| {
+            let wider = Landing { joint_r: r, ..*l };
+            o.cone_mm > 0.0 || tip_clear(solid, o.contact, &wider, o.radius_mm)
+        })
+}
+
+/// Where a column ends once others lean on it. One that ended in an arm goes on past that joint, so
+/// the arm starts inside it at its full width instead of balancing on the end.
+fn shared_top(c: &Column) -> Vec3 {
+    let l = &c.landing;
+    let past = if l.cone > 0.0 { l.joint_r } else { 0.0 };
+    Vec3::new(l.x, l.y, l.joint_z + past)
+}
+
+fn thicken(solid: &FineSolid, c: &mut Column, r: f32) {
+    if r > c.pillar.radius_mm {
+        c.pillar.top = shared_top(c);
+        c.pillar.radius_mm = r;
+        let radii = Radii {
+            pillar: r,
+            foot: c.radii.foot * r / c.radii.pillar,
+            ..c.radii
+        };
+        c.pillar.foot_radius_mm = clear_foot(solid, c.pillar.base, radii);
+    }
+}
+
+/// Would [`route`] find a way to hold this point up? Without `arms`, one that needs no arm.
+pub(crate) fn reachable(
+    solid: &FineSolid,
+    p: &SupportPoint,
+    cfg: &SupportConfig,
+    arms: bool,
+) -> bool {
+    if arms {
+        landing_for(solid, p, cfg).is_some()
+    } else {
+        near_landing(solid, p, &config_for(p, cfg)).is_some()
+    }
+}
+
+/// A support in a hollow has only the cavity floor to stand on, whatever the setting says.
+fn config_for(p: &SupportPoint, cfg: &SupportConfig) -> SupportConfig {
+    SupportConfig {
+        allow_on_model: cfg.allow_on_model || p.internal,
+        ..*cfg
+    }
 }
 
 /// Where the support for `p` stands, and the radii it is built with.
@@ -124,11 +384,25 @@ fn landing_for(
     p: &SupportPoint,
     cfg: &SupportConfig,
 ) -> Option<(Landing, Radii)> {
-    // A support in a hollow has only the cavity floor to stand on, whatever the setting says.
-    let cfg = &SupportConfig {
-        allow_on_model: cfg.allow_on_model || p.internal,
-        ..*cfg
-    };
+    let cfg = &config_for(p, cfg);
+    let radii = radii_for(p, cfg);
+    near_landing(solid, p, cfg)
+        .or_else(|| arm_landing(solid, p.pos, cfg, radii))
+        .or_else(|| {
+            let grazing = p
+                .kind
+                .is_mandatory()
+                .then(|| grazing_landing(solid, p.pos, cfg, radii));
+            grazing.flatten().map(|l| (l, radii))
+        })
+}
+
+/// A clean landing at or right beside the contact.
+fn near_landing(
+    solid: &FineSolid,
+    p: &SupportPoint,
+    cfg: &SupportConfig,
+) -> Option<(Landing, Radii)> {
     // Per-support radii: the point's own strength class if overridden/manually set, else the
     // config (the global preset). Everything downstream follows the point's own radii, so one
     // Heavy pillar among Lights is really heavier.
@@ -143,12 +417,10 @@ fn landing_for(
         pillar: radii.pillar.min(SupportStrength::Light.radii().0),
         ..radii
     };
-    if slimmer.pillar < radii.pillar {
-        if let Some(l) = clean_landing(solid, p.pos, cfg, slimmer) {
-            return Some((l, slimmer));
-        }
+    if slimmer.pillar >= radii.pillar {
+        return None;
     }
-    grazing_landing(solid, p.pos, cfg, radii).map(|l| (l, radii))
+    clean_landing(solid, p.pos, cfg, slimmer).map(|l| (l, slimmer))
 }
 
 /// The radii for a point: its own strength class, else the config's global values.
@@ -254,6 +526,7 @@ fn straight_landing(
             on_plate: true,
             joint_z: 0.0,
             joint_r: radii.pillar,
+            cone: 0.0,
         },
         _ => {
             let (z, on_plate) = landing_at(solid, x, y, joint_z, cfg, radii.pillar)?;
@@ -264,6 +537,7 @@ fn straight_landing(
                 on_plate,
                 joint_z,
                 joint_r: radii.pillar,
+                cone: 0.0,
             }
         }
     };
@@ -292,6 +566,7 @@ fn stub(
         on_plate: false,
         joint_z: z,
         joint_r: radii.contact + (radii.pillar - radii.contact).max(0.0) * share,
+        cone: 0.0,
     })
 }
 
@@ -348,9 +623,88 @@ fn tip_clear(solid: &FineSolid, contact: Vec3, l: &Landing, contact_r: f32) -> b
         let r = if to_contact < near_contact || from_base < near_ground {
             0.0
         } else {
-            l.joint_r + (contact_r - l.joint_r) * t
+            let cone = if l.cone > 0.0 { l.cone } else { len };
+            contact_r + (l.joint_r - contact_r) * (to_contact / cone).min(1.0)
         };
         !solid.disc_touches(base + along * t, r)
+    })
+}
+
+/// How far the tip alone may lean sideways.
+fn max_lean(cfg: &SupportConfig) -> f32 {
+    (cfg.tip_length_mm * 1.5).clamp(2.0, 8.0)
+}
+
+/// The length of the cone an arm ends in.
+fn cone_of(cfg: &SupportConfig) -> f32 {
+    cfg.tip_length_mm.max(MIN_GAP_MM)
+}
+
+/// The nearest column an arm can reach, and the radii that arm needs.
+fn arm_landing(
+    solid: &FineSolid,
+    contact: Vec3,
+    cfg: &SupportConfig,
+    radii: Radii,
+) -> Option<(Landing, Radii)> {
+    const DIRS: usize = 24;
+    let near = max_lean(cfg);
+    let cone = cone_of(cfg);
+    let steps = ((MAX_ARM_MM - near) / ARM_STEP_MM) as usize;
+    (1..=steps).find_map(|s| {
+        let run = near + s as f32 * ARM_STEP_MM;
+        // A round strut bends in proportion to its length and resists with the cube of its
+        // radius, so this keeps an arm as strong as the longest lean of a plain tip.
+        let thicker = (run / near).cbrt();
+        let radii = Radii {
+            pillar: radii.pillar * thicker,
+            foot: radii.foot * thicker,
+            ..radii
+        };
+        ARM_LEANS.iter().find_map(|lean| {
+            let joint_z = contact.z - run / lean;
+            if joint_z <= FOOT_HEIGHT_MM + radii.pillar {
+                return None;
+            }
+            (0..DIRS).find_map(|d| {
+                let a = std::f32::consts::TAU * d as f32 / DIRS as f32;
+                let (x, y) = (contact.x + run * a.cos(), contact.y + run * a.sin());
+                let wide = radii.pillar + ARM_CLEARANCE_MM;
+                if solid.disc_touches(Vec3::new(x, y, joint_z), wide) {
+                    return None;
+                }
+                let joint = Vec3::new(x, y, joint_z);
+                if !arm_clear(solid, contact, joint, cone, radii.pillar) {
+                    return None;
+                }
+                let (z, on_plate) = landing_at(solid, x, y, joint_z, cfg, wide)?;
+                let landing = Landing {
+                    x,
+                    y,
+                    z,
+                    on_plate,
+                    joint_z,
+                    joint_r: radii.pillar,
+                    cone,
+                };
+                (joint_z > z + radii.pillar && tip_clear(solid, contact, &landing, radii.contact))
+                    .then_some((landing, radii))
+            })
+        })
+    })
+}
+
+/// Does the full-width part of an arm of radius `r` pass the model with room to spare?
+fn arm_clear(solid: &FineSolid, contact: Vec3, joint: Vec3, cone: f32, r: f32) -> bool {
+    let along = (joint - contact).normalize_or_zero();
+    let from = contact + along * cone;
+    // Cut level, a leaning strut is an ellipse: discs at both ends of it and one in between.
+    let level = Vec3::new(along.x, along.y, 0.0).normalize_or_zero();
+    let stretch = r * (1.0 / along.z.abs().max(0.1) - 1.0);
+    let wide = r + ARM_CLEARANCE_MM;
+    [0.0, stretch, -stretch].into_iter().all(|o| {
+        let shift = level * o;
+        solid.strut_clear(from + shift, wide, joint + shift, wide)
     })
 }
 
@@ -363,7 +717,7 @@ fn find_clear_column(
     cfg: &SupportConfig,
     radii: Radii,
 ) -> Option<Landing> {
-    let max_off = (cfg.tip_length_mm * 1.5).clamp(2.0, 8.0);
+    let max_off = max_lean(cfg);
     const DIRS: usize = 12;
     let steps = cfg.route_around_steps.max(1) as usize;
     for s in 1..=steps {
@@ -391,6 +745,7 @@ fn find_clear_column(
                 on_plate,
                 joint_z,
                 joint_r: radii.pillar,
+                cone: 0.0,
             };
             if tip_clear(solid, contact, &landing, radii.contact) {
                 return Some(landing);
@@ -423,6 +778,7 @@ fn grazing_landing(
         on_plate: false,
         joint_z,
         joint_r: radii.pillar,
+        cone: 0.0,
     })
 }
 
@@ -635,6 +991,87 @@ mod tests {
             "no clean route exists for a discretionary point"
         );
         assert_eq!(routed.unsupported.len(), 1);
+    }
+
+    /// A contact 6 mm in from the edge of a table that covers the plate below it.
+    fn over_a_table() -> (FineSolid, SupportPoint) {
+        let table = box_mesh(Vec3::ZERO, Vec3::new(20.0, 20.0, 6.0));
+        let shelf = box_mesh(Vec3::new(12.0, 8.0, 22.0), Vec3::new(4.0, 4.0, 1.0));
+        let solid = FineSolid::build(&model_of(&[table, shelf]));
+        let p = SupportPoint::new(Vec3::new(14.0, 10.0, 22.0), SupportPointKind::Overhang);
+        (solid, p)
+    }
+
+    #[test]
+    fn an_arm_reaches_past_the_model_to_the_plate() {
+        let (solid, p) = over_a_table();
+        let cfg = SupportConfig::default();
+        assert!(!reachable(&solid, &p, &cfg, false));
+        let routed = route(&solid, &[p], &cfg);
+        assert!(routed.unsupported.is_empty());
+        let (tip, pillar) = (&routed.tips[0], &routed.pillars[0]);
+        assert!(pillar.on_plate && pillar.top == tip.base);
+        assert!(pillar.base.x > 20.0 + pillar.radius_mm, "{pillar:?}");
+        let to_joint = tip.contact - tip.base;
+        let (reach, drop) = (to_joint.truncate().length(), to_joint.z);
+        assert!(
+            reach > 6.0 && reach < 9.0,
+            "no longer than it must be: {reach}"
+        );
+        assert!(reach <= drop + 1e-3);
+        // The point keeps its fine cone; only the arm and its column are heavier.
+        assert_eq!(tip.cone_mm, cfg.tip_length_mm);
+        assert_eq!(tip.radius_mm, cfg.contact_radius_mm);
+        assert!(pillar.radius_mm > 1.15 * cfg.pillar_radius_mm);
+        assert_eq!(tip.pillar_radius_mm, pillar.radius_mm);
+    }
+
+    #[test]
+    fn neighboring_arms_share_a_column() {
+        let table = box_mesh(Vec3::ZERO, Vec3::new(20.0, 20.0, 6.0));
+        let shelf = box_mesh(Vec3::new(12.0, 5.0, 40.0), Vec3::new(4.0, 10.0, 1.0));
+        let solid = FineSolid::build(&model_of(&[table, shelf]));
+        let points: Vec<_> = (0..3)
+            .map(|i| {
+                let at = Vec3::new(14.0, 7.0 + 3.0 * i as f32, 40.0);
+                SupportPoint::new(at, SupportPointKind::Overhang)
+            })
+            .collect();
+        let cfg = SupportConfig::default();
+        let alone = route(&solid, &points[..1], &cfg).pillars[0].radius_mm;
+        let routed = route(&solid, &points, &cfg);
+        assert_eq!(routed.tips.len(), 3);
+        assert_eq!(routed.pillars.len(), 1, "{:?}", routed.pillars);
+        let pillar = routed.pillars[0];
+        assert!(pillar.radius_mm > 1.2 * alone, "thicker for three");
+        assert!(pillar.radius_mm <= MAX_THICKENING * cfg.pillar_radius_mm);
+        for t in &routed.tips {
+            assert_eq!(t.base.truncate(), pillar.base.truncate());
+            // Every arm starts inside the column, a full arm width below its end.
+            assert!(t.base.z <= pillar.top.z - t.pillar_radius_mm + 1e-3);
+            assert!(t.pillar_radius_mm <= pillar.radius_mm);
+        }
+
+        // A column whose size the user chose is left at that size, so nothing joins it.
+        let mut points = points;
+        points[0].strength = Some(SupportStrength::Heavy);
+        let routed = route(&solid, &points, &cfg);
+        assert!(routed.pillars.len() > 1);
+        assert_eq!(routed.unsupported.len(), 0);
+    }
+
+    #[test]
+    fn nothing_is_reached_farther_than_an_arm_goes() {
+        let table = box_mesh(Vec3::ZERO, Vec3::new(50.0, 50.0, 4.0));
+        let shelf = box_mesh(Vec3::new(23.0, 23.0, 40.0), Vec3::new(4.0, 4.0, 1.0));
+        let solid = FineSolid::build(&model_of(&[table, shelf]));
+        let p = pt(25.0, 25.0, 40.0);
+        assert_eq!(
+            route(&solid, &[p], &SupportConfig::default())
+                .unsupported
+                .len(),
+            1
+        );
     }
 
     #[test]

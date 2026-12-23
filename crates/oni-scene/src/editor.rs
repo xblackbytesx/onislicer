@@ -510,7 +510,12 @@ impl Editor {
                     ))?),
                     None => None,
                 };
-                replace(&mut object(scene, id)?.protected_side, side)
+                let o = object(scene, id)?;
+                let changed = replace(&mut o.protected_side, side);
+                if changed && o.support_cfg.skip_marked_side {
+                    refresh_supports(o, counters);
+                }
+                changed
             }
             SetPlacement(id, placement) => {
                 let o = object(scene, id)?;
@@ -550,9 +555,19 @@ impl Editor {
                 if wall.is_none() {
                     o.shell = None;
                 }
+                if changed {
+                    refresh_supports(o, counters);
+                }
                 changed
             }
-            SetInfill(id, infill) => replace(&mut object(scene, id)?.infill, infill),
+            SetInfill(id, infill) => {
+                let o = object(scene, id)?;
+                let changed = replace(&mut o.infill, infill);
+                if changed && o.hollow_wall_mm.is_some() {
+                    refresh_supports(o, counters);
+                }
+                changed
+            }
             AddDrainHole(id, hole) => {
                 let o = object(scene, id)?;
                 let ok = hole.point.is_finite()
@@ -658,6 +673,13 @@ fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
     } else {
         *slot = value;
         true
+    }
+}
+
+/// Something supports depend on changed: ask for them again. The old ones stay until then.
+fn refresh_supports(o: &mut Object, counters: &mut Counters) {
+    if o.supports_on {
+        o.support_wanted = Some(counters.tick());
     }
 }
 

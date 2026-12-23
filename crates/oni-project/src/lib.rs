@@ -1137,6 +1137,7 @@ mod tests {
                             // would silently fall back to axis-aligned burying on reload, and a
                             // zero fixture could never catch that.
                             normal: Vec3::new(0.0, 0.6, 0.8),
+                            cone_mm: 0.0,
                         }],
                         pillars: vec![oni_geo::support::Pillar {
                             base: Vec3::new(1.0, 1.0, 0.0),

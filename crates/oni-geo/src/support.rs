@@ -247,6 +247,10 @@ pub struct SupportTip {
     /// what legacy projects and normal-less island anchors get.
     #[serde(default)]
     pub normal: Vec3,
+    /// How much of the way from the contact to `base` is the cone (mm); the rest is a full-width
+    /// arm reaching over to the pillar. `0` = all of it is the cone.
+    #[serde(default)]
+    pub cone_mm: f32,
 }
 
 /// A vertical (or near-vertical) support column from `top` (just under the tip) down to `base`.
@@ -452,6 +456,11 @@ pub struct SupportConfig {
     /// Only overhang *faces* are filtered. A detached island inside the cavity is material that will
     /// fall into the vat, so it is still anchored regardless.
     pub support_internal: bool,
+    /// Leave the side marked to come out clean ([`ProtectedSide`](crate::ProtectedSide)) to the
+    /// user: no automatic support touches it, and what hangs there is reported.
+    ///
+    /// Off by default (owner): a mark on the face beats a failed print.
+    pub skip_marked_side: bool,
     /// Lift the model this far off the plate when generating supports, leaving room for the pillars
     /// (and a raft) underneath. `0.0` = model stays on the plate. Applied by the caller before
     /// generation (the generator works in the already-positioned frame).
@@ -483,6 +492,7 @@ impl Default for SupportConfig {
             base_radius_mm: 1.5,
             allow_on_model: false,
             support_internal: true,
+            skip_marked_side: false,
             lift_mm: 5.0,
             bracing: Bracing::default(),
             raft: None,
@@ -684,6 +694,19 @@ impl SupportConfig {
 }
 
 impl SupportStructure {
+    /// The pillar a tip stands on: the one it tops, or for an arm the column it ends on.
+    pub fn pillar_under(&self, tip: &SupportTip) -> Option<&Pillar> {
+        let topped = self.pillars.iter().find(|p| p.top == tip.base);
+        topped.or_else(|| {
+            let near = |p: &&Pillar| {
+                p.base.truncate().distance(tip.base.truncate()) < 1e-2
+                    && (p.base.z..p.top.z).contains(&tip.base.z)
+            };
+            let arm = tip.cone_mm > 0.0;
+            self.pillars.iter().filter(|_| arm).find(near)
+        })
+    }
+
     /// Every stored coordinate finite and within [`MAX_COORD_MM`], every radius/depth finite and
     /// plausible. A structure that fails this came from a damaged or hostile file and is safer
     /// regenerated than realized.
@@ -700,6 +723,7 @@ impl SupportStructure {
                     && r(t.radius_mm)
                     && r(t.pillar_radius_mm)
                     && r(t.depth_mm)
+                    && r(t.cone_mm)
             })
             && self.pillars.iter().all(|p| {
                 sane_point(p.base) && sane_point(p.top) && r(p.radius_mm) && r(p.foot_radius_mm)

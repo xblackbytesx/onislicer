@@ -83,16 +83,7 @@ impl FineSolid {
         let nx = (size.x / px).ceil() as usize + 3;
         let ny = (size.y / px).ceil() as usize + 3;
         let nz = (bb.max.z / dz).ceil().max(0.0) as usize + 1;
-        let params = SliceParams {
-            resolution: Resolution::new(nx as u32, ny as u32),
-            pixel_size_um: (px * 1000.0, px * 1000.0),
-            layer_height_um: (dz * 1000.0).round() as u32,
-            plate_origin_mm: origin,
-            mirror: Mirror::None,
-            antialias: AntiAlias::None,
-            // Geometry, not an exposure: the size correction is for the printed pixels.
-            xy_compensation_mm: [0.0, 0.0],
-        };
+        let params = slice_params((nx, ny), px, origin, (dz * 1000.0).round() as u32);
         let layers = for_each_index(nz, |k| {
             let mut out = Layer {
                 rows: Vec::with_capacity(ny + 1),
@@ -148,6 +139,27 @@ impl FineSolid {
     /// Side of one pixel (mm).
     pub(crate) fn pixel(&self) -> f32 {
         self.px
+    }
+
+    /// This raster, for slicing the same model in layers of another height.
+    pub(crate) fn slice_params(&self, layer_um: u32) -> SliceParams {
+        slice_params((self.nx, self.ny), self.px, self.origin, layer_um)
+    }
+
+    /// The pixel closest to `p` that `is` accepts.
+    pub(crate) fn nearest_pixel(&self, p: Vec2, is: impl Fn(usize) -> bool) -> Option<usize> {
+        let away = |i: usize| {
+            self.pixel_center(i % self.nx, i / self.nx)
+                .distance_squared(p)
+        };
+        let at = ((p - self.origin) / self.px).floor().max(Vec2::ZERO);
+        let here = at.y as usize * self.nx + at.x as usize;
+        if here < self.nx * self.ny && is(here) {
+            return Some(here);
+        }
+        (0..self.nx * self.ny)
+            .filter(|&i| is(i))
+            .min_by(|&a, &b| away(a).total_cmp(&away(b)))
     }
 
     pub(crate) fn pixel_center(&self, i: usize, j: usize) -> Vec2 {
@@ -277,6 +289,19 @@ impl FineSolid {
             let t = i as f32 / steps as f32;
             !self.disc_touches(a.lerp(b, t), ra + (rb - ra) * t)
         })
+    }
+}
+
+fn slice_params((nx, ny): (usize, usize), px: f32, origin: Vec2, layer_um: u32) -> SliceParams {
+    SliceParams {
+        resolution: Resolution::new(nx as u32, ny as u32),
+        pixel_size_um: (px * 1000.0, px * 1000.0),
+        layer_height_um: layer_um,
+        plate_origin_mm: origin,
+        mirror: Mirror::None,
+        antialias: AntiAlias::None,
+        // Geometry, not an exposure: the size correction is for the printed pixels.
+        xy_compensation_mm: [0.0, 0.0],
     }
 }
 

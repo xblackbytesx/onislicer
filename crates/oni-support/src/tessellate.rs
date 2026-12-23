@@ -52,6 +52,7 @@ pub fn tessellate(
     let mut solids = Vec::new();
     let mut used = vec![false; pillars.len()];
     for tip in tips {
+        // An arm on a shared column matches no top: it is a solid of its own, ending inside it.
         let pil = by_top.get(&key(tip.base)).copied().map(|i| {
             used[i] = true;
             &pillars[i]
@@ -117,11 +118,16 @@ fn column(pillar: Option<&Pillar>, tip: Option<&SupportTip>, cfg: &SupportConfig
                 axis: up,
             });
         }
-        if pil.top.z > stations.last().map(|s| s.center.z).unwrap_or(0.0) + 1e-4 {
+        let above = pil.top.z - stations.last().map(|s| s.center.z).unwrap_or(0.0);
+        if above > 1e-4 {
+            // An arm turns off here: mitered, so the bend is no thinner than the arm.
+            let toward = tip
+                .filter(|t| t.cone_mm > 0.0 && above > pil.radius_mm)
+                .map_or(up, |t| (t.contact - t.base).normalize_or(up));
             stations.push(Station {
                 center: pil.top,
                 radius: pil.radius_mm,
-                axis: up,
+                axis: (up + toward).normalize_or(up),
             });
         }
     }
@@ -138,7 +144,11 @@ fn column(pillar: Option<&Pillar>, tip: Option<&SupportTip>, cfg: &SupportConfig
             stations.push(Station {
                 center: tip.base,
                 radius: body_r,
-                axis: up,
+                axis: if tip.cone_mm > 0.0 {
+                    (tip.contact - tip.base).normalize_or(up)
+                } else {
+                    up
+                },
             });
         }
         // The tip is an oblique cone from the (horizontal) top ring straight to the contact,
@@ -156,6 +166,13 @@ fn column(pillar: Option<&Pillar>, tip: Option<&SupportTip>, cfg: &SupportConfig
         };
         let reach = tip.contact - stations.last().map(|s| s.center).unwrap_or(tip.base);
         if dir.z > 0.01 && reach.length() > 1e-3 {
+            if tip.cone_mm > 0.0 && reach.length() > tip.cone_mm + body_r {
+                stations.push(Station {
+                    center: tip.contact - dir * tip.cone_mm,
+                    radius: body_r,
+                    axis: dir,
+                });
+            }
             stations.push(Station {
                 center: tip.contact,
                 radius: tip.radius_mm.max(TIP_APEX_R_MM),
@@ -312,6 +329,7 @@ mod tests {
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
             normal: Vec3::ZERO,
+            cone_mm: 0.0,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1, "tip + its pillar fuse into one column");
@@ -338,10 +356,41 @@ mod tests {
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
             normal: Vec3::ZERO,
+            cone_mm: 0.0,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1);
         assert_solid(&solids[0], "angled column");
+    }
+
+    #[test]
+    fn an_arm_is_one_solid_as_thick_as_its_pillar() {
+        for (run, drop) in [(5.0, 5.0), (14.0, 14.0), (7.0, 10.0)] {
+            let top = Vec3::new(5.0, 5.0, 6.0);
+            let pil = Pillar {
+                base: Vec3::new(5.0, 5.0, 0.0),
+                top,
+                radius_mm: 0.9,
+                foot_radius_mm: 2.0,
+                on_plate: true,
+            };
+            let tip = SupportTip {
+                contact: top + Vec3::new(run, 0.0, drop),
+                base: top,
+                radius_mm: 0.2,
+                pillar_radius_mm: 0.9,
+                depth_mm: 0.2,
+                normal: Vec3::Z,
+                cone_mm: 2.5,
+            };
+            let solids = tessellate(&[tip], &[pil], &[], &cfg());
+            assert_eq!(solids.len(), 1);
+            assert_solid(&solids[0], "arm");
+            // At least the pillar, plus the arm as a full-width rod up to its cone.
+            let rod = |len: f32| std::f32::consts::PI * 0.9 * 0.9 * len;
+            let volume = solids[0].signed_volume();
+            assert!(volume > 0.97 * rod(6.0 + run.hypot(drop) - 2.5), "{volume}");
+        }
     }
 
     #[test]
@@ -355,6 +404,7 @@ mod tests {
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
             normal: Vec3::ZERO,
+            cone_mm: 0.0,
         };
         let lone_pillar = Pillar {
             base: Vec3::new(9.0, 9.0, 0.0),
@@ -392,6 +442,7 @@ mod tests {
             pillar_radius_mm: 0.6,
             depth_mm: 0.25,
             normal: Vec3::ZERO,
+            cone_mm: 0.0,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_solid(&solids[0], "spiked column");
@@ -447,6 +498,7 @@ mod tests {
             pillar_radius_mm: 0.6,
             depth_mm: 0.0,
             normal: Vec3::ZERO,
+            cone_mm: 0.0,
         };
         let c = cfg();
         let solids = tessellate(&[tip], &[pil], &[], &c);
@@ -531,6 +583,7 @@ mod tests {
             pillar_radius_mm: 0.6,
             depth_mm: depth,
             normal: n,
+            cone_mm: 0.0,
         };
         // Locate the spike's end and report how far past the surface plane it reaches. Measured at
         // the apex specifically, not as a max over the whole column: the contact ring is 0.3 mm
@@ -599,6 +652,7 @@ mod tests {
             pillar_radius_mm: 0.6,
             depth_mm: 0.25,
             normal: -Vec3::Z, // points back down, out of the model
+            cone_mm: 0.0,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_solid(&solids[0], "fallback column");

@@ -3,7 +3,7 @@
 //! the model separately, on a raster the router does not use, and allow them to share material
 //! only where a support is meant to touch.
 
-use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
+use oni_geo::support::{Pillar, SupportConfig, SupportEdits, SupportStructure, SupportTip};
 use oni_geo::{Mesh, PositionedModel, Primitive};
 use oni_geo::{Triangle, Vec3};
 use oni_slice::{CpuSlicer, SliceParams, Slicer};
@@ -94,17 +94,24 @@ fn sculpt() -> PositionedModel {
 /// Is `p` where one of the supports is meant to be in the model?
 fn meant_to_touch(s: &SupportStructure, p: Vec3) -> bool {
     let flat = |a: Vec3| (a.x - p.x).hypot(a.y - p.y);
-    let tip = |t: &oni_geo::support::SupportTip| {
-        (t.contact - p).length() < 0.3 + 2.0 * t.radius_mm + t.depth_mm
-    };
+    let tip = |t: &SupportTip| (t.contact - p).length() < 0.3 + 2.0 * t.radius_mm + t.depth_mm;
     // A base, and the ground sloping up around it.
     let stands = |base: Vec3, r: f32| flat(base) < 1.5 * r + 0.1 && (p.z - base.z).abs() < 0.9;
     s.tips
         .iter()
-        .any(|t| tip(t) || stands(t.base, t.pillar_radius_mm))
+        .any(|t| tip(t) || (t.cone_mm == 0.0 && stands(t.base, t.pillar_radius_mm)))
         || s.pillars
             .iter()
             .any(|q| !q.on_plate && stands(q.base, q.radius_mm))
+}
+
+/// Does this tip end on the pillar: at its top, or an arm somewhere along it?
+fn stands_on(p: &Pillar, t: &SupportTip) -> bool {
+    p.top == t.base
+        || (t.cone_mm > 0.0
+            && p.base.truncate() == t.base.truncate()
+            && (p.base.z..p.top.z).contains(&t.base.z)
+            && t.pillar_radius_mm <= p.radius_mm)
 }
 
 fn assert_nothing_cuts(model: &PositionedModel, cfg: &SupportConfig) -> SupportStructure {
@@ -174,10 +181,12 @@ fn plate_only_supports_never_stand_on_the_model() {
     assert!(!cfg.allow_on_model, "supports on the model are opt-in");
     let s = assert_nothing_cuts(&sculpt(), &cfg);
     assert!(s.pillars.iter().all(|p| p.on_plate));
+    // Some of these are only reached by an arm, which the check above slices too.
+    assert!(s.tips.iter().any(|t| t.cone_mm > 0.0));
     // A tip without a pillar is only right this low, where it stands on the plate itself.
     for t in &s.tips {
         assert!(
-            t.base.z == 0.0 || s.pillars.iter().any(|p| p.top == t.base),
+            t.base.z == 0.0 || s.pillars.iter().any(|p| stands_on(p, t)),
             "{t:?}"
         );
     }
