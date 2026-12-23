@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The model at close to print resolution, for every question about whether a support touches it.
 //!
-//! [`SolidGrid`](crate::solid::SolidGrid) cells are 0.25 mm and up: fine for finding islands, far
-//! too coarse to judge a 0.3 mm tip against the surface it holds. On a slope a cell of the
-//! supported surface itself reads as something to land on, and a sheet thinner than a cell can be
-//! missed altogether. This keeps the sliced layers as runs instead of cells, so 0.05 mm pixels
-//! cost megabytes rather than gigabytes.
+//! It keeps the sliced layers as runs instead of cells, so 0.05 mm pixels cost megabytes rather
+//! than gigabytes.
 //!
-//! Built by slicing, like the grid, and for the same reason: the fill is right on meshes whose
-//! triangles are not.
+//! Built by slicing, because the fill is right on meshes whose triangles are not.
 
 use glam::{Vec2, Vec3};
 use oni_geo::PositionedModel;
@@ -94,7 +90,7 @@ impl FineSolid {
             plate_origin_mm: origin,
             mirror: Mirror::None,
             antialias: AntiAlias::None,
-            // Geometry, not an exposure: see `SolidGrid::build`.
+            // Geometry, not an exposure: the size correction is for the printed pixels.
             xy_compensation_mm: [0.0, 0.0],
         };
         let layers = for_each_index(nz, |k| {
@@ -142,6 +138,29 @@ impl FineSolid {
             by,
             blocks,
         }
+    }
+
+    /// Pixels across, pixels deep, layers.
+    pub(crate) fn dims(&self) -> (usize, usize, usize) {
+        (self.nx, self.ny, self.layers.len())
+    }
+
+    /// Side of one pixel (mm).
+    pub(crate) fn pixel(&self) -> f32 {
+        self.px
+    }
+
+    pub(crate) fn pixel_center(&self, i: usize, j: usize) -> Vec2 {
+        self.origin + (Vec2::new(i as f32, j as f32) + 0.5) * self.px
+    }
+
+    /// The solid stretches of row `j` of layer `k`: first pixel and one past the last.
+    pub(crate) fn row(&self, k: usize, j: usize) -> &[(u16, u16)] {
+        self.layers[k].row(j)
+    }
+
+    pub(crate) fn filled(&self, k: usize, i: usize, j: usize) -> bool {
+        self.layers[k].any(j, i, i)
     }
 
     /// Height of one layer (mm): how finely Z is known.
@@ -250,33 +269,6 @@ impl FineSolid {
         }
     }
 
-    /// Is `p`, on a triangle whose inward normal is `inward`, on the outside of the printed solid?
-    ///
-    /// Sculpts are often many shells pushed into each other, and the parts of a shell inside its
-    /// neighbor are not a surface of anything that prints. Neither is a face with no material
-    /// behind it.
-    pub fn is_surface(&self, p: Vec3, inward: Vec3) -> bool {
-        let slack = self.px.max(self.dz) * 1.5;
-        !self.solid_at(p - inward * slack) && self.thickness(p, inward, slack * 2.0) > 0.0
-    }
-
-    /// The underside of the solid nearest to `p` straight up or down, within `reach`.
-    pub fn underside_near(&self, p: Vec3, reach: f32) -> Option<Vec3> {
-        let k = self.layer_at(p.z)?;
-        let n = (reach / self.dz).ceil() as usize;
-        let solid = |k: usize| self.disc(p.x, p.y, k, 0.0);
-        let bottom = if solid(k) {
-            let mut b = k;
-            while b > 0 && solid(b - 1) {
-                b -= 1;
-            }
-            (k - b <= n).then_some(b)
-        } else {
-            (k + 1..=(k + n).min(self.layers.len().saturating_sub(1))).find(|&u| solid(u))
-        }?;
-        Some(Vec3::new(p.x, p.y, bottom as f32 * self.dz))
-    }
-
     /// Is the round strut from `a` (radius `ra`) to `b` (radius `rb`) clear of the model, both
     /// ends included?
     pub fn strut_clear(&self, a: Vec3, ra: f32, b: Vec3, rb: f32) -> bool {
@@ -373,28 +365,10 @@ mod tests {
     }
 
     #[test]
-    fn a_face_inside_another_shell_is_not_a_surface() {
-        let f = fine(&[
-            cube(Vec3::new(0.0, 0.0, 5.0), Vec3::splat(10.0)),
-            cube(Vec3::new(3.0, 3.0, 8.0), Vec3::splat(10.0)),
-        ]);
-        assert!(f.is_surface(Vec3::new(2.0, 2.0, 5.0), Vec3::Z));
-        // The second cube's bottom, inside the first.
-        assert!(!f.is_surface(Vec3::new(5.0, 5.0, 8.0), Vec3::Z));
-        // The same face where it sticks out of the first cube.
-        assert!(f.is_surface(Vec3::new(12.0, 12.0, 8.0), Vec3::Z));
-    }
-
-    #[test]
-    fn thickness_and_underside() {
+    fn thickness_is_measured_into_the_material() {
         let f = fine(&[cube(Vec3::new(0.0, 0.0, 5.0), Vec3::new(8.0, 8.0, 0.4))]);
         let p = Vec3::new(4.0, 4.0, 5.0);
         assert!((f.thickness(p, Vec3::Z, 2.0) - 0.4).abs() < 0.11);
         assert_eq!(f.thickness(p, -Vec3::Z, 2.0), 0.0);
-        for z in [4.8, 5.2] {
-            let u = f.underside_near(Vec3::new(4.0, 4.0, z), 0.4).unwrap();
-            assert!((u.z - 5.0).abs() < 0.11, "{u}");
-        }
-        assert!(f.underside_near(Vec3::new(4.0, 4.0, 4.0), 0.4).is_none());
     }
 }

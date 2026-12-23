@@ -2,7 +2,7 @@
 //! Automatic support generation for OniSlicer.
 //!
 //! Pipeline (per object, on its final placed orientation): **detect** where support is needed
-//! (overhang faces + slice-based islands) → **sample/thin** to discrete contact points → route
+//! (one walk up through the sliced layers, see `place`) → route
 //! pillars to the plate/model, brace, and tessellate into `supports.solids` (one closed solid per
 //! column / raft piece).
 //!
@@ -11,25 +11,21 @@
 //! our own slicer, not from any GPL/AGPL slicer source.
 
 mod brace;
-pub mod detect;
 pub mod fine;
+mod place;
 pub mod raft;
 pub mod route;
 pub mod session;
-pub mod solid;
 pub mod tessellate;
 
-pub use detect::{island_points, overhang_points};
 pub use fine::FineSolid;
 pub use session::SupportSession;
-pub use solid::SolidGrid;
 
 use glam::Vec3;
 use oni_geo::support::{
     SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportStructure,
 };
 use oni_geo::{DrainHole, Mesh, PositionedModel};
-use std::collections::{BTreeMap, HashSet};
 
 /// The OniSlicer auto-support generator.
 #[derive(Debug, Clone, Copy, Default)]
@@ -69,55 +65,6 @@ pub fn realize(structure: &SupportStructure, config: &SupportConfig) -> Vec<Mesh
         solids.extend(raft::build(&structure.pillars, raft_cfg));
     }
     solids
-}
-
-/// Thin **overhang** points to one per `spacing`-sized 3D bucket (XY cell × Z band), preferring
-/// the lowest tip in each bucket; buckets already holding a mandatory point contribute no extra
-/// overhang point. Z-banding keeps stacked overhangs in the same column independently supported
-/// (the old XY-only cells silently dropped whole tiers).
-///
-/// **Mandatory points (islands / minima) are never merged or dropped**: detection emits exactly
-/// one anchor per island, so merging two of them guarantees one feature prints detached in the
-/// vat — the worst support failure there is.
-///
-/// Output order is deterministic (mandatory points in input order, then overhang buckets in key
-/// order): the tip order feeds the solids' index contract, bracing partner choice and the project
-/// file, so a regenerate on the same input must reproduce the same structure.
-pub fn thin_points(points: Vec<SupportPoint>, spacing_mm: f32) -> Vec<SupportPoint> {
-    let s = spacing_mm.max(0.3);
-    let bucket = |p: &SupportPoint| {
-        (
-            (p.pos.x / s).floor() as i32,
-            (p.pos.y / s).floor() as i32,
-            (p.pos.z / s).floor() as i32,
-        )
-    };
-    let mut out: Vec<SupportPoint> = Vec::new();
-    let mut covered: HashSet<(i32, i32, i32)> = HashSet::new();
-    for p in &points {
-        if p.kind.is_mandatory() {
-            covered.insert(bucket(p));
-            out.push(*p);
-        }
-    }
-    let mut cells: BTreeMap<(i32, i32, i32), SupportPoint> = BTreeMap::new();
-    for p in points {
-        if p.kind.is_mandatory() {
-            continue;
-        }
-        let key = bucket(&p);
-        if covered.contains(&key) {
-            continue; // a mandatory anchor already serves this bucket
-        }
-        match cells.get(&key) {
-            Some(existing) if existing.pos.z <= p.pos.z => {}
-            _ => {
-                cells.insert(key, p);
-            }
-        }
-    }
-    out.extend(cells.into_values());
-    out
 }
 
 /// Move support contacts off drain-hole mouths so no tip prints inside a hole. Returns the kept
@@ -193,7 +140,6 @@ fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use glam::Vec3;
-    use oni_geo::support::SupportPointKind;
     use oni_geo::{Mesh, PositionedModel, Triangle};
 
     /// Axis-aligned box `[min, min+size]` with outward-facing normals (12 triangles).
@@ -240,25 +186,15 @@ mod tests {
     }
 
     #[test]
-    fn floating_slab_is_detected_by_both_signals() {
-        // A 10×10 slab floating at z=5 must be flagged by overhang faces *and* island slicing.
+    fn a_floating_slab_gets_an_anchor_and_a_grid() {
         let slab = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 0.4));
         let model = PositionedModel::new(slab);
         let cfg = SupportConfig::default();
-
-        let oh = overhang_points(&model, &cfg);
-        assert!(
-            !oh.is_empty(),
-            "overhang detection missed the floating slab"
-        );
-
-        let isl = island_points(&SolidGrid::build(&model));
-        assert!(!isl.is_empty(), "island detection missed the floating slab");
-
         let s = AutoSupportGenerator.generate(&model, &cfg).unwrap();
-        assert!(!s.points.is_empty());
-        // 10×10 area at 3mm spacing → a handful of grid points, not hundreds.
-        assert!(s.points.len() < 64, "got {} points", s.points.len());
+        let islands = s.points.iter().filter(|p| p.kind.is_mandatory()).count();
+        assert_eq!(islands, 1, "one piece, one anchor");
+        // 10 × 10 mm at 3 mm spacing.
+        assert!((9..=20).contains(&s.points.len()), "got {}", s.points.len());
     }
 
     #[test]
@@ -339,20 +275,6 @@ mod tests {
         };
         let s2 = AutoSupportGenerator.generate(&model, &off).unwrap();
         assert!(s2.bridges.is_empty(), "bracing off must mean no braces");
-    }
-
-    #[test]
-    fn thinning_collapses_clusters() {
-        let pts: Vec<SupportPoint> = (0..50)
-            .map(|i| {
-                SupportPoint::new(
-                    Vec3::new(0.01 * i as f32, 0.0, 5.0),
-                    SupportPointKind::Overhang,
-                )
-            })
-            .collect();
-        let thinned = thin_points(pts, 3.0);
-        assert_eq!(thinned.len(), 1, "all within one 3mm cell");
     }
 
     #[test]
@@ -490,47 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn thinning_prefers_islands_over_overhangs() {
-        let pts = vec![
-            SupportPoint::new(Vec3::new(0.0, 0.0, 9.0), SupportPointKind::Overhang),
-            SupportPoint::new(Vec3::new(0.1, 0.0, 9.0), SupportPointKind::Island),
-        ];
-        let thinned = thin_points(pts, 3.0);
-        assert_eq!(thinned.len(), 1);
-        assert_eq!(thinned[0].kind, SupportPointKind::Island);
-    }
-
-    #[test]
-    fn thinning_never_merges_island_anchors() {
-        // Two distinct islands inside one spacing cell: each is its feature's only anchor —
-        // merging one away means that feature prints detached.
-        let pts = vec![
-            SupportPoint::new(Vec3::new(0.5, 0.5, 5.0), SupportPointKind::Island),
-            SupportPoint::new(Vec3::new(2.0, 0.5, 5.0), SupportPointKind::Island),
-        ];
-        assert_eq!(
-            thin_points(pts, 3.0).len(),
-            2,
-            "island anchors must never merge"
-        );
-    }
-
-    #[test]
-    fn thinning_keeps_stacked_overhangs() {
-        // Same XY column, different Z tiers: both must survive (the old XY-only thinning kept
-        // exactly one point per column across all Z).
-        let pts = vec![
-            SupportPoint::new(Vec3::new(1.0, 1.0, 10.0), SupportPointKind::Overhang),
-            SupportPoint::new(Vec3::new(1.2, 1.0, 50.0), SupportPointKind::Overhang),
-        ];
-        assert_eq!(
-            thin_points(pts, 3.0).len(),
-            2,
-            "stacked tiers are separate contacts"
-        );
-    }
-
-    #[test]
     fn nearby_islands_each_get_anchored() {
         // Two 1 mm cubes floating side by side, 0.6 mm apart — well inside one 3 mm thinning
         // cell. Each is a separate island and must keep its own support.
@@ -629,11 +510,7 @@ mod tests {
             );
 
             // The band really does present angled faces — otherwise this would pass on a flat
-            // underside and prove nothing. **Thinning caps how steep they get**: it keeps the
-            // *lowest* point per bucket, and within one bucket the lowest point is also the
-            // shallowest, so a coarse spacing systematically discards the steep outer samples. This
-            // sphere tops out near 28° at 2.0 mm and steeper at 1.3 mm — worth knowing, because it
-            // means the grip recovered here is real but smaller than the 45° threshold suggests.
+            // underside and prove nothing.
             let lean =
                 |t: &oni_geo::support::SupportTip| t.normal.dot(Vec3::Z).clamp(-1.0, 1.0).acos();
             let steepest = s.tips.iter().map(lean).fold(0.0f32, f32::max);

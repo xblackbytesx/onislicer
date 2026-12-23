@@ -1245,7 +1245,7 @@ fn support_shape(
     form(ui, "support-choices", |ui| {
         preset_row(app, ui, id, c);
         ui.label("Density").on_hover_text(
-            "How close together the supports stand, whatever their shape: many light \
+            "How close together the supports stand on a flat underside, whatever their shape: many light \
              supports or a few heavy ones are both sound.",
         );
         let labels = SupportDensity::ALL.map(|d| d.label());
@@ -1332,8 +1332,9 @@ fn support_shape(
             _ => {
                 form(ui, "support-placement", |ui| {
                     ui.label("Spacing").on_hover_text(
-                        "Distance between supports on an overhang: the density as a number, to \
-                         fine-tune it. Smaller is denser.",
+                        "Distance between supports on a flat underside: the density as a number, to \
+                         fine-tune it. Smaller is denser. Slopes get fewer, and anything sticking \
+                         out less than about a third of this holds itself.",
                     );
                     ui.add(
                         egui::DragValue::new(&mut c.point_spacing_mm)

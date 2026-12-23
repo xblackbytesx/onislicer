@@ -69,33 +69,8 @@ pub fn route(solid: &FineSolid, points: &[SupportPoint], cfg: &SupportConfig) ->
     let mut pillars = Vec::new();
     let mut unsupported = Vec::new();
 
-    // A support in a hollow has only the cavity floor to stand on, whatever the setting says.
-    let in_cavity = SupportConfig {
-        allow_on_model: true,
-        ..*cfg
-    };
     for p in points {
-        let cfg = if p.internal { &in_cavity } else { cfg };
-        // Per-support radii: the point's own strength class if overridden/manually set, else the
-        // config (the global preset). Everything downstream follows the point's own radii, so one
-        // Heavy pillar among Lights is really heavier.
-        let mut radii = radii_for(p, cfg);
-        let mut landing = clean_landing(solid, p.pos, cfg, radii);
-        if landing.is_none() && p.kind.is_mandatory() {
-            let slim = radii.pillar.min(SupportStrength::Light.radii().0);
-            if slim < radii.pillar {
-                let slimmer = Radii {
-                    pillar: slim,
-                    ..radii
-                };
-                landing = clean_landing(solid, p.pos, cfg, slimmer);
-                if landing.is_some() {
-                    radii = slimmer;
-                }
-            }
-            landing = landing.or_else(|| grazing_landing(solid, p.pos, cfg, radii));
-        }
-        let Some(l) = landing else {
+        let Some((l, radii)) = landing_for(solid, p, cfg) else {
             // Couldn't reach without piercing: report it instead of planting a bad support.
             unsupported.push(*p);
             continue;
@@ -136,6 +111,44 @@ pub fn route(solid: &FineSolid, points: &[SupportPoint], cfg: &SupportConfig) ->
         bridges: Vec::new(),
         unsupported,
     }
+}
+
+/// Would [`route`] find a way to hold this point up?
+pub(crate) fn reachable(solid: &FineSolid, p: &SupportPoint, cfg: &SupportConfig) -> bool {
+    landing_for(solid, p, cfg).is_some()
+}
+
+/// Where the support for `p` stands, and the radii it is built with.
+fn landing_for(
+    solid: &FineSolid,
+    p: &SupportPoint,
+    cfg: &SupportConfig,
+) -> Option<(Landing, Radii)> {
+    // A support in a hollow has only the cavity floor to stand on, whatever the setting says.
+    let cfg = &SupportConfig {
+        allow_on_model: cfg.allow_on_model || p.internal,
+        ..*cfg
+    };
+    // Per-support radii: the point's own strength class if overridden/manually set, else the
+    // config (the global preset). Everything downstream follows the point's own radii, so one
+    // Heavy pillar among Lights is really heavier.
+    let radii = radii_for(p, cfg);
+    if let Some(l) = clean_landing(solid, p.pos, cfg, radii) {
+        return Some((l, radii));
+    }
+    if !p.kind.is_mandatory() {
+        return None;
+    }
+    let slimmer = Radii {
+        pillar: radii.pillar.min(SupportStrength::Light.radii().0),
+        ..radii
+    };
+    if slimmer.pillar < radii.pillar {
+        if let Some(l) = clean_landing(solid, p.pos, cfg, slimmer) {
+            return Some((l, slimmer));
+        }
+    }
+    grazing_landing(solid, p.pos, cfg, radii).map(|l| (l, radii))
 }
 
 /// The radii for a point: its own strength class, else the config's global values.

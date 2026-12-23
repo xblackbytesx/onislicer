@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Slice-based occupancy voxelization (robust on non-manifold / bad-normal meshes — same technique as
-//! `oni-support`'s `SolidGrid`, but a fresh grid **padded on all 6 faces** so the inner-shell
+//! `oni-support`'s `FineSolid`, but a fresh grid **padded on all 6 faces** so the inner-shell
 //! distance transform and isosurface are well defined right up to the model boundary).
 //!
 //! Cubic isotropic voxels. The grid is built in the mesh's **local** frame: the model is translated

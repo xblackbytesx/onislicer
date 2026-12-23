@@ -2,7 +2,7 @@
 //! Reusable support-generation session: voxelize + detect once, rebuild cheaply per edit.
 //!
 //! [`SupportSession::new`] does the expensive, edit-independent work for one placed model +
-//! config: `SolidGrid` voxelization, overhang + island detection, thinning. [`SupportSession::build`]
+//! config: slicing it into a `FineSolid` and choosing the contacts. [`SupportSession::build`]
 //! layers a set of [`SupportEdits`] over those detected points — removals, per-support strength
 //! overrides, manual additions — then hole-avoids, routes and tessellates the result. The app
 //! caches the session per object (keyed to placement + config), so each click in the manual-edit
@@ -13,11 +13,9 @@
 //! the object's local frame and transforms them before calling `build`.
 
 use crate::brace;
-use crate::detect::{island_points, on_surface, overhang_points};
 use crate::fine::FineSolid;
 use crate::route;
-use crate::solid::SolidGrid;
-use crate::{avoid_holes, realize, thin_points};
+use crate::{avoid_holes, place, realize};
 use glam::Vec3;
 use oni_geo::support::{
     SupportConfig, SupportEdits, SupportError, SupportPoint, SupportPointKind, SupportStructure,
@@ -25,13 +23,15 @@ use oni_geo::support::{
 use oni_geo::{DrainHole, PositionedModel};
 use oni_slice::CpuSlicer;
 
+/// How close to a generated point a removal or override marker must be to mean it: enough for a
+/// contact that shifted a little on regenerating, too little to reach another support.
+const MATCH_RADIUS_MM: f32 = 0.6;
+
 /// Cached detection state for one placed model + config; see the module docs.
 pub struct SupportSession {
-    /// Cell size of the island grid: how far an island anchor can drift between regenerations.
-    cell_mm: f32,
     solid: FineSolid,
     cfg: SupportConfig,
-    /// Detected + thinned auto contact points, **before** drain-hole avoidance (which depends on
+    /// The generated contact points, **before** drain-hole avoidance (which depends on
     /// the model's editable drain holes and therefore runs per `build`).
     auto_points: Vec<SupportPoint>,
 }
@@ -43,19 +43,12 @@ impl SupportSession {
         }
         // Every tunable bounds some loop below; a config from a damaged file must not hang us.
         let cfg = &cfg.clamped();
-        // Both are sliced rather than read off the triangles, so imperfect meshes hold up: a
-        // coarse grid to find islands, and the fine solid for everything that touches.
+        // Sliced rather than read off the triangles, so imperfect meshes hold up.
         let slicer = CpuSlicer::new(model);
-        let grid = SolidGrid::from_slicer(model, &slicer);
         let solid = FineSolid::from_slicer(model, &slicer);
         drop(slicer);
-        let mut points = overhang_points(model, cfg);
-        points.extend(island_points(&grid));
-        // Before thinning: a contact buried in the model must not win a bucket from a real one.
-        let points = on_surface(points, &solid, grid.cell());
-        let auto_points = thin_points(points, cfg.point_spacing_mm);
+        let auto_points = place::contacts(model, &solid, cfg);
         Ok(Self {
-            cell_mm: grid.cell(),
             solid,
             cfg: *cfg,
             auto_points,
@@ -65,13 +58,6 @@ impl SupportSession {
     /// The config this session detected with; a differing config means the session is stale.
     pub fn cfg(&self) -> &SupportConfig {
         &self.cfg
-    }
-
-    /// Radius within which a removal/override marker matches "its" point: wide enough to absorb
-    /// the voxel re-quantization drift between regenerations (island anchors snap to cell
-    /// centers), narrow enough that nearest-match can't wander onto a different feature's anchor.
-    fn match_radius(&self) -> f32 {
-        (1.5 * self.cell_mm).max(0.6)
     }
 
     /// Build the routed structure with `edits` applied (world frame — pass
@@ -106,7 +92,7 @@ impl SupportSession {
         }
         let (mut pts, hole_blocked) = avoid_holes(pts, drain_holes, &self.cfg);
 
-        let r_match = self.match_radius();
+        let r_match = MATCH_RADIUS_MM;
         for m in &edits.removed {
             if let Some(i) = nearest_within(&pts, *m, r_match, true) {
                 pts.remove(i);
