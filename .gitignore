@@ -6,7 +6,7 @@ target/
 **/*.rs.bk
 *.pdb
 # NOTE: Cargo.lock is intentionally committed — this workspace ships binaries
-# (oni-cli, oni-app), so a locked dependency set is desirable.
+# (oni-cli, oni-gui), so a locked dependency set is desirable.
 
 # ---- Build outputs ----
 /dist/

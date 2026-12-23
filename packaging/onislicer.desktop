@@ -4,8 +4,8 @@ Version=1.0
 Name=OniSlicer
 GenericName=MSLA Resin Slicer
 Comment=Fast MSLA resin slicer for STL/3MF models
-# `oni-app` must be on PATH, or replace with an absolute path to the binary.
-Exec=oni-app %f
+# `onislicer` must be on PATH, or replace with an absolute path to the binary.
+Exec=onislicer %F
 # Resolved from the icon theme (see `make install-desktop`, which installs
 # hicolor/256x256/apps/onislicer.png). Must match the installed icon's base name.
 Icon=onislicer
@@ -13,7 +13,7 @@ Terminal=false
 Categories=Graphics;3DGraphics;Engineering;
 Keywords=3D;print;resin;slicer;MSLA;SLA;STL;3MF;
 MimeType=model/stl;model/3mf;application/vnd.ms-package.3dmanufacturing-3dmodel+xml;
-# MUST equal the window's app_id (ViewportBuilder::with_app_id in oni-app's main()) — this is what
+# MUST equal the window's app_id (ViewportBuilder::with_app_id in oni-gui's main()) — this is what
 # lets the compositor tie the running window to this entry for its title-bar icon, name and task
 # grouping. Change one, change the other.
 StartupWMClass=onislicer

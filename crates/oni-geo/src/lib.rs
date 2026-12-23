@@ -24,9 +24,7 @@ pub use model::{
     place_on_plate, placement_frame, placement_transform, seat_drop, seated, DrainHole, Infill,
     InfillPattern, PositionedModel,
 };
-pub use orient::{
-    best_orientation, best_orientation_protecting, OrientQuality, OrientResult, ProtectedSide,
-};
+pub use orient::{best_orientation, OrientQuality, OrientResult, ProtectedSide};
 pub use primitive::Primitive;
 pub use repair::{
     analyze, analyze_with_defects, repair, DefectEdges, MeshHealth, RepairReport, WindingFaults,

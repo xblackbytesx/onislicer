@@ -118,7 +118,7 @@ fn readme_screenshots() {
         .with_pixels_per_point(PPP)
         .with_max_steps(u64::MAX)
         .wgpu()
-        .build_eframe(|cc| App::new(cc));
+        .build_eframe(|cc| App::new(cc, Vec::new()));
     let mut s = Shots { h, out };
     s.h.remove_cursor();
 

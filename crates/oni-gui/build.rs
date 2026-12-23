@@ -1,4 +1,4 @@
-//! Embeds the Windows executable resources (icon + version metadata) so `oni-app.exe` shows the
+//! Embeds the Windows executable resources (icon + version metadata) so `onislicer.exe` shows the
 //! app icon in Explorer, the taskbar and Alt-Tab — the Windows counterpart to the `.desktop` entry we
 //! install on Linux. Everywhere else this is a no-op.
 //!

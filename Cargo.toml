@@ -12,7 +12,6 @@ members = [
     "crates/oni-scene",
     "crates/oni-core",
     "crates/oni-cli",
-    "crates/oni-app",
     "crates/oni-gui",
 ]
 # Phase 3 (web / remote) crates will join here:
@@ -43,7 +42,7 @@ thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
 
-# GUI stack (oni-app only — native-only).
+# GUI stack (oni-gui only — native-only).
 # `x11` + `wayland` both on so the binary runs on either Linux session, and so the X11 backend exists
 # for the XWayland fallback — winit has NO file drag-and-drop on native Wayland (egui#1563/winit#1881),
 # so drops only work under X11/XWayland.

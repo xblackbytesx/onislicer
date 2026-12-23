@@ -17,3 +17,8 @@ oni-hollow = { workspace = true }
 oni-profiles = { workspace = true }
 glam = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+default = []
+# Support detection on all cores; same result either way.
+parallel = ["oni-support/parallel"]

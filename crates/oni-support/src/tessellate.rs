@@ -20,7 +20,7 @@ use std::collections::HashMap;
 /// (sub-pixel) and reads as round in the viewport; the old 8 printed visibly octagonal pillars.
 const SEG: usize = 24;
 /// Height of the flared foot at a plate-anchored pillar's base (mm).
-const FOOT_HEIGHT_MM: f32 = 1.0;
+pub(crate) const FOOT_HEIGHT_MM: f32 = 1.0;
 /// Ring radius at the very end of the embedded spike — effectively a point (below printer
 /// resolution) while keeping the lathe cap non-degenerate.
 const TIP_APEX_R_MM: f32 = 0.02;
@@ -194,7 +194,7 @@ fn column(pillar: Option<&Pillar>, tip: Option<&SupportTip>, cfg: &SupportConfig
 /// spike back through the cone. Lean beyond that is left alone — the sheared frustum stays a valid
 /// closed surface at any angle under 90°, and clamping would quietly reintroduce the shortfall this
 /// exists to remove.
-fn bury_dir(tip: &SupportTip, axis: Vec3) -> Vec3 {
+pub(crate) fn bury_dir(tip: &SupportTip, axis: Vec3) -> Vec3 {
     let n = tip.normal.normalize_or_zero();
     if n.length_squared() > 0.5 && n.dot(axis) > 1e-3 {
         n

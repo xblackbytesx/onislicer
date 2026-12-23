@@ -5,7 +5,7 @@
 # Strategy: cargo-zigbuild uses Zig as the cross C linker, which is the simplest
 # way to cross-compile (incl. macOS-from-Linux) from a single image.
 #
-# NOTE: building the GUI (oni-app, which pulls winit/wgpu) for macOS additionally
+# NOTE: building the GUI (oni-gui, which pulls winit/wgpu) for macOS additionally
 # needs the macOS SDK and Apple frameworks; `make build` therefore cross-compiles the
 # headless CLI for Linux/Windows and verifies the wasm gate. The GUI builds natively
 # (`make app`) or on a macOS CI runner at release time. See AGENTS.md > Build system.

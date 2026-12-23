@@ -13,3 +13,10 @@ oni-geo = { workspace = true }
 oni-slice = { workspace = true }
 oni-types = { workspace = true }
 glam = { workspace = true }
+rayon = { workspace = true, optional = true }
+
+[features]
+default = []
+# Slice the collision model on all cores. Off by default so the crate stays wasm32-clean. The
+# result is the same either way.
+parallel = ["dep:rayon"]

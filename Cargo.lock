@@ -2511,33 +2511,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "oni-app"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "eframe",
- "egui",
- "egui-phosphor",
- "egui-wgpu",
- "env_logger",
- "glam",
- "log",
- "oni-core",
- "oni-geo",
- "oni-hollow",
- "oni-profiles",
- "oni-project",
- "oni-slice",
- "oni-support",
- "oni-types",
- "rfd",
- "serde",
- "wgpu",
- "winit",
- "winresource",
-]
-
-[[package]]
 name = "oni-cli"
 version = "0.1.0"
 dependencies = [
@@ -2621,6 +2594,7 @@ dependencies = [
  "serde_json",
  "wgpu",
  "winit",
+ "winresource",
 ]
 
 [[package]]
@@ -2692,6 +2666,7 @@ dependencies = [
  "oni-geo",
  "oni-slice",
  "oni-types",
+ "rayon",
 ]
 
 [[package]]

@@ -1,9 +1,9 @@
 //! Regenerates the OniSlicer app icons from a single **resolution-independent** drawing, so every
 //! platform gets crisp artwork instead of one PNG resampled badly:
 //!
-//! * `crates/oni-app/assets/icon.png`  — 256×256, embedded in the binary + installed for Linux/XDG
-//! * `crates/oni-app/assets/icon.ico`  — multi-size, embedded into the Windows `.exe` by `build.rs`
-//! * `crates/oni-app/assets/icon.icns` — multi-size, used by the macOS `.app` bundle
+//! * `crates/oni-gui/assets/icon.png`  — 256×256, embedded in the binary + installed for Linux/XDG
+//! * `crates/oni-gui/assets/icon.ico`  — multi-size, embedded into the Windows `.exe` by `build.rs`
+//! * `crates/oni-gui/assets/icon.icns` — multi-size, used by the macOS `.app` bundle
 //!
 //! Run via `make icons` (this crate is excluded from the workspace, so it never affects normal builds).
 //! The artwork is a deliberate placeholder — a sliced/layered model on a build plate in the app's amber
@@ -202,7 +202,7 @@ fn main() {
     let root = args
         .get(1)
         .cloned()
-        .unwrap_or_else(|| "crates/oni-app/assets".to_string());
+        .unwrap_or_else(|| "crates/oni-gui/assets".to_string());
     let dir = Path::new(&root);
     std::fs::create_dir_all(dir).expect("assets dir");
 

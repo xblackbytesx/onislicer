@@ -930,19 +930,6 @@ impl ProfileRegistry {
         self.bottles.get(short_name)
     }
 
-    /// Export a single resin profile as TOML (mirrors [`Self::export_printer`]).
-    pub fn export_resin(&self, id: &str) -> Result<String, ProfileError> {
-        let resin = self
-            .resin(id)
-            .ok_or_else(|| ProfileError::NotFound(id.to_string()))?
-            .clone();
-        let file = ProfileFile {
-            resins: vec![resin],
-            ..Default::default()
-        };
-        toml::to_string_pretty(&file).map_err(|e| ProfileError::Serialize(e.to_string()))
-    }
-
     pub fn printer(&self, id: &str) -> Option<&PrinterProfile> {
         self.printers.get(id)
     }
@@ -986,16 +973,6 @@ impl ProfileRegistry {
         }
         resins.sort_by(|a, b| (&a.vendor, &a.name).cmp(&(&b.vendor, &b.name)));
         resins
-    }
-
-    /// Whether `resin` should appear for `printer_id`: a generic resin (`tuned_for` is `None`), an exact
-    /// match, or a **dangling** reference to a printer that no longer exists (treated as generic so the
-    /// resin is never permanently hidden). This is a soft picker filter, not a slice constraint.
-    pub fn resin_targets_printer(&self, resin: &ResinProfile, printer_id: &str) -> bool {
-        match &resin.tuned_for {
-            None => true,
-            Some(t) => t.0 == printer_id || self.printer(&t.0).is_none(),
-        }
     }
 
     /// Resolve a matched print profile and its referenced printer + resin, validating the links.
@@ -1612,15 +1589,12 @@ mod tests {
             tuned.tuned_for.as_ref().map(|p| p.0.as_str()),
             Some("elegoo/saturn-4-ultra-16k")
         );
-        // A printer-tuned resin shows in the picker for its printer, hidden for a different one.
-        assert!(reg.resin_targets_printer(tuned, "elegoo/saturn-4-ultra-16k"));
-        assert!(!reg.resin_targets_printer(tuned, "elegoo/mars-5-ultra"));
         // Its `tuned_for` must point at a printer that actually exists (no dangling tune target).
         let target = &tuned.tuned_for.as_ref().unwrap().0;
         assert!(reg.printer(target).is_some(), "tuned_for target must exist");
-        // Generic resins still show for that printer alongside the tuned one.
+        // The untuned bottle stays generic.
         let generic = reg.resin("elegoo/standard-grey").unwrap();
-        assert!(reg.resin_targets_printer(generic, "elegoo/saturn-4-ultra-16k"));
+        assert!(generic.tuned_for.is_none());
     }
 
     #[test]
@@ -1709,37 +1683,6 @@ base = { layer_height_um = 50, exposure = { normal_s = 2.5, bottom_s = 30.0 }, l
         assert_eq!(
             r.tuned_for.as_ref().map(|p| p.0.as_str()),
             Some("elegoo/saturn-4-ultra")
-        );
-    }
-
-    #[test]
-    fn resin_targets_printer_filter() {
-        let reg = ProfileRegistry::with_bundled();
-        let printer = reg.printers().next().unwrap().meta.id.0.clone();
-
-        let mut generic = reg.resins().next().unwrap().clone();
-        generic.tuned_for = None;
-        assert!(
-            reg.resin_targets_printer(&generic, &printer),
-            "generic matches any printer"
-        );
-
-        let mut exact = generic.clone();
-        exact.tuned_for = Some(ProfileId(printer.clone()));
-        assert!(
-            reg.resin_targets_printer(&exact, &printer),
-            "exact id matches"
-        );
-        assert!(
-            !reg.resin_targets_printer(&exact, "elegoo/some-other-printer"),
-            "a real-but-different printer does not match"
-        );
-
-        let mut dangling = generic.clone();
-        dangling.tuned_for = Some(ProfileId("elegoo/deleted-printer".to_string()));
-        assert!(
-            reg.resin_targets_printer(&dangling, &printer),
-            "dangling reference falls back to generic"
         );
     }
 }

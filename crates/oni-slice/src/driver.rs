@@ -56,18 +56,6 @@ pub struct SliceSummary {
 }
 
 impl SliceSummary {
-    /// One-line summary for a status bar.
-    pub fn status_line(&self) -> String {
-        format!(
-            "{} layers ({} tris) in {:.1}s — compute {:.1}s · encode {:.1}s",
-            self.layer_count,
-            human_count(self.triangles),
-            secs(self.total_ns),
-            secs(self.compute_ns),
-            secs(self.encode_ns),
-        )
-    }
-
     /// Multi-line breakdown for a terminal.
     pub fn report(&self) -> String {
         let (scan, raster) = (self.tri_scan_ns, self.raster_ns);

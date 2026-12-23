@@ -58,18 +58,6 @@ pub struct OrientResult {
     pub overhang_area_unprotected: f32,
 }
 
-/// Find the orientation minimizing supported overhang area. `overhang_deg` is the same angle the
-/// support generator uses; `current_euler_deg` is the object's present rotation (so `before` is
-/// measured against what the user sees). `None` for an empty/degenerate mesh.
-pub fn best_orientation(
-    mesh: &Mesh,
-    overhang_deg: f32,
-    current_euler_deg: [f32; 3],
-    quality: OrientQuality,
-) -> Option<OrientResult> {
-    best_orientation_protecting(mesh, overhang_deg, current_euler_deg, quality, None)
-}
-
 /// The side of a model that should come out clean: its cosmetic side, which supports would scar.
 ///
 /// Nothing in a mesh says which side that is, so the user points at it. Every face looking
@@ -104,11 +92,15 @@ impl ProtectedSide {
     }
 }
 
-/// [`best_orientation`] with a side to keep clean. Supported area on the protected side counts
+/// Find the orientation minimizing supported overhang area. `overhang_deg` is the same angle the
+/// support generator uses; `current_euler_deg` is the object's present rotation (so `before` is
+/// measured against what the user sees). `None` for an empty/degenerate mesh.
+///
+/// `protect` is a side to keep clean. Supported area on it counts
 /// [`ProtectedSide::WEIGHT`] times: a strong preference, not a rule, because some models have no
 /// orientation that clears the side entirely, and then the one with the least there is wanted.
 /// The result says what the protection cost in supported area overall.
-pub fn best_orientation_protecting(
+pub fn best_orientation(
     mesh: &Mesh,
     overhang_deg: f32,
     current_euler_deg: [f32; 3],
@@ -119,7 +111,7 @@ pub fn best_orientation_protecting(
     // What the plain search reaches, to measure the protection against.
     let unprotected = match protect {
         Some(_) => Some(
-            best_orientation_protecting(mesh, overhang_deg, current_euler_deg, quality, None)?
+            best_orientation(mesh, overhang_deg, current_euler_deg, quality, None)?
                 .overhang_area_after,
         ),
         None => None,
@@ -346,7 +338,8 @@ mod tests {
     fn orientation_reduces_overhang_area() {
         let m = slab();
         // Start tilted 30° so a big face is a shallow overhang.
-        let r = best_orientation(&m, 45.0, [30.0, 20.0, 0.0], OrientQuality::Balanced).unwrap();
+        let r =
+            best_orientation(&m, 45.0, [30.0, 20.0, 0.0], OrientQuality::Balanced, None).unwrap();
         assert!(
             r.overhang_area_after <= r.overhang_area_before + 1e-3,
             "auto-orient must not increase overhang area: {} -> {}",
@@ -360,7 +353,8 @@ mod tests {
         // The global minimum overhang for a box is one whole face flat-down (one 400 mm² face in
         // the down cone). The search should land at (or below) that.
         let m = slab();
-        let r = best_orientation(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Thorough).unwrap();
+        let r =
+            best_orientation(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Thorough, None).unwrap();
         // A 20×20 face = 400 mm². Flat-down puts exactly one such face in the cone.
         assert!(
             r.overhang_area_after <= 400.5,
@@ -385,8 +379,7 @@ mod tests {
             } else {
                 [0.0; 3]
             };
-            let r = best_orientation_protecting(&m, 45.0, start, OrientQuality::Balanced, protect)
-                .unwrap();
+            let r = best_orientation(&m, 45.0, start, OrientQuality::Balanced, protect).unwrap();
             assert!((r.protected_area_before - 400.0).abs() < 1.0, "{r:?}");
             assert!(r.protected_area_after < 1.0, "{r:?}");
             let rot = Quat::from_euler(
@@ -407,10 +400,10 @@ mod tests {
             );
         }
         // With nothing protected the result is what it always was.
-        let plain = best_orientation(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Balanced).unwrap();
+        let plain =
+            best_orientation(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Balanced, None).unwrap();
         let none =
-            best_orientation_protecting(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Balanced, None)
-                .unwrap();
+            best_orientation(&m, 45.0, [37.0, 12.0, 5.0], OrientQuality::Balanced, None).unwrap();
         assert_eq!(plain.euler_deg, none.euler_deg);
     }
 
@@ -434,15 +427,14 @@ mod tests {
             Triangle::new(c, d, top),
             Triangle::new(d, a, top),
         ]);
-        let plain = best_orientation(&m, 45.0, [0.0; 3], OrientQuality::Balanced).unwrap();
+        let plain = best_orientation(&m, 45.0, [0.0; 3], OrientQuality::Balanced, None).unwrap();
         assert_eq!(plain.overhang_area_unprotected, plain.overhang_area_after);
         assert_eq!(plain.protected_area_after, 0.0);
         let protect = Some(ProtectedSide {
             dir: Vec3::NEG_Z,
             reach_deg: 30.0,
         });
-        let r = best_orientation_protecting(&m, 45.0, [0.0; 3], OrientQuality::Balanced, protect)
-            .unwrap();
+        let r = best_orientation(&m, 45.0, [0.0; 3], OrientQuality::Balanced, protect).unwrap();
         assert!(r.protected_area_after < 1.0, "{r:?}");
         assert!((r.overhang_area_unprotected - plain.overhang_area_after).abs() < 1e-3);
         // A direction that is none is no protection at all.
@@ -450,14 +442,15 @@ mod tests {
             dir: Vec3::ZERO,
             reach_deg: 60.0,
         });
-        let z =
-            best_orientation_protecting(&m, 45.0, [0.0; 3], OrientQuality::Balanced, none).unwrap();
+        let z = best_orientation(&m, 45.0, [0.0; 3], OrientQuality::Balanced, none).unwrap();
         assert_eq!(z.overhang_area_after, plain.overhang_area_after);
     }
 
     #[test]
     fn empty_mesh_is_none() {
-        assert!(best_orientation(&Mesh::default(), 45.0, [0.0; 3], OrientQuality::Fast).is_none());
+        assert!(
+            best_orientation(&Mesh::default(), 45.0, [0.0; 3], OrientQuality::Fast, None).is_none()
+        );
     }
 
     #[test]

@@ -6,14 +6,21 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "OniSlicer desktop application, rebuilt on oni-scene. Replaces oni-app once it reaches parity."
+description = "OniSlicer native desktop application (egui/eframe), on oni-scene."
 
 [[bin]]
 name = "onislicer"
 path = "src/main.rs"
 
+# Embeds the icon + version info into the Windows .exe (see build.rs). Kept an unconditional
+# build-dependency on purpose: `[target.'cfg(windows)'.build-dependencies]` resolves against the
+# **host**, so it would be skipped exactly when cross-compiling Linux -> Windows. The crate is tiny and
+# build.rs no-ops unless CARGO_CFG_TARGET_OS is windows.
+[build-dependencies]
+winresource = "0.1"
+
 [dependencies]
-oni-scene = { workspace = true }
+oni-scene = { workspace = true, features = ["parallel"] }
 oni-core = { workspace = true, features = ["parallel"] }
 oni-project = { workspace = true }
 oni-geo = { workspace = true }

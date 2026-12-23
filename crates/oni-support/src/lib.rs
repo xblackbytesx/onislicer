@@ -12,6 +12,7 @@
 
 mod brace;
 pub mod detect;
+pub mod fine;
 pub mod raft;
 pub mod route;
 pub mod session;
@@ -19,6 +20,7 @@ pub mod solid;
 pub mod tessellate;
 
 pub use detect::{island_points, overhang_points};
+pub use fine::FineSolid;
 pub use session::SupportSession;
 pub use solid::SolidGrid;
 

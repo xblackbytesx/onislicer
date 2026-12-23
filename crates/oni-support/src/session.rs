@@ -13,7 +13,8 @@
 //! the object's local frame and transforms them before calling `build`.
 
 use crate::brace;
-use crate::detect::{island_points, overhang_points};
+use crate::detect::{island_points, on_surface, overhang_points};
+use crate::fine::FineSolid;
 use crate::route;
 use crate::solid::SolidGrid;
 use crate::{avoid_holes, realize, thin_points};
@@ -22,10 +23,13 @@ use oni_geo::support::{
     SupportConfig, SupportEdits, SupportError, SupportPoint, SupportPointKind, SupportStructure,
 };
 use oni_geo::{DrainHole, PositionedModel};
+use oni_slice::CpuSlicer;
 
 /// Cached detection state for one placed model + config; see the module docs.
 pub struct SupportSession {
-    grid: SolidGrid,
+    /// Cell size of the island grid: how far an island anchor can drift between regenerations.
+    cell_mm: f32,
+    solid: FineSolid,
     cfg: SupportConfig,
     /// Detected + thinned auto contact points, **before** drain-hole avoidance (which depends on
     /// the model's editable drain holes and therefore runs per `build`).
@@ -39,14 +43,20 @@ impl SupportSession {
         }
         // Every tunable bounds some loop below; a config from a damaged file must not hang us.
         let cfg = &cfg.clamped();
-        // Voxelize once: islands + all routing collision queries run against this (robust on
-        // imperfect meshes), so nothing slips through the model.
-        let grid = SolidGrid::build(model);
+        // Both are sliced rather than read off the triangles, so imperfect meshes hold up: a
+        // coarse grid to find islands, and the fine solid for everything that touches.
+        let slicer = CpuSlicer::new(model);
+        let grid = SolidGrid::from_slicer(model, &slicer);
+        let solid = FineSolid::from_slicer(model, &slicer);
+        drop(slicer);
         let mut points = overhang_points(model, cfg);
         points.extend(island_points(&grid));
+        // Before thinning: a contact buried in the model must not win a bucket from a real one.
+        let points = on_surface(points, &solid, grid.cell());
         let auto_points = thin_points(points, cfg.point_spacing_mm);
         Ok(Self {
-            grid,
+            cell_mm: grid.cell(),
+            solid,
             cfg: *cfg,
             auto_points,
         })
@@ -61,7 +71,7 @@ impl SupportSession {
     /// the voxel re-quantization drift between regenerations (island anchors snap to cell
     /// centers), narrow enough that nearest-match can't wander onto a different feature's anchor.
     fn match_radius(&self) -> f32 {
-        (1.5 * self.grid.cell()).max(0.6)
+        (1.5 * self.cell_mm).max(0.6)
     }
 
     /// Build the routed structure with `edits` applied (world frame — pass
@@ -112,11 +122,11 @@ impl SupportSession {
             }
         }
 
-        let mut routed = route::route(&self.grid, &pts, &self.cfg);
+        let mut routed = route::route(&self.solid, &pts, &self.cfg);
         // Bracing is always-live: this seam is the one funnel for Generate, transform regen,
         // project load AND every manual-edit click, so braces re-knit with each change and are
         // never stale (deliberately no separate "create bracings" action).
-        routed.bridges = brace::brace(&self.grid, &routed.pillars, &self.cfg);
+        routed.bridges = brace::brace(&self.solid, &routed.pillars, &self.cfg);
         routed.unsupported.extend(hole_blocked);
         let mut structure = SupportStructure {
             points: pts,
@@ -256,6 +266,26 @@ mod tests {
                 .any(|p| p.kind == SupportPointKind::Manual),
             "manual point persisted in the resolved set"
         );
+    }
+
+    #[test]
+    fn a_support_placed_on_a_vertical_wall_leans_in_from_beside_it() {
+        // Straight down from a wall is the wall itself, so the column has to stand clear of it.
+        let model = PositionedModel::new(box_mesh(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)));
+        let s = SupportSession::new(&model, &SupportConfig::default()).unwrap();
+        let edits = SupportEdits {
+            added: vec![ManualSupport {
+                pos: Vec3::new(10.0, 5.0, 12.0),
+                strength: None,
+                depth_mm: None,
+            }],
+            ..Default::default()
+        };
+        let built = s.build(&edits, &[]);
+        assert!(built.unsupported.is_empty());
+        assert_eq!(built.pillars.len(), 1);
+        let p = &built.pillars[0];
+        assert!(p.on_plate && p.base.x - p.radius_mm > 10.0, "{p:?}");
     }
 
     #[test]

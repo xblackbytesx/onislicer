@@ -589,7 +589,8 @@ fn a_manual_edit_reuses_the_detection_session() {
 
     let edits = SupportEdits {
         added: vec![ManualSupport {
-            pos: Vec3::new(9.0, 0.0, 0.0),
+            // On the surface, where a click lands: low on the side of the ball.
+            pos: Vec3::new(0.866, 0.0, -0.5) * 10.0,
             strength: None,
             depth_mm: None,
         }],

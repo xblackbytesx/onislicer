@@ -6,6 +6,8 @@
 //! 2. **Islands** — connected components in the occupancy grid with nothing supporting them from
 //!    below (the robust catch-all for mid-air features and spike tips).
 
+use crate::fine::{for_each_index, FineSolid};
+use crate::route::{surface_below, MIN_GAP_MM};
 use crate::solid::SolidGrid;
 use glam::{Vec2, Vec3};
 use oni_geo::support::{SupportConfig, SupportPoint, SupportPointKind};
@@ -189,6 +191,50 @@ pub fn island_points(grid: &SolidGrid) -> Vec<SupportPoint> {
         grounded = dilate3x3(&new_grounded, nx, ny);
     }
     pts
+}
+
+/// Keep the contacts that are on the printed surface, with island anchors moved onto it.
+///
+/// An overhang sample knows its exact face, so it is kept or dropped as it stands (see
+/// [`FineSolid::is_surface`]). One a hair above other model surface goes too: no support fits in
+/// a crease, there is nowhere for the face to sag to, and left in it could take the bucket of a
+/// neighbor that does need holding up. An island anchor is the middle of a grid cell, up to a cell away
+/// from the feature it is for; it moves to the underside of that feature, or stays put when none
+/// is found, because an island must never lose its only anchor.
+pub(crate) fn on_surface(
+    points: Vec<SupportPoint>,
+    solid: &FineSolid,
+    cell: f32,
+) -> Vec<SupportPoint> {
+    for_each_index(points.len(), |i| {
+        let p = points[i];
+        if p.kind.is_mandatory() {
+            return Some(SupportPoint {
+                pos: nearest_underside(solid, p.pos, cell).unwrap_or(p.pos),
+                ..p
+            });
+        }
+        let crease = || surface_below(solid, p.pos).is_some_and(|z| p.pos.z - z < MIN_GAP_MM);
+        (solid.is_surface(p.pos, p.normal) && !crease()).then_some(p)
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The underside closest to an island anchor: straight up or down first, then around it within a
+/// cell.
+fn nearest_underside(solid: &FineSolid, p: Vec3, cell: f32) -> Option<Vec3> {
+    let reach = 1.5 * cell;
+    let around = [0.25, 0.5, 0.75, 1.0].into_iter().flat_map(|share| {
+        (0..8).map(move |d| {
+            let (sin, cos) = (std::f32::consts::TAU * d as f32 / 8.0).sin_cos();
+            Vec3::new(cos, sin, 0.0) * share * cell
+        })
+    });
+    std::iter::once(Vec3::ZERO)
+        .chain(around)
+        .find_map(|d| solid.underside_near(p + d, reach))
 }
 
 #[cfg(test)]

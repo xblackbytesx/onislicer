@@ -39,7 +39,7 @@ fn move_drag_frame_cost() {
     let mut h = Harness::builder()
         .with_size([1600.0, 1000.0])
         .with_max_steps(u64::MAX)
-        .build_eframe(|cc| App::new(cc));
+        .build_eframe(|cc| App::new(cc, Vec::new()));
     {
         let app = h.state_mut();
         app.prefs.auto_check = false;

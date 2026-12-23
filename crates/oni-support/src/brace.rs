@@ -12,8 +12,7 @@
 //! Deterministic (no RNG): same pillars + config → identical braces, so persisted projects
 //! regenerate exactly.
 
-use crate::route::segment_clear_tapered;
-use crate::solid::SolidGrid;
+use crate::fine::FineSolid;
 use glam::Vec3;
 use oni_geo::support::{Bridge, Pillar, SupportConfig};
 use std::collections::HashSet;
@@ -31,7 +30,7 @@ const MAX_PARTNERS: usize = 2;
 /// `bracing.max_unbraced_height_mm` (stubby pairs don't need bracing). The shared overlap is split
 /// into bands no taller than that height, with two opposing diagonals (an X) per band; every strut
 /// is collision-checked against the model and dropped individually if it would cut through.
-pub(crate) fn brace(grid: &SolidGrid, pillars: &[Pillar], cfg: &SupportConfig) -> Vec<Bridge> {
+pub(crate) fn brace(solid: &FineSolid, pillars: &[Pillar], cfg: &SupportConfig) -> Vec<Bridge> {
     let b = &cfg.bracing;
     if !b.enabled || pillars.len() < 2 {
         return Vec::new();
@@ -94,7 +93,7 @@ pub(crate) fn brace(grid: &SolidGrid, pillars: &[Pillar], cfg: &SupportConfig) -
         for k in 0..bands {
             let (z0, z1) = (lo + step * k as f32, lo + step * (k + 1) as f32);
             for (pa, pb) in [(at(a, z0), at(c, z1)), (at(a, z1), at(c, z0))] {
-                if segment_clear_tapered(grid, pa, r, pb, r) {
+                if solid.strut_clear(pa, r, pb, r) {
                     out.push(Bridge {
                         a: pa,
                         b: pb,
@@ -146,9 +145,9 @@ mod tests {
         Mesh::new(t)
     }
 
-    /// A grid whose solid matter sits far from the pillars under test, so struts are clear.
-    fn empty_grid() -> SolidGrid {
-        SolidGrid::build(&PositionedModel::new(box_mesh(
+    /// A model whose solid matter sits far from the pillars under test, so struts are clear.
+    fn empty_solid() -> FineSolid {
+        FineSolid::build(&PositionedModel::new(box_mesh(
             Vec3::new(100.0, 100.0, 0.0),
             Vec3::new(2.0, 2.0, 2.0),
         )))
@@ -166,10 +165,10 @@ mod tests {
 
     #[test]
     fn tall_adjacent_pillars_get_x_braced() {
-        let grid = empty_grid();
+        let solid = empty_solid();
         let pillars = [pillar(0.0, 0.0, 30.0), pillar(4.0, 0.0, 30.0)];
         let cfg = SupportConfig::default();
-        let braces = brace(&grid, &pillars, &cfg);
+        let braces = brace(&solid, &pillars, &cfg);
         // 28 mm window / 3 mm interval → 10 bands × 2 opposing diagonals.
         assert_eq!(braces.len(), 20, "{braces:?}");
         for br in &braces {
@@ -182,17 +181,17 @@ mod tests {
             assert!((br.radius_mm - 0.35).abs() < 1e-6, "{br:?}");
         }
         // Determinism: an identical run reproduces the same braces bit-for-bit.
-        let again = brace(&grid, &pillars, &cfg);
+        let again = brace(&solid, &pillars, &cfg);
         assert_eq!(braces, again);
     }
 
     #[test]
     fn span_and_height_gates() {
-        let grid = empty_grid();
+        let solid = empty_solid();
         let cfg = SupportConfig::default();
         // Too far apart (default max span 5 mm).
         assert!(brace(
-            &grid,
+            &solid,
             &[pillar(0.0, 0.0, 30.0), pillar(20.0, 0.0, 30.0)],
             &cfg
         )
@@ -202,7 +201,7 @@ mod tests {
         let mut wide = SupportConfig::default();
         wide.bracing.max_unbraced_height_mm = 15.0;
         assert!(brace(
-            &grid,
+            &solid,
             &[pillar(0.0, 0.0, 8.0), pillar(4.0, 0.0, 8.0)],
             &wide
         )
@@ -211,7 +210,7 @@ mod tests {
         let mut off = SupportConfig::default();
         off.bracing.enabled = false;
         assert!(brace(
-            &grid,
+            &solid,
             &[pillar(0.0, 0.0, 30.0), pillar(4.0, 0.0, 30.0)],
             &off
         )
@@ -222,7 +221,7 @@ mod tests {
     fn struts_through_the_model_are_dropped() {
         // A tall thin wall standing between the two pillars: every X-strut would cut through it,
         // so the pair yields no braces — but the same pillars with the wall far away brace fully.
-        let wall = SolidGrid::build(&PositionedModel::new(box_mesh(
+        let wall = FineSolid::build(&PositionedModel::new(box_mesh(
             Vec3::new(1.8, -5.0, 0.0),
             Vec3::new(0.4, 10.0, 40.0),
         )));
@@ -233,7 +232,7 @@ mod tests {
             blocked.is_empty(),
             "wall must block the struts: {blocked:?}"
         );
-        assert_eq!(brace(&empty_grid(), &pillars, &cfg).len(), 20);
+        assert_eq!(brace(&empty_solid(), &pillars, &cfg).len(), 20);
     }
 
     #[test]
@@ -241,14 +240,14 @@ mod tests {
         // Four tall pillars on a 3 mm square: every pair qualifies (sides 3 mm, diagonals 4.24 mm
         // — all ≤ the 5 mm span limit), but each pillar keeps only its 2 nearest partners (its two
         // sides), so the diagonals are dropped by both endpoints: 4 side pairs, not 6.
-        let grid = empty_grid();
+        let solid = empty_solid();
         let pillars = [
             pillar(0.0, 0.0, 30.0),
             pillar(3.0, 0.0, 30.0),
             pillar(0.0, 3.0, 30.0),
             pillar(3.0, 3.0, 30.0),
         ];
-        let braces = brace(&grid, &pillars, &SupportConfig::default());
+        let braces = brace(&solid, &pillars, &SupportConfig::default());
         // 4 side pairs × (10 bands × 2 opposing diagonals) = 80 struts.
         assert_eq!(braces.len(), 4 * 20, "{}", braces.len());
     }

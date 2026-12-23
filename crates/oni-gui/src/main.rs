@@ -32,26 +32,33 @@ const APP_ID: &str = "onislicer";
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
+    // Files to open, from a file manager or the command line. Absolute, because a project's path
+    // is remembered.
+    let files: Vec<std::path::PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into()))
+        .collect();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id(APP_ID)
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([960.0, 600.0]);
-    let icon = include_bytes!("../../oni-app/assets/icon.png");
+    let icon = include_bytes!("../assets/icon.png");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(icon.as_slice()) {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport,
-        // Its own state file: the old app keeps its settings under `app.ron` in the same folder,
-        // in a format this one does not read.
+        // Pinned to the app name: eframe would take the folder from the app id, which on macOS is
+        // a different one. `app.ron` in the same folder is the retired first app's, which this one
+        // does not read.
         persistence_path: eframe::storage_dir(APP_NAME).map(|d| d.join("studio.ron")),
         ..Default::default()
     };
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(cc, files)))),
     )
 }

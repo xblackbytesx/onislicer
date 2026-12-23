@@ -214,7 +214,7 @@ impl Work {
                     id: w.id,
                     mesh_stamp: w.mesh_stamp,
                     placement: w.placement,
-                    result: oni_geo::best_orientation_protecting(
+                    result: oni_geo::best_orientation(
                         mesh,
                         w.overhang_angle_deg,
                         w.placement.rot_deg,

@@ -70,12 +70,6 @@ impl SliceParams {
             (p.y - self.plate_origin_mm.y) / my,
         )
     }
-
-    /// Physical build area in millimeters `(x, y)`.
-    pub fn build_size_mm(&self) -> (f32, f32) {
-        let (mx, my) = self.pixel_mm();
-        (self.resolution.x as f32 * mx, self.resolution.y as f32 * my)
-    }
 }
 
 /// One rasterized layer.

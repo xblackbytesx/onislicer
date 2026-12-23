@@ -445,7 +445,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         crate::theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let renderer = cc.wgpu_render_state.as_ref().map(|rs| {
@@ -497,12 +497,29 @@ impl App {
             app.run(Act::SetPrefs(prefs), 0.0);
         }
         match app.recent.first().cloned() {
+            // Files to open come before what was open last.
+            _ if !files.is_empty() => app.open_given(files),
             Some(path) if app.prefs.reopen_last => app.open_project(path),
             Some(path) if app.prefs.offer_last => app.resume_offer = Some(path),
             _ => {}
         }
         app.frame_plate();
         app
+    }
+
+    /// Open the files the app was started with ("Open with" in a file manager, or the command
+    /// line): the first project, then every model onto its plate. Models wait for the project.
+    fn open_given(&mut self, files: Vec<PathBuf>) {
+        let (projects, models): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("onislicer"))
+        });
+        if let Some(project) = projects.into_iter().next() {
+            self.open_project(project);
+        }
+        for model in models {
+            self.add_model_file(&model);
+        }
     }
 
     /// The app without a window: everything but the egui context and the saved session.
@@ -3204,6 +3221,49 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Started with files: the project is opened and the models are added to it, whatever the
+    /// order they were given in.
+    #[test]
+    fn files_given_at_startup_are_opened() {
+        let dir = std::env::temp_dir().join(format!("oni-given-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("plate.OniSlicer");
+        let model = dir.join("part.STL");
+        let mut app = with_job();
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        app.save_project(project.clone());
+        land_files(&mut app);
+        let mut stl = b"solid t\n".to_vec();
+        for t in &Primitive::Cube.build(10.0).triangles {
+            stl.extend_from_slice(b"facet normal 0 0 0\nouter loop\n");
+            for v in t.vertices {
+                stl.extend_from_slice(format!("vertex {} {} {}\n", v.x, v.y, v.z).as_bytes());
+            }
+            stl.extend_from_slice(b"endloop\nendfacet\n");
+        }
+        stl.extend_from_slice(b"endsolid t\n");
+        std::fs::write(&model, stl).unwrap();
+
+        let mut app = self::app();
+        app.open_given(vec![model.clone(), project.clone()]);
+        land_files(&mut app);
+        assert_eq!(app.editor.scene().objects().len(), 2, "{}", app.status);
+        assert_eq!(app.project_path.as_ref(), Some(&project));
+        assert!(app.editor.has_unsaved_changes(), "the model is new to it");
+
+        // A file that is not there says so and leaves the app usable.
+        let mut app = self::app();
+        app.open_given(vec![dir.join("gone.stl")]);
+        land_files(&mut app);
+        assert!(app.editor.scene().objects().is_empty());
+        assert!(app.status.contains("gone.stl"), "{}", app.status);
+        for f in [&project, &model] {
+            std::fs::remove_file(f).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     /// A slice whose thread died ends as a failed slice, so the next one can start.
     #[test]
     fn a_slice_that_dies_does_not_block_the_next() {
@@ -3234,7 +3294,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder()
             .with_size([1400.0, 900.0])
             .with_max_steps(u64::MAX)
-            .build_eframe(|cc| App::new(cc));
+            .build_eframe(|cc| App::new(cc, Vec::new()));
         h.state_mut().editor.set_auto_check(false);
         h.state_mut().prefs.auto_check = false;
         h.state_mut().acts.push(Act::AddPrimitive(Primitive::Cube));
