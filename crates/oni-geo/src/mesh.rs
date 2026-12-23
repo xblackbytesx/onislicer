@@ -142,7 +142,7 @@ impl Mesh {
             .as_ref()
     }
 
-    /// Whether every pair of neighbouring faces agrees on which side is outside (no flipped
+    /// Whether every pair of neighboring faces agrees on which side is outside (no flipped
     /// faces). Computed on first use and cached.
     ///
     /// A consistently wound mesh is filled by **winding number**, so shells that overlap or sit
@@ -183,7 +183,7 @@ impl Mesh {
     pub fn transformed(&self, m: &Mat4) -> Mesh {
         Mesh {
             triangles: self.triangles.iter().map(|t| t.transformed(m)).collect(),
-            // An affine map keeps neighbours agreeing (a mirror flips every face together).
+            // An affine map keeps neighbors agreeing (a mirror flips every face together).
             wound: self.wound.clone(),
             // Shells and their orientation relative to each other survive it too.
             faults: self.faults.clone(),

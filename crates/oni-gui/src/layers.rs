@@ -19,8 +19,8 @@ use oni_slice::{LayerBitmap, MultiSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, Mirror, Resolution};
 use std::sync::Arc;
 
-/// Printer pixels sliced beyond the visible window at native resolution, so X/Y compensation
-/// near the edge of the window sees its real neighbours.
+/// Printer pixels sliced beyond the visible window at native resolution, on top of the reach of
+/// the X/Y compensation ([`compensation_px`]).
 const NATIVE_PAD_PX: u32 = 8;
 /// Screen points a printer pixel must cover before the pixel grid is drawn.
 const GRID_FROM_PT: f32 = 7.0;
@@ -40,20 +40,22 @@ pub struct Window {
 }
 
 impl Window {
-    /// The window for a view centred on `center_mm` that shows `mm_per_px` millimetres per
-    /// screen pixel on a screen area of `screen_px`. `pitch_mm` is the printer's pixel pitch.
+    /// The window for a view centered on `center_mm` that shows `mm_per_px` millimeters per
+    /// screen pixel on a screen area of `screen_px`. `pitch_mm` is the printer's pixel pitch and
+    /// `reach_px` how far its compensation looks ([`compensation_px`]).
     pub fn new(
         center_mm: Vec2,
         mm_per_px: f32,
         screen_px: (u32, u32),
         pitch_mm: Vec2,
+        reach_px: f32,
         max_side: u32,
     ) -> Self {
         let extent = Vec2::new(screen_px.0 as f32, screen_px.1 as f32) * mm_per_px;
         let lo = center_mm - extent * 0.5;
         if mm_per_px <= pitch_mm.min_element() {
             // Whole printer pixels, on the panel's grid (which starts at the plate's corner).
-            let pad = NATIVE_PAD_PX as f32;
+            let pad = NATIVE_PAD_PX as f32 + reach_px;
             let first = (lo / pitch_mm).floor() - Vec2::splat(pad);
             let count = (extent / pitch_mm).ceil() + Vec2::splat(2.0 * pad + 1.0);
             Self {
@@ -157,7 +159,7 @@ struct Shown {
 /// State of the layer view.
 pub struct LayerView {
     pub center_mm: Vec2,
-    /// Millimetres per screen point.
+    /// Millimeters per screen point.
     pub mm_per_pt: f32,
     /// Keep the whole plate in view until the user pans or zooms.
     pub fit: bool,
@@ -230,6 +232,7 @@ impl LayerView {
             lo,
             hi,
             Vec2::new(job.pixel_size_um.0, job.pixel_size_um.1) / 1000.0,
+            compensation_px(job),
         );
         let made_from = Shown {
             scene: self.slicer.as_ref().map(|(k, _)| k.clone())?,
@@ -250,18 +253,29 @@ impl LayerView {
 /// Longest side of the cross-section's bitmap, in pixels.
 const CAP_MAX_SIDE: f32 = 3000.0;
 
+/// How many printer pixels the job's X/Y compensation reaches, on the axis where it is most. A
+/// window must be sliced this much wider than what it shows, or growth is cut off at its edge.
+fn compensation_px(job: &SliceParams) -> f32 {
+    let [x, y] = job.xy_compensation_mm;
+    let (px, py) = job.pixel_size_um;
+    (x.abs() * 1000.0 / px).max(y.abs() * 1000.0 / py).ceil()
+}
+
 /// The window the cross-section is sliced over: everything on the plate, a pixel of margin, on
 /// the printer's own pixel grid when that fits in [`CAP_MAX_SIDE`] and on a coarser square
 /// grid when the plate is too full for that.
-fn cap_window(lo: Vec2, hi: Vec2, pitch_mm: Vec2) -> Window {
-    let fits = ((hi - lo) / pitch_mm).max_element() + 4.0 <= CAP_MAX_SIDE;
+fn cap_window(lo: Vec2, hi: Vec2, pitch_mm: Vec2, reach_px: f32) -> Window {
+    let margin = 2.0 + reach_px;
+    let fits = ((hi - lo) / pitch_mm).max_element() + 2.0 * margin <= CAP_MAX_SIDE;
     let pixel_mm = if fits {
         pitch_mm
     } else {
         Vec2::splat((hi - lo).max_element() / (CAP_MAX_SIDE - 8.0))
     };
-    let first = (lo / pixel_mm).floor() - Vec2::splat(2.0);
-    let size = ((hi / pixel_mm).ceil() + Vec2::splat(2.0)) - first;
+    // A coarse pixel is not compensated, so it needs no more than the plain margin.
+    let margin = Vec2::splat(if fits { margin } else { 2.0 });
+    let first = (lo / pixel_mm).floor() - margin;
+    let size = ((hi / pixel_mm).ceil() + margin) - first;
     Window {
         origin_mm: first * pixel_mm,
         pixel_mm,
@@ -344,7 +358,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if view.fit {
         // The plate fits the view less the strip the toolbar floats over at the bottom, and
-        // sits centred in what is left.
+        // sits centered in what is left.
         // Also clear of the layer slider on the right edge.
         const TOOLBAR: f32 = 76.0;
         const SLIDER: f32 = 92.0;
@@ -354,7 +368,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
         view.mm_per_pt = (plate.x / usable.x).max(plate.y / usable.y).max(1e-4) / 0.94;
         let shift = egui::vec2(rect.width() - usable.x, rect.height() - usable.y) * 0.5;
-        // Screen right is world +X and screen down is world -Y: moving the view's centre right
+        // Screen right is world +X and screen down is world -Y: moving the view's center right
         // and down puts the plate left of and above the middle.
         view.center_mm =
             Vec2::new(plate.x, plate.y) * 0.5 + Vec2::new(shift.x, -shift.y) * view.mm_per_pt;
@@ -403,6 +417,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         view.mm_per_pt / ppp,
         screen_px,
         pitch,
+        compensation_px(&job),
         max_side,
     );
     let (_, hi) = view.slicer(&app.editor).z_extent_mm();
@@ -619,7 +634,7 @@ mod tests {
         }
     }
 
-    /// A 20 mm cube standing on the plate with its centre at (100, 60).
+    /// A 20 mm cube standing on the plate with its center at (100, 60).
     fn cube() -> MultiSlicer {
         let mesh: Mesh = Primitive::Cube.build(20.0);
         let mut m = PositionedModel::new(mesh);
@@ -637,7 +652,7 @@ mod tests {
     /// where it stands, not mirrored, with the plate's front on row 0.
     #[test]
     fn a_preview_window_shows_the_plate_as_it_lies() {
-        let w = Window::new(Vec2::new(110.0, 60.0), 0.25, (1000, 600), PITCH, 8192);
+        let w = Window::new(Vec2::new(110.0, 60.0), 0.25, (1000, 600), PITCH, 0.0, 8192);
         assert!(!w.native);
         assert_eq!(w.size_px, (1000, 600));
         let b = render(&cube(), 10, &w, &job()).unwrap();
@@ -653,7 +668,7 @@ mod tests {
     /// same pitch, and a grid that passes through the plate's corner.
     #[test]
     fn zoomed_in_the_pixels_are_the_printers() {
-        let w = Window::new(Vec2::new(90.0, 50.0), 0.004, (800, 500), PITCH, 8192);
+        let w = Window::new(Vec2::new(90.0, 50.0), 0.004, (800, 500), PITCH, 0.0, 8192);
         assert!(w.native);
         assert_eq!(w.pixel_mm, PITCH);
         let steps = w.origin_mm / PITCH;
@@ -682,7 +697,7 @@ mod tests {
     /// pixels: a 20 mm cube is 400 mm² of it, facing up, exactly where the cube stands.
     #[test]
     fn the_cross_section_is_the_cured_layer() {
-        let window = cap_window(Vec2::new(90.0, 50.0), Vec2::new(110.0, 70.0), PITCH);
+        let window = cap_window(Vec2::new(90.0, 50.0), Vec2::new(110.0, 70.0), PITCH, 0.0);
         assert!(window.native && window.pixel_mm == PITCH);
         let bitmap = render(&cube(), 100, &window, &job()).unwrap();
         let cap = cap_mesh(&bitmap, &window, 5.05);
@@ -698,9 +713,21 @@ mod tests {
         let above = render(&cube(), 500, &window, &job()).unwrap();
         assert!(cap_mesh(&above, &window, 25.0).triangles.is_empty());
         // A plate too full for printer pixels gets a coarser grid that still covers it.
-        let full = cap_window(Vec2::ZERO, Vec2::new(218.0, 122.0), PITCH);
+        let full = cap_window(Vec2::ZERO, Vec2::new(218.0, 122.0), PITCH, 0.0);
         assert!(!full.native && full.size_px.0 <= 3000);
         assert!(full.origin_mm.x < 0.0 && full.end_mm().x > 218.0 && full.end_mm().y > 122.0);
+    }
+
+    /// Growing the exposed area must show as growth, not be cut off at the window's edge.
+    #[test]
+    fn the_cross_section_has_room_for_the_compensation() {
+        let mut job = job();
+        job.xy_compensation_mm = [0.3, 0.3];
+        let reach = compensation_px(&job);
+        let window = cap_window(Vec2::new(90.0, 50.0), Vec2::new(110.0, 70.0), PITCH, reach);
+        let bitmap = render(&cube(), 100, &window, &job).unwrap();
+        let grown = area(&cap_mesh(&bitmap, &window, 5.05));
+        assert!((grown - 20.6 * 20.6).abs() < 2.5, "{grown}");
     }
 
     #[test]

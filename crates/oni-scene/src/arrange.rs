@@ -5,7 +5,7 @@ use crate::editor::{Command, Editor};
 use crate::object::{Object, ObjectId};
 use glam::Vec2;
 
-/// Clear space kept between neighbouring objects and to the plate's edge, in millimetres.
+/// Clear space kept between neighboring objects and to the plate's edge, in millimeters.
 pub const ARRANGE_GAP_MM: f32 = 3.0;
 
 /// What [`Editor::arrange`] did.
@@ -19,7 +19,7 @@ pub struct Arranged {
 }
 
 /// The XY footprint of an object as it prints: the mesh and, when it has them, its supports and
-/// raft, which is what actually has to clear its neighbours.
+/// raft, which is what actually has to clear its neighbors.
 fn footprint(o: &Object) -> Option<(Vec2, Vec2)> {
     let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
     let t = o.transform();
@@ -43,7 +43,7 @@ fn footprint(o: &Object) -> Option<(Vec2, Vec2)> {
 
 impl Editor {
     /// Lay the unlocked objects on the current plate out in rows on a plate of `plate_mm` (X, Y), by their real
-    /// footprints, so that nothing overlaps, and centre the result. One undo step. Supports move
+    /// footprints, so that nothing overlaps, and center the result. One undo step. Supports move
     /// with their objects; nothing has to be regenerated.
     ///
     /// Rows are filled deepest object first, which keeps the rows even and the layout compact.
@@ -85,7 +85,7 @@ impl Editor {
         }
         let extent = Vec2::new(width, y + row_depth);
         let fits = extent.x <= usable + 1e-3 && extent.y <= plate.y - 2.0 * ARRANGE_GAP_MM + 1e-3;
-        // Centre the block on the plate; one that is too deep starts at the near edge instead.
+        // Center the block on the plate; one that is too deep starts at the near edge instead.
         let origin = Vec2::new(
             (plate.x - extent.x) * 0.5,
             ((plate.y - extent.y) * 0.5).max(ARRANGE_GAP_MM),

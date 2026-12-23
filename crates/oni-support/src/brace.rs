@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! X-cross bracing between support pillars (Lychee/Chitubox-style "cross brackets").
 //!
-//! Tall thin pillars sway and buckle during peel; bracing ties neighbouring pillars into a truss.
+//! Tall thin pillars sway and buckle during peel; bracing ties neighboring pillars into a truss.
 //! The pass runs as the last step of every `SupportSession::build` — Generate, transform regen,
 //! project load, and each manual-edit click all pass through that seam — so braces are **always
 //! live** and never stale (a deliberate decision: no separate "create bracings" action exists).
@@ -23,7 +23,7 @@ const END_MARGIN_MM: f32 = 1.0;
 /// Minimum shared vertical overlap (mm) for a pair to be worth bracing at all.
 const MIN_OVERLAP_MM: f32 = 2.0;
 /// Each pillar braces to at most this many nearest partners — enough for a stiff truss without
-/// webbing every pillar to every neighbour in a dense field.
+/// webbing every pillar to every neighbor in a dense field.
 const MAX_PARTNERS: usize = 2;
 
 /// Generate X-cross braces over the routed pillar set. Pairs qualify when their horizontal span is
@@ -68,7 +68,7 @@ pub(crate) fn brace(grid: &SolidGrid, pillars: &[Pillar], cfg: &SupportConfig) -
         }
     }
     // Clutter cap: keep each pillar's MAX_PARTNERS nearest; a pair survives when either endpoint
-    // keeps it, so an isolated pillar still braces to a "popular" neighbour. Deterministic order.
+    // keeps it, so an isolated pillar still braces to a "popular" neighbor. Deterministic order.
     let mut keep: HashSet<(usize, usize)> = HashSet::new();
     for (i, list) in per.iter_mut().enumerate() {
         list.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));

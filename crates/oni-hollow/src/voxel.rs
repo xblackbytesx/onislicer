@@ -5,7 +5,7 @@
 //!
 //! Cubic isotropic voxels. The grid is built in the mesh's **local** frame: the model is translated
 //! into the positive octant for slicing (the slicer samples world Z from the plate up), and `origin`
-//! records the local-frame position of voxel `(0,0,0)`'s centre-minus-half-cell so the surface
+//! records the local-frame position of voxel `(0,0,0)`'s center-minus-half-cell so the surface
 //! extractor can map cells back to local coordinates.
 
 use glam::{Vec2, Vec3};
@@ -18,7 +18,7 @@ pub struct VoxelGrid {
     pub(crate) ny: usize,
     pub(crate) nz: usize,
     pub(crate) cell: f32,
-    /// Local-frame position of the grid origin; voxel `(i,j,k)` centre = `origin + (i+0.5, j+0.5,
+    /// Local-frame position of the grid origin; voxel `(i,j,k)` center = `origin + (i+0.5, j+0.5,
     /// k+0.5) * cell`.
     pub(crate) origin: Vec3,
     pub(crate) occ: Vec<bool>, // len nx*ny*nz, index = (k*ny + j)*nx + i
@@ -52,7 +52,8 @@ impl VoxelGrid {
     }
 
     /// Voxelize `mesh` at cubic pitch `cell` with `pad_cells` empty cells around every face.
-    /// Returns `None` if the mesh has no bounding box (empty).
+    /// `cell` is a whole number of micrometers ([`oni_slice::whole_um_cell`]), so that a slice
+    /// is exactly one cell high. Returns `None` if the mesh has no bounding box (empty).
     pub fn build(mesh: &Mesh, cell: f32, pad_cells: usize) -> Option<VoxelGrid> {
         let bb = mesh.aabb()?;
         let size = bb.size();
@@ -79,7 +80,7 @@ impl VoxelGrid {
             mirror: Mirror::None,
             antialias: AntiAlias::None,
             // Geometry analysis, not an exposure: the shell must be carved from the model as
-            // modelled, so the print-time light-bleed correction never applies here.
+            // modeled, so the print-time light-bleed correction never applies here.
             xy_compensation_mm: [0.0, 0.0],
         };
         let slicer = CpuSlicer::new(&pm);
@@ -104,7 +105,7 @@ impl VoxelGrid {
         })
     }
 
-    /// Local-frame world position of a lattice point (voxel-index coordinates; voxel centres are at
+    /// Local-frame world position of a lattice point (voxel-index coordinates; voxel centers are at
     /// integer lattice coordinates).
     #[inline]
     pub(crate) fn lattice_to_local(&self, l: Vec3) -> Vec3 {

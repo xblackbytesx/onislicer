@@ -755,7 +755,7 @@ fn read_model_part<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<String
     read_part(archive, &model)
 }
 
-/// Millimetres per unit of a 3MF `<model unit="…">` (the spec's six values; absent = millimetre).
+/// Millimeters per unit of a 3MF `<model unit="…">` (the spec's six values; absent = millimeter).
 /// `None` for anything else, which is refused rather than guessed at.
 fn unit_scale(doc: &roxmltree::Document<'_>) -> Result<f32, ProjectError> {
     let unit = doc.root_element().attribute("unit").unwrap_or("millimeter");
@@ -770,7 +770,7 @@ fn unit_scale(doc: &roxmltree::Document<'_>) -> Result<f32, ProjectError> {
     }
 }
 
-/// Parse one `<object>`'s `<mesh>` into a Mesh (local coordinates, millimetres). Triangles with a
+/// Parse one `<object>`'s `<mesh>` into a Mesh (local coordinates, millimeters). Triangles with a
 /// non-finite or out-of-range vertex index are skipped (`f32::from_str` happily accepts "NaN" and
 /// "inf", and a NaN that reaches the slicer's sorts can panic).
 fn object_to_mesh(object: &roxmltree::Node<'_, '_>, mm_per_unit: f32) -> Option<Mesh> {
@@ -1315,8 +1315,8 @@ mod tests {
         e.set_layer_height(&reg, 50);
         let cube = || Arc::new(oni_geo::Primitive::Cube.build(10.0));
         e.add_mesh("a", cube(), Default::default()).unwrap();
-        e.add_plate();
-        e.add_plate();
+        e.add_plate().unwrap();
+        e.add_plate().unwrap();
         e.set_layer_height(&reg, 30);
         e.add_mesh("c", cube(), Default::default()).unwrap();
 

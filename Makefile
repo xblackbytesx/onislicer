@@ -152,7 +152,7 @@ test-goo:
 	$(RUN) cargo test -p oni-formats --features goo-reference
 
 clippy:
-	$(RUN) cargo clippy --workspace --all-targets -- -D warnings
+	$(RUN) cargo clippy --workspace --all-targets --features oni-core/parallel -- -D warnings
 
 fmt:
 	$(RUN) cargo fmt --all

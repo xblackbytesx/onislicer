@@ -29,7 +29,7 @@ const CROP_MARGIN_PX: f32 = 2.0;
 /// The printer's pixel grid and the print's layer height: what "print resolution" means.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrintGrid {
-    /// Pixel pitch in micrometres, per axis. Several panels are not square.
+    /// Pixel pitch in micrometers, per axis. Several panels are not square.
     pub pixel_um: (f32, f32),
     pub layer_height_um: u32,
     /// World XY (mm) of the panel's pixel (0, 0). The cropped scan stays aligned to this, so it
@@ -62,7 +62,7 @@ pub struct VoidReport {
 /// One island: cured material with nothing beneath it on the layer it first appears.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IslandFinding {
-    /// World position (mm) of the island's centre on its first layer: where a support tip belongs.
+    /// World position (mm) of the island's center on its first layer: where a support tip belongs.
     pub pos: Vec3,
     /// Layer it first appears on and its area there. `None` from the coarse stand-in pass, which
     /// knows neither.
@@ -76,7 +76,7 @@ pub struct IslandReport {
     /// In layer order.
     pub islands: Vec<IslandFinding>,
     /// Detached specks too small to list one by one (the leading pixel of an overhang, which fuses
-    /// to its neighbours). Counted so the total can be compared with other tools.
+    /// to its neighbors). Counted so the total can be compared with other tools.
     pub specks: u32,
     /// Measured on the printer's pixel grid, as opposed to estimated from the coarse pass.
     pub print_resolution: bool,

@@ -18,7 +18,7 @@ png = "0.18"
 crc32fast = "1"
 # Encrypted-CTB container: AES-256-CBC (settings + signature) and SHA-256 (signature digest).
 # Pure-Rust RustCrypto, MIT/Apache-2.0, no_std- + wasm-compatible (no getrandom), so oni-formats
-# stays wasm-clean. Pinned to the stable cipher-0.4 API generation.
+# stays wasm-clean. `aes` and `cbc` must be on the same `cipher` generation.
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
 sha2 = "0.11"

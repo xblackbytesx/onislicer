@@ -62,7 +62,7 @@ struct SliceArgs {
     /// Resin profile id (uses its baseline settings).
     #[arg(long)]
     resin: Option<String>,
-    /// Override layer height, micrometres.
+    /// Override layer height, micrometers.
     #[arg(long)]
     layer_height: Option<u32>,
     /// Output format override: goo | ctb | ctb-encrypted | nanodlp | svg.
@@ -143,7 +143,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         };
     }
 
-    // A printer without grey levels slices black and white (`PrinterProfile::effective_settings`,
+    // A printer without gray levels slices black and white (`PrinterProfile::effective_settings`,
     // applied in oni-core); say so rather than silently ignoring the request.
     if !printer.supports_anti_aliasing && settings.anti_alias != AntiAlias::None {
         eprintln!(
@@ -271,8 +271,6 @@ fn run_slice(a: SliceArgs) -> Result<()> {
     Ok(())
 }
 
-/// Center already-placed (world-coordinate) models on the plate and drop them onto z = 0 together,
-/// preserving their relative layout. Used for multi-object 3MF imports.
 fn run_inspect(a: InspectArgs) -> Result<()> {
     use oni_core::inspect::{inspect_goo, InspectOptions, InspectReport};
     let opts = InspectOptions {
@@ -646,6 +644,8 @@ fn print_comparison(
     }
 }
 
+/// Center already-placed (world-coordinate) models on the plate and drop them onto z = 0 together,
+/// preserving their relative layout. Used for multi-object 3MF imports.
 fn prepare_group(models: &mut [PositionedModel], printer: &PrinterProfile) {
     let mut combined: Option<Aabb> = None;
     for m in models.iter() {

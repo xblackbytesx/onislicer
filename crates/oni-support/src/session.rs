@@ -59,7 +59,7 @@ impl SupportSession {
 
     /// Radius within which a removal/override marker matches "its" point: wide enough to absorb
     /// the voxel re-quantization drift between regenerations (island anchors snap to cell
-    /// centres), narrow enough that nearest-match can't wander onto a different feature's anchor.
+    /// centers), narrow enough that nearest-match can't wander onto a different feature's anchor.
     fn match_radius(&self) -> f32 {
         (1.5 * self.grid.cell()).max(0.6)
     }
@@ -89,7 +89,7 @@ impl SupportSession {
                 depth_mm: a.depth_mm,
                 // A hand-placed point carries no surface normal yet (the click knows it, but it
                 // would have to persist through `ManualSupport` in the object frame) — so these
-                // keep the axis-aligned bury. Same behaviour as before this change, never worse.
+                // keep the axis-aligned bury. Same behavior as before this change, never worse.
                 normal: oni_geo::Vec3::ZERO,
             });
         }

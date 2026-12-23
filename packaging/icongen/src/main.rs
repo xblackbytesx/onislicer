@@ -168,7 +168,7 @@ fn write_ico(path: &Path) {
         .expect("write ico");
 }
 
-/// `--preview <file.png>`: a contact sheet of the small sizes, nearest-neighbour magnified ×8, so you
+/// `--preview <file.png>`: a contact sheet of the small sizes, nearest-neighbor magnified ×8, so you
 /// can eyeball whether replacement artwork still reads at 16/24/32/48 px before shipping it.
 fn write_preview(path: &Path) {
     const SIZES: [u32; 4] = [16, 24, 32, 48];

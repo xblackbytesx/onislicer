@@ -11,9 +11,9 @@
 //! - **this** pass runs on the exact layers being exported, so what it reports is what will print.
 //!
 //! **Run-based, not pixel-based.** A 12K layer is 59 M pixels and a print is thousands of layers, so
-//! per-pixel connected-component labelling is out of the question. Each row is first reduced to its
+//! per-pixel connected-component labeling is out of the question. Each row is first reduced to its
 //! runs of lit pixels (background skipped 8 bytes at a time, as the RLE encoder does); the in-layer
-//! labelling and the grounding test then both work on *runs*, making the cost proportional to the
+//! labeling and the grounding test then both work on *runs*, making the cost proportional to the
 //! model's perimeter rather than the plate's area.
 //!
 //! Grounding follows the voxel pass's semantics exactly: a component is grounded if it touches the
@@ -191,7 +191,7 @@ impl IslandScanner {
             let len = run.len() as f64;
             let slot = acc[root].get_or_insert(Component::default());
             slot.area_px += run.len() as u64;
-            // Sum of pixel-centre coordinates, weighted by the run's length.
+            // Sum of pixel-center coordinates, weighted by the run's length.
             slot.sum_x += (run.x0 as f64 + len * 0.5) * len;
             slot.sum_y += (run.y as f64 + 0.5) * len;
             slot.grounded |= is_grounded;
@@ -228,7 +228,7 @@ impl IslandScanner {
         self.scan
     }
 
-    /// Pixel centre → world XY (mm). The rasterizer applies `mirror` to the bitmap in place, so the
+    /// Pixel center → world XY (mm). The rasterizer applies `mirror` to the bitmap in place, so the
     /// stored coordinates are display coordinates and have to be flipped back first.
     fn pixel_to_world(&self, px: f32, py: f32) -> Vec2 {
         let x = if self.mirror.flip_x() {
@@ -392,13 +392,13 @@ mod tests {
         let out = s.finish();
         assert_eq!(out.islands.len(), 1, "one island, at the base layer");
         assert_eq!(out.islands[0].layer, 5);
-        // 10×10 pixels at 0.1 mm = 1 mm², centred at pixel (15, 15) = 1.5 mm.
+        // 10×10 pixels at 0.1 mm = 1 mm², centered at pixel (15, 15) = 1.5 mm.
         assert!((out.islands[0].area_mm2 - 1.0).abs() < 1e-3);
         assert!((out.islands[0].pos_mm.x - 1.5).abs() < 0.05);
         assert!((out.islands[0].pos_mm.y - 1.5).abs() < 0.05);
     }
 
-    /// Two separate floating blocks on one layer are two islands — the run labelling must not merge
+    /// Two separate floating blocks on one layer are two islands — the run labeling must not merge
     /// components that never touch.
     #[test]
     fn disjoint_floating_blocks_are_separate_islands() {

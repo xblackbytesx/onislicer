@@ -14,9 +14,8 @@ welcoming, contribution-friendly alternative.
 Core premise: **an MSLA slicer mostly just outputs one bitmap per layer.** Everything else
 (profiles, formats, UI, supports) hangs off that pipeline.
 
-**v1 non-goals (deferred, but the seams exist):** automatic support generation, the web/remote
-client, the GPU slicing backend. Pre-supported imported STLs already "work" in v1 — they're
-just meshes.
+**Deferred (the seams exist):** the web/remote client, the GPU slicing backend. Automatic
+supports were on this list and are built.
 
 ## Confirmed architectural decisions (ADR-style)
 
@@ -164,6 +163,28 @@ longer discards hollowing and supports.
   them. Records carry the plate's position (`ObjectRecord::plate`); `load_plates(n, records)` +
   `load_jobs(reg, jobs)` restore them (`MAX_PLATES` = 64). `is_settled` / `is_checked` still
   cover every plate.
+
+- **Contracts from the full review of 2026-12-23**, each with a test:
+  - **Work never takes the app down.** `Work::run` catches a panic and delivers a failure
+    (`Delivery::HollowFailed`, `RequestFailed`, a failed `Voids` report); a slice or file thread
+    that dies counts as a failure too. Nothing waits forever.
+  - **An analysis grid's cell is a whole number of micrometers** (`oni_slice::whole_um_cell`,
+    rounded up). Layer heights are whole micrometers, so a fractional cell made the voxel
+    layers drift from the slices they came from, by up to 0.2 mm at the top. Hollowing, support collision and
+    the pre-flight all go through it.
+  - **`Editor::add_plate` can fail**: `MAX_PLATES` holds for editing as it does for loading.
+  - **A save or an open belongs to the document it started on** (`App::document`). A save that
+    lands after New names nothing; edits made while a project opens are asked about.
+  - **A drag on a panel value is one undo step** (`panels::push_edit` opens a transaction while
+    the button is down). One command per frame used to push everything else out of the history.
+  - **Nothing in a result may follow hash order.** Ties in the repair and in
+    `winding_faults` go to the earlier face in the mesh.
+  - **A window sliced for the screen is wider than what it shows by the compensation's reach**
+    (`layers::compensation_px`).
+  - **CTB offsets are 32 bits**: a file past 4 GB is refused (`FormatError::TooLarge`), never
+    written with wrapped offsets. `ctb_common.rs` holds what the two CTB writers share.
+  - **Surface nets keeps two layers of cells**, not the grid: the same triangles in the same
+    order (`two_layers_of_cells_give_the_same_surface`), up to a gigabyte less memory.
 
 ## Key traits & contracts
 
@@ -474,8 +495,8 @@ longer discards hollowing and supports.
   up-shift the **whole** geometry via `shifted_up` (world-space `supports.solids` + `drain_holes`
   don't move with `PositionedModel::translate`, so they'd desync a cell below the model). Regression-
   tested (a pillar solid grounds a floating box; removing it flags it).
-  `detect_resin_traps` **floods empty from the boundary** — unreached empty = a `ResinTrap`.
-  `detect_preflight` additionally finds islands **per layer** (carried-up 3×3-dilated `grounded`
+  `detect_preflight` (the one entry point) **floods empty from the boundary**, once, for traps and
+  cups alike: unreached empty = a `ResinTrap`. It also finds islands **per layer** (carried-up 3×3-dilated `grounded`
   mask; each layer's ungrounded 2D solid component that isn't on the plate = one island), so
   `Island` is a **localized point** (`{ pos: Vec3 }` at the component's first-appearance layer /
   centroid — where a support tip belongs), NOT a whole floating volume: a big unsupported overhang
@@ -498,8 +519,7 @@ longer discards hollowing and supports.
   magenta box" and traps gate Slice behind a modal, but you cannot drill a drain hole into the gap
   between two pillars — a trap must be a property of the **model's** geometry. Both masks share one
   frame (sizing still from `full_world_aabb`), so cell/origin/`shift_z` stay single-sourced; the extra
-  pass is the *cheap* one (model triangles only, no tessellated support soup). `build_occupancy` skips
-  the full mask entirely for trap-only callers.
+  pass is the *cheap* one (model triangles only, no tessellated support soup).
   **Thin-void guard (`TrapParams.min_thickness_mm`, default 0.5 mm).** Second layer, since the
   over-seal rule also bridges two *model* surfaces passing within a cell (a tail resting on a body),
   sealing a crevice that's wide open in reality. A component is dropped when it is nowhere thicker
@@ -1245,9 +1265,9 @@ longer a separate cascade facet — it's a field on the resin's `base` (duplicat
 
 ## The new app (`oni-gui`, 2026-11)
 
-The window around `oni-scene`. Built beside `oni-app` and to replace it; nothing here has
-been run on a GPU yet (the sandbox has none), so treat rendering and input as unverified until
-the owner has tried them. Logic is covered without a window (`app::tests`).
+The window around `oni-scene`. Built beside `oni-app` and to replace it; the
+development sandbox has no GPU, so treat rendering and input as unverified until the owner has
+tried them. Logic is covered without a window (`app::tests`).
 
 - **Modules by concern**: `app` (state, the frame, actions), `panels` (everything but the 3D
   view), `view3d` (3D view and its input), `draw` (scene to draw list), `render` (wgpu), `camera`,
@@ -1449,7 +1469,7 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
   cut height back. Not modelled: the peel motion within a layer.
 - **Look and structure (redesign started 2026-11-17, user, from screenshots in `screenshots/`).**
   The owner asked for the calm, structured look of Lychee and Elegoo's slicer. Decided: dark
-  only; amber stays the accent; a tool rail on the left (not built yet); one top bar. Rules now
+  only; amber stays the accent; a tool rail on the left; one top bar. Rules now
   in `theme.rs`, to be kept:
   - **Three surface tones separate, not lines**: `PANEL` for bars and sidebars, `CARD` for what
     is raised (windows, menus), `FIELD` (darker) for values. Section titles are small muted
@@ -1504,8 +1524,8 @@ the owner has tried them. Logic is covered without a window (`app::tests`).
     new pipeline. Off restores the plain light from the eye exactly. The shader is checked by
     `render::tests::the_shader_is_valid_wgsl` with naga (the version wgpu already pulls in,
     a dev-dependency), which also asserts the WGSL uniform block is the size of the Rust one,
-    since the sandbox has no GPU. The sandbox has no GPU and no software renderer, so the owner's
-  screenshots are the only way this is checked.
+    since the sandbox has no GPU. Software rendering (lavapipe, `make screenshots`) and the owner's
+  own screenshots are how the look is checked.
 - **View cube** (`viewcube`, tested; 2026-11-16, user, after Lychee's): the cube stands alone
   in the top-right corner, no card around it. The other view controls (2026-11-17, user: the
   card was cramped and misaligned) are one floating pill at the bottom centre
@@ -1704,8 +1724,8 @@ its constraints are not obvious:
 
 - **egui and wgpu are one upgrade, not two.** `egui-wgpu` pins an exact wgpu major (0.35 requires
   wgpu 29), so the 148 wgpu call sites and the 312 egui ones move together or not at all.
-- **`egui-phosphor` sets the ceiling.** Its latest release (0.13) requires egui `^0.35`, so egui
-  0.36 is unreachable while we depend on it. Going further means vendoring the crate: it is used
+- **`egui-phosphor` sets the ceiling** for egui: it names the egui version it works with, so an
+  egui upgrade waits for its release. Going past it means vendoring the crate: it is used
   in exactly two places (the `icons` module's 16 re-exported constants, and one `add_to_fonts`
   call), so the cost is a committed Phosphor TTF plus a small constants module, not a rewrite.
 - eframe's `App` trait replaced `update(ctx)` with **`ui(root_ui)`** plus an optional `logic(ctx)`,

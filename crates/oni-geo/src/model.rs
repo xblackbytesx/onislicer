@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A mesh positioned on the build plate, plus the reserved support slot.
 //!
-//! Plate coordinate convention: X/Y are millimetres from the plate's front-left corner,
-//! Z is millimetres up from the plate (build) surface. The slicer bakes world-space triangles
+//! Plate coordinate convention: X/Y are millimeters from the plate's front-left corner,
+//! Z is millimeters up from the plate (build) surface. The slicer bakes world-space triangles
 //! from this once and reuses them for every layer.
 
 use crate::mesh::{Aabb, Mesh};
@@ -36,7 +36,7 @@ pub struct DrainHole {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Infill {
     pub pattern: InfillPattern,
-    /// Lattice period (mm): the spacing between neighbouring struts.
+    /// Lattice period (mm): the spacing between neighboring struts.
     pub cell_mm: f32,
     /// Strut diameter (mm).
     pub strut_mm: f32,
@@ -70,7 +70,7 @@ impl Infill {
     ///
     /// Evaluated in the model's **own** frame so rotating or moving the object doesn't reshuffle its
     /// infill. For the cubic lattice: the axis-aligned rods run through every lattice point, so a
-    /// point is solid when its distance to the nearest rod centreline — measured in the two axes
+    /// point is solid when its distance to the nearest rod centerline — measured in the two axes
     /// perpendicular to that rod — is under the strut radius.
     pub fn is_solid(&self, p: Vec3) -> bool {
         let a = self.cell_mm.max(0.1);
@@ -137,10 +137,6 @@ impl PositionedModel {
         }
     }
 
-    pub fn set_transform(&mut self, m: Mat4) {
-        self.transform = m;
-    }
-
     /// Compose an additional world-space translation on top of the current transform.
     pub fn translate(&mut self, t: Vec3) {
         self.transform = Mat4::from_translation(t) * self.transform;
@@ -168,10 +164,10 @@ impl PositionedModel {
     /// strictly larger — a 45°-rotated octahedron reported **twice** its real height. That error was
     /// not cosmetic: it inflated the print height (so the layer count and time estimate with it) and,
     /// because [`drop_to_plate`](Self::drop_to_plate) zeroes the reported minimum, left rotated models
-    /// hovering millimetres above the plate. Both are regression-tested below.
+    /// hovering millimeters above the plate. Both are regression-tested below.
     ///
     /// The cost is one pass over the triangles. `place_on_plate` calls this once, after the rotation;
-    /// its earlier centring step reads the local `Mesh::aabb` directly, since the transform is still
+    /// its earlier centering step reads the local `Mesh::aabb` directly, since the transform is still
     /// identity there and the two are identical.
     pub fn world_aabb(&self) -> Option<Aabb> {
         let mut verts = self
@@ -260,7 +256,7 @@ impl PositionedModel {
     /// A consistently wound surface is filled by **winding number**: a point is solid when the
     /// surfaces around it do not cancel out, so shells that overlap or nest (kitbashed parts, an
     /// eye inside a head, raised lettering on a base, supports baked into a pre-supported file)
-    /// union into solid material, while a cavity modelled with inward-facing walls still comes out
+    /// union into solid material, while a cavity modeled with inward-facing walls still comes out
     /// empty. Where a shell's faces disagree about which side is outside, there is no meaningful
     /// winding number, so on the layers crossing such faces that shell is filled **even-odd**,
     /// which ignores orientation (overlaps within it cancel there; repairing the mesh unifies the
@@ -273,7 +269,7 @@ impl PositionedModel {
     /// Every realized support solid in world space, one triangle list per solid. The slicer fills
     /// each as its own region and **ORs** the results with the model, so the supports' deliberate
     /// overlaps (tip penetration into the model, embedded on-model bases, feet standing in the
-    /// raft) union into solid material instead of cancelling into voids.
+    /// raft) union into solid material instead of canceling into voids.
     pub fn support_solid_triangles(&self) -> Vec<Vec<[Vec3; 3]>> {
         let Some(sup) = self.supports.as_ref() else {
             return Vec::new();
@@ -325,7 +321,7 @@ impl PositionedModel {
         }
     }
 
-    /// Center the model in XY over a build area of `build_x` x `build_y` millimetres.
+    /// Center the model in XY over a build area of `build_x` x `build_y` millimeters.
     pub fn center_on_plate(&mut self, build_x: f32, build_y: f32) {
         if let Some(bb) = self.world_aabb() {
             let c = bb.center();
@@ -337,7 +333,7 @@ impl PositionedModel {
 /// Place a mesh on the plate: scale + rotate about its centroid, drop onto z = 0, then offset (mm).
 /// Shared by the GUI and the project format so they agree on the final transform.
 ///
-/// `scale` is **per axis** (`Vec3::splat(s)` = the old uniform behaviour) and is applied **before**
+/// `scale` is **per axis** (`Vec3::splat(s)` = the old uniform behavior) and is applied **before**
 /// the rotation, so its components always stretch the model's own axes — rotating a non-uniformly
 /// scaled model turns the stretched shape rather than re-mapping which axis is stretched.
 pub fn place_on_plate(
@@ -368,7 +364,7 @@ pub fn placement_transform(mesh: &Mesh, scale: Vec3, rot_rad: [f32; 3], offset: 
 }
 
 /// [`placement_transform`] before it is dropped onto the plate and moved: scale and rotate about
-/// `center` (the mesh's bounding-box centre, in its own frame).
+/// `center` (the mesh's bounding-box center, in its own frame).
 pub fn placement_frame(center: Vec3, scale: Vec3, rot_rad: [f32; 3]) -> Mat4 {
     let rot = Quat::from_euler(glam::EulerRot::XYZ, rot_rad[0], rot_rad[1], rot_rad[2]);
     Mat4::from_quat(rot)
@@ -512,7 +508,7 @@ mod tests {
         assert!((m.cured_volume_mm3() - 792.0).abs() < 1e-2);
     }
 
-    /// An octahedron inscribed in a `size` box: its geometry touches only the six face centres, so
+    /// An octahedron inscribed in a `size` box: its geometry touches only the six face centers, so
     /// the box's **corners** are far outside the solid. Rotating it is what separates a true
     /// world-space AABB from the AABB of the transformed local box.
     fn octahedron(size: Vec3) -> Mesh {

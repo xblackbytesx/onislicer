@@ -37,7 +37,7 @@ pub struct MeshHealth {
     pub duplicate_tris: usize,
     /// Connected components (separate shells).
     pub shells: usize,
-    /// Two neighbours disagree on the direction of a shared edge (a flipped face).
+    /// Two neighbors disagree on the direction of a shared edge (a flipped face).
     pub inconsistent_winding: bool,
 }
 
@@ -254,7 +254,7 @@ pub fn analyze_with_defects(mesh: &Mesh) -> (MeshHealth, DefectEdges) {
     (h, d)
 }
 
-/// Whether no two neighbouring faces of `mesh` disagree about which side is outside. The same
+/// Whether no two neighboring faces of `mesh` disagree about which side is outside. The same
 /// test as [`MeshHealth::inconsistent_winding`], without the rest of the analysis; reached through
 /// the cached [`Mesh::is_consistently_wound`].
 pub(crate) fn consistently_wound(mesh: &Mesh) -> bool {
@@ -353,13 +353,13 @@ pub struct WindingFaults {
     /// Shell (faces connected through welded vertices) of every triangle, numbered from 0.
     pub shell: Vec<u32>,
     /// Triangles whose orientation disagrees with their shell: every face outside the largest
-    /// consistent patch of its shell (patches meet where neighbours traverse their shared edge the
+    /// consistent patch of its shell (patches meet where neighbors traverse their shared edge the
     /// same way), and both faces of such an edge inside one patch, where it loops back onto
     /// itself flipped. A layer crossing none of these sees one consistent orientation per
     /// shell, so its winding number is sound even if that orientation is inside out.
     pub suspect: Vec<u32>,
     /// Fill the whole mesh by parity at every height. Set when a cleanly wound shell faces the
-    /// other way from the largest shell: a modelled cavity, whose body is unknown once some
+    /// other way from the largest shell: a modeled cavity, whose body is unknown once some
     /// shell's winding is not trusted. Filled by winding number on its own it would print solid.
     pub everywhere: bool,
 }
@@ -436,13 +436,16 @@ pub(crate) fn winding_faults(mesh: &Mesh) -> Option<WindingFaults> {
         .collect();
     let shells = number.len();
     // The largest patch of each shell sets its orientation; faces of every other patch are suspect.
+    // Of two equally large ones it is the one with the first face in the mesh: which root stands
+    // for a patch depends on hash order, and the slice must not.
     let mut patch_size: HashMap<u32, usize> = HashMap::new();
     for &i in &kept {
         *patch_size.entry(find(&mut patch, i as u32)).or_default() += 1;
     }
     let mut largest: Vec<(usize, u32)> = vec![(0, u32::MAX); shells];
-    for (&root, &size) in &patch_size {
-        let s = shell[root as usize] as usize;
+    for &i in &kept {
+        let root = find(&mut patch, i as u32);
+        let (s, size) = (shell[i] as usize, patch_size[&root]);
         if size > largest[s].0 {
             largest[s] = (size, root);
         }
@@ -537,7 +540,7 @@ pub fn repair(mesh: &Mesh) -> (Mesh, RepairReport) {
     if !good.is_empty() {
         flipped_faces += unify_consistency(&mut good); // orient existing faces consistently
         filled_holes = fill_holes(&mut good, &mut positions); // triangulate boundary loops closed
-        flipped_faces += unify_consistency(&mut good); // re-orient so patches match their neighbours
+        flipped_faces += unify_consistency(&mut good); // re-orient so patches match their neighbors
         flipped_faces += orient_outward(&mut good, &positions); // flip any inside-out shell
     }
 
@@ -586,7 +589,7 @@ const SLIVER_REL: f32 = 1e-6;
 /// on a 100 mm model). Never fires on a single-shell mesh.
 const NOISE_SHELL_REL: f32 = 0.01;
 /// Largest hole rim (vertices) ear clipping is attempted on. Ear clipping as written is O(n³) per
-/// rim, which is instant for the holes a modelling slip leaves but would hang on the open bottom of
+/// rim, which is instant for the holes a modeling slip leaves but would hang on the open bottom of
 /// a raw scan (tens of thousands of rim vertices). Past this, the centroid fan closes it in O(n).
 const EAR_CLIP_MAX_RIM: usize = 2048;
 
@@ -600,17 +603,17 @@ fn weld_tol(mesh: &Mesh) -> f32 {
     (max_dim * WELD_REL).max(1e-7)
 }
 
-/// Weld coincident vertices using a spatial hash with a **3×3×3 neighbour search**, so two copies of
+/// Weld coincident vertices using a spatial hash with a **3×3×3 neighbor search**, so two copies of
 /// the same point that fall either side of a cell boundary still merge (plain grid-snapping misses
 /// those, which is the classic source of phantom boundary edges). Returns deduplicated positions,
 /// faces as canonical id triples (vertex order preserved), and how many duplicate corners merged away.
 ///
 /// The rule: corner by corner, in order, each corner takes the **first** earlier vertex within
-/// tolerance, cells scanned home cell first and then the 26 neighbours in a fixed order, each cell
+/// tolerance, cells scanned home cell first and then the 26 neighbors in a fixed order, each cell
 /// in insertion order; if there is none it becomes a new vertex.
 ///
 /// Followed literally, that is a hash lookup per corner and 27 for each new vertex, and on a
-/// sculpt whose triangles are not stored near their neighbours nearly every lookup is a cache
+/// sculpt whose triangles are not stored near their neighbors nearly every lookup is a cache
 /// miss (7 s for 3 million triangles). Most points, though, have no other point within tolerance at
 /// all: the rule makes such a point's first copy a new vertex and joins every later copy to it, and
 /// no other corner can ever join it. Those points are found up front by a sorted sweep with no
@@ -651,7 +654,7 @@ fn weld(mesh: &Mesh, tol: f32) -> (Vec<Vec3>, Vec<[u32; 3]>, usize) {
                 continue;
             }
             let c = cell(v);
-            // Fast path: the home cell (where bit-identical copies land); then the 26 neighbours.
+            // Fast path: the home cell (where bit-identical copies land); then the 26 neighbors.
             let mut id = grid.nearest(&positions, v, &[c], tol2);
             if id.is_none() {
                 let mut neigh = [[0i64; 3]; 26];
@@ -776,7 +779,7 @@ impl Grid {
 /// Outcome of classifying a mesh's welded faces.
 struct Classified {
     /// Faces that participate in topology (adjacency / output): every real triangle **including
-    /// slivers**. Slivers are thin but still connect their neighbours, so dropping them would punch
+    /// slivers**. Slivers are thin but still connect their neighbors, so dropping them would punch
     /// phantom holes — they stay in, and are only *reported* via `slivers`.
     kept: Vec<[u32; 3]>,
     /// Faces welding collapsed to a line (two corners share an id) — not triangles; excluded + removed.
@@ -952,7 +955,7 @@ fn walk_rims(mut next: HashMap<u32, Vec<u32>>) -> Vec<Vec<u32>> {
     loops
 }
 
-/// Flood-fill winding across manifold (exactly-two-face) edges so neighbours agree; flip a neighbour
+/// Flood-fill winding across manifold (exactly-two-face) edges so neighbors agree; flip a neighbor
 /// when it traverses a shared edge the same way as the current face. Returns the number of flips.
 fn unify_consistency(faces: &mut [[u32; 3]]) -> usize {
     let edges = edge_faces(faces);
@@ -987,7 +990,7 @@ fn unify_consistency(faces: &mut [[u32; 3]]) -> usize {
                         dir_of(&faces[nb], key.0, key.1),
                     ) {
                         if x == y {
-                            faces[nb].swap(1, 2); // reverse the neighbour's winding
+                            faces[nb].swap(1, 2); // reverse the neighbor's winding
                             flips += 1;
                         }
                     }
@@ -1059,7 +1062,11 @@ fn peel_nonmanifold(faces: &mut Vec<[u32; 3]>, positions: &[Vec3]) -> usize {
                 uf.union(fs[0], fs[1]);
             }
         }
-        let roots: Vec<usize> = (0..faces.len()).map(|i| uf.find(i)).collect();
+        // Each patch goes by its first face, not by the root the hash order happened to leave.
+        let mut first: HashMap<usize, usize> = HashMap::new();
+        let roots: Vec<usize> = (0..faces.len())
+            .map(|i| *first.entry(uf.find(i)).or_insert(i))
+            .collect();
         let mut area: HashMap<usize, f64> = HashMap::new();
         for (fi, f) in faces.iter().enumerate() {
             let a = positions[f[0] as usize].as_dvec3();
@@ -1083,7 +1090,8 @@ fn peel_nonmanifold(faces: &mut Vec<[u32; 3]>, positions: &[Vec3]) -> usize {
             if term.is_empty() {
                 continue; // e.g. two closed shells kissing — nothing safely removable
             }
-            term.sort_by(|a, b| area[b].total_cmp(&area[a]));
+            // Of equally large patches the earlier one in the mesh stays.
+            term.sort_by(|a, b| area[b].total_cmp(&area[a]).then(a.cmp(b)));
             for &r in term.iter().skip(2usize.saturating_sub(passing)) {
                 kill.insert(r);
             }
@@ -1532,7 +1540,7 @@ mod tests {
     #[test]
     fn the_fast_analysis_matches_the_reference_exactly() {
         for seed in 1..=60u64 {
-            let mut rng = Rng((seed * 0x9e37_79b9_7f4a_7c15) | 1);
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             // A 10 mm model: the weld tolerance is 1e-4 mm.
             let tol = 1e-4f32;
             let mut base: Vec<Vec3> = (0..40)
@@ -1557,7 +1565,7 @@ mod tests {
                     }
                 }
             }
-            // A point on a cell boundary and its neighbours across it.
+            // A point on a cell boundary and its neighbors across it.
             let edge = (1.0f64 / tol as f64).recip() as f32 * 1234.0;
             points.extend([
                 Vec3::splat(edge),
@@ -1579,6 +1587,38 @@ mod tests {
             // Keep the extremes so the tolerance stays put.
             tris.push(Triangle::new(Vec3::ZERO, Vec3::splat(10.0), Vec3::X));
             assert_same_as_reference(&Mesh::new(tris));
+        }
+    }
+
+    /// Where two patches are equally large, the choice between them is the same every time. Every
+    /// hash map hashes differently, also within one process, so repeating it is a real test.
+    #[test]
+    fn ties_between_equal_patches_are_not_left_to_chance() {
+        // Half of the cube's faces flipped: two patches of six.
+        let mut half = cube();
+        for t in &mut half.triangles[6..] {
+            t.vertices.swap(1, 2);
+        }
+        let first = winding_faults(&half).expect("it has faults");
+        for _ in 0..40 {
+            assert_eq!(winding_faults(&half).as_ref(), Some(&first));
+        }
+        // Four equal flaps on one edge: two of them go.
+        let up = Vec3::Z * 5.0;
+        let flaps = Mesh::new(
+            [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y]
+                .map(|d| Triangle::new(Vec3::ZERO, up, d * 3.0))
+                .to_vec(),
+        );
+        let bits = |m: &Mesh| -> Vec<[f32; 3]> {
+            m.triangles
+                .iter()
+                .flat_map(|t| t.vertices.map(|v| v.to_array()))
+                .collect()
+        };
+        let first = bits(&repair(&flaps).0);
+        for _ in 0..40 {
+            assert_eq!(bits(&repair(&flaps).0), first);
         }
     }
 
@@ -1982,7 +2022,7 @@ mod tests {
     fn slivers_in_a_watertight_mesh_dont_make_holes() {
         // THE key regression behind "filled 10 holes, 10 remaining": a watertight tetrahedron with one
         // genuine sliver face. Slivers must stay in the adjacency graph — dropping them would orphan
-        // their neighbours' edges into phantom holes. So: still watertight, zero holes, not flagged,
+        // their neighbors' edges into phantom holes. So: still watertight, zero holes, not flagged,
         // and the sliver is merely *reported*.
         let v = [
             Vec3::new(0.0, 0.0, 0.0),

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Colours, sizes and the egui style: one place, so the app looks like one thing.
+//! Colors, sizes and the egui style: one place, so the app looks like one thing.
 
 use egui::Color32;
 
 // The palette. Three surface tones do the separating that lines used to do; one accent marks
-// what is active or primary. Status colours are chosen to stay apart for colour-blind eyes
+// what is active or primary. Status colors are chosen to stay apart for color-blind eyes
 // (vermilion, yellow and bluish green rather than red, amber and green) and are never the only
 // signal: each comes with its own icon.
 pub const ACCENT: Color32 = Color32::from_rgb(242, 166, 46);
@@ -35,7 +35,7 @@ pub const LAYER_GRID: Color32 = Color32::from_rgba_premultiplied(40, 44, 52, 120
 
 pub const BAR_FILL: Color32 = PANEL;
 
-/// Viewport colours, linear RGB as the renderer wants them.
+/// Viewport colors, linear RGB as the renderer wants them.
 pub mod view {
     pub const BACKGROUND: [f64; 3] = [0.050, 0.058, 0.072];
     pub const GRID: [f32; 3] = [0.17, 0.19, 0.24];
@@ -46,7 +46,7 @@ pub mod view {
     /// The surface of the resin in the simulator.
     pub const VAT: [f32; 3] = [0.35, 0.60, 0.95];
     // The selected model is told from the others by lightness and warmth, not by hue: pale
-    // ivory against cool grey holds for every kind of colour vision, and leaves the amber
+    // ivory against cool gray holds for every kind of color vision, and leaves the amber
     // accent to the interface. Supports are a steel blue, far from both.
     pub const MODEL: [f32; 3] = [0.56, 0.59, 0.65];
     pub const MODEL_SELECTED: [f32; 3] = [0.93, 0.89, 0.80];

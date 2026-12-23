@@ -61,14 +61,15 @@ pub fn hollow(mesh: &Mesh, wall_mm: f32) -> HollowOutcome {
     let cap = max_dim / MAX_CELLS_PER_AXIS;
     let cell = ideal.max(cap).max(MIN_CELL_MM);
     let under_resolved = cell > ideal * 1.001;
+    let cell = oni_slice::whole_um_cell(cell);
     let pad_cells = (wall / cell).ceil() as usize + 2;
 
     let Some(grid) = VoxelGrid::build(mesh, cell, pad_cells) else {
         return HollowOutcome::empty();
     };
     let dist = dt::interior_distance_mm(&grid);
-    // The distance field counts from voxel centre to voxel centre, so the first voxel inside the
-    // model reads one cell deep. The surface itself runs between that voxel and its neighbour
+    // The distance field counts from voxel center to voxel center, so the first voxel inside the
+    // model reads one cell deep. The surface itself runs between that voxel and its neighbor
     // outside: half a cell nearer. Cutting at `wall` therefore made every wall half a cell thin
     // (12.5% at the ideal four voxels per wall, measured exactly so on a cube through the app's
     // cross-section view). Cutting half a cell deeper puts the inner surface where it was asked.
@@ -136,13 +137,13 @@ mod tests {
             }
 
             let ball = oni_geo::Primitive::Sphere.build(30.0);
-            let centre = ball.aabb().unwrap().center();
+            let center = ball.aabb().unwrap().center();
             let shell = hollow(&ball, wall).shell.unwrap();
             let walls: Vec<f32> = shell
                 .triangles
                 .iter()
                 .flat_map(|t| t.vertices)
-                .map(|v| 15.0 - (v - centre).length())
+                .map(|v| 15.0 - (v - center).length())
                 .collect();
             let mean = walls.iter().sum::<f32>() / walls.len() as f32;
             let thinnest = walls.iter().copied().fold(f32::MAX, f32::min);

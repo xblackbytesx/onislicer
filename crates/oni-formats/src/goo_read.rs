@@ -142,7 +142,7 @@ impl<'a> GooFile<'a> {
         let printer_name = c.string(32)?;
         c.take(32 + 32)?; // printer type, profile name
         let anti_aliasing = c.u16()?;
-        c.take(2 + 2 + PREVIEWS_BYTES)?; // grey level, blur level, previews
+        c.take(2 + 2 + PREVIEWS_BYTES)?; // gray level, blur level, previews
         let layer_count = c.u32()?;
         let resolution = Resolution::new(u32::from(c.u16()?), u32::from(c.u16()?));
         let (mirror_x, mirror_y) = (c.u8()? != 0, c.u8()? != 0);

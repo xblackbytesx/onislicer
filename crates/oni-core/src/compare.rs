@@ -7,7 +7,7 @@
 //! can agree on every setting and still light mirror images of each other, which header flags
 //! alone cannot show (an X flag versus a Y flag says nothing about the pixels underneath).
 //!
-//! Pixels are compared lit or not (grey ≥ 128). Differences within [`FAR_PX`] of the other file's
+//! Pixels are compared lit or not (gray ≥ 128). Differences within [`FAR_PX`] of the other file's
 //! material are edge rounding; farther ones are real shape differences, grouped into [`Band`]s of
 //! consecutive layers and pictured. Reads only the files; nothing is executed.
 
@@ -92,7 +92,7 @@ pub struct LayerDiff {
     pub iou: f32,
     /// Differing pixels per boundary pixel: how far, on average, the outlines disagree (px).
     pub edge_px: f32,
-    /// Grey (anti-aliased) pixel counts.
+    /// Gray (anti-aliased) pixel counts.
     pub ours_grey_px: u64,
     pub theirs_grey_px: u64,
     /// Bounding box of the far differences in our panel's pixels, `[x0, y0, x1, y1)`.
@@ -1020,8 +1020,8 @@ fn band_snapshots(cmp: &Comparison, a: &GooFile<'_>, b: &GooFile<'_>, map: &Map)
     out
 }
 
-/// Picture colours, chosen for the dark picture background and validated for colour-blind
-/// separation: blue = only the reference, orange = only ours, light grey = both.
+/// Picture colors, chosen for the dark picture background and validated for color-blind
+/// separation: blue = only the reference, orange = only ours, light gray = both.
 const BG: [u8; 3] = [0x14, 0x14, 0x14];
 const BOTH: [u8; 3] = [0xd4, 0xd4, 0xd4];
 const OURS_ONLY: [u8; 3] = [0xe7, 0x66, 0x24];

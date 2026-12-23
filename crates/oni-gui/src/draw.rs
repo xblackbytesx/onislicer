@@ -201,11 +201,11 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             // A normal goes through the transform by its inverse transpose.
             let dir =
                 (glam::Mat3::from_mat4(t).inverse().transpose() * side.dir).normalize_or_zero();
-            let (centre, reach) = (o.pivot(), o.size_mm().length() * 0.5);
+            let (center, reach) = (o.pivot(), o.size_mm().length() * 0.5);
             // From just outside the model, a short way further out: it points at the side
             // without running across the view.
             let len = (reach * 0.35).clamp(4.0, 10.0);
-            let (from, to) = (centre + dir * reach, centre + dir * (reach + len));
+            let (from, to) = (center + dir * reach, center + dir * (reach + len));
             let side_a = dir.any_orthonormal_vector();
             let side_b = dir.cross(side_a);
             line(&mut f.overlay_lines, from, to, view::PROTECTED);
@@ -238,7 +238,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             if t.transform_point3(h.point).z > cut {
                 continue;
             }
-            let centre = t.transform_point3(h.point);
+            let center = t.transform_point3(h.point);
             let axis = t.transform_vector3(h.dir).normalize_or_zero();
             let side = axis.any_orthonormal_vector();
             let up = axis.cross(side);
@@ -246,14 +246,14 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             for i in 0..n {
                 let at = |k: usize| {
                     let a = k as f32 / n as f32 * std::f32::consts::TAU;
-                    centre + (side * a.cos() + up * a.sin()) * h.radius_mm
+                    center + (side * a.cos() + up * a.sin()) * h.radius_mm
                 };
                 line(&mut f.overlay_lines, at(i), at(i + 1), view::DRAIN);
             }
             line(
                 &mut f.overlay_lines,
-                centre,
-                centre + axis * h.radius_mm * 2.0,
+                center,
+                center + axis * h.radius_mm * 2.0,
                 view::DRAIN,
             );
         }

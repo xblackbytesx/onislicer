@@ -12,13 +12,13 @@ const W_EDGE: i32 = 4;
 const W_CORNER: i32 = 5;
 const INF: i32 = i32::MAX / 4;
 
-/// Per-voxel interior distance to the surface, in millimetres (0 for outside voxels).
+/// Per-voxel interior distance to the surface, in millimeters (0 for outside voxels).
 pub fn interior_distance_mm(grid: &VoxelGrid) -> Vec<f32> {
     let (nx, ny, nz) = (grid.nx, grid.ny, grid.nz);
     // Seed: outside = 0, inside = ∞.
     let mut d: Vec<i32> = grid.occ.iter().map(|&s| if s { INF } else { 0 }).collect();
 
-    // The 13 "already-visited" neighbour offsets for a forward (ascending) scan, with chamfer weights;
+    // The 13 "already-visited" neighbor offsets for a forward (ascending) scan, with chamfer weights;
     // the backward sweep uses their negatives on a descending scan.
     let offsets = forward_offsets();
 
@@ -93,7 +93,7 @@ fn neighbor(
     Some((nk as usize * ny + nj as usize) * nx + ni as usize)
 }
 
-/// The 13 causal (already-visited in an ascending scan) 26-neighbourhood offsets + chamfer weights.
+/// The 13 causal (already-visited in an ascending scan) 26-neighborhood offsets + chamfer weights.
 fn forward_offsets() -> Vec<(i32, i32, i32, i32)> {
     let mut v = Vec::with_capacity(13);
     for dk in -1..=1 {

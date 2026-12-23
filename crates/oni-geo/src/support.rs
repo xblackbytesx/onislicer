@@ -13,7 +13,7 @@ use crate::model::PositionedModel;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-/// Why a point needs support — drives preview colour and density/bracing logic.
+/// Why a point needs support — drives preview color and density/bracing logic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SupportPointKind {
     /// Sits on a downward-facing (overhang) surface of the mesh.
@@ -238,7 +238,7 @@ pub struct SupportTip {
     /// perpendicular* bite on an angled face. Burying along the axis instead only reaches
     /// `depth · cos θ` into the material — a 45° face loses 29% of its grip, and it is precisely the
     /// outermost tips on a curved underside (the ones a sweeping peel front loads hardest) that sit
-    /// on the steepest faces. `ZERO` reproduces the old axis-aligned behaviour exactly, which is
+    /// on the steepest faces. `ZERO` reproduces the old axis-aligned behavior exactly, which is
     /// what legacy projects and normal-less island anchors get.
     #[serde(default)]
     pub normal: Vec3,
@@ -389,7 +389,7 @@ pub struct Bracing {
 impl Default for Bracing {
     fn default() -> Self {
         // Tuned to match the industry tools (LycheeSlicer-style cross brackets): braces every few
-        // mm between close neighbours, struts noticeably thinner than the pillars they tie.
+        // mm between close neighbors, struts noticeably thinner than the pillars they tie.
         Self {
             enabled: true,
             max_unbraced_height_mm: 3.0,
@@ -553,7 +553,7 @@ impl SupportShape {
         SupportConfig::default().with_strength(strength).shape()
     }
 
-    /// The same shape, within what a drag in millimetres can tell apart.
+    /// The same shape, within what a drag in millimeters can tell apart.
     pub fn same(&self, other: &Self) -> bool {
         let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
         let (a, b) = (self.bracing, other.bracing);
@@ -635,7 +635,7 @@ impl SupportConfig {
             .find(|d| (d.spacing_mm() - self.point_spacing_mm).abs() < 1e-3)
     }
 
-    /// Same sizes, within what a drag in millimetres can tell apart.
+    /// Same sizes, within what a drag in millimeters can tell apart.
     fn same_sizes(&self, other: &Self) -> bool {
         let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
         near(self.pillar_radius_mm, other.pillar_radius_mm)

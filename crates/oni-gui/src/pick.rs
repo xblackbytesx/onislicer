@@ -167,7 +167,7 @@ mod tests {
     use oni_geo::Primitive;
     use oni_scene::{Editor, Placement};
 
-    /// From off-centre inside a cube standing on the plate, the way out is through the nearest
+    /// From off-center inside a cube standing on the plate, the way out is through the nearest
     /// side wall, and never through the face on the plate.
     #[test]
     fn the_way_out_is_through_the_nearest_wall_but_not_the_plate() {

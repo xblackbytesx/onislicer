@@ -202,7 +202,7 @@ fn differences(s: &mut String, r: &ReportInput<'_>) {
         return;
     }
     s.push_str(
-        "<ul class=\"legend legend-pictures\" aria-label=\"Picture colours\">\
+        "<ul class=\"legend legend-pictures\" aria-label=\"Picture colors\">\
          <li><span class=\"swatch sw-both\"></span>Both cure</li>\
          <li><span class=\"swatch sw-ours\"></span>Only ours</li>\
          <li><span class=\"swatch sw-theirs\"></span>Only the reference</li>\
@@ -397,7 +397,7 @@ fn hms(secs: u32) -> String {
 
 fn settings_table(s: &mut String, r: &ReportInput<'_>) {
     let (a, b) = (&r.ours.header, &r.theirs.header);
-    let grey = |n: u64| if n == 0 { ", no grey pixels" } else { "" };
+    let grey = |n: u64| if n == 0 { ", no gray pixels" } else { "" };
     let ga: u64 = r.cmp.layers.iter().map(|l| l.ours_grey_px).sum();
     let gb: u64 = r.cmp.layers.iter().map(|l| l.theirs_grey_px).sum();
     let rows: Vec<(&str, String, String)> = vec![
@@ -633,7 +633,7 @@ fn method(s: &mut String, c: &Comparison) {
     let _ = writeln!(
         s,
         "<footer class=\"method\"><h2>How this was measured</h2><ul>\
-         <li>Both files are read, never run. Every layer of both is decoded and compared pixel by pixel; a pixel counts as cured at grey 128 or above.</li>\
+         <li>Both files are read, never run. Every layer of both is decoded and compared pixel by pixel; a pixel counts as cured at gray 128 or above.</li>\
          <li>The reference is lined up first: each of the four flips is tried with the shift that best overlaps three probe layers. \
          Here: {}, shifted {} px in X and {} px in Y.</li>\
          <li>A differing pixel within {FAR_PX} px of the other file's material is edge rounding. Farther ones are shape differences, grouped by consecutive layers.</li>\

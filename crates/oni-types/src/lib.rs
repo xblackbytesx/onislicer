@@ -57,7 +57,7 @@ pub enum FormatId {
     /// Chitubox `.ctb`, encrypted "CBT" container (magic `0x12FD0107`, v4). Same extension as
     /// [`FormatId::Ctb`]; required by newer ChiTu-board printers that reject unencrypted files.
     CtbEncrypted,
-    /// NanoDLP archive (Phase 2).
+    /// NanoDLP archive.
     NanoDlp,
     /// Vector `.svg` (visual debug).
     Svg,
@@ -129,21 +129,6 @@ impl AntiAlias {
     }
 }
 
-/// Convenience: microns per millimetre.
-pub const UM_PER_MM: f32 = 1000.0;
-
-/// Convert a length in micrometres to millimetres.
-#[inline]
-pub fn um_to_mm(um: u32) -> f32 {
-    um as f32 / UM_PER_MM
-}
-
-/// Convert a length in millimetres to (rounded) micrometres.
-#[inline]
-pub fn mm_to_um(mm: f32) -> u32 {
-    (mm * UM_PER_MM).round().max(0.0) as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,11 +162,5 @@ mod tests {
         assert_eq!(AntiAlias::None.factor(), 1);
         assert_eq!(AntiAlias::Grayscale { samples: 4 }.factor(), 4);
         assert_eq!(AntiAlias::Grayscale { samples: 0 }.factor(), 1);
-    }
-
-    #[test]
-    fn unit_conversions() {
-        assert_eq!(mm_to_um(0.05), 50);
-        assert!((um_to_mm(50) - 0.05).abs() < 1e-6);
     }
 }

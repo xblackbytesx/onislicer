@@ -140,7 +140,7 @@ impl SliceDriver {
         } else {
             (zmax / h).ceil() as u32
         };
-        // A sanity bound, not a printer limit: a metre at 1 µm layers is a million. Anything past it
+        // A sanity bound, not a printer limit: a meter at 1 µm layers is a million. Anything past it
         // is an absurd placement or a non-finite extent (`inf as u32` saturates to u32::MAX), and
         // would otherwise grind through billions of empty layers.
         if count > Self::MAX_LAYERS {

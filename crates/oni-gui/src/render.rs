@@ -3,7 +3,7 @@
 //!
 //! **Geometry is uploaded once and drawn by transform.** Each mesh (and each support structure)
 //! gets a vertex buffer in its own frame the first time it is drawn, kept for as long as it keeps
-//! being drawn. Moving, rotating or scaling an object, selecting it or recolouring it changes a
+//! being drawn. Moving, rotating or scaling an object, selecting it or recoloring it changes a
 //! 100-byte uniform, never a vertex. That is what keeps a drag on a million-triangle model at
 //! frame rate without any special "moving layer".
 //!
@@ -33,7 +33,7 @@ use wgpu::util::DeviceExt;
 const INLINE_TRIANGLES: usize = 100_000;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// The rim around the selected object in the soft shading: the accent, in linear colour, and
+/// The rim around the selected object in the soft shading: the accent, in linear color, and
 /// how strong it is at the silhouette.
 const SELECTION_RIM: [f32; 4] = [0.95, 0.55, 0.10, 0.9];
 
@@ -74,7 +74,7 @@ fn vs_mesh(@location(0) pos: vec3<f32>) -> MeshOut {
 
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
-    // The face's plane from how the world position changes between neighbouring pixels: the flat
+    // The face's plane from how the world position changes between neighboring pixels: the flat
     // normal, up to its sign, which the shading below does not use. Taken before the discard, in
     // uniform control flow, as derivatives must be.
     let across = cross(dpdx(in.world), dpdy(in.world));
@@ -107,7 +107,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let half_vector = normalize(key + l);
     let spec = pow(max(dot(f, half_vector), 0.0), 36.0) * 0.10;
     var c = u.tint.rgb * (sky + diffuse * 0.62) + vec3<f32>(spec);
-    // Faces seen edge-on: a faint light edge on everything, and the rim colour around the
+    // Faces seen edge-on: a faint light edge on everything, and the rim color around the
     // selected object.
     let edge = pow(1.0 - clamp(dot(f, l), 0.0, 1.0), 3.0);
     c = c + vec3<f32>(edge * 0.05) + u.rim.rgb * (edge * u.rim.w);
@@ -146,7 +146,7 @@ struct Uniforms {
     params: [f32; 4],
 }
 
-/// A coloured line endpoint, world space.
+/// A colored line endpoint, world space.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LineVertex {
@@ -321,7 +321,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        // Lines: position and colour. Meshes: position only.
+        // Lines: position and color. Meshes: position only.
         let line_attributes = [
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x3,

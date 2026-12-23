@@ -18,7 +18,7 @@ const GRAB_PX: f32 = 9.0;
 const RING_SEGMENTS: usize = 64;
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 // X, Y, Z in vermilion, bluish green and sky blue: the usual red, green, blue order, shifted to
-// hues that stay apart for red-green colour blindness.
+// hues that stay apart for red-green color blindness.
 pub const AXIS_COLORS: [[f32; 3]; 3] = [[0.95, 0.45, 0.20], [0.20, 0.78, 0.60], [0.40, 0.70, 1.0]];
 const HOT: [f32; 3] = [1.0, 0.90, 0.30];
 
@@ -45,9 +45,9 @@ impl Mode {
 #[derive(Clone, Copy)]
 pub struct Gizmo {
     pub mode: Mode,
-    /// Centre of the selected object (mm).
+    /// Center of the selected object (mm).
     pub origin: Vec3,
-    /// Handle length in millimetres at this zoom.
+    /// Handle length in millimeters at this zoom.
     pub length: f32,
 }
 
@@ -113,7 +113,7 @@ fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 impl Gizmo {
     /// A gizmo at `origin`, sized to stay the same on screen in a view `height_px` tall.
     pub fn new(mode: Mode, origin: Vec3, cam: &Camera, height_px: f32) -> Self {
-        // Scale by the distance to the gizmo itself so it also holds its size off-centre.
+        // Scale by the distance to the gizmo itself so it also holds its size off-center.
         let depth = (cam.eye() - origin).length().max(1.0);
         let length = HANDLE_PX * cam.mm_per_pixel(height_px) * depth / cam.distance;
         Self {
@@ -252,7 +252,7 @@ impl Drag {
             Mode::Scale => {
                 let t = axis_param(self.origin, AXES[self.axis], o, d)?;
                 // Pulling the handle to twice its grabbed distance doubles the size. Never
-                // through zero: a handle dragged past the centre stops at a sliver.
+                // through zero: a handle dragged past the center stops at a sliver.
                 let factor = (t / self.grab).max(0.01);
                 for (k, s) in p.scale_pct.iter_mut().enumerate() {
                     if self.uniform || k == self.axis {

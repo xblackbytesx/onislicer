@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn supports_avoid_drain_holes() {
-        // A floating slab with a drain hole punched through its centre: no support tip may land inside
+        // A floating slab with a drain hole punched through its center: no support tip may land inside
         // the hole mouth, but the rest of the slab is still supported (contacts nudged to the rim).
         let slab = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(12.0, 12.0, 0.4));
         let mut model = PositionedModel::new(slab);

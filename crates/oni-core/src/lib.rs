@@ -41,7 +41,7 @@ pub struct JobConfig {
     pub printer: PrinterProfile,
     pub settings: PrintSettings,
     pub format: FormatId,
-    /// Resin density (g/ml) and price per litre, used only to turn the geometric volume into the
+    /// Resin density (g/ml) and price per liter, used only to turn the geometric volume into the
     /// weight and cost the output file advertises. **`0` = unknown**, and the corresponding header
     /// field is then written as 0 rather than guessed — the same convention the app uses to hide its
     /// cost line. The volume itself needs neither, so it's always written.
@@ -85,9 +85,8 @@ pub fn prepare_model(model: &mut PositionedModel, printer: &PrinterProfile) {
     model.drop_to_plate();
 }
 
-/// Translate a printer + print settings into slicer parameters.
 /// Slice parameters for `printer` + `settings`, after the printer has had its say
-/// ([`PrinterProfile::effective_settings`]: no anti-aliasing on a panel that can't show grey).
+/// ([`PrinterProfile::effective_settings`]: no anti-aliasing on a panel that can't show gray).
 pub fn build_params(printer: &PrinterProfile, settings: &PrintSettings) -> SliceParams {
     let settings = &printer.effective_settings(settings);
     SliceParams {
@@ -119,7 +118,7 @@ pub fn slice_to_writer(
         .and_then(|()| cfg.settings.validate())
         .map_err(CoreError::InvalidProfile)?;
     // What this printer will actually run: the rasterizer, the file header and the time estimate
-    // all read these, so a printer without grey levels gets black-and-white layers *and* a header
+    // all read these, so a printer without gray levels gets black-and-white layers *and* a header
     // that says so.
     let settings = cfg.printer.effective_settings(&cfg.settings);
     let params = build_params(&cfg.printer, &settings);
@@ -127,13 +126,13 @@ pub fn slice_to_writer(
     let slicer = MultiSlicer::new(models);
     let build_ns = t_build.elapsed().as_nanos() as u64;
     let triangles = slicer.triangle_count() as u64;
-    let writer = writer_for(cfg.format)?;
+    let writer = writer_for(cfg.format);
 
     // Resin usage from the geometry itself (`PositionedModel::cured_volume_mm3` — the same function
     // the app's estimate reads, so the figure on screen and the one in the file are one calculation).
     // Kept in **mm³**, the unit these header fields actually use (Elegoo's own file pairs a volume
     // of 11708.4 with 12.88 g, which only reconciles at 1.1 g/ml if it's mm³). Weight and cost
-    // convert to millilitres at the point of use.
+    // convert to milliliters at the point of use.
     let volume_mm3 = models.iter().map(|m| m.cured_volume_mm3()).sum::<f32>();
     let volume_ml = volume_mm3 / 1000.0;
     let meta = PrintArtifactMeta {
@@ -168,7 +167,6 @@ pub fn slice_to_writer(
     })
 }
 
-/// Convenience: slice straight to a file path (native targets only).
 /// Slice straight to a file, **atomically**: the output is written to a temporary sibling and only
 /// renamed over `path` once it is complete and flushed to disk.
 ///

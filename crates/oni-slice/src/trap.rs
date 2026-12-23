@@ -6,13 +6,13 @@
 //! can't escape it, causing suction delamination on peel or a blowout. An **island** is the opposite
 //! — cured material with no path down to the build plate: it prints detached and falls into the vat.
 //!
-//! Both come from one grid frame built through [`MultiSlicer`] (the same compositor the exporter
+//! Both come from one call, [`detect_preflight`], and one grid frame built through [`MultiSlicer`] (the same compositor the exporter
 //! uses), but from **two different masks of it**:
 //!
-//! - [`detect_resin_traps`] floods the *empty* cells from the grid boundary over the **model-only**
+//! - The trap check floods the *empty* cells from the grid boundary over the **model-only**
 //!   mask — base mesh + hollow shell + drain holes, **supports and raft excluded**. Any empty cell
 //!   it can't reach is enclosed = a trap (so adding a drain hole opens a channel and clears it).
-//! - [`detect_preflight`] additionally finds islands per layer over the **full** mask, supports
+//! - The island check goes layer by layer over the **full** mask, supports
 //!   included: grounding has to see what actually anchors the model.
 //!
 //! **Why traps exclude the supports** (2026-07, from a real heavily-supported plate): they used to
@@ -32,7 +32,7 @@
 //! models' own world frame.
 
 use crate::multi::MultiSlicer;
-use crate::slicer::{SliceParams, Slicer};
+use crate::slicer::{whole_um_cell, SliceParams, Slicer};
 use glam::{Vec2, Vec3};
 use oni_geo::{Aabb, PositionedModel};
 use oni_types::{AntiAlias, Mirror, Resolution};
@@ -164,7 +164,7 @@ pub struct TrapParams {
     ///
     /// Deliberately a **physical** threshold rather than a voxel count. Cells range from the 0.3 mm
     /// floor on a miniature to ~0.8 mm on a full-plate print, so a fixed "erode once" rule would
-    /// silently get 3× more aggressive as models grow and start discarding millimetre-scale voids.
+    /// silently get 3× more aggressive as models grow and start discarding millimeter-scale voids.
     /// Expressed in mm the rule means the same thing at every size — and at coarse resolution, where
     /// a single cell already exceeds it, it correctly becomes a no-op.
     pub min_thickness_mm: f32,
@@ -204,9 +204,7 @@ struct Occupancy {
     /// left out. What the trap flood reads (see the module doc for why).
     occ_model: Vec<bool>,
     /// **Everything that prints**, supports and raft included — what island grounding reads.
-    /// `None` when the caller only asked for traps, since rasterizing the support soup is the
-    /// expensive half of the job.
-    occ_full: Option<Vec<bool>>,
+    occ_full: Vec<bool>,
     nx: usize,
     ny: usize,
     nz: usize,
@@ -217,25 +215,21 @@ struct Occupancy {
 }
 
 /// Voxelize `models` through the export compositor into **one frame, two masks**: the model-only
-/// mask that traps read, and — when `want_full` — the everything-that-prints mask that islands read.
-/// `None` for no geometry.
+/// mask that traps and cups read, and the everything-that-prints mask that islands read. `None` for
+/// no geometry.
 ///
 /// One frame for both: sizing always comes from the full geometry, so cell size, origin, `shift_z`
 /// and dimensions are identical between the masks and the index math stays single-sourced. The
 /// model-only mask just carries extra empty margin where the supports were, which is harmless — it
 /// is exterior, and the trap flood reaches it from the boundary.
-fn build_occupancy(
-    models: &[PositionedModel],
-    params: &TrapParams,
-    want_full: bool,
-) -> Option<Occupancy> {
+fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Occupancy> {
     // Size the grid to the **full printable geometry** (base mesh + hollow shell + supports/raft),
     // not just the base mesh — `world_aabb` alone drops the supports/raft, so island grounding
     // would never see what actually anchors the model (and the whole model would read as floating).
     let bb = full_world_aabb(models)?;
     let size = bb.size();
     let max_dim = size.x.max(size.y).max(size.z).max(1.0);
-    let cell = (max_dim / params.max_cells_per_axis as f32).max(params.min_cell_mm);
+    let cell = whole_um_cell((max_dim / params.max_cells_per_axis as f32).max(params.min_cell_mm));
 
     // Pad one empty cell on every face. Shift everything up so the padded grid's floor sits at world
     // z = 0 (the slicer measures layers from z = 0): the shifted geometry rests at z = cell, leaving
@@ -249,7 +243,7 @@ fn build_occupancy(
         return None;
     }
 
-    // The trap grid sees the model as modelled — hollow shell and drain holes in, supports and raft
+    // The trap grid sees the model as modeled — hollow shell and drain holes in, supports and raft
     // out. A trap is a property of the *model's* geometry: it's what a drain hole can fix. Supports
     // are dropped *before* the shift, since `shifted_up` transforms every support solid and this
     // mask has no use for them.
@@ -261,9 +255,7 @@ fn build_occupancy(
             shifted_up(&bare, shift_z)
         })
         .collect();
-    // Only a caller that wants islands pays to shift and rasterize the support soup.
-    let shifted: Option<Vec<PositionedModel>> =
-        want_full.then(|| models.iter().map(|m| shifted_up(m, shift_z)).collect());
+    let full: Vec<PositionedModel> = models.iter().map(|m| shifted_up(m, shift_z)).collect();
 
     let sp = SliceParams {
         resolution: Resolution::new(nx as u32, ny as u32),
@@ -279,7 +271,7 @@ fn build_occupancy(
         // it can only over-seal edge cells, never open a false channel through solid material).
         antialias: AntiAlias::Grayscale { samples: 4 },
         // Never compensate here: this voxelization is a **geometry analysis** (traps + islands), so
-        // it must see the model as modelled. Applying the exposure correction would shrink walls and
+        // it must see the model as modeled. Applying the exposure correction would shrink walls and
         // could open a false drain channel or detach a feature that prints fine.
         xy_compensation_mm: [0.0, 0.0],
     };
@@ -295,14 +287,12 @@ fn build_occupancy(
     };
 
     let model_slicer = MultiSlicer::new(&model_only);
-    let full_slicer = shifted.as_ref().map(|s| MultiSlicer::new(s));
+    let full_slicer = MultiSlicer::new(&full);
     let mut occ_model = vec![false; nx * ny * nz];
-    let mut occ_full = want_full.then(|| vec![false; nx * ny * nz]);
+    let mut occ_full = vec![false; nx * ny * nz];
     for k in 0..nz {
         fill(&model_slicer, k, &mut occ_model);
-        if let (Some(s), Some(o)) = (full_slicer.as_ref(), occ_full.as_mut()) {
-            fill(s, k, o);
-        }
+        fill(&full_slicer, k, &mut occ_full);
     }
     Some(Occupancy {
         occ_model,
@@ -353,36 +343,45 @@ fn shifted_up(m: &PositionedModel, dz: f32) -> PositionedModel {
     m
 }
 
-/// Detect resin traps in the union of `models`. Empty when there's no geometry.
-pub fn detect_resin_traps(models: &[PositionedModel], params: &TrapParams) -> Vec<ResinTrap> {
-    match build_occupancy(models, params, false) {
-        Some(g) => traps_in_occupancy(&g, params),
-        None => Vec::new(),
-    }
-}
-
-/// The full pre-flight: one voxelization of the final printable geometry (model + hollow + drain +
-/// **supports/raft**), then extract **both** enclosed voids (traps) and ungrounded solid (islands).
-/// Supports must be attached for the island grounding to see what actually anchors the model; they
-/// don't affect traps (thin exterior geometry can't seal a cavity), so one grid serves both.
+/// The full pre-flight: voxelize the final printable geometry once, then find enclosed voids
+/// (traps), pockets open only downward (cups) and ungrounded solid (islands). Supports must be
+/// attached for the island grounding to see what actually anchors the model; traps and cups read
+/// the model without them (see [`Occupancy`]). Empty when there's no geometry.
+///
+/// Traps and cups work from one flood of the outside, so they can never disagree about what
+/// counts as outside.
 pub fn detect_preflight(models: &[PositionedModel], params: &TrapParams) -> PreflightReport {
-    match build_occupancy(models, params, true) {
-        Some(g) => PreflightReport {
-            traps: traps_in_occupancy(&g, params),
-            cups: cups_in_occupancy(&g, params),
-            islands: islands_in_occupancy(&g),
-        },
-        None => PreflightReport::default(),
+    let Some(g) = build_occupancy(models, params) else {
+        return PreflightReport::default();
+    };
+    let Occupancy {
+        nx,
+        ny,
+        nz,
+        cell,
+        ox,
+        oy,
+        shift_z,
+        ..
+    } = g;
+    let occ = &g.occ_model;
+    let exterior = exterior_mask(occ, nx, ny, nz);
+    PreflightReport {
+        traps: traps_in_grid(occ, &exterior, nx, ny, nz, cell, ox, oy, shift_z, params),
+        cups: cups_in_grid(occ, &exterior, nx, ny, nz, cell, ox, oy, shift_z, params),
+        islands: islands_in_grid(&g.occ_full, nx, ny, nz, cell, ox, oy, shift_z),
     }
 }
 
 /// The flood-fill core, split out so it can be unit-tested on hand-built occupancy. `occ` is indexed
-/// `(k*ny + j)*nx + i`; `(ox, oy)` is the world XY of cell (0,0)'s min corner and `shift_z` un-shifts
+/// `(k*ny + j)*nx + i`, and so is `exterior` ([`exterior_mask`]); `(ox, oy)` is the world XY of cell
+/// (0,0)'s min corner and `shift_z` un-shifts
 /// the detection frame back to world Z. Assumes the grid is padded (a one-cell empty margin all
 /// around), so the whole exterior is reachable from the boundary.
 #[allow(clippy::too_many_arguments)]
-fn detect_in_occupancy(
+fn traps_in_grid(
     occ: &[bool],
+    exterior: &[bool],
     nx: usize,
     ny: usize,
     nz: usize,
@@ -395,11 +394,9 @@ fn detect_in_occupancy(
     let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
     let n = nx * ny * nz;
 
-    // 1) Flood the exterior: empty cells reachable from the boundary.
-    let exterior = exterior_mask(occ, nx, ny, nz);
     let mut stack: Vec<(usize, usize, usize)> = Vec::new();
 
-    // 2) Every empty cell the exterior flood missed is trapped; group into connected components.
+    // Every empty cell the exterior flood missed is trapped; group into connected components.
     let mut trapped = vec![false; n]; // scratch: cells already assigned to a component
     let mut traps = Vec::new();
     let cell3 = cell * cell * cell;
@@ -470,7 +467,7 @@ fn detect_in_occupancy(
     traps
 }
 
-/// The up-to-six 6-connected neighbours of a cell, clipped to the grid.
+/// The up-to-six 6-connected neighbors of a cell, clipped to the grid.
 fn neighbours6(
     i: usize,
     j: usize,
@@ -507,8 +504,8 @@ fn thickness_cells(comp: &[(usize, usize, usize)], nx: usize, ny: usize, nz: usi
     let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
     let inside: HashSet<usize> = comp.iter().map(|&(i, j, k)| idx(i, j, k)).collect();
 
-    // Seed every cell that touches the outside — fewer than six in-component neighbours means either
-    // a neighbouring solid cell or the grid edge.
+    // Seed every cell that touches the outside — fewer than six in-component neighbors means either
+    // a neighboring solid cell or the grid edge.
     let mut dist: HashMap<usize, usize> = HashMap::new();
     let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
     for &(i, j, k) in comp {
@@ -544,13 +541,18 @@ fn thickness_cells(comp: &[(usize, usize, usize)], nx: usize, ny: usize, nz: usi
 /// is *connected* to the outside air by definition, so it never separates into its own component the
 /// way a trap does.
 ///
-/// Per layer, empty cells are labelled; a component touching the layer's border is the outside air,
+/// Per layer, empty cells are labeled; a component touching the layer's border is the outside air,
 /// and anything else is a **hole** — empty space walled in on that layer. Holes are stitched into
 /// columns across layers by overlap, and a column is judged by **why it ends**:
 ///
 /// - the footprint above it is **solid** → sealed above, open below ⇒ a **suction cup**;
 /// - it opens into the outside air instead ⇒ a through-channel that drains, ignored;
 /// - it was never exterior-reachable ⇒ a fully enclosed void, already reported as a [`ResinTrap`].
+///
+/// It reads the **model-only** mask, exactly like the traps and for the same reason: the remedy is a
+/// drain hole, and you cannot drill one into the gap between support pillars or a raft's lattice
+/// cells. On a real plate that is the difference between three actionable cavities and thirty-four
+/// entries you can do nothing about.
 ///
 /// That taxonomy is why cups and traps are complementary rather than overlapping: the flood finds
 /// what has *no* way out, this finds what has only a *downward* way out, and neither double-reports.
@@ -577,12 +579,25 @@ fn cups_in_grid(
         sum: (f64, f64, f64),
         lo: (usize, usize, usize),
         hi: (usize, usize, usize),
-        /// The footprint on the most recent layer — what the "sealed above?" test reads.
+        /// The footprint on the most recent layer it reached, every branch of it — what the
+        /// "sealed above?" test reads.
         last: Vec<usize>,
+        /// The layer `last` is on.
+        last_k: usize,
         /// Every cell the pocket occupies, kept so the UI can draw its shape rather than its box.
         all: Vec<(usize, usize, usize)>,
         /// Cleared when a column is merged into another, so it is never emitted twice.
         live: bool,
+        /// The column this one was merged into (itself while it stands on its own). Cells already
+        /// marked with a merged column's number find the survivor through it.
+        into: usize,
+    }
+
+    fn survivor(cols: &[Column], mut id: usize) -> usize {
+        while cols[id].into != id {
+            id = cols[id].into;
+        }
+        id
     }
 
     let mut cols: Vec<Column> = Vec::new();
@@ -686,29 +701,32 @@ fn cups_in_grid(
                 if id < 0 {
                     continue;
                 }
-                let id = id as usize;
+                let id = survivor(&cols, id as usize);
                 match owner {
                     None => owner = Some(id),
                     Some(o) if o != id => {
                         // Two pockets merged into one this layer: fold the later into the earlier.
                         let (a, b) = (o.min(id), o.max(id));
-                        if cols[b].live {
-                            let (cells, max_area, sum, lo, hi) = (
-                                cols[b].cells,
-                                cols[b].max_area,
-                                cols[b].sum,
-                                cols[b].lo,
-                                cols[b].hi,
-                            );
-                            let moved = std::mem::take(&mut cols[b].all);
-                            cols[b].live = false;
-                            let ca = &mut cols[a];
-                            ca.all.extend(moved);
-                            ca.cells += cells;
-                            ca.max_area = ca.max_area.max(max_area);
-                            ca.sum = (ca.sum.0 + sum.0, ca.sum.1 + sum.1, ca.sum.2 + sum.2);
-                            ca.lo = (ca.lo.0.min(lo.0), ca.lo.1.min(lo.1), ca.lo.2.min(lo.2));
-                            ca.hi = (ca.hi.0.max(hi.0), ca.hi.1.max(hi.1), ca.hi.2.max(hi.2));
+                        let (head, tail) = cols.split_at_mut(b);
+                        let (ca, cb) = (&mut head[a], &mut tail[0]);
+                        cb.live = false;
+                        cb.into = a;
+                        ca.all.append(&mut cb.all);
+                        ca.cells += cb.cells;
+                        ca.max_area = ca.max_area.max(cb.max_area);
+                        ca.sum.0 += cb.sum.0;
+                        ca.sum.1 += cb.sum.1;
+                        ca.sum.2 += cb.sum.2;
+                        let (lo, hi) = (cb.lo, cb.hi);
+                        ca.lo = (ca.lo.0.min(lo.0), ca.lo.1.min(lo.1), ca.lo.2.min(lo.2));
+                        ca.hi = (ca.hi.0.max(hi.0), ca.hi.1.max(hi.1), ca.hi.2.max(hi.2));
+                        // The later one may already have reached this layer through another hole.
+                        if cb.last_k == k {
+                            if ca.last_k != k {
+                                ca.last.clear();
+                                ca.last_k = k;
+                            }
+                            ca.last.append(&mut cb.last);
                         }
                         owner = Some(a);
                     }
@@ -723,8 +741,10 @@ fn cups_in_grid(
                     lo: (usize::MAX, usize::MAX, usize::MAX),
                     hi: (0, 0, 0),
                     last: Vec::new(),
+                    last_k: k,
                     all: Vec::new(),
                     live: true,
+                    into: cols.len(),
                 });
                 cols.len() - 1
             });
@@ -742,13 +762,17 @@ fn cups_in_grid(
                 col.all.push((x, y, k));
                 cur_owner[c2] = id as i32;
             }
-            col.last.clear();
+            // A pocket can split into several holes; all of them on this layer count.
+            if col.last_k != k {
+                col.last.clear();
+                col.last_k = k;
+            }
             col.last.extend_from_slice(&comp);
         }
 
         // Any column that gained nothing on this layer has ended here.
         for col in cols.iter_mut() {
-            if col.live && !col.last.iter().any(|&c2| cur_owner[c2] >= 0) {
+            if col.live && col.last_k != k {
                 close(col, k, &mut out);
             }
         }
@@ -834,51 +858,6 @@ fn flood(
         if k + 1 < nz {
             visit(i, j, k + 1, stack);
         }
-    }
-}
-
-/// `traps_in_occupancy` / `islands_in_occupancy`: adapt the packed [`Occupancy`] to the arg-list
-/// cores below (which the unit tests drive directly on hand-built grids).
-fn traps_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<ResinTrap> {
-    detect_in_occupancy(
-        &g.occ_model,
-        g.nx,
-        g.ny,
-        g.nz,
-        g.cell,
-        g.ox,
-        g.oy,
-        g.shift_z,
-        params,
-    )
-}
-/// Cups read the **model-only** mask, exactly like traps and for the same reason: the remedy is a
-/// drain hole, and you cannot drill one into the gap between support pillars or a raft's lattice
-/// cells. On the real plate that distinction is the difference between reporting three actionable
-/// cavities and thirty-four entries you can do nothing about.
-fn cups_in_occupancy(g: &Occupancy, params: &TrapParams) -> Vec<SuctionCup> {
-    let exterior = exterior_mask(&g.occ_model, g.nx, g.ny, g.nz);
-    cups_in_grid(
-        &g.occ_model,
-        &exterior,
-        g.nx,
-        g.ny,
-        g.nz,
-        g.cell,
-        g.ox,
-        g.oy,
-        g.shift_z,
-        params,
-    )
-}
-
-/// Islands need the supports attached; a caller that built a trap-only grid has no island answer to
-/// give, so it reports none rather than reading the model-only mask (which would flag every
-/// supported model as one giant floating island).
-fn islands_in_occupancy(g: &Occupancy) -> Vec<Island> {
-    match g.occ_full.as_ref() {
-        Some(occ) => islands_in_grid(occ, g.nx, g.ny, g.nz, g.cell, g.ox, g.oy, g.shift_z),
-        None => Vec::new(),
     }
 }
 
@@ -977,7 +956,7 @@ fn islands_in_grid(
 
 /// 3×3 dilation of a per-layer mask (separable), so the carried-up grounded mask tolerates a
 /// steep feature drifting one cell sideways per layer without re-flagging it as a fresh island.
-fn dilate3x3(mask: &[bool], nx: usize, ny: usize) -> Vec<bool> {
+pub fn dilate3x3(mask: &[bool], nx: usize, ny: usize) -> Vec<bool> {
     let mut h = vec![false; mask.len()];
     for j in 0..ny {
         let row = j * nx;
@@ -1091,8 +1070,9 @@ mod tests {
     }
 
     fn detect(occ: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<ResinTrap> {
-        detect_in_occupancy(
+        traps_in_grid(
             occ,
+            &exterior_mask(occ, nx, ny, nz),
             nx,
             ny,
             nz,
@@ -1105,6 +1085,10 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    fn resin_traps(pm: &PositionedModel) -> Vec<ResinTrap> {
+        detect_preflight(std::slice::from_ref(pm), &TrapParams::default()).traps
     }
 
     #[test]
@@ -1178,7 +1162,7 @@ mod tests {
         let mut pm = PositionedModel::new(outer);
         pm.hollow_shell = Some(inner.into());
 
-        let traps = detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default());
+        let traps = resin_traps(&pm);
         assert_eq!(traps.len(), 1, "sealed hollow cavity must be flagged");
         let t = &traps[0];
         assert!(
@@ -1198,7 +1182,7 @@ mod tests {
             radius_mm: 1.0,
         });
         assert!(
-            detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default()).is_empty(),
+            resin_traps(&pm).is_empty(),
             "a drained cavity must no longer trap"
         );
     }
@@ -1241,7 +1225,7 @@ mod tests {
             .into(),
         );
 
-        let traps = detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default());
+        let traps = resin_traps(&pm);
         assert_eq!(
             traps.len(),
             1,
@@ -1259,7 +1243,7 @@ mod tests {
 
     /// The thickness guard is **physical**, not a voxel count: the same one-cell-thick void is
     /// dropped when a cell is finer than `min_thickness_mm` and kept when a cell already exceeds it.
-    /// A bare one-step erosion would drop both, silently discarding millimetre-scale voids on large
+    /// A bare one-step erosion would drop both, silently discarding millimeter-scale voids on large
     /// prints where cells are coarse.
     #[test]
     fn thin_void_filter_is_a_physical_threshold_not_a_cell_count() {
@@ -1273,8 +1257,9 @@ mod tests {
         let occ = grid(nx, ny, nz, |i, j, k| solid(i, j, k) && !slot(i, j, k));
 
         let at_cell = |cell: f32| {
-            detect_in_occupancy(
+            traps_in_grid(
                 &occ,
+                &exterior_mask(&occ, nx, ny, nz),
                 nx,
                 ny,
                 nz,
@@ -1319,7 +1304,7 @@ mod tests {
             radius_mm: 1.5,
         });
         assert!(
-            detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default()).is_empty(),
+            resin_traps(&pm).is_empty(),
             "baseline: the drained cavity is clear"
         );
 
@@ -1329,7 +1314,7 @@ mod tests {
             strut_mm: 1.0,
         });
         assert!(
-            detect_resin_traps(std::slice::from_ref(&pm), &TrapParams::default()).is_empty(),
+            resin_traps(&pm).is_empty(),
             "a sparse strut lattice leaves the cavity open — resin still drains past it"
         );
     }
@@ -1353,6 +1338,56 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    /// A pocket that branches on the way up is one cup with every branch in it, whichever branch
+    /// ends first.
+    #[test]
+    fn a_pocket_that_splits_keeps_all_its_branches() {
+        let (nx, ny, nz) = (15, 9, 13);
+        for (left_top, right_top) in [(8, 5), (5, 8), (8, 8)] {
+            let hole = |i: usize, j: usize, k: usize| {
+                (3..=5).contains(&j)
+                    && match k {
+                        1..=3 => (3..=11).contains(&i),
+                        _ => {
+                            ((3..=5).contains(&i) && k <= left_top)
+                                || ((9..=11).contains(&i) && k <= right_top)
+                        }
+                    }
+            };
+            let occ = grid(nx, ny, nz, |i, j, k| {
+                (2..=12).contains(&i) && (2..=6).contains(&j) && k <= 10 && !hole(i, j, k)
+            });
+            let cups = detect_cups(&occ, nx, ny, nz);
+            assert_eq!(cups.len(), 1, "{left_top}/{right_top}");
+            let cells = 27 * 3 + 9 * (left_top - 3) + 9 * (right_top - 3);
+            assert_eq!(cups[0].volume_mm3, cells as f32, "{left_top}/{right_top}");
+        }
+    }
+
+    /// Two pockets joined by one hole while a second hole still stands on the later of them: the
+    /// second hole belongs to the joined pocket.
+    #[test]
+    fn a_hole_above_a_merged_pocket_follows_the_merge() {
+        let (nx, ny, nz) = (17, 9, 12);
+        let hole = |i: usize, j: usize, k: usize| {
+            (3..=5).contains(&j)
+                && match k {
+                    // Two pockets.
+                    1..=3 => (3..=5).contains(&i) || (7..=13).contains(&i),
+                    // One hole across both, and one more on the second.
+                    4 => (3..=8).contains(&i) || (11..=13).contains(&i),
+                    5..=8 => (11..=13).contains(&i),
+                    _ => false,
+                }
+        };
+        let occ = grid(nx, ny, nz, |i, j, k| {
+            (2..=14).contains(&i) && (2..=6).contains(&j) && k <= 10 && !hole(i, j, k)
+        });
+        let cups = detect_cups(&occ, nx, ny, nz);
+        assert_eq!(cups.len(), 1);
+        assert_eq!(cups[0].volume_mm3, (3 * (9 + 21) + (18 + 9) + 4 * 9) as f32);
     }
 
     /// The defining case: a dome open at the bottom. Not a trap — resin *can* get out — but only
@@ -1503,7 +1538,7 @@ mod tests {
     #[test]
     fn floating_block_is_an_island() {
         // A 2×2×2 block up at k=5..6 with an empty gap below it → one island point at its base
-        // layer (k=5 → world z = k+0.5 - shift_z = 4.5), centred over the block (i,j ≈ 2.5+0.5).
+        // layer (k=5 → world z = k+0.5 - shift_z = 4.5), centered over the block (i,j ≈ 2.5+0.5).
         let (nx, ny, nz) = (7, 7, 10);
         let occ = grid(nx, ny, nz, |i, j, k| {
             (2..=3).contains(&i) && (2..=3).contains(&j) && (5..=6).contains(&k)

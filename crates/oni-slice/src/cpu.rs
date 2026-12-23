@@ -4,7 +4,7 @@
 //! validated against.
 
 use crate::bitmap::LayerBitmap;
-use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
+use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer};
 use crate::timings::SliceTimings;
 use glam::{Vec2, Vec3};
 use oni_geo::{intersect_triangle_z, PositionedModel};
@@ -521,14 +521,6 @@ impl Slicer for CpuSlicer {
             bitmap,
         })
     }
-
-    fn capabilities(&self) -> SlicerCaps {
-        SlicerCaps {
-            grayscale: true,
-            gpu: false,
-            max_resolution: None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -759,7 +751,7 @@ mod tests {
         assert_eq!(lit, 100 * 100, "a doubled shell must not cancel itself");
     }
 
-    /// A cavity modelled into the mesh, with its walls facing into the void as a correct export
+    /// A cavity modeled into the mesh, with its walls facing into the void as a correct export
     /// has them, stays empty: the winding numbers cancel there.
     #[test]
     fn a_modelled_cavity_stays_empty() {
@@ -843,7 +835,7 @@ mod tests {
         assert_eq!(
             faults.suspect,
             [8, 9],
-            "the flipped face, not its neighbours"
+            "the flipped face, not its neighbors"
         );
         assert_ne!(faults.shell[0], faults.shell[12], "two shells");
         assert!(!faults.everywhere);
@@ -903,7 +895,7 @@ mod tests {
         assert_eq!(lit, 100 * 100 + 30 * 40, "exactly the union's footprint");
     }
 
-    /// The exception: a cleanly wound inward-facing shell is a modelled cavity. Once the body
+    /// The exception: a cleanly wound inward-facing shell is a modeled cavity. Once the body
     /// around it has a flipped face, only parity can carve it (filled by winding number alone,
     /// -1 is solid), so the whole mesh stays on parity, as before.
     #[test]
@@ -925,7 +917,7 @@ mod tests {
     /// and the next has not begun. Unpaired, the row either vanished or filled the space
     /// *between* parts. This sphere, at this placement and layer, hits it on row 4198 (found by
     /// diffing whole-plate output); every row of a round cross-section must be one unbroken span
-    /// about as wide as its neighbours.
+    /// about as wide as its neighbors.
     #[test]
     fn a_scanline_through_a_contour_vertex_is_not_dropped() {
         let ball = moved(&oni_geo::Primitive::Sphere.build(18.0), 15.0, 75.0, 9.0);
@@ -961,7 +953,7 @@ mod tests {
         // pillars" bug). The overlap pixel must stay lit.
         use oni_geo::{support::SupportStructure, Mat4};
         let mut model = PositionedModel::new(box_mesh(10.0, 10.0, 2.0));
-        // A closed 2×2×2 solid straddling the slab's top at its centre: overlap region z ∈ [1, 2].
+        // A closed 2×2×2 solid straddling the slab's top at its center: overlap region z ∈ [1, 2].
         let column =
             box_mesh(2.0, 2.0, 2.0).transformed(&Mat4::from_translation(Vec3::new(4.0, 4.0, 1.0)));
         model.supports = Some(

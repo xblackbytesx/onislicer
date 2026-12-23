@@ -146,7 +146,7 @@ impl LayerBitmap {
 
         if ry != 0 {
             let grow = ry > 0;
-            // A row can only change if it sits within `my` of a row that differs from its neighbour.
+            // A row can only change if it sits within `my` of a row that differs from its neighbor.
             let mut row_changes = vec![false; y1 - y0 + 1];
             for y in (y0 + 1)..=y1 {
                 let (a, b) = ((y - 1) * w + x0, y * w + x0);
@@ -185,10 +185,12 @@ impl LayerBitmap {
                             self.pixels[out..out + sx].fill(0);
                             continue;
                         }
-                        let first = (yy - my).max(lo) - lo;
+                        // The part of the window inside the band; near the panel's first rows it
+                        // reaches past row 0, where there is nothing.
+                        let first = yy.saturating_sub(my).max(lo) - lo;
+                        let last = (yy + my).min(hi) - lo;
                         acc.copy_from_slice(&band[first * sx..(first + 1) * sx]);
-                        for k in 1..=(2 * my) {
-                            let row = ((yy - my + k).min(hi)).saturating_sub(lo);
+                        for row in first + 1..=last {
                             let src = &band[row * sx..(row + 1) * sx];
                             for (a, b) in acc.iter_mut().zip(src.iter()) {
                                 *a = if grow { (*a).max(*b) } else { (*a).min(*b) };
@@ -315,7 +317,7 @@ mod tests {
         assert_eq!(b.get(0, 0), 0);
     }
 
-    /// Solid `w`×`h` square centred in a 40×40 bitmap.
+    /// Solid `w`×`h` square centered in a 40×40 bitmap.
     fn square(side: u32) -> LayerBitmap {
         let mut b = LayerBitmap::new(40, 40);
         let lo = (40 - side) / 2;
@@ -382,9 +384,69 @@ mod tests {
         b.fill_span(1, 3, 5, 255);
         b.set(2, 1, 128); // soft edge pixel just outside the solid run
         b.compensate(-1, 0);
-        // Erode = local min, so the soft pixel pulls its neighbour down rather than snapping.
+        // Erode = local min, so the soft pixel pulls its neighbor down rather than snapping.
         assert_eq!(b.get(3, 1), 128);
         assert_eq!(b.get(4, 1), 255, "interior untouched");
+    }
+
+    /// The definition: the extreme over the whole window, one axis after the other, with nothing
+    /// but empty space outside the bitmap.
+    fn compensate_by_definition(b: &LayerBitmap, rx: i32, ry: i32) -> LayerBitmap {
+        let pass = |src: &LayerBitmap, r: i32, dx: i64, dy: i64| {
+            let mut out = src.clone();
+            for y in 0..src.height {
+                for x in 0..src.width {
+                    let window = (-i64::from(r.abs())..=i64::from(r.abs())).map(|k| {
+                        let (px, py) = (i64::from(x) + k * dx, i64::from(y) + k * dy);
+                        let inside = (0..i64::from(src.width)).contains(&px)
+                            && (0..i64::from(src.height)).contains(&py);
+                        if inside {
+                            src.get(px as u32, py as u32)
+                        } else {
+                            0
+                        }
+                    });
+                    let v = if r > 0 { window.max() } else { window.min() };
+                    out.set(x, y, v.unwrap());
+                }
+            }
+            out
+        };
+        pass(&pass(b, rx, 1, 0), ry, 0, 1)
+    }
+
+    #[test]
+    fn compensation_matches_its_definition_up_to_every_edge() {
+        // Gray blocks that touch each edge and corner of the panel, and one in the middle. A part
+        // within the growth of the panel's first rows used to panic.
+        let blocks = [
+            (0, 0, 3, 2),
+            (9, 0, 12, 4),
+            (4, 1, 6, 5),
+            (0, 7, 2, 10),
+            (13, 12, 15, 13),
+            (5, 6, 11, 9),
+            (0, 0, 15, 13),
+        ];
+        for &(x0, y0, x1, y1) in &blocks {
+            let mut b = LayerBitmap::new(16, 14);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    b.set(x, y, 100 + ((x * 31 + y * 17) % 156) as u8);
+                }
+            }
+            for rx in -3..=3 {
+                for ry in -3..=3 {
+                    let mut c = b.clone();
+                    c.compensate(rx, ry);
+                    assert_eq!(
+                        c,
+                        compensate_by_definition(&b, rx, ry),
+                        "block {x0},{y0}..{x1},{y1} by {rx},{ry}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

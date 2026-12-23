@@ -109,7 +109,8 @@ impl Work {
         matches!(self, Work::Supports(w) if w.session.is_some())
     }
 
-    /// Do the computation. Pure: reads only what the work carries.
+    /// Do the computation. Pure: reads only what the work carries. Never panics: a panic inside
+    /// comes back as a failed result, so the scene is told and does not wait for it forever.
     pub fn run(self) -> WorkResult {
         self.run_unless(&AtomicBool::new(false))
             .expect("nothing sets the flag")
@@ -119,19 +120,76 @@ impl Work {
     /// using for checks: a print-resolution scan of a tall model takes a while, and the moment the
     /// user edits the object its result is already stale. Other work runs to the end regardless.
     pub fn run_unless(self, cancelled: &AtomicBool) -> Option<WorkResult> {
-        Some(match self {
-            Work::Islands(w, grid) => WorkResult::Islands {
-                id: w.id,
-                key: w.key,
-                grid,
-                report: check::scan_islands(&w.model, &grid, cancelled)?.map(Arc::new),
-            },
-            other => other.run_to_end(),
-        })
+        let failed = self.failure();
+        or_failure(failed, || self.compute(cancelled))
     }
 
-    fn run_to_end(self) -> WorkResult {
+    /// What to deliver if this work cannot be finished, given the reason.
+    pub(crate) fn failure(&self) -> Box<dyn FnOnce(String) -> WorkResult> {
         match self {
+            Work::Hollow(w) => {
+                let (id, key) = (w.id, w.key);
+                Box::new(move |error| WorkResult::Hollow {
+                    id,
+                    key,
+                    outcome: Err(error),
+                })
+            }
+            Work::Supports(w) => {
+                let (id, stamp, mesh, cfg) = (w.id, w.stamp, w.mesh, w.cfg);
+                let (placement, lift_mm, transform) = (w.placement, w.lift_mm, w.model.transform);
+                Box::new(move |error| {
+                    WorkResult::Supports(Box::new(SupportResult {
+                        id,
+                        stamp,
+                        mesh,
+                        cfg,
+                        placement,
+                        lift_mm,
+                        transform,
+                        built: Err(error),
+                    }))
+                })
+            }
+            Work::Voids(w) => {
+                let (id, key) = (w.id, w.key);
+                Box::new(move |error| WorkResult::Voids {
+                    id,
+                    key,
+                    report: Err(error),
+                })
+            }
+            Work::Islands(w, grid) => {
+                let (id, key, grid) = (w.id, w.key, *grid);
+                Box::new(move |error| WorkResult::Islands {
+                    id,
+                    key,
+                    grid,
+                    report: Err(error),
+                })
+            }
+            Work::Repair(w) => {
+                let id = w.id;
+                Box::new(move |error| WorkResult::RequestFailed {
+                    id,
+                    what: "Repair",
+                    error,
+                })
+            }
+            Work::Orient(w, _) => {
+                let id = w.id;
+                Box::new(move |error| WorkResult::RequestFailed {
+                    id,
+                    what: "Auto-orient",
+                    error,
+                })
+            }
+        }
+    }
+
+    /// The computation itself. `None` only when cancelled.
+    fn compute(self, cancelled: &AtomicBool) -> Option<WorkResult> {
+        Some(match self {
             Work::Repair(w) => {
                 let (mesh, report) = oni_geo::repair(&w.mesh);
                 WorkResult::Repaired {
@@ -173,23 +231,20 @@ impl Work {
             Work::Voids(w) => WorkResult::Voids {
                 id: w.id,
                 key: w.key,
-                report: Arc::new(check::find_voids(&w.model)),
+                report: Ok(Arc::new(check::find_voids(&w.model))),
             },
             Work::Islands(w, grid) => WorkResult::Islands {
                 id: w.id,
                 key: w.key,
                 grid,
-                report: check::scan_islands(&w.model, &grid, &AtomicBool::new(false))
-                    .expect("nothing sets the flag")
-                    .map(Arc::new),
+                report: check::scan_islands(&w.model, &grid, cancelled)?.map(Arc::new),
             },
             Work::Hollow(w) => {
                 let out = oni_hollow::hollow(&w.mesh, w.local_wall_mm);
                 WorkResult::Hollow {
                     id: w.id,
                     key: w.key,
-                    shell: out.shell.map(Arc::new),
-                    under_resolved: out.under_resolved,
+                    outcome: Ok((out.shell.map(Arc::new), out.under_resolved)),
                 }
             }
             Work::Supports(w) => {
@@ -215,6 +270,25 @@ impl Work {
                     built,
                 }))
             }
+        })
+    }
+}
+
+/// Run `job`; if it panics, the reason goes through `failed` instead.
+fn or_failure(
+    failed: impl FnOnce(String) -> WorkResult,
+    job: impl FnOnce() -> Option<WorkResult>,
+) -> Option<WorkResult> {
+    // The job owns everything it touches, so a panic leaves nothing half-changed behind.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+        Ok(result) => result,
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "it stopped unexpectedly".into());
+            Some(failed(format!("internal error: {why}")))
         }
     }
 }
@@ -224,14 +298,14 @@ pub enum WorkResult {
     Hollow {
         id: ObjectId,
         key: HollowKey,
-        shell: Option<Arc<Mesh>>,
-        under_resolved: bool,
+        /// The shell (`None`: too thin for one) and whether it is coarser than ideal.
+        outcome: Result<(Option<Arc<Mesh>>, bool), String>,
     },
     Supports(Box<SupportResult>),
     Voids {
         id: ObjectId,
         key: PrintKey,
-        report: Arc<VoidReport>,
+        report: Result<Arc<VoidReport>, String>,
     },
     Islands {
         id: ObjectId,
@@ -250,6 +324,12 @@ pub enum WorkResult {
         mesh_stamp: Stamp,
         placement: Placement,
         result: Option<OrientResult>,
+    },
+    /// Requested work (`what`) that could not be finished.
+    RequestFailed {
+        id: ObjectId,
+        what: &'static str,
+        error: String,
     },
 }
 
@@ -289,6 +369,11 @@ pub enum Delivery {
     TooThinToHollow {
         id: ObjectId,
         wall_mm: f32,
+    },
+    /// Hollowing failed; the model stays solid, as when it is too thin.
+    HollowFailed {
+        id: ObjectId,
+        error: String,
     },
     Supported {
         id: ObjectId,
@@ -337,6 +422,12 @@ pub enum Delivery {
     /// No orientation could be found (a degenerate mesh), or the object is locked.
     NotOriented {
         id: ObjectId,
+    },
+    /// Work the user asked for (`what`: "Repair", "Auto-orient") failed; nothing changed.
+    RequestFailed {
+        id: ObjectId,
+        what: &'static str,
+        error: String,
     },
 }
 
@@ -603,6 +694,9 @@ impl Editor {
                     Err(_) => Delivery::NotOriented { id },
                 }
             }
+            WorkResult::RequestFailed { id, what, error } => {
+                Delivery::RequestFailed { id, what, error }
+            }
             WorkResult::Voids { id, key, report } => {
                 self.in_flight.retain(|t| *t != Ticket::Voids(id, key));
                 let Some(o) = self.scene.get_mut(id) else {
@@ -611,10 +705,18 @@ impl Editor {
                 if o.print_key() != key {
                     return Delivery::Stale;
                 }
+                // A failed check is recorded as an empty report, for the reason given below.
+                let (report, error) = match report {
+                    Ok(report) => (report, None),
+                    Err(e) => (Arc::default(), Some(e)),
+                };
                 let (traps, cups) = (report.traps.len(), report.cups.len());
                 o.voids = Some((key, report));
                 self.finish_check_request();
-                Delivery::VoidsChecked { id, traps, cups }
+                match error {
+                    Some(error) => Delivery::CheckFailed { id, error },
+                    None => Delivery::VoidsChecked { id, traps, cups },
+                }
             }
             WorkResult::Islands {
                 id,
@@ -647,16 +749,12 @@ impl Editor {
                     }
                     Err(error) => {
                         o.scan = Some((key, grid, Arc::new(IslandReport::default())));
+                        self.finish_check_request();
                         Delivery::CheckFailed { id, error }
                     }
                 }
             }
-            WorkResult::Hollow {
-                id,
-                key,
-                shell,
-                under_resolved,
-            } => {
+            WorkResult::Hollow { id, key, outcome } => {
                 self.in_flight.retain(|t| *t != Ticket::Hollow(id, key));
                 let Some(o) = self.scene.get_mut(id) else {
                     return Delivery::Stale;
@@ -664,13 +762,20 @@ impl Editor {
                 if o.hollow_key() != Some(key) {
                     return Delivery::Stale;
                 }
+                // A failure is recorded like "too thin": unrecorded, it would be tried forever.
+                let (shell, under_resolved, error) = match outcome {
+                    Ok((shell, coarse)) => (shell, coarse, None),
+                    Err(e) => (None, false, Some(e)),
+                };
                 let too_thin = shell.is_none();
                 o.shell = Some(ShellBuild {
                     key,
                     shell,
                     under_resolved,
                 });
-                if too_thin {
+                if let Some(error) = error {
+                    Delivery::HollowFailed { id, error }
+                } else if too_thin {
                     Delivery::TooThinToHollow {
                         id,
                         wall_mm: key.wall_mm,
@@ -761,5 +866,30 @@ impl Editor {
                 out.push(self.deliver(w.run()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_becomes_a_failed_result() {
+        let mut e = Editor::new();
+        let id = e
+            .add_mesh(
+                "cube",
+                oni_geo::Primitive::Cube.build(5.0),
+                Placement::default(),
+            )
+            .unwrap();
+        let failed = e.repair_work(id).unwrap().failure();
+        match or_failure(failed, || panic!("index out of range")) {
+            Some(WorkResult::RequestFailed { error, .. }) => {
+                assert_eq!(error, "internal error: index out of range")
+            }
+            _ => panic!("the panic should have been reported"),
+        }
+        assert!(or_failure(|_| unreachable!(), || None).is_none());
     }
 }

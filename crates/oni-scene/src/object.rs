@@ -143,7 +143,7 @@ pub struct MeshAsset {
     pub defects: DefectEdges,
     /// Bounding-box size of the mesh as imported (the basis of the Size fields).
     pub size_mm: Vec3,
-    /// Centre of the mesh's bounding box, in its own frame: the pivot it rotates and scales about.
+    /// Center of the mesh's bounding box, in its own frame: the pivot it rotates and scales about.
     pub center: Vec3,
 }
 
@@ -168,7 +168,7 @@ pub enum DrainDepth {
     /// Through the hollow wall, whatever it currently is. Re-derived whenever the wall or the
     /// scale changes, so the channel never ends up stopping inside a wall that grew.
     ThroughWall,
-    /// A fixed length in millimetres (a vent drilled to reach a specific pocket).
+    /// A fixed length in millimeters (a vent drilled to reach a specific pocket).
     Fixed(f32),
 }
 
@@ -391,11 +391,11 @@ impl Object {
     pub fn placement(&self) -> Placement {
         self.placement
     }
-    /// The object's size in millimetres along its own axes at the current scale.
+    /// The object's size in millimeters along its own axes at the current scale.
     pub fn size_mm(&self) -> Vec3 {
         self.asset.size_mm * self.placement.scale()
     }
-    /// World position of the object's pivot: the centre it rotates and scales about.
+    /// World position of the object's pivot: the center it rotates and scales about.
     pub fn pivot(&self) -> Vec3 {
         self.transform.transform_point3(self.asset.center)
     }

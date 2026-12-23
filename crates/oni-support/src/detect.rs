@@ -10,6 +10,7 @@ use crate::solid::SolidGrid;
 use glam::{Vec2, Vec3};
 use oni_geo::support::{SupportConfig, SupportPoint, SupportPointKind};
 use oni_geo::PositionedModel;
+use oni_slice::dilate3x3;
 
 /// Points at or below this world Z are treated as resting on the plate (no support needed).
 const PLATE_EPS_MM: f32 = 0.2;
@@ -188,29 +189,6 @@ pub fn island_points(grid: &SolidGrid) -> Vec<SupportPoint> {
         grounded = dilate3x3(&new_grounded, nx, ny);
     }
     pts
-}
-
-/// 3×3 dilation of a layer mask (separable: horizontal then vertical pass). Applying this to the
-/// grounded mask before carrying it up a layer makes the "supported from below" test 8-connected
-/// with one cell of slack — the coarse-grid equivalent of a diagonal-contact check.
-fn dilate3x3(mask: &[bool], nx: usize, ny: usize) -> Vec<bool> {
-    let mut h = vec![false; mask.len()];
-    for j in 0..ny {
-        let row = j * nx;
-        for i in 0..nx {
-            h[row + i] =
-                mask[row + i] || (i > 0 && mask[row + i - 1]) || (i + 1 < nx && mask[row + i + 1]);
-        }
-    }
-    let mut out = vec![false; mask.len()];
-    for j in 0..ny {
-        let row = j * nx;
-        for i in 0..nx {
-            out[row + i] =
-                h[row + i] || (j > 0 && h[row - nx + i]) || (j + 1 < ny && h[row + nx + i]);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

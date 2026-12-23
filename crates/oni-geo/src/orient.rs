@@ -84,7 +84,7 @@ pub struct ProtectedSide {
 
 impl ProtectedSide {
     pub const DEFAULT_REACH_DEG: f32 = 60.0;
-    /// How many times more a supported square millimetre on the protected side costs than one
+    /// How many times more a supported square millimeter on the protected side costs than one
     /// elsewhere. High enough that the search clears the side whenever an orientation can, low
     /// enough that when none can it still weighs the rest of the model.
     pub const WEIGHT: f32 = 25.0;

@@ -31,16 +31,16 @@ pub struct Patch {
     /// Index into the faces this patch lies on, for the label.
     pub face: usize,
     /// The middle of a face (the patch that carries the name).
-    pub centre: bool,
+    pub center: bool,
 }
 
 /// The patches of the faces turned toward the viewer, as seen by `cam`, in a square of side
-/// `2 * radius` centred on the origin (screen Y down). Nine per visible face: the middle looks
+/// `2 * radius` centered on the origin (screen Y down). Nine per visible face: the middle looks
 /// straight at that face, the rim looks from the edge or corner it borders.
 pub fn patches(cam: &Camera, radius: f32) -> Vec<Patch> {
     let (right, up) = cam.basis();
     let eye = cam.eye_dir();
-    // The cube's corner is sqrt(3) from its centre: scale so it always fits the square.
+    // The cube's corner is sqrt(3) from its center: scale so it always fits the square.
     let scale = radius / 3.0_f32.sqrt();
     let project = |p: Vec3| Vec2::new(p.dot(right), -p.dot(up)) * scale;
     let cuts = [-1.0, -INNER, INNER, 1.0];
@@ -53,13 +53,13 @@ pub fn patches(cam: &Camera, radius: f32) -> Vec<Patch> {
             for j in 0..3 {
                 let at = |a: f32, b: f32| project(n + u * a + w * b);
                 let (a0, a1, b0, b1) = (cuts[i], cuts[i + 1], cuts[j], cuts[j + 1]);
-                // Middle patch: the face itself. Rim patches lean toward their neighbours.
+                // Middle patch: the face itself. Rim patches lean toward their neighbors.
                 let lean = n + u * (i as f32 - 1.0) + w * (j as f32 - 1.0);
                 out.push(Patch {
                     corners: [at(a0, b0), at(a1, b0), at(a1, b1), at(a0, b1)],
                     from: lean.normalize(),
                     face,
-                    centre: i == 1 && j == 1,
+                    center: i == 1 && j == 1,
                 });
             }
         }
@@ -85,7 +85,7 @@ fn inside(q: &[Vec2; 4], p: Vec2) -> bool {
     true
 }
 
-/// The direction to look from for a click at `p` (relative to the cube's centre), if it lands
+/// The direction to look from for a click at `p` (relative to the cube's center), if it lands
 /// on the cube.
 #[cfg(test)]
 pub fn pick(cam: &Camera, radius: f32, p: Vec2) -> Option<Vec3> {
@@ -122,12 +122,12 @@ pub enum Used {
 pub fn show(ui: &mut egui::Ui, cam: &Camera, side: f32) -> Option<Used> {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click_and_drag());
-    let centre = rect.center();
+    let center = rect.center();
     let radius = side * 0.5 - 2.0;
-    let to_screen = |v: Vec2| egui::pos2(centre.x + v.x, centre.y + v.y);
+    let to_screen = |v: Vec2| egui::pos2(center.x + v.x, center.y + v.y);
     let hover = response
         .hover_pos()
-        .map(|p| Vec2::new(p.x - centre.x, p.y - centre.y));
+        .map(|p| Vec2::new(p.x - center.x, p.y - center.y));
     let painter = ui.painter_at(rect);
     let all = patches(cam, radius);
     let hot = hover.and_then(|h| all.iter().position(|p| inside(&p.corners, h)));
@@ -148,7 +148,7 @@ pub fn show(ui: &mut egui::Ui, cam: &Camera, side: f32) -> Option<Used> {
             egui::Stroke::new(0.5, egui::Color32::from_gray(30)),
         ));
     }
-    for patch in all.iter().filter(|p| p.centre) {
+    for patch in all.iter().filter(|p| p.center) {
         let mid = patch.corners.iter().copied().sum::<Vec2>() / 4.0;
         // A face seen nearly edge-on has no room for its name.
         let facing = FACES[patch.face].0.dot(eye);
@@ -213,7 +213,7 @@ mod tests {
         for want in [Vec3::NEG_Y, Vec3::X, Vec3::Z] {
             assert!(all
                 .iter()
-                .any(|p| p.centre && (p.from - want).length() < 1e-4));
+                .any(|p| p.center && (p.from - want).length() < 1e-4));
         }
     }
 

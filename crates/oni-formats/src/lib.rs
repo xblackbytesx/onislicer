@@ -5,10 +5,11 @@
 //! (one layer at a time) → `finish` (footer). This lets the slice driver pipe layers straight
 //! through with bounded memory.
 //!
-//! v1 ships [`goo::GooWriter`] (Elegoo) and [`svg::SvgWriter`] (visual debug). `.ctb` and
-//! NanoDLP land in Phase 2 behind the same trait.
+//! `.goo` (Elegoo), plain and encrypted `.ctb` (ChiTu boards), NanoDLP, and `.svg` for looking at
+//! the layers. [`goo_read`] reads `.goo` files back, for inspecting and comparing them.
 
 pub mod ctb;
+mod ctb_common;
 pub mod ctb_encrypted;
 pub mod goo;
 pub mod goo_read;
@@ -56,8 +57,8 @@ pub struct PrintArtifactMeta {
 pub enum FormatError {
     #[error("i/o error: {0}")]
     Io(String),
-    #[error("format `{0:?}` is not implemented yet")]
-    Unsupported(FormatId),
+    #[error("the file would be larger than 4 GB, which this format cannot hold; use thicker layers or fewer objects")]
+    TooLarge,
 }
 
 impl From<std::io::Error> for FormatError {
@@ -81,23 +82,12 @@ pub trait FormatWriter {
 }
 
 /// Construct a writer for the given format. New formats register here.
-pub fn writer_for(id: FormatId) -> Result<Box<dyn FormatWriter>, FormatError> {
+pub fn writer_for(id: FormatId) -> Box<dyn FormatWriter> {
     match id {
-        FormatId::Goo => Ok(Box::new(goo::GooWriter::new())),
-        FormatId::Ctb => Ok(Box::new(ctb::CtbWriter::new())),
-        FormatId::CtbEncrypted => Ok(Box::new(ctb_encrypted::CtbEncryptedWriter::new())),
-        FormatId::NanoDlp => Ok(Box::new(nanodlp::NanoDlpWriter::new())),
-        FormatId::Svg => Ok(Box::new(svg::SvgWriter::new())),
+        FormatId::Goo => Box::new(goo::GooWriter::new()),
+        FormatId::Ctb => Box::new(ctb::CtbWriter::new()),
+        FormatId::CtbEncrypted => Box::new(ctb_encrypted::CtbEncryptedWriter::new()),
+        FormatId::NanoDlp => Box::new(nanodlp::NanoDlpWriter::new()),
+        FormatId::Svg => Box::new(svg::SvgWriter::new()),
     }
-}
-
-/// Formats that have a v1 encoder.
-pub fn supported_formats() -> &'static [FormatId] {
-    &[
-        FormatId::Goo,
-        FormatId::Ctb,
-        FormatId::CtbEncrypted,
-        FormatId::NanoDlp,
-        FormatId::Svg,
-    ]
 }

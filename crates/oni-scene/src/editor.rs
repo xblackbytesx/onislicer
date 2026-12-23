@@ -97,7 +97,7 @@ pub enum Command {
     SetPlacement(ObjectId, Placement),
     /// Swap the mesh for another (a repair). Hollowing and supports are rebuilt for the new mesh.
     ReplaceMesh(ObjectId, Arc<MeshAsset>),
-    /// Hollow to this wall thickness in millimetres, or `None` to make solid again.
+    /// Hollow to this wall thickness in millimeters, or `None` to make solid again.
     SetHollow(ObjectId, Option<f32>),
     SetInfill(ObjectId, Option<Infill>),
     AddDrainHole(ObjectId, DrainHoleLocal),
@@ -192,7 +192,7 @@ impl Default for Editor {
 }
 
 /// A state of the scene, as written by a save (see [`Editor::save_point`]).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavePoint {
     stamp: Stamp,
     jobs: Vec<PrintJob>,
@@ -249,19 +249,13 @@ impl Editor {
     }
 
     /// Add an empty plate after the others and work on it. It starts with the current plate's
-    /// resin and layer height. One undo step.
-    pub fn add_plate(&mut self) -> PlateId {
-        let before: Vec<PlateId> = self.scene.plates.clone();
-        let _ = self.apply(Command::AddPlate);
-        let new = self
-            .scene
-            .plates
-            .iter()
-            .copied()
-            .find(|p| !before.contains(p))
-            .expect("AddPlate always adds a plate");
+    /// resin and layer height. One undo step. Fails at [`MAX_PLATES`](crate::MAX_PLATES), the
+    /// most a project can store.
+    pub fn add_plate(&mut self) -> Result<PlateId, CommandError> {
+        self.apply(Command::AddPlate)?;
+        let new = *self.scene.plates.last().expect("a scene has plates");
         self.set_plate(new);
-        new
+        Ok(new)
     }
 
     /// Convenience for [`Command::Add`] from a bare mesh.
@@ -613,6 +607,9 @@ impl Editor {
                 had
             }
             AddPlate => {
+                if scene.plates.len() >= crate::MAX_PLATES {
+                    return Err(CommandError::Invalid("a project holds at most 64 plates"));
+                }
                 scene.plates.push(counters.next_plate());
                 true
             }

@@ -63,7 +63,7 @@ pub struct ResolvedJob {
     pub row: SettingsRow,
     pub matched: RowMatch,
     /// The row's settings after the printer has had its say (no anti-aliasing on a panel that
-    /// cannot show grey). This is what gets sliced.
+    /// cannot show gray). This is what gets sliced.
     pub settings: PrintSettings,
     pub format: FormatId,
     /// Which row is in use and how good it is: `Tuned for this printer · community-proven`.

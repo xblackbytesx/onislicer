@@ -522,11 +522,11 @@ fn a_result_for_an_object_that_slid_meanwhile_is_carried_along() {
     assert!(e.take_work().is_empty(), "the run in flight still serves");
     assert!(matches!(e.deliver(work.run()), Delivery::Supported { .. }));
     let o = e.scene().get(a).unwrap();
-    let centre = o.transform().transform_point3(Vec3::ZERO);
+    let center = o.transform().transform_point3(Vec3::ZERO);
     let tips = &o.supports().unwrap().structure.tips;
     let mean_x = tips.iter().map(|t| t.contact.x).sum::<f32>() / tips.len() as f32;
     assert!(
-        (mean_x - centre.x).abs() < 1.0,
+        (mean_x - center.x).abs() < 1.0,
         "supports sit under the moved object"
     );
 }
@@ -1027,10 +1027,10 @@ fn arrange_moves_supports_with_their_object() {
     assert!(e.take_work().is_empty());
     let o = e.scene().get(a).unwrap();
     assert!(o.supports().is_some());
-    let centre = o.transform().transform_point3(Vec3::ZERO);
+    let center = o.transform().transform_point3(Vec3::ZERO);
     assert!(
-        (centre.x - 75.0).abs() < 2.0 && (centre.y - 75.0).abs() < 2.0,
-        "centred: {centre}"
+        (center.x - 75.0).abs() < 2.0 && (center.y - 75.0).abs() < 2.0,
+        "centered: {center}"
     );
 }
 
@@ -1243,7 +1243,7 @@ fn a_new_plate_is_where_new_objects_go() {
     let mut e = builds_only();
     let first = e.plate();
     let a = cube(&mut e);
-    let second = e.add_plate();
+    let second = e.add_plate().unwrap();
     assert_ne!(first, second);
     assert_eq!(e.plate(), second);
     assert_eq!(e.scene().plates(), &[first, second]);
@@ -1268,7 +1268,7 @@ fn objects_move_between_plates_and_selection_follows() {
     let mut e = builds_only();
     let first = e.plate();
     let a = cube(&mut e);
-    let second = e.add_plate();
+    let second = e.add_plate().unwrap();
     let placement = e.scene().get(a).unwrap().placement();
     e.apply(Command::MoveToPlate(a, second)).unwrap();
     assert_eq!(e.scene().get(a).unwrap().plate(), second);
@@ -1295,7 +1295,7 @@ fn removing_a_plate_takes_its_objects() {
     let mut e = builds_only();
     let first = e.plate();
     let a = cube(&mut e);
-    let second = e.add_plate();
+    let second = e.add_plate().unwrap();
     let b = ball(&mut e);
     e.apply(Command::RemovePlate(second)).unwrap();
     assert_eq!(e.scene().plates(), &[first]);
@@ -1320,7 +1320,7 @@ fn arrange_works_on_the_current_plate() {
     let mut e = builds_only();
     let a = cube(&mut e);
     let before = e.scene().get(a).unwrap().placement();
-    e.add_plate();
+    e.add_plate().unwrap();
     ball(&mut e);
     ball(&mut e);
     let out = e.arrange((200.0, 120.0));
@@ -1338,7 +1338,7 @@ fn each_plate_has_its_own_resin_and_layer_height() {
     e.set_resin(&reg, Some("elegoo/standard-grey".into()));
     e.set_layer_height(&reg, 50);
     let first = e.plate();
-    let second = e.add_plate();
+    let second = e.add_plate().unwrap();
     assert_eq!(e.job_of(second), e.job_of(first), "copied when made");
     assert_eq!(e.print_grid().unwrap().layer_height_um, 50);
 
@@ -1367,7 +1367,7 @@ fn islands_are_scanned_at_their_plates_resolution() {
     e.set_resin(&reg, Some("elegoo/standard-grey".into()));
     e.set_layer_height(&reg, 50);
     e.add_mesh("t", table(true), Placement::default()).unwrap();
-    e.add_plate();
+    e.add_plate().unwrap();
     e.set_layer_height(&reg, 30);
     let b = e.add_mesh("t", table(true), Placement::default()).unwrap();
     let mut scans: Vec<(bool, u32)> = e
@@ -1389,7 +1389,7 @@ fn a_plates_job_counts_as_an_unsaved_change() {
     let mut e = Editor::new();
     e.set_printer(&reg, Some("elegoo/saturn-4-ultra".into()));
     e.set_resin(&reg, Some("elegoo/standard-grey".into()));
-    e.add_plate();
+    e.add_plate().unwrap();
     e.mark_saved();
     e.set_layer_height(&reg, 30);
     assert!(e.has_unsaved_changes());
@@ -1403,8 +1403,8 @@ fn a_plates_job_counts_as_an_unsaved_change() {
 fn plates_survive_records_and_load() {
     let mut e = builds_only();
     cube(&mut e);
-    e.add_plate();
-    e.add_plate();
+    e.add_plate().unwrap();
+    e.add_plate().unwrap();
     ball(&mut e);
     let records = e.scene().records();
     assert_eq!(
@@ -1459,4 +1459,81 @@ fn the_cached_seat_matches_a_fresh_one_after_every_change() {
             fresh
         );
     }
+}
+
+/// A project file holds at most `MAX_PLATES`; one more is refused rather than folded into the last
+/// plate when the project is opened again.
+#[test]
+fn plates_stop_at_what_a_project_can_hold() {
+    let mut e = builds_only();
+    for _ in 1..MAX_PLATES {
+        e.add_plate().unwrap();
+    }
+    let last = e.plate();
+    assert!(e.add_plate().is_err());
+    assert_eq!(e.scene().plates().len(), MAX_PLATES);
+    assert_eq!(e.plate(), last);
+}
+
+/// Work that fails (a panic in the geometry code) is reported once and settled. Before, its ticket
+/// stayed out forever: the scene never settled and could not be sliced again.
+#[test]
+fn failed_work_is_reported_and_not_waited_for() {
+    let mut e = Editor::new();
+    e.set_print_grid(Some(grid()));
+    let id = cube(&mut e);
+    e.apply(Command::SetHollow(id, Some(2.0))).unwrap();
+    e.apply(Command::GenerateSupports(id)).unwrap();
+    let mut failures = 0;
+    for _ in 0..10 {
+        let work = e.take_work();
+        if work.is_empty() {
+            break;
+        }
+        for w in work {
+            match e.deliver(w.failure()("boom".into())) {
+                Delivery::HollowFailed { error, .. }
+                | Delivery::SupportsFailed { error, .. }
+                | Delivery::CheckFailed { error, .. } => {
+                    assert_eq!(error, "boom");
+                    failures += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert_eq!(failures, 4, "hollowing, supports, voids, islands");
+    assert!(e.is_settled() && e.is_checked());
+    assert!(e.take_work().is_empty());
+
+    let before = e.save_point();
+    let repair = e.repair_work(id).unwrap().failure()("boom".into());
+    assert!(matches!(
+        e.deliver(repair),
+        Delivery::RequestFailed { what: "Repair", .. }
+    ));
+    assert!(e.save_point() == before);
+}
+
+/// An explicit check ends when the plate has been checked, also when a scan failed.
+#[test]
+fn a_failed_scan_ends_an_explicit_check() {
+    let mut e = builds_only();
+    e.set_print_grid(Some(grid()));
+    let id = cube(&mut e);
+    e.request_check();
+    for w in e.take_work() {
+        let result = if matches!(w, Work::Islands(..)) {
+            w.failure()("boom".into())
+        } else {
+            w.run()
+        };
+        e.deliver(result);
+    }
+    assert!(e.is_checked());
+    // Checks are off and the request is done: an edit asks for nothing.
+    let mut p = e.scene().get(id).unwrap().placement();
+    p.pos_mm[0] += 5.0;
+    e.apply(Command::SetPlacement(id, p)).unwrap();
+    assert!(e.take_work().is_empty());
 }

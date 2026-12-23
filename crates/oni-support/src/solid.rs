@@ -9,7 +9,7 @@
 
 use glam::{Vec2, Vec3};
 use oni_geo::PositionedModel;
-use oni_slice::{CpuSlicer, SliceParams, Slicer};
+use oni_slice::{whole_um_cell, CpuSlicer, SliceParams, Slicer};
 use oni_types::{AntiAlias, Mirror, Resolution};
 
 /// Cap per-axis cell count (bounds memory: 320³ ≈ 33 M booleans ≈ 33 MB).
@@ -44,7 +44,7 @@ impl SolidGrid {
         };
         let size = bb.size();
         let max_dim = size.x.max(size.y).max(bb.max.z).max(1.0);
-        let cell = (max_dim / MAX_CELLS_PER_AXIS).max(MIN_CELL_MM);
+        let cell = whole_um_cell((max_dim / MAX_CELLS_PER_AXIS).max(MIN_CELL_MM));
         let pad = cell;
         let ox = bb.min.x - pad;
         let oy = bb.min.y - pad;
@@ -95,7 +95,7 @@ impl SolidGrid {
     pub fn origin_xy(&self) -> (f32, f32) {
         (self.ox, self.oy)
     }
-    /// World Z at the centre of layer `k`.
+    /// World Z at the center of layer `k`.
     pub fn layer_z(&self, k: usize) -> f32 {
         (k as f32 + 0.5) * self.cell
     }
@@ -116,7 +116,8 @@ impl SolidGrid {
     }
 
     /// Is world point `p` inside the model?
-    pub fn solid_at(&self, p: Vec3) -> bool {
+    #[cfg(test)]
+    fn solid_at(&self, p: Vec3) -> bool {
         let Some((i, j)) = self.cell_xy(p.x, p.y) else {
             return false;
         };
@@ -146,9 +147,9 @@ impl SolidGrid {
 
     /// Like [`Self::highest_solid_below`] but **radius-aware**: the highest solid strictly below `z`
     /// within radius `r` of `(x, y)` — i.e. the highest obstruction a column of radius `r` descending
-    /// here would touch with its *body*, not just its centreline. `None` if a disc of radius `r` is
+    /// here would touch with its *body*, not just its centerline. `None` if a disc of radius `r` is
     /// clear all the way to the plate. This is what stops a pillar clipping geometry beside it.
-    /// The centre may lie off the grid — the disc body can still reach solid cells inside it.
+    /// The center may lie off the grid — the disc body can still reach solid cells inside it.
     pub fn highest_solid_below_radius(&self, x: f32, y: f32, z: f32, r: f32) -> Option<f32> {
         let kz = ((z / self.cell).floor() as i64).min(self.nz as i64);
         let mut k = kz - 1;
@@ -172,12 +173,12 @@ impl SolidGrid {
         k < self.nz && self.disc_solid(p.x, p.y, k, r)
     }
 
-    /// Does the disc of radius `r` centred at world `(x, y)` overlap any solid cell on layer `k`?
+    /// Does the disc of radius `r` centered at world `(x, y)` overlap any solid cell on layer `k`?
     /// Exact disc-vs-cell-square test (clamp the query point to each candidate cell's box), so a body
-    /// reaching *into* a cell counts even when that cell's centre is just past `r`. The candidate
-    /// range comes from the disc's world extent, **not** the centre cell — a centre just off the
+    /// reaching *into* a cell counts even when that cell's center is just past `r`. The candidate
+    /// range comes from the disc's world extent, **not** the center cell — a center just off the
     /// grid edge (e.g. a routed column beside the model's bbox) must still see the cells its body
-    /// reaches into; the old centre-on-grid gate let such a column graze a boundary face unnoticed.
+    /// reaches into; the old center-on-grid gate let such a column graze a boundary face unnoticed.
     fn disc_solid(&self, x: f32, y: f32, k: usize, r: f32) -> bool {
         let span = |c: f32, origin: f32, n: usize| -> Option<(usize, usize)> {
             let a = (((c - r - origin) / self.cell).floor() as i64).max(0);
@@ -280,7 +281,7 @@ mod tests {
         let g = SolidGrid::build(&model);
         assert!(
             g.solid_at(Vec3::new(5.0, 5.0, 3.0)),
-            "centre should be solid"
+            "center should be solid"
         );
         assert!(
             !g.solid_at(Vec3::new(5.0, 5.0, 9.0)),
@@ -296,14 +297,14 @@ mod tests {
     }
 
     #[test]
-    fn disc_query_reaches_in_from_an_off_grid_centre() {
-        // A column centred just outside the grid whose disc body reaches the box face must still
+    fn disc_query_reaches_in_from_an_off_grid_center() {
+        // A column centered just outside the grid whose disc body reaches the box face must still
         // report the obstruction (a routed column beside the model's bbox otherwise grazes it).
         let model = PositionedModel::new(box_mesh(Vec3::ZERO, Vec3::new(10.0, 10.0, 6.0)));
         let g = SolidGrid::build(&model);
         assert!(
             g.cell_xy(-0.3, 5.0).is_none(),
-            "test premise: centre is off the grid"
+            "test premise: center is off the grid"
         );
         let top = g.highest_solid_below_radius(-0.3, 5.0, 9.0, 0.6);
         assert!(top.is_some(), "disc overlapping the box face must be seen");

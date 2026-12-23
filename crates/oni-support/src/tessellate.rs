@@ -225,7 +225,7 @@ fn bridge_solid(br: &Bridge) -> Mesh {
 }
 
 /// Skin a sequence of ring stations into one closed solid: side bands between consecutive rings
-/// plus cap fans at both ends. Rings share exact vertices with their neighbouring band and cap, so
+/// plus cap fans at both ends. Rings share exact vertices with their neighboring band and cap, so
 /// the result welds into a watertight, consistently-wound 2-manifold. Ring bases derive from one
 /// reference orientation (rotated to each station's axis), so bands never twist.
 fn lathe(stations: &[Station]) -> Mesh {
@@ -558,7 +558,7 @@ mod tests {
             "spike should bite {depth} mm perpendicular, got {with_normal}"
         );
 
-        // The old behaviour, still what a normal-less tip gets: burying straight up the axis falls
+        // The old behavior, still what a normal-less tip gets: burying straight up the axis falls
         // short by exactly the cosine. Asserted rather than described, so the fix can't quietly
         // regress to it.
         let axis_only = apex_bite(

@@ -327,10 +327,10 @@ struct Bevel {
     /// `at(bevel_w + BAND_PLATEAU_MM/2)` — interior bars clip here, so their full-height ends
     /// terminate inside the band's full-height plateau (volume overlap, never above the slope).
     bar_clip: Vec<Vec2>,
-    /// `at(bevel_w + wall/2)` — the Lip rim's centreline, placed so the wall's **outer face** lands
+    /// `at(bevel_w + wall/2)` — the Lip rim's centerline, placed so the wall's **outer face** lands
     /// on the slope end rather than straddling it.
     ///
-    /// Centring the rim on `slope_end` was fine only while the bevel was wider than half the wall.
+    /// Centering the rim on `slope_end` was fine only while the bevel was wider than half the wall.
     /// Narrow the bevel below that (0.3 against a 0.8 wall) and the rim overhangs the footprint
     /// outline, planting a full-height wall on the thin scoop-under edge — the one place the rim
     /// must never be.
@@ -355,7 +355,7 @@ fn resolve_bevel(fam: &FootprintFamily, cfg: &Raft, t: f32, wall: f32) -> Option
         if let Some(inner) = fam.at(bw + BAND_PLATEAU_MM) {
             let slope_end = fam.at(bw)?;
             let bar_clip = fam.at(bw + BAND_PLATEAU_MM * 0.5)?;
-            // A footprint too small to take the rim inset keeps the old centred line — a cosmetic
+            // A footprint too small to take the rim inset keeps the old centered line — a cosmetic
             // overhang on a tiny raft beats failing to build one.
             let rim = fam.at(bw + wall * 0.5).unwrap_or_else(|| slope_end.clone());
             return Some(Bevel {
@@ -547,7 +547,7 @@ fn web(poly: &[Vec2], bases: &[Vec2], cell: f32, wall: f32, z0: f32, z1: f32, ou
     }
 }
 
-/// The web's bar centrelines. Split out from [`web`] so the property that actually matters — a bar
+/// The web's bar centerlines. Split out from [`web`] so the property that actually matters — a bar
 /// end lands on every pillar foot — can be asserted on segments instead of reverse-engineered from
 /// tessellated meshes.
 fn web_segments(poly: &[Vec2], bases: &[Vec2], cell: f32) -> Vec<(Vec2, Vec2)> {

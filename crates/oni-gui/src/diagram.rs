@@ -405,7 +405,7 @@ impl Picture {
     }
 }
 
-/// Millimetres across to points: offset so the smallest still shows, capped to fit.
+/// Millimeters across to points: offset so the smallest still shows, capped to fit.
 fn across(d: f32, cap: f32) -> f32 {
     (3.0 + d * 15.0).clamp(3.0, cap)
 }

@@ -6,7 +6,7 @@
 
 use crate::bitmap::LayerBitmap;
 use crate::cpu::CpuSlicer;
-use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
+use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer};
 use crate::timings::SliceTimings;
 use glam::Vec3;
 use oni_geo::{DrainHole, PositionedModel};
@@ -116,14 +116,6 @@ impl Slicer for MultiSlicer {
                 .saturating_mul(params.layer_height_um),
             bitmap,
         })
-    }
-
-    fn capabilities(&self) -> SlicerCaps {
-        SlicerCaps {
-            grayscale: true,
-            gpu: false,
-            max_resolution: None,
-        }
     }
 }
 
@@ -317,7 +309,7 @@ mod tests {
 
     /// Drain holes are world-space and must land where the model is, whatever the panel's mirror.
     /// The regression: holes were carved *after* the mirror, so on a MirrorX printer (all of Elegoo's)
-    /// a hole off the plate's centre line went through empty space on the far side and the cavity it
+    /// a hole off the plate's center line went through empty space on the far side and the cavity it
     /// was meant to drain stayed sealed.
     #[test]
     fn drain_holes_follow_the_model_on_a_mirrored_panel() {
@@ -383,7 +375,7 @@ mod tests {
             "box should fill the centre"
         );
 
-        // A vertical drain hole through the box centre (radius 0.4 mm).
+        // A vertical drain hole through the box center (radius 0.4 mm).
         let mut holed = PositionedModel::new(unit_box());
         holed.drain_holes.push(DrainHole {
             a: Vec3::new(1.0, 1.0, 2.5),

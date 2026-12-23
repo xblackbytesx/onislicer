@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Mesh, transforms and plane-mesh intersection primitives for OniSlicer."
 
 [dependencies]
-oni-types = { workspace = true }
 glam = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }

@@ -17,12 +17,12 @@ use oni_geo::{Mesh, Primitive};
 use oni_profiles::{ProfileId, ProfileRegistry, Resin};
 use oni_scene::{
     Command, Delivery, Editor, IslandReport, ObjectId, OrientQuality, Placement, PlateId,
-    ResolvedJob,
+    ResolvedJob, SavePoint,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 /// Plate assumed while no printer is chosen (mm).
@@ -399,6 +399,11 @@ pub struct App {
     close_after_save: bool,
     /// What to carry on with once "Save" from the unsaved-changes prompt has a file to save to.
     after_save: Option<Pending>,
+    /// Counts the projects this window has held (New and Open start another), so a save that
+    /// lands after the scene was replaced is not taken for the new one's.
+    document: u64,
+    /// The scene as it stood when the user agreed to replace it with a project being opened.
+    agreed_to_lose: Option<SavePoint>,
     /// Wakes the UI from another thread.
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Tests: what the next file dialog "returns", instead of opening one.
@@ -505,11 +510,11 @@ impl App {
         let reg = ProfileRegistry::with_bundled();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let wake_workers = wake.clone();
-        // The island marker: a unit sphere centred on its own middle, wherever the primitive
+        // The island marker: a unit sphere centered on its own middle, wherever the primitive
         // happens to put its origin.
         let sphere = Primitive::Sphere.build(1.0);
-        let centre = sphere.aabb().map(|b| b.center()).unwrap_or(Vec3::ZERO);
-        let marker = sphere.transformed(&glam::Mat4::from_translation(-centre));
+        let center = sphere.aabb().map(|b| b.center()).unwrap_or(Vec3::ZERO);
+        let marker = sphere.transformed(&glam::Mat4::from_translation(-center));
         Self {
             editor: Editor::new(),
             bottles: reg.resins_by_bottle(),
@@ -548,6 +553,8 @@ impl App {
             library: Default::default(),
             dialog: None,
             after_save: None,
+            document: 0,
+            agreed_to_lose: None,
             wake: wake.clone(),
             #[cfg(test)]
             fake_pick: Vec::new(),
@@ -786,7 +793,7 @@ impl App {
         }
     }
 
-    /// Put a mesh on the plate, centred, and lay the plate out again so nothing stacks.
+    /// Put a mesh on the plate, centered, and lay the plate out again so nothing stacks.
     fn add_mesh(&mut self, name: &str, mesh: Mesh) {
         self.add_asset(name, Arc::new(oni_scene::MeshAsset::new(mesh)));
     }
@@ -858,6 +865,13 @@ impl App {
         }
     }
 
+    /// Whether the scene has unsaved work the user has not agreed to lose: anything edited since
+    /// they last said the scene may be replaced.
+    fn changed_since_agreed(&self) -> bool {
+        self.editor.has_unsaved_changes()
+            && self.agreed_to_lose.as_ref() != Some(&self.editor.save_point())
+    }
+
     /// The user answered the unsaved-changes prompt.
     pub fn resolve_pending(&mut self, save_first: bool, now: f64) {
         let Some(what) = self.pending.take() else {
@@ -879,7 +893,7 @@ impl App {
 
     /// Do what the unsaved-changes prompt was holding back.
     fn carry_out(&mut self, what: Pending, now: f64) {
-        // The changes stay "unsaved" until something really replaces them: cancelling the file
+        // The changes stay "unsaved" until something really replaces them: canceling the file
         // dialog after choosing Discard must leave the work, and the prompt, intact.
         self.discarding = true;
         match what {
@@ -916,7 +930,6 @@ impl App {
 
     /// Once per frame: take the answer of the open file dialog, if it has one.
     pub fn poll_dialog(&mut self, now: f64) {
-        use std::sync::mpsc::TryRecvError;
         let Some(rx) = &self.dialog else { return };
         match rx.try_recv() {
             Ok((asked, paths)) => {
@@ -1033,7 +1046,7 @@ impl App {
         }
     }
 
-    /// Cured resin on the plate in millilitres: models less their cavities, plus infill,
+    /// Cured resin on the plate in milliliters: models less their cavities, plus infill,
     /// supports and rafts. Measured once per state of the plate.
     pub fn volume_ml(&mut self) -> f32 {
         let key: Vec<_> = self
@@ -1364,8 +1377,11 @@ impl App {
 
     fn poll_slice(&mut self) {
         let Some(run) = &self.slice else { return };
-        let Ok(result) = run.rx.try_recv() else {
-            return;
+        let result = match run.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            // The thread is gone without an answer: it panicked.
+            Err(TryRecvError::Disconnected) => Err("the slicer stopped unexpectedly".into()),
         };
         let path = run.path.clone();
         self.slice = None;
@@ -1469,6 +1485,13 @@ impl App {
                 )
             }
             Delivery::CheckFailed { error, .. } => format!("A check failed: {error}."),
+            Delivery::HollowFailed { id, error } => format!(
+                "Hollowing {} failed: {error}. It stays solid.",
+                name(id, &self.editor)
+            ),
+            Delivery::RequestFailed { id, what, error } => {
+                format!("{what} of {} failed: {error}.", name(id, &self.editor))
+            }
             Delivery::Repaired { report, .. } => {
                 if report.after.is_clean() {
                     "Repaired: the mesh is clean.".to_string()
@@ -1564,6 +1587,10 @@ impl App {
                             self.add_model_file(path);
                         }
                     }
+                    // Work done while the dialog was open was not part of what was agreed to go.
+                    Asked::OpenProject if self.changed_since_agreed() => {
+                        self.pending = Some(Pending::OpenPath(first));
+                    }
                     Asked::OpenProject => self.open_project(first),
                     Asked::SaveProject => {
                         self.save_project(first);
@@ -1575,9 +1602,12 @@ impl App {
                     }
                     Asked::Slice(plate) => self.slice_plate(plate, first, None),
                     Asked::SliceAll => self.slice_all_to(first),
-                    Asked::ExportText(text) => match std::fs::write(&first, text) {
+                    Asked::ExportText(text) => match oni_core::write_atomically(&first, |out| {
+                        out.write_all(text.as_bytes())
+                            .map_err(|e| oni_core::CoreError::Io(e.to_string()))
+                    }) {
                         Ok(()) => self.say(format!("Exported {}.", first.display())),
-                        Err(e) => self.say(format!("Could not write {}: {e}.", first.display())),
+                        Err(e) => self.say(format!("Could not export: {e}.")),
                     },
                     Asked::ImportProfiles => match std::fs::read_to_string(&first) {
                         Ok(text) => self.import_profiles(&text),
@@ -1624,6 +1654,7 @@ impl App {
                 }
                 // Keeps the printer and resin, as every slicer does.
                 self.editor.reset();
+                self.document += 1;
                 self.name_prefix = String::new();
                 self.project_path = None;
                 self.focused_issue = None;
@@ -1634,6 +1665,7 @@ impl App {
                 if !self.may_replace_scene(Pending::Open) {
                     return;
                 }
+                self.agreed_to_lose = Some(self.editor.save_point());
                 self.ask(Asked::OpenProject, || {
                     rfd::FileDialog::new()
                         .add_filter("OniSlicer project", &["onislicer"])
@@ -1692,7 +1724,7 @@ impl App {
                         self.layers.center_mm = issue.pos.truncate();
                         self.layers.fit = false;
                     }
-                    // Look at it from outside the part: along the line from the object's centre
+                    // Look at it from outside the part: along the line from the object's center
                     // through the issue, which is the one direction sure not to look through it.
                     let mut goal = self.cam;
                     goal.target = issue.pos;
@@ -1956,7 +1988,10 @@ impl App {
                 if self.editor.in_transaction() {
                     self.editor.commit();
                 }
-                let plate = self.editor.add_plate();
+                let plate = match self.editor.add_plate() {
+                    Ok(plate) => plate,
+                    Err(e) => return self.say(format!("Cannot add a plate: {e}.")),
+                };
                 self.say(format!(
                     "Added {}. It prints with the same resin and layer height; change them \
                      above for this plate alone.",
@@ -1975,7 +2010,13 @@ impl App {
                     self.editor.commit();
                 }
                 self.editor.begin();
-                let plate = self.editor.add_plate();
+                let plate = match self.editor.add_plate() {
+                    Ok(plate) => plate,
+                    Err(e) => {
+                        self.editor.cancel();
+                        return self.say(format!("Cannot add a plate: {e}."));
+                    }
+                };
                 self.apply(Command::MoveToPlate(id, plate));
                 self.editor.commit();
                 self.editor.select(Some(id));
@@ -2425,6 +2466,8 @@ impl App {
             && !ctx.input(|i| i.pointer.any_down())
         {
             self.editor.commit();
+            // The work the drag calls for is handed out at the start of a frame.
+            ctx.request_repaint();
         }
 
         // Apply what the user asked for, in the order they asked.
@@ -3061,6 +3104,191 @@ mod tests {
         assert!(!app.quit_confirmed);
         app.resolve_pending(false, 0.0);
         assert!(app.quit_confirmed);
+    }
+
+    /// Let the file thread finish and install what it brought back.
+    fn land_files(app: &mut App) {
+        for _ in 0..12_000 {
+            app.poll_files(0.0);
+            if app.file_task.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the file task did not finish");
+    }
+
+    fn with_job() -> App {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app
+    }
+
+    fn project_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("onislicer-{name}-{}.onislicer", std::process::id()))
+    }
+
+    /// New while the project is still being written: the file is complete, but the new project is
+    /// not it. Taking it for the new one made the next Save overwrite the old project.
+    #[test]
+    fn a_save_that_lands_after_new_does_not_claim_the_new_project() {
+        let path = project_file("new-during-save");
+        let mut app = with_job();
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        app.save_project(path.clone());
+        assert!(app.saving());
+        app.discarding = true;
+        app.run(Act::New, 0.0);
+        app.discarding = false;
+        land_files(&mut app);
+        assert_eq!(app.project_path, None);
+        assert!(
+            !app.editor.has_unsaved_changes(),
+            "the new project is empty"
+        );
+        assert!(path.exists(), "the old one was written");
+
+        // Without anything in between, the save is this project's.
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        app.save_project(path.clone());
+        land_files(&mut app);
+        assert_eq!(app.project_path.as_ref(), Some(&path));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Work done while a project is being read, or while its dialog is open, is asked about, not
+    /// replaced.
+    #[test]
+    fn work_done_while_a_project_opens_is_asked_about() {
+        let path = project_file("edit-during-open");
+        let mut app = with_job();
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        app.save_project(path.clone());
+        land_files(&mut app);
+
+        app.open_project(path.clone());
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        land_files(&mut app);
+        assert!(matches!(app.pending, Some(Pending::OpenPath(_))));
+        assert_eq!(app.editor.scene().objects().len(), 2, "the work is there");
+        // Discard: it opens after all.
+        app.resolve_pending(false, 0.0);
+        land_files(&mut app);
+        assert!(app.pending.is_none());
+        assert_eq!(app.editor.scene().objects().len(), 1);
+        assert!(!app.editor.has_unsaved_changes());
+
+        // The same between Open and the dialog's answer.
+        app.fake_pick = vec![path.clone()];
+        app.run(Act::Open, 0.0);
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        while app.dialog.is_some() {
+            app.poll_dialog(0.0);
+        }
+        assert!(app.file_task.is_none());
+        assert!(matches!(app.pending, Some(Pending::OpenPath(_))));
+        // Work given up at the prompt before the dialog opened is not asked about twice.
+        app.fake_pick = vec![path.clone()];
+        app.pending = Some(Pending::Open);
+        app.resolve_pending(false, 0.0);
+        while app.dialog.is_some() {
+            app.poll_dialog(0.0);
+        }
+        land_files(&mut app);
+        assert!(app.pending.is_none());
+        assert_eq!(app.editor.scene().objects().len(), 1);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A slice whose thread died ends as a failed slice, so the next one can start.
+    #[test]
+    fn a_slice_that_dies_does_not_block_the_next() {
+        let mut app = app();
+        let (tx, rx) = channel();
+        drop(tx);
+        app.slice = Some(SliceRun {
+            rx,
+            done: Arc::default(),
+            total: Arc::default(),
+            cancel: CancelToken::new(),
+            path: PathBuf::from("x.goo"),
+            label: None,
+        });
+        app.slice_queue
+            .push_back((app.editor.plate(), PathBuf::from("y.goo")));
+        app.poll_slice();
+        assert!(app.slice.is_none());
+        assert!(app.slice_queue.is_empty());
+        assert!(app.status.contains("failed"), "{}", app.status);
+    }
+
+    /// Dragging a support or raft value is one undo step, and nothing is computed until it ends.
+    /// It was one step per frame, which pushed everything before it out of the history.
+    #[test]
+    fn dragging_a_raft_value_is_one_undo_step() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1400.0, 900.0])
+            .with_max_steps(u64::MAX)
+            .build_eframe(|cc| App::new(cc));
+        h.state_mut().editor.set_auto_check(false);
+        h.state_mut().prefs.auto_check = false;
+        h.state_mut().acts.push(Act::AddPrimitive(Primitive::Cube));
+        h.step();
+        let id = h.state_mut().editor.selection().unwrap();
+        let mut cfg = *h.state_mut().selected().unwrap().support_cfg();
+        cfg.raft = Some(Default::default());
+        let app = h.state_mut();
+        app.stage = Stage::Prepare;
+        app.acts.extend([
+            Act::Cmd(Command::SetSupportConfig(id, cfg)),
+            Act::PrepareTool(crate::tools::PrepareTool::Raft),
+        ]);
+        for _ in 0..3 {
+            h.step();
+        }
+        let at = h
+            .query_all_by_role(egui::accesskit::Role::SpinButton)
+            .next()
+            .expect("the raft's thickness")
+            .rect()
+            .center();
+        let button = |pressed| {
+            move |pos| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }
+        };
+        h.event(egui::Event::PointerMoved(at));
+        h.step();
+        h.event(button(true)(at));
+        h.step();
+        for i in 1..=20 {
+            h.event(egui::Event::PointerMoved(
+                at + egui::vec2(3.0 * i as f32, 0.0),
+            ));
+            h.step();
+        }
+        assert!(h.state_mut().editor.in_transaction());
+        h.event(button(false)(at + egui::vec2(60.0, 0.0)));
+        for _ in 0..3 {
+            h.step();
+        }
+        let app = h.state_mut();
+        assert!(!app.editor.in_transaction());
+        assert_ne!(
+            *app.selected().unwrap().support_cfg(),
+            cfg,
+            "it was dragged"
+        );
+        assert!(app.editor.undo());
+        assert_eq!(*app.selected().unwrap().support_cfg(), cfg, "one step back");
     }
 
     /// The path a user takes on a first run, with no window: pick a printer and resin, add

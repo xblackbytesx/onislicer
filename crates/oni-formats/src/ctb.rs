@@ -8,9 +8,10 @@
 //! ⚠️ VALIDATE IN UVTOOLS before printing. The RLE7 codec is unit-tested (round-trips), but a few
 //! container details are reconstructed from the spec and need confirmation against a real `.ctb`:
 //! the per-layer `LayerHeader` is taken as 36 bytes (`table_size = 0x24`), and RLE7 stores the pixel
-//! in the low 7 bits (bit 0 is dropped on decode → effectively 6-bit grey, exact for bilevel).
+//! in the low 7 bits (bit 0 is dropped on decode → effectively 6-bit gray, exact for bilevel).
 //! Encryption is intentionally disabled (`encryption_key = 0`).
 
+use crate::ctb_common::{check_size, encode_rle15_solid, f32, print_time_s, u16, u32, zeros};
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
 use oni_slice::{runs, SlicedLayer};
 use oni_types::FormatId;
@@ -107,6 +108,8 @@ impl FormatWriter for CtbWriter {
         let off_small_data = off_small_hdr + IMAGE_HEADER_SIZE;
         let off_layer_table = off_small_data + small.len();
         let off_layer_data = off_layer_table + layers.len() * LAYER_HEADER_SIZE;
+
+        check_size(off_layer_data + layers.iter().map(|l| l.rle.len()).sum::<usize>())?;
 
         let overall_h = layers.last().map(|l| l.z_mm).unwrap_or(0.0);
         // Header, previews and layer table only: the layer data (the bulk of the file) is written
@@ -211,21 +214,6 @@ impl FormatWriter for CtbWriter {
     }
 }
 
-/// The print-time header field for a CTB file: the shared print-time model
-/// (`PrinterProfile::estimated_print_seconds`, the same one behind the app's estimate and `.goo`'s
-/// `printing_time`) applied to `carried`, the settings **as this container carries them**, so the
-/// printer's display describes what the board will actually do with the file. Whole seconds; `as
-/// u32` saturates and maps NaN to 0 (the field's old "unknown").
-pub(crate) fn print_time_s(
-    meta: &PrintArtifactMeta,
-    carried: &oni_profiles::PrintSettings,
-    layers: usize,
-) -> u32 {
-    meta.printer
-        .estimated_print_seconds(carried, layers as u32)
-        .round() as u32
-}
-
 /// `s` as a v2 CTB carries it: the format has no rest fields, so only the light-off delays remain
 /// (the per-layer table still carries the exposure ramp).
 fn without_rests(s: &oni_profiles::PrintSettings) -> oni_profiles::PrintSettings {
@@ -237,20 +225,6 @@ fn without_rests(s: &oni_profiles::PrintSettings) -> oni_profiles::PrintSettings
         w.rest_after_lift_s = 0.0;
     }
     s
-}
-
-// ---- little-endian writers ----
-fn u16(b: &mut Vec<u8>, v: u16) {
-    b.extend_from_slice(&v.to_le_bytes());
-}
-fn u32(b: &mut Vec<u8>, v: u32) {
-    b.extend_from_slice(&v.to_le_bytes());
-}
-fn f32(b: &mut Vec<u8>, v: f32) {
-    b.extend_from_slice(&v.to_le_bytes());
-}
-fn zeros(b: &mut Vec<u8>, n: usize) {
-    b.extend(std::iter::repeat_n(0u8, n));
 }
 
 fn write_image_header(b: &mut Vec<u8>, size: (u32, u32), data_offset: usize, data_len: usize) {
@@ -302,27 +276,6 @@ fn push_run_len(out: &mut Vec<u8>, len: u32) {
         out.push(((len >> 8) & 0xFF) as u8);
         out.push((len & 0xFF) as u8);
     }
-}
-
-// ---- RLE15 (preview image), solid color ----
-
-fn rgb565(r: u8, g: u8, b: u8) -> u16 {
-    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
-}
-
-/// A solid-color preview encoded as RLE15 runs (run flag = bit 5 of the RGB565 word).
-fn encode_rle15_solid(w: u32, h: u32) -> Vec<u8> {
-    let color = rgb565(24, 32, 56) | 0x0020; // bit 5 set = run flag
-    let mut out = Vec::new();
-    let mut remaining = (w as usize) * (h as usize);
-    while remaining > 0 {
-        let run = remaining.min(0x1000); // 12-bit count
-        out.extend_from_slice(&color.to_le_bytes());
-        let len_word = 0x3000u16 | ((run as u16 - 1) & 0x0FFF);
-        out.extend_from_slice(&len_word.to_le_bytes());
-        remaining -= run;
-    }
-    out
 }
 
 #[cfg(test)]

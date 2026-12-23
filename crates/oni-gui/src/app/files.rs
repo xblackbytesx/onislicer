@@ -9,7 +9,7 @@
 //! models asked for meanwhile wait their turn.
 
 use super::*;
-use oni_scene::{MeshAsset, PreparedRecord, SavePoint};
+use oni_scene::{MeshAsset, PreparedRecord};
 
 /// File work on its own thread (see the module docs).
 pub struct FileTask {
@@ -26,7 +26,8 @@ enum FileDone {
     /// Per file, in the order asked: its name, and its meshes ready to add (several for a 3MF).
     Models(Vec<(PathBuf, ModelRead)>),
     Opened(PathBuf, Result<Opened, String>),
-    Saved(PathBuf, SavePoint, Result<(), String>),
+    /// Which project was saved (`App::document`), the state of it, and how it went.
+    Saved(PathBuf, u64, SavePoint, Result<(), String>),
 }
 
 /// A project read and prepared, ready to replace the scene.
@@ -132,6 +133,7 @@ impl App {
         if let Some(task) = &self.file_task {
             return self.say(format!("{} first; open again when it is done.", task.what));
         }
+        self.agreed_to_lose = Some(self.editor.save_point());
         let p = path.clone();
         self.start_file_task(format!("Opening {}", file_name(&path)), move || {
             let opened = oni_project::load_path(&p)
@@ -176,11 +178,11 @@ impl App {
             }
             Err(e) => return self.say(format!("Cannot save yet: {e}.")),
         };
-        let point = self.editor.save_point();
+        let (document, point) = (self.document, self.editor.save_point());
         let p = path.clone();
         self.start_file_task(format!("Saving {}", file_name(&path)), move || {
             let saved = oni_project::save_path(&project, &p).map_err(|e| e.to_string());
-            FileDone::Saved(p, point, saved)
+            FileDone::Saved(p, document, point, saved)
         });
     }
 
@@ -192,11 +194,12 @@ impl App {
         };
         let done = match task.rx.try_recv() {
             Ok(done) => done,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
                 self.file_task = None;
                 self.after_save = None;
                 self.say("A file task stopped without an answer.");
+                self.start_waiting_models();
                 return false;
             }
         };
@@ -217,7 +220,12 @@ impl App {
                     }
                 }
             }
+            // Work done while it was being read was not part of what was agreed to go: ask.
+            FileDone::Opened(path, Ok(_)) if self.changed_since_agreed() => {
+                self.pending = Some(Pending::OpenPath(path));
+            }
             FileDone::Opened(path, Ok(Opened { project, records })) => {
+                self.document += 1;
                 self.name_prefix = project
                     .slice_name_prefix
                     .clone()
@@ -240,7 +248,14 @@ impl App {
             FileDone::Opened(path, Err(e)) => {
                 self.say(format!("Could not open {}: {e}.", path.display()))
             }
-            FileDone::Saved(path, point, Ok(())) => {
+            // The scene was replaced while its project was being written: that file is complete,
+            // and the scene on screen is not it.
+            FileDone::Saved(path, document, _, Ok(())) if document != self.document => {
+                self.say(format!("Saved {}.", path.display()));
+                self.remember(&path);
+                self.after_save = None;
+            }
+            FileDone::Saved(path, _, point, Ok(())) => {
                 self.editor.mark_saved_at(point);
                 self.say(format!("Saved {}.", path.display()));
                 self.remember(&path);
@@ -251,7 +266,7 @@ impl App {
                     _ => {}
                 }
             }
-            FileDone::Saved(_, _, Err(e)) => {
+            FileDone::Saved(_, _, _, Err(e)) => {
                 self.after_save = None;
                 self.say(format!("Could not save: {e}."));
             }

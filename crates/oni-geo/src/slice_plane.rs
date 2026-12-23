@@ -7,7 +7,7 @@
 use glam::{Vec2, Vec3};
 
 /// A 2D line segment (the cross-section of one triangle with a slicing plane), in the same
-/// XY units as the mesh (millimetres).
+/// XY units as the mesh (millimeters).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Segment2 {
     pub a: Vec2,

@@ -35,7 +35,7 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
     ui.scope(|ui| {
         // For the bar only (the menus that drop down keep the normal style): its entries are
         // plain text like any menu bar's, never boxes. They answer the pointer with their text
-        // colour alone: brighter under it, the accent while their menu is open.
+        // color alone: brighter under it, the accent while their menu is open.
         {
             let style = ui.style_mut();
             if let Some(f) = style.text_styles.get_mut(&egui::TextStyle::Button) {
@@ -307,7 +307,7 @@ fn job_chips(app: &mut App, ui: &mut egui::Ui) {
                 ));
         }
 
-        // The stages, centred on the window when there is room, else in the gap that is left.
+        // The stages, centered on the window when there is room, else in the gap that is left.
         let gap = ui.available_rect_before_wrap();
         let (w, h, between) = (104.0, 28.0, 4.0);
         let total = w * Stage::ALL.len() as f32 + between * (Stage::ALL.len() as f32 - 1.0);
@@ -368,7 +368,6 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-/// The left panel: the tools of the current stage.
 /// The left side: a rail of tool icons for the stage, and the panel of the tool that is open.
 /// One tool at a time, so a panel is short enough to take in without scrolling.
 pub fn tools(app: &mut App, ui: &mut egui::Ui) {
@@ -518,8 +517,17 @@ impl Edit {
     }
 }
 
-/// Three numeric fields in a row.
-/// Three rows of a form, one per axis, each named in its gizmo colour. Returns which changed.
+/// Edit a whole group of settings. While the mouse button is down the change is one frame of a
+/// drag: a transaction is opened, so that the drag is one undo step and nothing is computed until
+/// it ends. The frame loop commits it when the button is released.
+fn push_edit(app: &mut App, ui: &egui::Ui, cmd: Command) {
+    if ui.input(|i| i.pointer.any_down()) {
+        app.acts.push(Act::Begin);
+    }
+    app.acts.push(Act::Cmd(cmd));
+}
+
+/// Three rows of a form, one per axis, each named in its gizmo color. Returns which changed.
 fn xyz(
     ui: &mut egui::Ui,
     v: &mut [f32; 3],
@@ -634,7 +642,7 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.acts.push(Act::Cmd(Command::SetScaleLocked(id, linked)));
             }
-            // A size edit is a scale edit expressed in millimetres.
+            // A size edit is a scale edit expressed in millimeters.
             for i in 0..3 {
                 if sized[i] && base[i] > 1e-6 {
                     p.scale_pct[i] = size[i] / base[i] * 100.0;
@@ -856,7 +864,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
                     number(
                         ui,
                         "Cell",
-                        "Distance between neighbouring struts.",
+                        "Distance between neighboring struts.",
                         &mut v.cell_mm,
                         2.0..=30.0,
                         " mm",
@@ -882,7 +890,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
             });
             let wanted = on.then_some(v);
             if wanted != infill {
-                app.acts.push(Act::Cmd(Command::SetInfill(id, wanted)));
+                push_edit(app, ui, Command::SetInfill(id, wanted));
             }
         }
     }
@@ -936,7 +944,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     if c != cfg {
-        app.acts.push(Act::Cmd(Command::SetSupportConfig(id, c)));
+        push_edit(app, ui, Command::SetSupportConfig(id, c));
     }
     ui.horizontal(|ui| {
         let label = if on { "Regenerate" } else { "Generate" };
@@ -1373,7 +1381,7 @@ fn support_shape(
     ui.add_space(6.0);
 }
 
-/// A size in millimetres, as the support legends edit them.
+/// A size in millimeters, as the support legends edit them.
 fn mm(v: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::DragValue<'_> {
     egui::DragValue::new(v)
         .speed(0.01)
@@ -2028,7 +2036,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
                     row(
                         ui,
                         "Cost",
-                        "Volume times the resin's price per litre.",
+                        "Volume times the resin's price per liter.",
                         format!("{:.2}", ml / 1000.0 * j.resin.price_per_liter),
                     );
                 }
@@ -2190,7 +2198,6 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The right panel: what is on the plate, and what is wrong with it.
 /// A folded sidebar: a thin strip with a button to open it again, and whatever `more` adds.
 fn folded(
     app: &mut App,
@@ -2252,6 +2259,7 @@ fn fold_button(app: &mut App, ui: &mut egui::Ui, icon: &str, left: bool) {
     );
 }
 
+/// The right panel: what is on the plate, and what is wrong with it.
 pub fn plate(app: &mut App, ui: &mut egui::Ui) {
     if app.prefs.right_collapsed {
         // Folded, the panel still says when the plate has problems.

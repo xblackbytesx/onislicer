@@ -143,7 +143,7 @@ impl Camera {
         (clip.w > 1e-6).then(|| Vec2::new(clip.x, clip.y) / clip.w)
     }
 
-    /// World millimetres per pixel at the target's depth, for a view `height_px` tall.
+    /// World millimeters per pixel at the target's depth, for a view `height_px` tall.
     pub fn mm_per_pixel(&self, height_px: f32) -> f32 {
         2.0 * self.distance * (FOV_Y * 0.5).tan() / height_px.max(1.0)
     }

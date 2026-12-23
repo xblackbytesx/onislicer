@@ -104,7 +104,7 @@ impl Primitive {
     }
 }
 
-/// Axis-aligned box centred on the origin.
+/// Axis-aligned box centered on the origin.
 pub fn cube(size: Vec3) -> Mesh {
     let h = size.abs().max(Vec3::splat(1e-3)) * 0.5;
     let v = [
@@ -134,7 +134,7 @@ pub fn cube(size: Vec3) -> Mesh {
     )
 }
 
-/// Sphere of radius `r`, centred on the origin.
+/// Sphere of radius `r`, centered on the origin.
 pub fn sphere(r: f32) -> Mesh {
     let r = r.max(1e-3);
     let n = ARC * 2;
@@ -244,7 +244,7 @@ pub fn daruma(height_mm: f32) -> Mesh {
     let r_max = 0.46 * h;
     let profile = daruma_profile(h, r_max);
     revolve_with(&profile, DARUMA_RADIAL, false, &|theta, p| {
-        // Face-local millimetres: horizontal arc offset from dead ahead, and height above the base.
+        // Face-local millimeters: horizontal arc offset from dead ahead, and height above the base.
         // The horizontal scale is fixed to `r_max` rather than the local radius, so the face keeps
         // its proportions instead of pinching as the body narrows toward the crown.
         let x = wrap_pi(theta - std::f32::consts::FRAC_PI_2) * r_max;
@@ -315,15 +315,15 @@ fn daruma_profile(h: f32, r_max: f32) -> Vec<Vec2> {
     profile
 }
 
-/// Radial relief (mm) for the face, in face-local millimetres: `x` across, `y` up from the base.
+/// Radial relief (mm) for the face, in face-local millimeters: `x` across, `y` up from the base.
 fn daruma_face(x: f32, y: f32, h: f32) -> f32 {
     let mut d = 0.0;
-    // Eye centres. The brows share them, so a brow is simply an arc at a larger radius about the
+    // Eye centers. The brows share them, so a brow is simply an arc at a larger radius about the
     // same point and can never drift off its eye.
     let eye = |sx: f32| Vec2::new(sx * 0.20 * h, 0.62 * h);
     let p = Vec2::new(x, y);
 
-    // The eyes: a raised rim around a dished centre. Left blank on purpose — you ink one in when
+    // The eyes: a raised rim around a dished center. Left blank on purpose — you ink one in when
     // you set a goal and the other when you reach it, which is the whole point of a daruma.
     //
     // **The widths are what keep the face readable.** Every feature here is a Gaussian, so its
@@ -337,7 +337,7 @@ fn daruma_face(x: f32, y: f32, h: f32) -> f32 {
         let rim = 0.100 * h;
         let w = 0.026 * h;
         d += 0.018 * h * (-((r - rim) / w).powi(2)).exp();
-        // A super-Gaussian dishes the centre with a flat floor rather than a dimple.
+        // A super-Gaussian dishes the center with a flat floor rather than a dimple.
         d -= 0.008 * h * (-(r / (rim * 0.85)).powi(6)).exp();
     }
     // Brows arcing over each eye (the stylised cranes). The span stops short of the vertical on the
@@ -357,11 +357,11 @@ fn daruma_face(x: f32, y: f32, h: f32) -> f32 {
     d
 }
 
-/// A rounded ridge following an arc of `radius` about `centre` over `[a0, a1]` radians, `w` wide and
+/// A rounded ridge following an arc of `radius` about `center` over `[a0, a1]` radians, `w` wide and
 /// `h` tall, falling off as a Gaussian so the surface stays smooth. Outside the sweep the distance
 /// is measured to the nearer endpoint, which caps the ends off round instead of square.
-fn arc_ridge(p: Vec2, centre: Vec2, radius: f32, span: (f32, f32), w: f32, h: f32) -> f32 {
-    let v = p - centre;
+fn arc_ridge(p: Vec2, center: Vec2, radius: f32, span: (f32, f32), w: f32, h: f32) -> f32 {
+    let v = p - center;
     let ang = v.y.atan2(v.x);
     let dist = if ang >= span.0 && ang <= span.1 {
         (v.length() - radius).abs()
@@ -395,7 +395,7 @@ fn revolve(profile: &[Vec2], seg: usize, loop_closed: bool) -> Mesh {
     revolve_with(profile, seg, loop_closed, &|_, _| 0.0)
 }
 
-/// [`revolve`], with a radial displacement `disp(theta, profile_point)` in millimetres.
+/// [`revolve`], with a radial displacement `disp(theta, profile_point)` in millimeters.
 ///
 /// Displacing the radius keeps the result a **single** surface with the grid topology it started
 /// with, so relief can be added without any of the machinery a boolean would need — and without the
@@ -549,7 +549,7 @@ mod tests {
             "the back of the head should be smooth, but varies by {:.2} mm",
             bmax - bmin
         );
-        // The front carries relief in both directions — raised eye rims and dished centres.
+        // The front carries relief in both directions — raised eye rims and dished centers.
         assert!(
             fmax > bmax + 0.008 * h,
             "no raised relief on the face: front peaks at {fmax:.2} mm against a {bmax:.2} mm back"

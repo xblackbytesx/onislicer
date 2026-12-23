@@ -195,7 +195,7 @@ fn resin_details(app: &mut App, ui: &mut egui::Ui, r: &Resin, in_use: bool) {
         }
         ui.end_row();
         ui.label("Density").on_hover_text(
-            "Grams per millilitre, for the weight of a print. Most resins are 1.1 to 1.2.",
+            "Grams per milliliter, for the weight of a print. Most resins are 1.1 to 1.2.",
         );
         if ui
             .add(
@@ -211,14 +211,14 @@ fn resin_details(app: &mut App, ui: &mut egui::Ui, r: &Resin, in_use: bool) {
         }
         ui.end_row();
         ui.label("Price").on_hover_text(
-            "What a litre costs you, in your own currency, for the cost of a print. 0 hides the cost.",
+            "What a liter costs you, in your own currency, for the cost of a print. 0 hides the cost.",
         );
         if ui
             .add(
                 egui::DragValue::new(&mut price)
                     .speed(0.1)
                     .range(0.0..=10_000.0)
-                    .suffix(" per litre")
+                    .suffix(" per liter")
                     .max_decimals(2),
             )
             .changed()
@@ -500,8 +500,8 @@ fn printer_details(app: &mut App, ui: &mut egui::Ui, before: &PrinterProfile, in
             ui.end_row();
         }
 
-        ui.label("Grey pixels").on_hover_text(
-            "Whether the screen can show grey. Off: anti-aliasing is never used on this printer.",
+        ui.label("Gray pixels").on_hover_text(
+            "Whether the screen can show gray. Off: anti-aliasing is never used on this printer.",
         );
         ui.checkbox(&mut p.supports_anti_aliasing, "");
         ui.end_row();

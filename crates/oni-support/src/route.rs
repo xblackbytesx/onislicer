@@ -3,7 +3,7 @@
 //! all collision queries (robust on imperfect meshes).
 //!
 //! The **base pillar is always vertical**. A landing — straight below the contact, or a nearby
-//! routed-around column — is accepted only when the pillar *body* (not just its centreline) is
+//! routed-around column — is accepted only when the pillar *body* (not just its centerline) is
 //! clear all the way down to the surface it rests on: the plate, or the model when "support on
 //! model" is on. On-model bases are sunk slightly below the grid-quantized surface so they always
 //! overlap real material. Routed columns angle the tip up to the contact, capped at 45° from
@@ -55,7 +55,7 @@ pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> 
         // The body radius the descending pillar must keep clear (covers the column; the flared
         // foot is a touch wider but only at the very base).
         let r = pillar_r.max(0.05);
-        // A body obstruction within this of the centreline's landing height is the landing
+        // A body obstruction within this of the centerline's landing height is the landing
         // surface itself (locally sloped ground under the disc), not a wall to avoid: the pillar
         // merges into it.
         let tol = r.max(2.0 * grid.cell());
@@ -63,7 +63,7 @@ pub fn route(grid: &SolidGrid, points: &[SupportPoint], cfg: &SupportConfig) -> 
             .or_else(|| find_clear_column(grid, contact, cfg, r, contact_r, tol))
             .or_else(|| {
                 // Last resort for mandatory anchors: an island with no anchor *will* print
-                // detached, strictly worse than a support grazing a neighbouring wall. Rest
+                // detached, strictly worse than a support grazing a neighboring wall. Rest
                 // straight down on the model and accept the graze.
                 if !(p.kind.is_mandatory() && cfg.allow_on_model) {
                     return None;
@@ -180,7 +180,7 @@ fn landing_at(
     match (center, body) {
         // Nothing within the body radius all the way down → anchor on the plate.
         (_, None) => Some((0.0, true)),
-        // The body's highest obstruction *is* the surface under the centreline (within the local
+        // The body's highest obstruction *is* the surface under the centerline (within the local
         // slope tolerance) → rest on the model there, sunk in slightly. A higher obstruction is a
         // wall beside the descent — the old code rested here anyway and let the body graze it.
         (Some(cz), Some(bz)) if cfg.allow_on_model && bz <= cz + tol => {
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn buried_contact_with_no_route_is_unsupported() {
-        // A wide solid slab; a contact sits directly above its centre. With on-model landing OFF and
+        // A wide solid slab; a contact sits directly above its center. With on-model landing OFF and
         // no clear column anywhere within reach, the contact must be reported unsupported — never a
         // pillar driven down through the slab (and the mandatory-graze fallback must respect the
         // user's "no supports on model" choice).

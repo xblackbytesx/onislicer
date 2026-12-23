@@ -12,7 +12,10 @@
 
 FROM rust:1.99-bookworm
 
+# The checksums are ziglang.org's own (download/index.json); update them with the version.
 ARG ZIG_VERSION=0.13.0
+ARG ZIG_SHA256_X86_64=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
+ARG ZIG_SHA256_AARCH64=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556
 
 # mesa-vulkan-drivers + libvulkan1: lavapipe, the CPU Vulkan driver `make screenshots` renders on.
 RUN apt-get update \
@@ -23,8 +26,14 @@ RUN apt-get update \
 # Zig (cross linker used by cargo-zigbuild)
 RUN set -eux; \
     arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) sum="$ZIG_SHA256_X86_64" ;; \
+      aarch64) sum="$ZIG_SHA256_AARCH64" ;; \
+      *) echo "no Zig checksum for $arch"; exit 1 ;; \
+    esac; \
     url="https://ziglang.org/download/${ZIG_VERSION}/zig-linux-${arch}-${ZIG_VERSION}.tar.xz"; \
     curl -fsSL "$url" -o /tmp/zig.tar.xz; \
+    echo "$sum  /tmp/zig.tar.xz" | sha256sum -c -; \
     mkdir -p /opt/zig; \
     tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1; \
     ln -s /opt/zig/zig /usr/local/bin/zig; \

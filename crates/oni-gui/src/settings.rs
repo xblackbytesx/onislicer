@@ -293,7 +293,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     section(ui, "Pixels");
     theme::form_with(ui, "set-pixels", LABELS, |ui| {
         ui.label("Anti-aliasing")
-            .on_hover_text("Grey pixels along edges, to soften the steps between pixels.");
+            .on_hover_text("Gray pixels along edges, to soften the steps between pixels.");
         let name = |a: AntiAlias| match a {
             AntiAlias::None => "Off".to_owned(),
             AntiAlias::Grayscale { samples } => format!("×{samples}"),
@@ -315,7 +315,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
         })
         .response
         .on_disabled_hover_text(
-            "This printer's panel cannot show grey; anti-aliasing is off on it.",
+            "This printer's panel cannot show gray; anti-aliasing is off on it.",
         );
         ui.end_row();
         for (axis, label) in ["Size correction X", "Size correction Y"]

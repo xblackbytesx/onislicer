@@ -22,7 +22,7 @@
 //! ml, and `exposure_delay_mode = 1` with the settle time in *after-retract*. It also showed the
 //! Saturn 4 Ultra writes one layer height as lift and retract distance and speed (0.05 at 50 µm) —
 //! it peels by tilting the vat — which is why motion now comes from the printer's [`PeelMode`] rather than the resin's lift
-//! settings. Anti-aliasing is off in the vendor file (`aa`/`grey`/`blur` all 0).
+//! settings. Anti-aliasing is off in the vendor file (`aa`/`gray`/`blur` all 0).
 
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
 use oni_slice::{runs, SlicedLayer};
@@ -157,7 +157,7 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
     sstr(out, &p.meta.name, 32)?;
     sstr(out, &p.meta.name, 32)?;
     sstr(out, "", 32)?; // profile_name
-                        // 3. AA / grey / blur levels
+                        // 3. AA / gray / blur levels
     u16be(out, aa)?;
     u16be(out, 0)?;
     u16be(out, 0)?;
@@ -222,7 +222,7 @@ fn write_header(meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), For
                         // header size, grey-scale flag, transition layers
     u32be(out, HEADER_SIZE as u32)?;
     // `grey_scale_level` — **always true**. Elegoo's own file sets it with anti-aliasing off, so it
-    // isn't "AA is on"; it describes the layer data, which in `.goo` is 8-bit grey by definition.
+    // isn't "AA is on"; it describes the layer data, which in `.goo` is 8-bit gray by definition.
     boolb(out, true)?;
     u16be(out, s.exposure.transition_layers as u16)?;
     Ok(())
@@ -341,12 +341,12 @@ fn encode_layer(pixels: &[u8]) -> Vec<u8> {
 /// Longest run one GOO token can carry: `low4` plus up to three extra bytes = 28 bits.
 const MAX_RUN: u32 = (1 << 28) - 1;
 
-/// Encode a grey run as **diff-from-previous** chunks (tag `0b10`), the spec's compact form for the
+/// Encode a gray run as **diff-from-previous** chunks (tag `0b10`), the spec's compact form for the
 /// small steps an anti-aliased edge is made of: `[10][sign][len follows][|diff|:4]`, then one length
 /// byte unless the chunk is a single pixel. A chunk holds at most 255 pixels, so a longer run
 /// continues with chunks of diff 0 (the value no longer changes). This is exactly what the MIT
 /// reference encoder emits (`rle_matches_reference` diffs us against it), and the reason
-/// anti-aliased layers used to come out larger: each grey step cost 2-5 bytes as an explicit value.
+/// anti-aliased layers used to come out larger: each gray step cost 2-5 bytes as an explicit value.
 fn encode_diff_run(out: &mut Vec<u8>, mut diff: i16, len: u32) {
     debug_assert!(len >= 1 && diff.abs() <= 15);
     let mut left = len;
@@ -367,7 +367,7 @@ fn encode_diff_run(out: &mut Vec<u8>, mut diff: i16, len: u32) {
 }
 
 /// Encode one run. Control byte `[tag:2][nlen:2][low4:4]`:
-/// tag 0b00 = 0x00 (black), 0b11 = 0xFF (white), 0b01 = explicit grey (value byte follows);
+/// tag 0b00 = 0x00 (black), 0b11 = 0xFF (white), 0b01 = explicit gray (value byte follows);
 /// 0b10 (diff from previous) is [`encode_diff_run`]. The run length is stored RAW (not len-1):
 /// `len = low4 | (extra << 4)`, with `extra` the following 0..3 bytes big-endian.
 fn encode_run(out: &mut Vec<u8>, value: u8, len: u32) {
@@ -504,7 +504,7 @@ mod tests {
     ///
     /// The field is located from the **end** of the fixed-size header, and the `header_size` field
     /// is asserted first as an anchor: if the layout ever shifts, this fails on the anchor rather
-    /// than silently reading (and "passing" on) some neighbouring float.
+    /// than silently reading (and "passing" on) some neighboring float.
     #[test]
     fn header_carries_the_print_time_estimate() {
         const LAYERS: u32 = 500;
@@ -558,7 +558,7 @@ mod tests {
         // volume / weight / price sit immediately after printing_time.
         let at = HEADER_SIZE - TAIL;
         // **mm³, not ml** — Elegoo's own file pairs 11708.4 with 12.88 g, which only reconciles at
-        // 1.1 g/ml if this is mm³. Writing millilitres here under-reports by 1000×.
+        // 1.1 g/ml if this is mm³. Writing milliliters here under-reports by 1000×.
         assert!((bef32(at) - 12500.0).abs() < 0.1, "total_volume is mm³");
         assert!((bef32(at + 4) - 13.75).abs() < 1e-4, "total_weight");
         assert!((bef32(at + 8) - 0.62).abs() < 1e-4, "total_price");
@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(dec, pixels);
     }
 
-    /// A 96×96 disc with 4×4-supersampled coverage: grey edges exactly like an anti-aliased slice.
+    /// A 96×96 disc with 4×4-supersampled coverage: gray edges exactly like an anti-aliased slice.
     fn anti_aliased_rows() -> Vec<u8> {
         let (w, r, c) = (96usize, 37.3f32, 48.0f32);
         let mut px = vec![0u8; w * w];
@@ -744,7 +744,7 @@ mod tests {
     }
 
     /// Diff chunks must decode to exactly what was encoded, and make anti-aliased layers smaller
-    /// than spelling every grey out explicitly (the encoder's previous behaviour).
+    /// than spelling every gray out explicitly (the encoder's previous behavior).
     #[test]
     fn anti_aliased_layers_use_diff_chunks() {
         let px = anti_aliased_rows();
@@ -805,7 +805,7 @@ mod tests {
         assert!(buf.ends_with(ENDING_STRING));
     }
 
-    // Byte-for-byte diff of our RLE against the MIT `goo` crate: black, white, constant grey and
+    // Byte-for-byte diff of our RLE against the MIT `goo` crate: black, white, constant gray and
     // anti-aliased gradients (diff-from-previous chunks, including the 255-pixel split and the
     // never-diff-on-the-first-chunk rule). Run with:
     //   cargo test -p oni-formats --features goo-reference   (or `make test-goo`)
@@ -814,9 +814,9 @@ mod tests {
     fn rle_matches_reference() {
         let cases: Vec<Vec<u8>> = vec![
             vec![0, 0, 0, 0, 0, 255, 255, 255], // bilevel
-            vec![128; 40],                      // constant grey, single run
+            vec![128; 40],                      // constant gray, single run
             vec![0u8; 300],                     // long black run (multi-byte length)
-            vec![200u8; 5000],                  // constant grey, multi-byte length
+            vec![200u8; 5000],                  // constant gray, multi-byte length
             {
                 let mut v = vec![0u8; 5000];
                 v.extend(std::iter::repeat_n(255u8, 70_000));
@@ -825,7 +825,7 @@ mod tests {
             anti_aliased_rows(),
             vec![10, 10, 20, 0, 5, 200, 190, 190, 255, 250], // diffs, signs, breaks on 0/255
             [vec![0u8; 3], vec![12u8; 700], vec![0u8; 3]].concat(), // diff run > 255 splits
-            vec![7u8; 40],                                   // a grey first chunk is never a diff
+            vec![7u8; 40],                                   // a gray first chunk is never a diff
             (0..=255u8).chain((0..=255u8).rev()).collect(),  // every step size
         ];
         for pixels in cases {

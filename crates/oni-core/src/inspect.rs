@@ -262,7 +262,7 @@ fn header_checks(h: &GooHeader, pixel_mm: (f32, f32), problems: &mut Vec<String>
 
 /// Equivalent diameters (mm) of every separate lit region on a layer, from its runs.
 fn cross_sections(px: &[u8], w: usize, px_area: f32) -> Vec<f32> {
-    // Runs of lit pixels per row, labelled with union-find across adjacent rows.
+    // Runs of lit pixels per row, labeled with union-find across adjacent rows.
     struct Run {
         x0: usize,
         x1: usize,

@@ -355,7 +355,7 @@ mod tests {
         (e, id)
     }
 
-    /// The world point on the ball's surface in direction `dir` from its centre, and the normal.
+    /// The world point on the ball's surface in direction `dir` from its center, and the normal.
     fn on_surface(e: &Editor, id: ObjectId, dir: Vec3) -> (Vec3, Vec3) {
         let bb = e
             .scene()
@@ -508,7 +508,7 @@ mod tests {
         let s = &o.supports().unwrap().structure;
         let pillar = s.pillars.iter().find(|p| p.on_plate).unwrap();
         let tip = s.tips.iter().find(|t| t.base == pillar.top).unwrap();
-        // Look up the pillar's own axis from under the plate, a little off centre: no other
+        // Look up the pillar's own axis from under the plate, a little off center: no other
         // column is on that line.
         let from = pillar.base + Vec3::new(0.2, 0.0, -10.0);
         let (contact, t) = pick_support(o, from, Vec3::Z).unwrap();

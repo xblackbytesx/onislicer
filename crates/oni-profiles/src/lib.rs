@@ -75,7 +75,7 @@ pub struct ProfileMeta {
     ///
     /// **Not an identifier.** [`ProfileMeta::id`] is, and remains the only thing
     /// `tuned_for`, matched-print references and every registry lookup key on.
-    /// Profiles sharing a `short_name` is the *intended* behaviour, not a
+    /// Profiles sharing a `short_name` is the *intended* behavior, not a
     /// collision to resolve: a resin's 35 µm variant and its printer-tuned
     /// variants all describe the **same bottle of resin**, so they carry the same
     /// name (12 bundled profiles share `elegoo-standard-grey`). Never key a map
@@ -223,7 +223,6 @@ impl Provenance {
         }
     }
 
-    /// Whether the UI should nudge toward an exposure test.
     /// Whether the UI should flag these settings as wanting an exposure test.
     ///
     /// The line sits between numbers grounded in *this* combination working — `Published`,
@@ -305,7 +304,7 @@ pub struct PrintSettings {
     pub bottom_layers: u32,
     #[serde(default)]
     pub anti_alias: oni_types::AntiAlias,
-    /// **X/Y size compensation** in millimetres, per axis `[x, y]` — corrects UV light bleed, where
+    /// **X/Y size compensation** in millimeters, per axis `[x, y]` — corrects UV light bleed, where
     /// resin cures slightly past the lit pixel so parts print oversized and holes undersized.
     /// **Negative shrinks** the exposed area (the usual direction: it opens up tight holes),
     /// positive grows it. `[0.0, 0.0]` (the default, and what every older profile loads as) is a
@@ -447,10 +446,10 @@ impl PrintSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrinterProfile {
     pub meta: ProfileMeta,
-    /// Usable build volume in millimetres `[x, y, z]`.
+    /// Usable build volume in millimeters `[x, y, z]`.
     pub build_volume_mm: [f32; 3],
     pub resolution: Resolution,
-    /// Physical pixel pitch in micrometres `[x, y]` (may be non-square on some panels).
+    /// Physical pixel pitch in micrometers `[x, y]` (may be non-square on some panels).
     pub pixel_size_um: [f32; 2],
     #[serde(default)]
     pub mirror: Mirror,
@@ -472,10 +471,10 @@ pub struct PrinterProfile {
     /// Irrelevant for [`PeelMode::Lift`], which derives its motion time from the lift settings.
     #[serde(default)]
     pub peel_cycle_s: f32,
-    /// Whether the panel can expose **grey** (anti-aliased) pixels. Hardware, so it lives here
+    /// Whether the panel can expose **gray** (anti-aliased) pixels. Hardware, so it lives here
     /// rather than on the resin: when `false`, every slice for this printer is written black and
     /// white whatever the resin's `anti_alias` says (see [`Self::effective_settings`]), so a file can
-    /// never carry grey pixels the machine would ignore or misread. Absent = `true` (every profile
+    /// never carry gray pixels the machine would ignore or misread. Absent = `true` (every profile
     /// written before this field), and `true` is not written on export.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub supports_anti_aliasing: bool,
@@ -514,7 +513,7 @@ fn is_true(v: &bool) -> bool {
 
 impl PrinterProfile {
     /// The settings a slice for this printer actually uses: the resin's, with anti-aliasing forced
-    /// off on a panel that can't show grey. The single place this is decided, so the slicer, the
+    /// off on a panel that can't show gray. The single place this is decided, so the slicer, the
     /// file header and the preview can never disagree about it.
     pub fn effective_settings(&self, s: &PrintSettings) -> PrintSettings {
         let mut s = *s;
@@ -635,7 +634,7 @@ pub struct ResinProfile {
     /// the app treats as the generic-resin fallback (~1.1 g/ml). Most UV resins are 1.05–1.25.
     #[serde(default)]
     pub density_g_ml: f32,
-    /// Price per litre (in the user's own currency) for the cost estimate. `0` = unknown → the app
+    /// Price per liter (in the user's own currency) for the cost estimate. `0` = unknown → the app
     /// hides the cost line rather than showing a misleading zero.
     #[serde(default)]
     pub price_per_liter: f32,
@@ -683,7 +682,7 @@ pub struct BottleDetails {
     /// g/ml; 0 = not set.
     #[serde(default)]
     pub density_g_ml: f32,
-    /// Per litre, in the user's currency; 0 = not set.
+    /// Per liter, in the user's currency; 0 = not set.
     #[serde(default)]
     pub price_per_liter: f32,
 }
@@ -883,20 +882,12 @@ impl ProfileRegistry {
     pub fn upsert_resin(&mut self, p: ResinProfile) {
         self.resins.insert(p.meta.id.0.clone(), p);
     }
-    pub fn upsert_print(&mut self, p: PrintProfile) {
-        self.prints.insert(p.meta.id.0.clone(), p);
-    }
-
     pub fn remove_printer(&mut self, id: &str) {
         self.printers.remove(id);
     }
     pub fn remove_resin(&mut self, id: &str) {
         self.resins.remove(id);
     }
-    pub fn remove_print(&mut self, id: &str) {
-        self.prints.remove(id);
-    }
-
     /// All `User`-sourced profiles, gathered into a file for persistence/export. This is exactly the
     /// delta the app saves (bundled/community come back from their own sources on load).
     pub fn user_profiles(&self) -> ProfileFile {
@@ -1005,17 +996,6 @@ impl ProfileRegistry {
             None => true,
             Some(t) => t.0 == printer_id || self.printer(&t.0).is_none(),
         }
-    }
-
-    /// Matched print profiles whose `printer` references `printer_id` — the candidate set the resin
-    /// brand/type/color/layer-height filter narrows down.
-    pub fn prints_for_printer<'a>(
-        &'a self,
-        printer_id: &'a str,
-    ) -> impl Iterator<Item = &'a PrintProfile> + 'a {
-        self.prints
-            .values()
-            .filter(move |p| p.printer.0 == printer_id)
     }
 
     /// Resolve a matched print profile and its referenced printer + resin, validating the links.

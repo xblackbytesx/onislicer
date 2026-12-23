@@ -9,7 +9,7 @@
 //!      lets the printer verify integrity;
 //!   2. each **layer's RLE** is scrambled with a per-file/per-layer **XOR keystream**
 //!      (`layer_rle_crypt`, `LayerXorKey`);
-//!   3. the layer image uses a distinct **grey-7 run-length** encoding (7-bit grey in the low bits,
+//!   3. the layer image uses a distinct **grey-7 run-length** encoding (7-bit gray in the low bits,
 //!      bit 7 = run flag, 1–4 byte run lengths) — not plain CTB's RLE7.
 //!
 //! Clean-room from the UVtools reader (`CTBEncryptedFile`, AGPL project but the *format* is not
@@ -28,6 +28,7 @@
 //! and the **projector/mirror** convention is written to match [`crate::ctb`] (no extra mirror), on
 //! the assumption the rasterizer already orients for the LCD.
 
+use crate::ctb_common::{check_size, encode_rle15_solid, f32, print_time_s, u16, u32, u64};
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
 use oni_slice::{runs, SlicedLayer};
 use oni_types::FormatId;
@@ -162,7 +163,7 @@ impl FormatWriter for CtbEncryptedWriter {
         let small = encode_rle15_solid(SMALL_PREVIEW.0, SMALL_PREVIEW.1);
         let machine = p.meta.name.as_bytes().to_vec();
 
-        // --- Layout (all offsets absolute; files are < 4 GB so every page number is 0) ---
+        // --- Layout (all offsets absolute; `check_size` keeps files under 4 GB, so every page number is 0) ---
         let off_settings = FILE_HEADER_SIZE;
         let off_large = off_settings + SETTINGS_SIZE;
         let off_large_data = off_large + PREVIEW_HEADER_SIZE;
@@ -184,6 +185,7 @@ impl FormatWriter for CtbEncryptedWriter {
         }
         let off_signature = cur;
         let total = off_signature + 32 + 4; // signature + v4 trailer
+        check_size(total)?;
 
         let overall_h = layers.last().map(|l| l.z_mm).unwrap_or(0.0);
         // Everything up to the first layer; each layer's record + data is then streamed out on its
@@ -228,7 +230,7 @@ impl FormatWriter for CtbEncryptedWriter {
         u32(&mut set, off_small as u32);
         // With per-layer settings on, the board runs exactly the model's per-layer exposures and
         // waits, so the header time is the plain estimate.
-        u32(&mut set, crate::ctb::print_time_s(&meta, s, n)); // PrintTime (seconds)
+        u32(&mut set, print_time_s(&meta, s, n)); // PrintTime (seconds)
         u32(&mut set, 0); // ProjectorType (0 = normal; rasterizer already orients — see module doc)
         let lh = s.lift.lift_height_mm;
         let ls = s.lift.lift_speed_mm_min;
@@ -261,7 +263,7 @@ impl FormatWriter for CtbEncryptedWriter {
                           // LayerDef, which is what carries the transition ramp and the bottom-layer waits.
         set.push(PER_LAYER_SETTINGS_ON); // PerLayerSettings
         u32(&mut set, 0); // ModifiedTimestampMinutes (fixed → deterministic output)
-        u32(&mut set, 1); // AntiAliasLevel (grey RLE carries AA inherently)
+        u32(&mut set, 1); // AntiAliasLevel (gray RLE carries AA inherently)
         f32(&mut set, rest_retract); // RestTimeAfterRetract = the settle before curing
         f32(&mut set, rest_after); // RestTimeAfterLift2
         u32(&mut set, 0); // TransitionLayerCount
@@ -410,20 +412,6 @@ impl Timing {
     }
 }
 
-// ---- little-endian writers ----
-fn u16(b: &mut Vec<u8>, v: u16) {
-    b.extend_from_slice(&v.to_le_bytes());
-}
-fn u32(b: &mut Vec<u8>, v: u32) {
-    b.extend_from_slice(&v.to_le_bytes());
-}
-fn u64(b: &mut Vec<u8>, v: u64) {
-    b.extend_from_slice(&v.to_le_bytes());
-}
-fn f32(b: &mut Vec<u8>, v: f32) {
-    b.extend_from_slice(&v.to_le_bytes());
-}
-
 fn write_preview(b: &mut Vec<u8>, size: (u32, u32), data_offset: usize, data_len: usize) {
     u32(b, size.0);
     u32(b, size.1);
@@ -479,16 +467,16 @@ fn layer_rle_crypt(seed: u32, layer_index: u32, buf: &mut [u8]) {
 // ---- Grey-7 run-length layer image ----
 
 /// Encode a row-major 8bpp layer into the encrypted-CTB grey-7 RLE: each pixel is quantized to 7
-/// bits (`px >> 1`); a single pixel is one byte, a run is `grey | 0x80` followed by a 1–4 byte
+/// bits (`px >> 1`); a single pixel is one byte, a run is `gray | 0x80` followed by a 1–4 byte
 /// length. Distinct from plain CTB's RLE7 (which stores the length differently).
 fn encode_grey7_rle(pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 * 1024);
-    // Mirror the reference exactly: a sentinel start colour with zero stride, so the first pixel
+    // Mirror the reference exactly: a sentinel start color with zero stride, so the first pixel
     // opens a fresh run (an `add_rep` with stride 0 emits nothing).
     let mut color: u8 = 0x7f;
     let mut stride: u32 = 0;
     // Walk 8-bit runs (the shared word-at-a-time scanner skips the empty plate fast) and merge the
-    // neighbours that quantize to the same grey-7 value (254 and 255 both become 127), which is
+    // neighbors that quantize to the same grey-7 value (254 and 255 both become 127), which is
     // exactly what the per-pixel reference loop does.
     for run in runs(pixels) {
         let grey7 = run.value >> 1;
@@ -539,26 +527,6 @@ fn add_rep(out: &mut Vec<u8>, color: u8, mut stride: u32) {
     }
 }
 
-// ---- RLE15 preview (solid color), shared shape with plain CTB ----
-
-fn rgb565(r: u8, g: u8, b: u8) -> u16 {
-    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
-}
-
-fn encode_rle15_solid(w: u32, h: u32) -> Vec<u8> {
-    let color = rgb565(24, 32, 56) | 0x0020; // bit 5 set = run flag
-    let mut out = Vec::new();
-    let mut remaining = (w as usize) * (h as usize);
-    while remaining > 0 {
-        let run = remaining.min(0x1000); // 12-bit count
-        out.extend_from_slice(&color.to_le_bytes());
-        let len_word = 0x3000u16 | ((run as u16 - 1) & 0x0FFF);
-        out.extend_from_slice(&len_word.to_le_bytes());
-        remaining -= run;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,7 +561,7 @@ mod tests {
         };
         for _ in 0..200 {
             let len = (next() % 900) as usize;
-            // Include 254/255 neighbours: different bytes, the same grey-7 value, one run.
+            // Include 254/255 neighbors: different bytes, the same grey-7 value, one run.
             let palette = [0u8, 0, 0, 254, 255, 128, 129, 7];
             let row: Vec<u8> = (0..len)
                 .map(|_| palette[(next() % palette.len() as u32) as usize])

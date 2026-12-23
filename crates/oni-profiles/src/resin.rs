@@ -3,7 +3,7 @@
 //!
 //! The right exposure depends on three things at once: the resin, the printer's light engine,
 //! and the layer height. Storing it on one record per combination (a [`ResinProfile`]) makes one
-//! bottle show up many times over: twelve entries for a single grey resin across five printers
+//! bottle show up many times over: twelve entries for a single gray resin across five printers
 //! and two layer heights. Here the bottle is one [`Resin`], and each combination is a
 //! [`SettingsRow`] inside it. The user picks a printer, a resin and a layer height; the row is
 //! *found*, not picked, and [`Resolved`] says which one it was and how far to trust it.
@@ -29,7 +29,7 @@ pub struct Resin {
     pub color: Option<String>,
     /// g/ml; `0` = unknown.
     pub density_g_ml: f32,
-    /// Per litre in the user's currency; `0` = unknown.
+    /// Per liter in the user's currency; `0` = unknown.
     pub price_per_liter: f32,
     /// Every known combination, best first within each (printer, layer height).
     pub rows: Vec<SettingsRow>,
@@ -170,12 +170,12 @@ impl Resin {
         })
     }
 
-    /// The row stored as `profile`, if it belongs to this resin.
     /// True for a bottle the user made: every row is theirs, so there is no original under it.
     pub fn is_users(&self) -> bool {
         self.rows.iter().all(|r| r.source == ProfileSource::User)
     }
 
+    /// The row stored as `profile`, if it belongs to this resin.
     pub fn row_for_profile(&self, profile: &str) -> Option<&SettingsRow> {
         self.rows.iter().find(|r| r.profile.0 == profile)
     }

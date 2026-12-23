@@ -24,9 +24,9 @@ pub use driver::{CancelToken, LayerSink, SliceDriver, SliceSummary};
 pub use island_scan::{IslandParams, IslandScan, IslandScanner, PrintIsland};
 pub use multi::MultiSlicer;
 pub use rle::{runs, Run, Runs};
-pub use slicer::{SliceError, SliceParams, SlicedLayer, Slicer, SlicerCaps};
+pub use slicer::{whole_um_cell, SliceError, SliceParams, SlicedLayer, Slicer};
 pub use timings::SliceTimings;
 pub use trap::{
-    detect_preflight, detect_resin_traps, Island, PreflightReport, ResinTrap, SuctionCup,
-    TrapParams, VoxelBlob,
+    detect_preflight, dilate3x3, Island, PreflightReport, ResinTrap, SuctionCup, TrapParams,
+    VoxelBlob,
 };

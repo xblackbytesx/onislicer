@@ -2,7 +2,7 @@
 //! The 3D view: draws the scene and turns pointer input into camera moves and selection.
 //!
 //! Mouse, as in the slicers people come from: **left-drag orbits**, **right- or middle-drag
-//! pans**, **scroll zooms**, **click selects**, **double-click centres the view on a point**.
+//! pans**, **scroll zooms**, **click selects**, **double-click centers the view on a point**.
 //! Orbit turns about the point of the model under the cursor when the drag starts (falling back
 //! to the selection, then to the look-at point), and zoom closes in on the point under the cursor.
 
@@ -156,13 +156,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         }
     }
 
-    // --- Select / centre ---
+    // --- Select / center ---
     if response.double_clicked() {
         if let Some((Some(hit), _)) = pointer.map(|p| under(app, p)) {
             let mut goal = app.cam;
             goal.target = hit.point;
             app.acts.push(Act::Select(Some(hit.object)));
-            app.cam = goal; // centring is small; no need to animate it
+            app.cam = goal; // centering is small; no need to animate it
         }
     } else if response.clicked() && app.sim.is_none() {
         let hit = pointer.and_then(|p| under(app, p).0);
@@ -370,7 +370,7 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 }
 
 /// The view's own controls, in two places so neither crowds the model: the view cube alone in
-/// the top-right corner, and one even row of controls floating at the bottom centre.
+/// the top-right corner, and one even row of controls floating at the bottom center.
 pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     if !app.view2d {
         view_cube(app, ui, rect);
@@ -514,7 +514,7 @@ fn view_cube(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 /// Height of everything in the toolbar, so the row is even.
 const TOOL: f32 = 30.0;
 
-/// One pill at the bottom centre: which view, then what to do with it. Every button is the
+/// One pill at the bottom center: which view, then what to do with it. Every button is the
 /// same size; the view switch is a segmented pair; thin dividers group the rest.
 fn toolbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     egui::Area::new(egui::Id::new("view-toolbar"))
