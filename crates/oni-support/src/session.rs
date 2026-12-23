@@ -101,6 +101,7 @@ impl SupportSession {
                 // would have to persist through `ManualSupport` in the object frame) — so these
                 // keep the axis-aligned bury. Same behavior as before this change, never worse.
                 normal: oni_geo::Vec3::ZERO,
+                internal: false,
             });
         }
         let (mut pts, hole_blocked) = avoid_holes(pts, drain_holes, &self.cfg);

@@ -1365,7 +1365,9 @@ fn support_shape(
                     );
                     ui.end_row();
                     ui.label("On model").on_hover_text(
-                        "Let supports stand on the model where they cannot reach the plate",
+                        "Let supports stand on the model where they cannot reach the plate. Each \
+                         one leaves a second mark, so this is off unless you turn it on. Supports \
+                         inside a hollow always stand on its floor.",
                     );
                     ui.checkbox(&mut c.allow_on_model, "");
                     ui.end_row();

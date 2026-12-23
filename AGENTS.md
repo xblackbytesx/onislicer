@@ -298,6 +298,11 @@ longer discards hollowing and supports.
     depth is the user's and is not held back.
   - **Mandatory anchors** with no clean route retry with a Light body, then stand straight down on
     the model and may graze what is beside them. The axis is clear even then.
+  - **Supports on the model are off by default** (`allow_on_model`, 2026-12-23, owner: hardly ever
+    wanted). What cannot be reached from the plate is reported, islands and hand-placed points
+    included. The exception is a contact on a cavity wall (`SupportPoint::internal`): its support
+    stands on the cavity floor whatever the setting, since there is no plate to reach in there.
+    Settings saved in a project keep their own value.
   - Slicing for detection uses all cores under the `parallel` feature (`oni-gui` turns it on);
     the result is identical without it.
 - **Internal supports are a toggle, on by default** (`SupportConfig.support_internal`, 2026-07, user).
@@ -309,7 +314,7 @@ longer discards hollowing and supports.
   **On by default because it is structurally right** — the roof is a genuine unsupported span, and
   this is what Lychee does too. The toggle exists because the trade is real and the user's call: an
   internal pillar can *never* be removed, it puts cured resin exactly where hollowing took it out,
-  and it is plainly visible through a clear resin. Same shape as `allow_on_model`.
+  and it is plainly visible through a clear resin. Same shape as `allow_on_model`, which is off by default.
   **Only overhang *faces* are filtered**, never islands: a detached blob inside the cavity is
   material that will drop into the vat, so it is anchored regardless of this setting.
   `PositionedModel::outer_world_triangles()` (public, mesh only — the surface a tool can physically
@@ -1701,17 +1706,22 @@ The host needs **only Docker** — no local Rust. Everything runs in the builder
 - `make build` — cross-compile the CLI (Linux x86_64+arm64, Windows x86_64) + wasm gate → `./dist`.
 - `make app` — build the native GUI for this host.
 - `make test` / `make clippy` / `make fmt` / `make clean`.
-- `make screenshots` — the README pictures (`docs/screenshots/*.png`, 2026-12-02, user). An
-  ignored test, `crates/oni-gui/src/app/shots.rs`, drives the real `oni-gui` app through
-  `egui_kittest` at a fixed size, job (Saturn 4 Ultra 12K, Anycubic ABS-Like Pro 2 Black, 20 µm),
-  camera and order of steps, waits for all background work, and renders through wgpu on **Mesa's
-  lavapipe** (CPU Vulkan, in the builder image): no GPU involved, so the pixels are the same on
-  every machine and change only when the app does. The model is Sukuna by Bulkamancer, which is
-  not ours to ship: read from the ignored `screenshots/option_1_torso_grin.stl` (unsupported,
-  exported Y-up, stood up by the script), else the built-in daruma. A full run takes tens of
-  minutes, almost all of it the print-resolution island scans at 20 µm on a 3 M-triangle mesh.
-  `ONI_SHOTS_STOP_AFTER=<name>` stops after one picture, `ONI_SHOTS_OUT` / `_MODEL`
-  redirect. Outside Docker it needs lavapipe on the loader path (`VK_ICD_FILENAMES`).
+- `make screenshots` — the README pictures (`docs/screenshots/*.png`, 2026-12-02, user). Ignored
+  tests in `crates/oni-gui/src/app/shots.rs` drive the real `oni-gui` app through
+  `egui_kittest` at a fixed size, job, camera and order of steps, wait for all background work,
+  and render through wgpu on **Mesa's lavapipe** (CPU Vulkan, in the builder image): no GPU
+  involved, so the pixels are the same on every machine and change only when the app does.
+  Two scripts, one per model (2026-12-23, user: a wider range of objects and features), each
+  runnable alone by name: `readme_screenshots_sukuna` (Anycubic ABS-Like Pro 2 Black, 20 µm:
+  orient, hollow + infill, layers, settings, export) and `readme_screenshots_dragon` (Elegoo
+  Standard Grey, 50 µm: supports, edit, simulator, raft, layout, library). Neither model is ours
+  to ship: they are read from the ignored `screenshots/` (`option_1_torso_grin.stl`, exported
+  Y-up and stood up by the script; `Cali-Dragon_v1.3mf`), else the built-in daruma stands in.
+  The dragon takes minutes; Sukuna takes tens of minutes, almost all of it print-resolution
+  island scans of a 3 M-triangle mesh at 20 µm. `ONI_SHOTS_STOP_AFTER=<name>` stops a script
+  after one picture, `ONI_SHOTS_OUT` redirects. Outside Docker it needs lavapipe on the loader
+  path (`VK_ICD_FILENAMES`). Screenshots use the app's default support settings, so nothing
+  stands on the model.
 
 Cross-compilation uses **cargo-zigbuild** (Zig as the cross C linker). macOS caveat:
 we can *build* mac binaries from Linux, but **cannot codesign/notarize** without Apple tooling

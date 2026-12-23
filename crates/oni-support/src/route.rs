@@ -69,7 +69,13 @@ pub fn route(solid: &FineSolid, points: &[SupportPoint], cfg: &SupportConfig) ->
     let mut pillars = Vec::new();
     let mut unsupported = Vec::new();
 
+    // A support in a hollow has only the cavity floor to stand on, whatever the setting says.
+    let in_cavity = SupportConfig {
+        allow_on_model: true,
+        ..*cfg
+    };
     for p in points {
+        let cfg = if p.internal { &in_cavity } else { cfg };
         // Per-support radii: the point's own strength class if overridden/manually set, else the
         // config (the global preset). Everything downstream follows the point's own radii, so one
         // Heavy pillar among Lights is really heavier.
@@ -469,6 +475,13 @@ mod tests {
         SupportPoint::new(Vec3::new(x, y, z), SupportPointKind::Island)
     }
 
+    fn on_model() -> SupportConfig {
+        SupportConfig {
+            allow_on_model: true,
+            ..SupportConfig::default()
+        }
+    }
+
     #[test]
     fn clear_column_routes_to_plate() {
         // A floating contact with nothing beneath → a plate-anchored pillar.
@@ -553,7 +566,7 @@ mod tests {
         let model = model_of(&[wall, platform, slab]);
         let solid = FineSolid::build(&model);
 
-        let routed = route(&solid, &[pt(5.8, 5.0, 15.0)], &SupportConfig::default());
+        let routed = route(&solid, &[pt(5.8, 5.0, 15.0)], &on_model());
         assert!(
             routed.unsupported.is_empty(),
             "the open platform to +x is reachable"
@@ -584,7 +597,7 @@ mod tests {
         let wall_b = box_mesh(Vec3::new(10.5, 0.0, 10.0), Vec3::new(1.5, 20.0, 8.0));
         let model = model_of(&[platform, wall_a, wall_b]);
         let solid = FineSolid::build(&model);
-        let cfg = SupportConfig::default();
+        let cfg = on_model();
 
         let island = pt(10.0, 10.0, 14.0); // pt() emits Island kind
         let routed = route(&solid, &[island], &cfg);

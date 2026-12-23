@@ -115,8 +115,9 @@ test:
 	$(RUN) cargo test --workspace --features oni-core/parallel
 
 # The README pictures: the real app, scripted and rendered without a window on Mesa's lavapipe
-# (a CPU Vulkan driver), so they come out the same on every machine. Uses the Sukuna torso in the
-# ignored screenshots/ folder when present, the built-in daruma otherwise.
+# (a CPU Vulkan driver), so they come out the same on every machine. Uses the Sukuna torso
+# and the Cali Dragon in the ignored screenshots/ folder when present, the built-in daruma
+# otherwise.
 screenshots:
 	$(RUN) sh -c 'icd=$$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -n1); \
 		[ -n "$$icd" ] || { echo "No lavapipe in the builder image: run make image first."; exit 1; }; \

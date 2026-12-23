@@ -6,9 +6,15 @@
 //! `egui_kittest` with a wgpu renderer; the harness prefers a CPU adapter, and the Makefile runs
 //! it on Mesa's lavapipe, so the pixels do not depend on the GPU of whoever runs it.
 //!
-//! The model is Sukuna by Bulkamancer (a torso), which is not ours to ship: it is read from the
-//! ignored `screenshots/` folder (`ONI_SHOTS_MODEL` to point elsewhere). Without it the
-//! pictures use the built-in daruma, so anyone can still run this.
+//! Two scripts, one per model, so they run side by side and either can be run alone:
+//!
+//! - `readme_screenshots_sukuna`: a big sculpt (3 M triangles) at 20 um. Orienting, hollowing,
+//!   layers, export.
+//! - `readme_screenshots_dragon`: a small test print at 50 um. Supports, rafts, several
+//!   models and plates, the simulator.
+//!
+//! Neither model is ours to ship: both are read from the ignored `screenshots/` folder. Without
+//! one its pictures use the built-in daruma, so anyone can still run this.
 //!
 //! Ignored by `cargo test`; run with
 //! `cargo test --release -p oni-gui readme_screenshots -- --ignored --nocapture`.
@@ -16,6 +22,7 @@
 use super::*;
 use crate::tools::{LayoutTool, PrepareTool};
 use egui_kittest::Harness;
+use oni_geo::support::{Raft, RaftStyle, SupportConfig};
 use std::time::{Duration, Instant};
 
 /// Logical window size and scale: 1600 x 1000 points at 1.25, so 2000 x 1250 pixels.
@@ -23,8 +30,6 @@ const SIZE: [f32; 2] = [1600.0, 1000.0];
 const PPP: f32 = 1.25;
 
 const PRINTER: &str = "elegoo/saturn-4-ultra";
-const RESIN: &str = "anycubic/abs-like-pro-2-black";
-const LAYER_UM: u32 = 20;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -90,6 +95,57 @@ impl Shots<'_> {
         self.camera(target, yaw_deg, pitch_deg, height * 2.4 * zoom);
     }
 
+    /// Loads the job a script prints with.
+    fn job(&mut self, resin: &str, layer_um: u32) {
+        self.app().acts.extend([
+            Act::SetPrinter(Some(ProfileId(PRINTER.into()))),
+            Act::SetResin(Some(ProfileId(resin.into()))),
+            Act::SetLayerHeight(layer_um),
+        ]);
+        self.settle();
+    }
+
+    /// Adds a model and returns its id. The daruma stands in for a mesh that is not there.
+    fn add(&mut self, name: &str, mesh: Option<Mesh>) -> ObjectId {
+        match mesh {
+            Some(mesh) => self.app().add_mesh(name, mesh),
+            None => self.app().acts.push(Act::AddPrimitive(Primitive::Daruma)),
+        }
+        self.settle();
+        self.app()
+            .editor
+            .selection()
+            .expect("the new model is selected")
+    }
+
+    fn turn(&mut self, id: ObjectId, rot_deg: [f32; 3]) {
+        let placement = self.object(id).placement();
+        self.act(Act::Cmd(Command::SetPlacement(
+            id,
+            Placement {
+                rot_deg,
+                ..placement
+            },
+        )));
+    }
+
+    fn object(&mut self, id: ObjectId) -> &oni_scene::Object {
+        self.app().editor.scene().get(id).expect("object")
+    }
+
+    /// Generates supports on the given raft, with the settings an untouched app has otherwise.
+    fn support(&mut self, id: ObjectId, raft: Option<RaftStyle>) {
+        let cfg = SupportConfig {
+            raft: raft.map(|style| Raft {
+                style,
+                ..Raft::default()
+            }),
+            ..*self.object(id).support_cfg()
+        };
+        self.act(Act::Cmd(Command::SetSupportConfig(id, cfg)));
+        self.act(Act::Generate(id));
+    }
+
     /// Writes `<name>.png`. Returns true when this is the last picture asked for
     /// (`ONI_SHOTS_STOP_AFTER=<name>`, for working on one picture without the rest).
     fn shoot(&mut self, name: &str) -> bool {
@@ -102,72 +158,56 @@ impl Shots<'_> {
     }
 }
 
-#[test]
-#[ignore = "renders the README screenshots; run through `make screenshots`"]
-fn readme_screenshots() {
+fn start() -> Shots<'static> {
     let out = std::env::var_os("ONI_SHOTS_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| root().join("docs/screenshots"));
     std::fs::create_dir_all(&out).expect("output folder");
-    let model = std::env::var_os("ONI_SHOTS_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root().join("screenshots/option_1_torso_grin.stl"));
-
     let h = Harness::builder()
         .with_size(SIZE)
         .with_pixels_per_point(PPP)
         .with_max_steps(u64::MAX)
         .wgpu()
         .build_eframe(|cc| App::new(cc, Vec::new()));
-    let mut s = Shots { h, out };
-    s.h.remove_cursor();
+    h.remove_cursor();
+    Shots { h, out }
+}
 
-    // The job: the print-verified 20 um profile.
-    s.app().acts.extend([
-        Act::SetPrinter(Some(ProfileId(PRINTER.into()))),
-        Act::SetResin(Some(ProfileId(RESIN.into()))),
-        Act::SetLayerHeight(LAYER_UM),
-    ]);
-    s.settle();
+/// A model from the ignored `screenshots/` folder, if it is there.
+fn model(file: &str) -> Option<Mesh> {
+    let path = root().join("screenshots").join(file);
+    if !path.exists() {
+        println!("{} not found: using the built-in daruma", path.display());
+        return None;
+    }
+    Some(if file.ends_with(".3mf") {
+        let parts = oni_project::import_3mf_path(&path).expect("parse model");
+        parts.into_iter().next().expect("a mesh in the file").mesh
+    } else {
+        let bytes = std::fs::read(&path).expect("read model");
+        oni_geo::load_stl_bytes(&bytes).expect("parse model")
+    })
+}
 
+#[test]
+#[ignore = "renders the README screenshots; run through `make screenshots`"]
+fn readme_screenshots_sukuna() {
+    let mut s = start();
+    // The print-verified 20 um profile.
+    s.job("anycubic/abs-like-pro-2-black", 20);
     // The torso is exported Y-up, as sculpting tools do: stood up, it faces -Y, the front of
     // the plate. The daruma is already upright and faces -Y.
-    let torso = model.exists();
-    if torso {
-        let bytes = std::fs::read(&model).expect("read model");
-        let mesh = oni_geo::load_stl_bytes(&bytes).expect("parse model");
-        s.app().add_mesh("Sukuna torso", mesh);
-    } else {
-        println!(
-            "{} not found: using the built-in daruma instead",
-            model.display()
-        );
-        s.app().acts.push(Act::AddPrimitive(Primitive::Daruma));
-    }
-    s.settle();
-    let id = s.app().editor.selection().expect("the model is selected");
-    let (face, stand) = if torso {
+    let torso = model("option_1_torso_grin.stl");
+    let (face, stand) = if torso.is_some() {
         (Vec3::Z, 90.0)
     } else {
         (-Vec3::Y, 0.0)
     };
-    let placement = s.app().editor.scene().get(id).expect("model").placement();
-    s.act(Act::Cmd(Command::SetPlacement(
-        id,
-        Placement {
-            rot_deg: [stand, 0.0, 0.0],
-            ..placement
-        },
-    )));
+    let id = s.add("Sukuna torso", torso);
+    s.turn(id, [stand, 0.0, 0.0]);
 
-    // 1. Layout: the model standing on the plate, the job in the top bar.
-    s.view(-60.0, 15.0, 1.0);
-    if s.shoot("layout") {
-        return;
-    }
-
-    // 2. Orient: the face marked as the side to keep clean, then auto-orient, which tilts the
-    //    model for the fewest supports while keeping them off the face.
+    // Orient: the face marked as the side to keep clean, then auto-orient, which tilts the model
+    // for the fewest supports while keeping them off the face.
     s.act(Act::LayoutTool(LayoutTool::Orient));
     s.act(Act::Cmd(Command::SetProtectedSide(
         id,
@@ -182,11 +222,15 @@ fn readme_screenshots() {
         return;
     }
 
-    // 3. Hollow, with the drain the Issues row's Fix drills into the resin trap, cut open to
-    //    show the layer as it will print.
+    // Hollow with infill, and the drain the Issues row's Fix drills into the resin trap, cut open
+    // to show the layer as it will print.
     s.app().stage = Stage::Prepare;
     s.act(Act::PrepareTool(PrepareTool::Hollow));
-    s.act(Act::Cmd(Command::SetHollow(id, Some(2.0))));
+    s.app().acts.extend([
+        Act::Cmd(Command::SetHollow(id, Some(2.0))),
+        Act::Cmd(Command::SetInfill(id, Some(oni_geo::Infill::default()))),
+    ]);
+    s.settle();
     let trap = s
         .app()
         .issues()
@@ -201,17 +245,11 @@ fn readme_screenshots() {
     if s.shoot("hollow") {
         return;
     }
-
-    // 4. Supports: the default preset, generated.
     s.app().clip_mm = None;
-    s.act(Act::PrepareTool(PrepareTool::Supports));
-    s.act(Act::Generate(id));
-    s.view(-120.0, 5.0, 1.0);
-    if s.shoot("supports") {
-        return;
-    }
 
-    // 5. The layer view: one layer through hollow wall and supports, at printer pixels.
+    // The layer view: one layer through hollow wall, infill and supports, at printer pixels.
+    s.act(Act::PrepareTool(PrepareTool::Supports));
+    s.support(id, None);
     let height = s.app().plate_height_mm;
     s.app().view2d = true;
     s.app().clip_mm = Some(height * 0.4);
@@ -228,7 +266,7 @@ fn readme_screenshots() {
     s.app().view2d = false;
     s.app().clip_mm = None;
 
-    // 6. The print settings: the bundled, print-verified row for this printer and resin.
+    // The print settings: the bundled, print-verified row for this printer and resin.
     s.app().show_settings = true;
     s.view(-60.0, 15.0, 1.0);
     if s.shoot("settings") {
@@ -236,18 +274,97 @@ fn readme_screenshots() {
     }
     s.app().show_settings = false;
 
-    // 7. Export: estimate, format, checks.
+    // Export: estimate, format, checks.
     s.app().stage = Stage::Export;
-    if s.shoot("export") {
+    s.shoot("export");
+}
+
+#[test]
+#[ignore = "renders the README screenshots; run through `make screenshots`"]
+fn readme_screenshots_dragon() {
+    // Back and to one side: supports stay off the face, and few places are out of their reach.
+    const LEAN: [f32; 3] = [-30.0, 30.0, 0.0];
+    let mut s = start();
+    s.job("elegoo/standard-grey", 50);
+    let mesh = model("Cali-Dragon_v1.3mf");
+    let id = s.add("Cali Dragon", mesh.clone());
+    s.turn(id, LEAN);
+
+    // Supports: the default preset on a solid raft.
+    s.app().stage = Stage::Prepare;
+    s.act(Act::PrepareTool(PrepareTool::Supports));
+    s.support(id, Some(RaftStyle::Solid));
+    s.view(-110.0, 12.0, 0.95);
+    if s.shoot("supports") {
         return;
     }
 
-    // 8. The simulator, part way up, the model hanging from the plate.
+    // One support, selected to be tuned by hand.
+    s.act(Act::PrepareTool(PrepareTool::Edit));
+    let tip = {
+        let built = s.object(id).supports().expect("supports");
+        let tips = &built.structure.tips;
+        tips.iter()
+            .map(|t| t.contact)
+            .min_by(|a, b| (a.y - a.z * 0.2).total_cmp(&(b.y - b.z * 0.2)))
+            .expect("a support")
+    };
+    s.act(Act::SelectSupport(Some(tip)));
+    s.camera(tip, -110.0, 4.0, 45.0);
+    if s.shoot("edit") {
+        return;
+    }
+    s.act(Act::SelectSupport(None));
+
+    // The simulator, part way up, the model hanging from the plate.
     s.act(Act::Simulate);
     if let Some(sim) = s.app().sim.as_mut() {
         sim.playing = false;
-        sim.t = sim.total() * 0.6;
+        sim.t = sim.total() * 0.8;
     }
-    s.view(-60.0, 8.0, 0.75);
-    s.shoot("simulator");
+    // Hanging turns it around as well as over, so its face is on the far side of the plate.
+    let (plate, height) = (s.app().plate(), s.app().plate_height_mm);
+    let middle = Vec3::new(plate.x * 0.5, plate.y * 0.5, height * 0.35);
+    s.camera(middle, 110.0, -8.0, height * 2.1);
+    if s.shoot("simulator") {
+        return;
+    }
+    s.act(Act::StopSimulation);
+
+    // Raft: the web style, from above.
+    s.act(Act::PrepareTool(PrepareTool::Raft));
+    s.support(id, Some(RaftStyle::Voronoi));
+    s.view(-110.0, 35.0, 0.9);
+    if s.shoot("raft") {
+        return;
+    }
+
+    s.act(Act::Cmd(Command::Rename(id, "Dragon, web raft".into())));
+    // Layout: more copies, each on its own kind of raft, arranged, and a second plate.
+    for (name, style, turn) in [
+        ("Dragon, grid raft", Some(RaftStyle::Grid), LEAN),
+        ("Dragon, lip raft", Some(RaftStyle::Lip), LEAN),
+        ("Dragon, no raft", None, [0.0, 0.0, 0.0]),
+    ] {
+        let copy = s.add(name, mesh.clone());
+        s.turn(copy, turn);
+        if style.is_some() {
+            s.support(copy, style);
+        }
+    }
+    s.act(Act::Arrange);
+    let first = s.app().editor.plate();
+    s.act(Act::AddPlate);
+    s.act(Act::AddPrimitive(Primitive::Daruma));
+    s.act(Act::SetPlate(first));
+    s.app().stage = Stage::Layout;
+    s.act(Act::LayoutTool(LayoutTool::Plate));
+    s.view(-100.0, 35.0, 3.0);
+    if s.shoot("layout") {
+        return;
+    }
+
+    // The library: bottles and printers, bundled and the user's own.
+    s.app().library.open = true;
+    s.shoot("library");
 }

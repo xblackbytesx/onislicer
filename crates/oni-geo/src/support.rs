@@ -145,6 +145,10 @@ pub struct SupportPoint {
     /// already the right answer for them.
     #[serde(default)]
     pub normal: Vec3,
+    /// On the wall of a hollow, sealed inside the part. Its support can only ever stand on the
+    /// cavity floor, so [`SupportConfig::allow_on_model`] does not apply to it.
+    #[serde(default)]
+    pub internal: bool,
 }
 
 impl SupportPoint {
@@ -155,6 +159,7 @@ impl SupportPoint {
             strength: None,
             depth_mm: None,
             normal: Vec3::ZERO,
+            internal: false,
         }
     }
 
@@ -427,7 +432,12 @@ pub struct SupportConfig {
     pub pillar_radius_mm: f32,
     /// Foot radius where a pillar meets the plate (≥ `pillar_radius_mm`) (mm).
     pub base_radius_mm: f32,
-    /// Allow pillars to land on lower model surfaces instead of always routing to the plate.
+    /// Allow pillars to land on lower model surfaces where they cannot reach the plate.
+    ///
+    /// Off by default (owner): every such base is a second scar, usually on an upward face that
+    /// shows. What cannot be reached from the plate is reported instead. Supports inside a hollow
+    /// stand on the cavity floor either way: there is no plate in there and no surface to spoil
+    /// (see [`SupportPoint::internal`]).
     pub allow_on_model: bool,
     /// Support overhangs on a hollow model's **inner** surface — chiefly the cavity roof, which is a
     /// genuine unsupported span and the reason this defaults to `true`.
@@ -436,7 +446,7 @@ pub struct SupportConfig {
     /// sag or tear off its walls. But internal pillars are sealed inside the part forever — you can
     /// never reach in to remove them — so they add cured resin exactly where hollowing removed it,
     /// and they are visible through the shell on a clear resin. Same shape of choice as
-    /// [`SupportConfig::allow_on_model`]: on by default because it is structurally right, off when
+    /// [`SupportConfig::allow_on_model`], but on by default because it is structurally right; off when
     /// the finish matters more.
     ///
     /// Only overhang *faces* are filtered. A detached island inside the cavity is material that will
@@ -471,7 +481,7 @@ impl Default for SupportConfig {
             tip_length_mm: 2.5,
             pillar_radius_mm: 0.6,
             base_radius_mm: 1.5,
-            allow_on_model: true,
+            allow_on_model: false,
             support_internal: true,
             lift_mm: 5.0,
             bracing: Bracing::default(),

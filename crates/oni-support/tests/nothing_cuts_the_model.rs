@@ -156,7 +156,11 @@ fn assert_nothing_cuts(model: &PositionedModel, cfg: &SupportConfig) -> SupportS
 
 #[test]
 fn supports_only_enter_the_model_where_they_touch_it() {
-    let s = assert_nothing_cuts(&sculpt(), &SupportConfig::default());
+    let cfg = SupportConfig {
+        allow_on_model: true,
+        ..SupportConfig::default()
+    };
+    let s = assert_nothing_cuts(&sculpt(), &cfg);
     assert!(s.tips.len() > 30, "only {} supports", s.tips.len());
     // Every stub bridges a real gap; none is a blob on the surface it should hold up.
     for t in &s.tips {
@@ -166,10 +170,8 @@ fn supports_only_enter_the_model_where_they_touch_it() {
 
 #[test]
 fn plate_only_supports_never_stand_on_the_model() {
-    let cfg = SupportConfig {
-        allow_on_model: false,
-        ..SupportConfig::default()
-    };
+    let cfg = SupportConfig::default();
+    assert!(!cfg.allow_on_model, "supports on the model are opt-in");
     let s = assert_nothing_cuts(&sculpt(), &cfg);
     assert!(s.pillars.iter().all(|p| p.on_plate));
     // A tip without a pillar is only right this low, where it stands on the plate itself.

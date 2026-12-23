@@ -28,23 +28,28 @@ pub fn overhang_points(model: &PositionedModel, cfg: &SupportConfig) -> Vec<Supp
     // real overhang, but a pillar answering it is sealed in the part forever. Note the shell is wound
     // *inward* (its normals face into the cavity), so its roof reads as a downward face and a hollow
     // model would otherwise grow a full forest of unreachable pillars.
-    let tris = if cfg.support_internal {
-        model.world_triangles()
+    let outer = model.outer_world_triangles();
+    let shell = if cfg.support_internal {
+        model.shell_world_triangles()
     } else {
-        model.outer_world_triangles()
+        Vec::new()
     };
-    for tri in tris {
+    let tris = outer.iter().map(|t| (t, false));
+    for (tri, internal) in tris.chain(shell.iter().map(|t| (t, true))) {
         let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
         if n.z >= -cos_t {
             continue; // upward / vertical / too steep to need support
         }
-        for p in sample_triangle(&tri, spacing) {
+        for p in sample_triangle(tri, spacing) {
             if p.z > PLATE_EPS_MM {
                 // `n` faces out of the material and downward (that is what made this an overhang),
                 // so `-n` is the direction a tip should bury along. Free here — the face normal is
                 // already computed to classify the triangle — and exact, which the occupancy grid
                 // could never be at its 0.25 mm cells.
-                pts.push(SupportPoint::with_normal(p, SupportPointKind::Overhang, -n));
+                pts.push(SupportPoint {
+                    internal,
+                    ..SupportPoint::with_normal(p, SupportPointKind::Overhang, -n)
+                });
             }
         }
     }
@@ -344,6 +349,14 @@ mod tests {
             0,
             "internal support is off, and this box's only overhang is inside the cavity"
         );
+
+        // Supports on the model are off by default, but a cavity has no plate to reach: its
+        // supports stand on the cavity floor regardless.
+        let built = crate::SupportSession::new(&pm, &cfg)
+            .unwrap()
+            .build(&Default::default(), &[]);
+        assert!(!cfg.allow_on_model && built.unsupported.is_empty());
+        assert!(!built.pillars.is_empty() && built.pillars.iter().all(|p| !p.on_plate));
 
         // The outer surface is untouched by the toggle: tip the same box so it has a real external
         // overhang, and that one is found either way.

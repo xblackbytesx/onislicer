@@ -14,21 +14,25 @@ to be performant and welcoming to contributions.
 
 ## Screenshots
 
-<p align="center"><img src="docs/screenshots/supports.png" alt="Generated supports in the Prepare stage" width="900"></p>
+<p align="center"><img src="docs/screenshots/supports.png" alt="Generated supports on a raft" width="900"></p>
+<p align="center"><b>Supports.</b> Generated from the plate up, braced, and checked so that none cuts into the model.</p>
 
 | | |
 |---|---|
-| <img src="docs/screenshots/layout.png" alt="Layout stage"> | <img src="docs/screenshots/orient.png" alt="Auto-orient with a side kept clean"> |
-| **Layout.** The model on the plate, the print job in the top bar, print-resolution checks on the right. | **Orient.** Mark the side to keep clean; auto-orient tilts for the fewest supports and keeps them off it. |
-| <img src="docs/screenshots/hollow.png" alt="Hollowed and cut open"> | <img src="docs/screenshots/layers.png" alt="Layer view"> |
-| **Hollow.** A 2 mm wall, a drain hole from the Fix button, and the layer as it will print where the view is cut. | **Layers.** Any layer from above, sliced by the same code as the export. |
-| <img src="docs/screenshots/settings.png" alt="Print settings"> | <img src="docs/screenshots/export.png" alt="Export stage"> |
-| **Print settings.** Per bottle, printer and layer height, with where the numbers come from. | **Export.** Resin, weight and print time, the checks, and the file. |
-| <img src="docs/screenshots/simulator.png" alt="Print simulator"> | |
-| **Simulator.** The print played back as the printer holds it. | |
+| <img src="docs/screenshots/raft.png" alt="Raft settings"> | <img src="docs/screenshots/edit.png" alt="Editing one support"> |
+| **Rafts.** Solid, grid, lip or web, fitted to the supports or a plain rectangle. | **Edit supports.** Click to add one, select one to change its strength and tip depth, or remove it. |
+| <img src="docs/screenshots/layout.png" alt="Several models and plates"> | <img src="docs/screenshots/orient.png" alt="Auto-orient with a side kept clean"> |
+| **Layout.** Several models, each with its own supports and raft, arranged over as many plates as you need. | **Orient.** Mark the side to keep clean; auto-orient tilts for the fewest supports and keeps them off it. |
+| <img src="docs/screenshots/hollow.png" alt="Hollowed, with infill, and cut open"> | <img src="docs/screenshots/layers.png" alt="Layer view"> |
+| **Hollow.** Wall thickness and infill to choose, drain holes where you want them, and the layer as it will print where the view is cut. | **Layers.** Any layer from above, sliced by the same code as the export. |
+| <img src="docs/screenshots/simulator.png" alt="Print simulator"> | <img src="docs/screenshots/export.png" alt="Export stage"> |
+| **Simulator.** The print played back as the printer holds it. | **Export.** Resin, weight and print time, the checks, and the file. |
+| <img src="docs/screenshots/settings.png" alt="Print settings"> | <img src="docs/screenshots/library.png" alt="Printer and resin library"> |
+| **Print settings.** Per bottle, printer and layer height, with where the numbers come from. | **Library.** Bundled printers and resins, your own beside them, import and export. |
 
-<sub>Model: Sukuna by Bulkamancer, not included in this repository. The pictures are rendered from
-the app itself by `make screenshots`, the same way on every machine.</sub>
+<sub>Models: Sukuna by Bulkamancer and the Cali Dragon test print by McGybeer, not included in
+this repository. The pictures are rendered from the app itself by `make screenshots`, the same way
+on every machine.</sub>
 
 ## Features (Phase 1)
 

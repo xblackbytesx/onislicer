@@ -468,7 +468,13 @@ mod tests {
         let model = PositionedModel::new(Mesh::new(tris));
 
         let s = AutoSupportGenerator
-            .generate(&model, &SupportConfig::default())
+            .generate(
+                &model,
+                &SupportConfig {
+                    allow_on_model: true,
+                    ..SupportConfig::default()
+                },
+            )
             .unwrap();
         assert!(
             s.pillars
@@ -557,7 +563,13 @@ mod tests {
         tris.extend(box_mesh(Vec3::new(0.0, 0.0, 15.0), Vec3::new(8.0, 8.0, 0.4)).triangles);
         let model = PositionedModel::new(Mesh::new(tris));
         let s = AutoSupportGenerator
-            .generate(&model, &SupportConfig::default())
+            .generate(
+                &model,
+                &SupportConfig {
+                    allow_on_model: true,
+                    ..SupportConfig::default()
+                },
+            )
             .unwrap();
         let lower = s
             .tips
