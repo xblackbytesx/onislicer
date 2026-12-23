@@ -251,6 +251,10 @@ pub struct SupportTip {
     /// arm reaching over to the pillar. `0` = all of it is the cone.
     #[serde(default)]
     pub cone_mm: f32,
+    /// The peel is estimated to pull this contact harder than its size is good for, and it is as
+    /// thick as it gets.
+    #[serde(default)]
+    pub overloaded: bool,
 }
 
 /// A vertical (or near-vertical) support column from `top` (just under the tip) down to `base`.
@@ -461,6 +465,8 @@ pub struct SupportConfig {
     ///
     /// Off by default (owner): a mark on the face beats a failed print.
     pub skip_marked_side: bool,
+    /// Make supports thicker where the peel is estimated to pull harder than they are good for.
+    pub size_by_pull: bool,
     /// Lift the model this far off the plate when generating supports, leaving room for the pillars
     /// (and a raft) underneath. `0.0` = model stays on the plate. Applied by the caller before
     /// generation (the generator works in the already-positioned frame).
@@ -493,6 +499,7 @@ impl Default for SupportConfig {
             allow_on_model: false,
             support_internal: true,
             skip_marked_side: false,
+            size_by_pull: true,
             lift_mm: 5.0,
             bracing: Bracing::default(),
             raft: None,

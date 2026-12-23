@@ -341,8 +341,20 @@ longer discards hollowing and supports.
     print). `SupportConfig::skip_marked_side`, off by default, leaves that side to the user: automatic
     contacts there, islands included, are reported instead. A hand-placed support takes the spots
     within 0.6 × spacing off that list.
-  - Not covered: how hard the peel pulls. Few supports under a heavy part is step 5 (force-aware
-    sizing).
+  - **Sizes follow the pull** (`load.rs`, `route.rs` `fit_to_pull`, `SupportConfig::size_by_pull`, on by
+    default, 2026-12-24). Each layer pulls with 0.044 N/mm² of cured area on the piece it belongs to; the
+    supports that piece has at that height share it like a bolt group, so what hangs out past them loads
+    the near side more. A piece standing on the plate loads none. Each support keeps its highest pull.
+    - A contact is good for half of what tears it (25 N/mm² before post-curing): 0.88 N at 0.15 mm
+      radius. Pulled harder it grows, up to a Heavy contact, and deeper with it. What leans is as thick as
+      pull × reach asks (never below plain, and at least half a safe pull is assumed).
+    - Still too weak: `SupportTip::overloaded`, listed under Issues as "likely too weak". Supports with a
+      strength the user set are never resized, but are checked too.
+    - **The constants are estimates** from one published measurement on another film and from resin
+      datasheets, not from this printer. Not counted: suction (cups have their own check), lift speed,
+      the tilt release. Change them only on print evidence.
+    - Measured: Sukuna 73 of 380 supports over a safe pull (at most 1.9 ×) to none by more than 10%,
+      support resin 44 to 35 ml because lightly pulled arms are thinner.
 - **Internal supports are a toggle, on by default** (`SupportConfig.support_internal`, 2026-07, user).
   Placement sees the **hollow shell** — and the shell is
   wound **inward** (verified: our real shells report a negative `signed_volume` against the outer

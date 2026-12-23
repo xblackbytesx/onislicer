@@ -989,7 +989,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         if unplaced > 0 {
             ui.label(
                 RichText::new(format!(
-                    "{} {unplaced} point(s) could not be reached",
+                    "{} {unplaced} point(s) left without a support",
                     icon::WARN
                 ))
                 .color(theme::WARN),
@@ -1381,6 +1381,13 @@ fn support_shape(
                         "Support the roof of a hollowed cavity. Those supports can never be removed.",
                     );
                     ui.checkbox(&mut c.support_internal, "");
+                    ui.end_row();
+                    ui.label("Size by pull").on_hover_text(
+                        "Make a support thicker where the peel is estimated to pull it harder than \
+                         its size is good for, up to a Heavy tip. Off: every support has exactly \
+                         the sizes set above. Supports you gave a strength keep it either way.",
+                    );
+                    ui.checkbox(&mut c.size_by_pull, "");
                     ui.end_row();
                     ui.label("Skip marked side").on_hover_text(
                         "Support the side marked to come out clean yourself. No automatic support \
@@ -2477,6 +2484,7 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     format!("at {:.1} mm", issue.pos.z),
                     "Add a support on the surface at this spot",
                 ),
+                IssueKind::Overloaded => (theme::WARN, format!("at {:.1} mm", issue.pos.z), ""),
                 IssueKind::Island { layer, area_mm2 } => (
                     theme::DANGER,
                     match (layer, area_mm2) {
@@ -2509,7 +2517,7 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.label(RichText::new(detail).color(theme::MUTED).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Fix").on_hover_text(fix).clicked() {
+                    if !fix.is_empty() && ui.small_button("Fix").on_hover_text(fix).clicked() {
                         app.acts.push(Act::FixIssue(i));
                     }
                 });
@@ -2522,43 +2530,52 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
             // What will fail the print comes first, each on its own row.
             for (i, issue) in issues.iter().enumerate() {
                 let name = match issue.kind {
-                    IssueKind::Unreached => continue,
+                    IssueKind::Unreached | IssueKind::Overloaded => continue,
                     IssueKind::Island { .. } => format!("{} Island", icon::WARN),
                     IssueKind::Trap { .. } => format!("{} Resin trap", icon::WARN),
                     IssueKind::Cup { .. } => format!("{} Suction cup", icon::WARN),
                 };
                 row(app, ui, i, issue, name);
             }
-            // Points the supports could not reach are many and alike: one line, opened on
-            // demand, so they never bury the rows above.
-            let unreached = issues
-                .iter()
-                .filter(|i| matches!(i.kind, IssueKind::Unreached))
-                .count();
-            if unreached > 0 {
+            // These are many and alike: one line each kind, opened on demand, so they never bury
+            // the rows above.
+            let alike = [
+                (
+                    IssueKind::Unreached,
+                    ("point", "points"),
+                    "left without a support",
+                    "Overhangs the generator wanted to hold but found no clear way to, or that \
+                     are on the side you do yourself. They may sag; islands above are what will \
+                     detach.",
+                ),
+                (
+                    IssueKind::Overloaded,
+                    ("support", "supports"),
+                    "likely too weak",
+                    "The peel is estimated to pull these harder than their tip is good for. Place \
+                     more beside them, or use a denser spacing.",
+                ),
+            ];
+            for (kind, (one, many), what, why) in alike {
+                let count = issues.iter().filter(|i| i.kind == kind).count();
+                if count == 0 {
+                    continue;
+                }
+                let noun = if count == 1 { one } else { many };
                 egui::CollapsingHeader::new(
-                    RichText::new(format!(
-                        "{unreached} point{} left without a support",
-                        if unreached == 1 { "" } else { "s" }
-                    ))
-                    .color(theme::WARN),
+                    RichText::new(format!("{count} {noun} {what}")).color(theme::WARN),
                 )
-                .id_salt("unreached")
+                .id_salt(one)
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Overhangs the generator wanted to hold but found no clear way to. \
-                             They may sag; islands above are what will detach.",
-                        )
-                        .color(theme::MUTED)
-                        .small(),
-                    );
-                    let mut n = 0;
-                    for (i, issue) in issues.iter().enumerate() {
-                        if matches!(issue.kind, IssueKind::Unreached) {
-                            n += 1;
-                            row(app, ui, i, issue, format!("Point {n}"));
-                        }
+                    ui.label(RichText::new(why).color(theme::MUTED).small());
+                    let of_kind = issues.iter().enumerate().filter(|(_, i)| i.kind == kind);
+                    for (n, (i, issue)) in of_kind.enumerate() {
+                        let name = if kind == IssueKind::Unreached {
+                            "Point"
+                        } else {
+                            "Support"
+                        };
+                        row(app, ui, i, issue, format!("{name} {}", n + 1));
                     }
                 });
             }

@@ -289,6 +289,8 @@ pub struct Issue {
 pub enum IssueKind {
     /// A point the support generator wanted to hold but could not reach.
     Unreached,
+    /// A support the peel is estimated to pull harder than it is good for.
+    Overloaded,
     Island {
         layer: Option<u32>,
         area_mm2: Option<f32>,
@@ -651,6 +653,15 @@ impl App {
                     object: o.id(),
                     kind: IssueKind::Unreached,
                     pos: p.pos,
+                    bounds: None,
+                });
+            }
+            let tips = o.supports().map(|b| &b.structure.tips);
+            for t in tips.into_iter().flatten().filter(|t| t.overloaded) {
+                out.push(Issue {
+                    object: o.id(),
+                    kind: IssueKind::Overloaded,
+                    pos: t.contact,
                     bounds: None,
                 });
             }
@@ -1180,6 +1191,13 @@ impl App {
             out.push(format!(
                 "{} left without a support.",
                 plural(n, "point", "points")
+            ));
+        }
+        let n = count(|k| matches!(k, IssueKind::Overloaded));
+        if n > 0 {
+            out.push(format!(
+                "{} likely too weak for the pull. A denser spacing spreads it.",
+                plural(n, "support", "supports")
             ));
         }
         let n = count(|k| matches!(k, IssueKind::Trap { .. }));
@@ -1929,6 +1947,11 @@ impl App {
                         }),
                         "Added a support there.",
                         "There is already a support at that spot; try a heavier one or one beside it.",
+                    ),
+                    IssueKind::Overloaded => (
+                        None,
+                        "",
+                        "Place another support beside it, or use a denser spacing.",
                     ),
                     IssueKind::Trap { .. } => (
                         crate::tools::open_void(o, issue.pos, false, self.drain_diameter_mm),

@@ -518,7 +518,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 (IssueKind::Island { layer: None, .. }, _) if near(0.3) => {
                     painter.circle_stroke(at, 7.0, egui::Stroke::new(width, theme::DANGER));
                 }
-                (IssueKind::Unreached, _) if near(0.3) => {
+                (IssueKind::Unreached | IssueKind::Overloaded, _) if near(0.3) => {
                     painter.circle_stroke(at, 7.0, egui::Stroke::new(width, theme::WARN));
                 }
                 (IssueKind::Trap { .. } | IssueKind::Cup { .. }, Some((lo, hi)))

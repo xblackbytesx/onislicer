@@ -332,8 +332,9 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         match issue.kind {
             // Points the supports could not reach matter while working on supports; anywhere
             // else dozens of them only hide the model.
-            IssueKind::Unreached if !(focused || app.stage == Stage::Prepare) => {}
-            IssueKind::Unreached => f.draws.push(Draw {
+            IssueKind::Unreached | IssueKind::Overloaded
+                if !(focused || app.stage == Stage::Prepare) => {}
+            IssueKind::Unreached | IssueKind::Overloaded => f.draws.push(Draw {
                 owner: 0,
                 geometry: Geometry::Mesh(app.marker.clone()),
                 transform: Mat4::from_translation(issue.pos)

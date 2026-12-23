@@ -162,6 +162,21 @@ impl FineSolid {
             .min_by(|&a, &b| away(a).total_cmp(&away(b)))
     }
 
+    /// The pixel `p` falls in, within the raster.
+    pub(crate) fn pixel_at(&self, p: Vec2) -> (usize, usize) {
+        let at = ((p - self.origin) / self.px).floor().max(Vec2::ZERO);
+        let last = |n: usize| n.saturating_sub(1);
+        (
+            (at.x as usize).min(last(self.nx)),
+            (at.y as usize).min(last(self.ny)),
+        )
+    }
+
+    /// Where a position on the raster, in pixels, is on the plate.
+    pub(crate) fn world(&self, at: Vec2) -> Vec2 {
+        self.origin + at * self.px
+    }
+
     pub(crate) fn pixel_center(&self, i: usize, j: usize) -> Vec2 {
         self.origin + (Vec2::new(i as f32, j as f32) + 0.5) * self.px
     }

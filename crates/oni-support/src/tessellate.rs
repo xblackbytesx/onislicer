@@ -330,6 +330,7 @@ mod tests {
             depth_mm: 0.0,
             normal: Vec3::ZERO,
             cone_mm: 0.0,
+            overloaded: false,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1, "tip + its pillar fuse into one column");
@@ -357,6 +358,7 @@ mod tests {
             depth_mm: 0.0,
             normal: Vec3::ZERO,
             cone_mm: 0.0,
+            overloaded: false,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_eq!(solids.len(), 1);
@@ -382,6 +384,7 @@ mod tests {
                 depth_mm: 0.2,
                 normal: Vec3::Z,
                 cone_mm: 2.5,
+                overloaded: false,
             };
             let solids = tessellate(&[tip], &[pil], &[], &cfg());
             assert_eq!(solids.len(), 1);
@@ -405,6 +408,7 @@ mod tests {
             depth_mm: 0.0,
             normal: Vec3::ZERO,
             cone_mm: 0.0,
+            overloaded: false,
         };
         let lone_pillar = Pillar {
             base: Vec3::new(9.0, 9.0, 0.0),
@@ -443,6 +447,7 @@ mod tests {
             depth_mm: 0.25,
             normal: Vec3::ZERO,
             cone_mm: 0.0,
+            overloaded: false,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_solid(&solids[0], "spiked column");
@@ -499,6 +504,7 @@ mod tests {
             depth_mm: 0.0,
             normal: Vec3::ZERO,
             cone_mm: 0.0,
+            overloaded: false,
         };
         let c = cfg();
         let solids = tessellate(&[tip], &[pil], &[], &c);
@@ -584,6 +590,7 @@ mod tests {
             depth_mm: depth,
             normal: n,
             cone_mm: 0.0,
+            overloaded: false,
         };
         // Locate the spike's end and report how far past the surface plane it reaches. Measured at
         // the apex specifically, not as a max over the whole column: the contact ring is 0.3 mm
@@ -653,6 +660,7 @@ mod tests {
             depth_mm: 0.25,
             normal: -Vec3::Z, // points back down, out of the model
             cone_mm: 0.0,
+            overloaded: false,
         };
         let solids = tessellate(&[tip], &[pil], &[], &cfg());
         assert_solid(&solids[0], "fallback column");

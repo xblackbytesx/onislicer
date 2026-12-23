@@ -15,7 +15,7 @@
 use crate::brace;
 use crate::fine::FineSolid;
 use crate::route;
-use crate::{avoid_holes, flakes, place, realize};
+use crate::{avoid_holes, flakes, load, place, realize};
 use glam::Vec3;
 use oni_geo::support::{
     SupportConfig, SupportEdits, SupportError, SupportPoint, SupportPointKind, SupportStructure,
@@ -68,6 +68,26 @@ impl SupportSession {
             cfg: *cfg,
             auto_points,
         })
+    }
+
+    /// The peak pull on each tip of a structure built here (N). `None` for one the pull does not go
+    /// through: it stands on the model, or the piece it touches stands on the plate.
+    pub fn loads(&self, s: &SupportStructure) -> Vec<Option<f32>> {
+        let from_plate: Vec<usize> = (0..s.tips.len())
+            .filter(|&i| {
+                let t = &s.tips[i];
+                t.base.z <= 0.0 || s.pillar_under(t).is_some_and(|p| p.on_plate)
+            })
+            .collect();
+        let contacts: Vec<Vec3> = from_plate.iter().map(|&i| s.tips[i].contact).collect();
+        let mut out = vec![None; s.tips.len()];
+        for (i, l) in from_plate
+            .into_iter()
+            .zip(load::peaks(&self.solid, &contacts))
+        {
+            out[i] = l;
+        }
+        out
     }
 
     /// The config this session detected with; a differing config means the session is stale.
