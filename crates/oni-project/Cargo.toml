@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "OniSlicer project files: a .onislicer (3MF/OPC) package of meshes + placements + settings."
+description = "OniSlicer project files: a .oni (3MF/OPC) package of meshes + placements + settings."
 
 [dependencies]
 oni-geo = { workspace = true }

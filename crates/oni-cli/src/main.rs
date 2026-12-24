@@ -48,7 +48,7 @@ struct InspectArgs {
 
 #[derive(Args)]
 struct SliceArgs {
-    /// Input model: STL (binary or ASCII) or 3MF (`.3mf` / `.onislicer`; all objects imported).
+    /// Input model: STL (binary or ASCII) or 3MF (`.3mf` / `.oni`; all objects imported).
     input: PathBuf,
     /// Output file. The format is inferred from its extension unless --format is given.
     #[arg(short, long)]
@@ -174,7 +174,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let models: Vec<PositionedModel> = if ext == "3mf" || ext == "onislicer" {
+    let models: Vec<PositionedModel> = if ext == "3mf" || ext == "oni" {
         let imported = oni_project::import_3mf_path(&a.input)
             .with_context(|| format!("importing 3MF `{}`", a.input.display()))?;
         if imported.is_empty() {

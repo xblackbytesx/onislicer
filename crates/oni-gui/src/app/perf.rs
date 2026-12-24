@@ -162,7 +162,7 @@ fn file_handling_ui_thread_cost() {
     let dir = std::env::var_os("ONI_PERF_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let project = dir.join("perf-torso.onislicer");
+    let project = dir.join("perf-torso.oni");
     let mut app = App::with(None, || {});
     app.prefs.auto_check = false;
     app.editor.set_auto_check(false);

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! OniSlicer project files (`.onislicer`).
+//! OniSlicer project files (`.oni`).
 //!
 //! The container is a valid **3MF** (OPC/ZIP) package so other tools can read the meshes +
 //! placements, while our slicer-specific data (printer id, print settings, per-object placement)
 //! lives in a `Metadata/onislicer.json` part:
 //!
 //! ```text
-//! model.onislicer (ZIP)
+//! model.oni (ZIP)
 //!   [Content_Types].xml
 //!   _rels/.rels
 //!   3D/3dmodel.model            <- standard 3MF: meshes + <build> item transforms
@@ -510,7 +510,7 @@ impl Meta {
 
 // ---- save ----
 
-/// Write a project as a `.onislicer` (3MF) package.
+/// Write a project as a `.oni` (3MF) package.
 pub fn save<W: Write + Seek>(project: &Project, writer: W) -> Result<(), ProjectError> {
     let mut zip = ZipWriter::new(writer);
     let opts = SimpleFileOptions::default();
@@ -646,7 +646,7 @@ fn transform_3mf(m: Mat4) -> String {
 
 // ---- load ----
 
-/// Read a project from a `.onislicer` (3MF) package.
+/// Read a project from a `.oni` (3MF) package.
 pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
     let mut archive = ZipArchive::new(reader).map_err(|e| ProjectError::Zip(e.to_string()))?;
     let model = read_part(&mut archive, "3D/3dmodel.model")?;
@@ -696,7 +696,7 @@ pub fn load_path(path: impl AsRef<std::path::Path>) -> Result<Project, ProjectEr
     load(file)
 }
 
-/// Import meshes from a generic 3MF package (or our `.onislicer`), with `<build>` transforms
+/// Import meshes from a generic 3MF package (or our `.oni`), with `<build>` transforms
 /// baked into the returned meshes (world coordinates).
 pub fn import_3mf<R: Read + Seek>(reader: R) -> Result<Vec<ImportedMesh>, ProjectError> {
     let mut archive = ZipArchive::new(reader).map_err(|e| ProjectError::Zip(e.to_string()))?;
@@ -1737,7 +1737,7 @@ mod tests {
         let mut project = sample_project();
         project.objects[0].mesh = Arc::new(mesh);
         project.objects[0].support = None;
-        let path = dir.join("phases.onislicer");
+        let path = dir.join("phases.oni");
         let t = std::time::Instant::now();
         save_path(&project, &path).unwrap();
         println!(

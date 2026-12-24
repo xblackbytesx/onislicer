@@ -512,10 +512,9 @@ impl App {
     /// Open the files the app was started with ("Open with" in a file manager, or the command
     /// line): the first project, then every model onto its plate. Models wait for the project.
     fn open_given(&mut self, files: Vec<PathBuf>) {
-        let (projects, models): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| {
-            p.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("onislicer"))
-        });
+        let (projects, models): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("oni")));
         if let Some(project) = projects.into_iter().next() {
             self.open_project(project);
         }
@@ -1703,7 +1702,7 @@ impl App {
                 self.agreed_to_lose = Some(self.editor.save_point());
                 self.ask(Asked::OpenProject, || {
                     rfd::FileDialog::new()
-                        .add_filter("OniSlicer project", &["onislicer"])
+                        .add_filter("OniSlicer project", &["oni"])
                         .pick_file()
                         .into_iter()
                         .collect()
@@ -1715,12 +1714,12 @@ impl App {
             },
             Act::SaveAs => {
                 let name = match oni_profiles::slugify(&self.name_prefix) {
-                    s if s.is_empty() => "project.onislicer".to_string(),
-                    s => format!("{s}.onislicer"),
+                    s if s.is_empty() => "project.oni".to_string(),
+                    s => format!("{s}.oni"),
                 };
                 self.ask(Asked::SaveProject, move || {
                     rfd::FileDialog::new()
-                        .add_filter("OniSlicer project", &["onislicer"])
+                        .add_filter("OniSlicer project", &["oni"])
                         .set_file_name(name)
                         .save_file()
                         .into_iter()
@@ -2821,7 +2820,7 @@ mod tests {
     fn file_dialogs_answer_later_and_the_flows_still_complete() {
         let dir = std::env::temp_dir().join(format!("onislicer-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("p.onislicer");
+        let file = dir.join("p.oni");
         let mut app = app();
         app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
         app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
@@ -3166,7 +3165,7 @@ mod tests {
     }
 
     fn project_file(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("onislicer-{name}-{}.onislicer", std::process::id()))
+        std::env::temp_dir().join(format!("onislicer-{name}-{}.oni", std::process::id()))
     }
 
     /// New while the project is still being written: the file is complete, but the new project is
@@ -3250,7 +3249,7 @@ mod tests {
     fn files_given_at_startup_are_opened() {
         let dir = std::env::temp_dir().join(format!("oni-given-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let project = dir.join("plate.OniSlicer");
+        let project = dir.join("plate.ONI");
         let model = dir.join("part.STL");
         let mut app = with_job();
         app.run(Act::AddPrimitive(Primitive::Cube), 0.0);

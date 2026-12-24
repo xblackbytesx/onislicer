@@ -4,6 +4,10 @@ Canonical onboarding + decision record for both human and AI contributors. Keep 
 **living**: when an architectural decision changes, update the relevant section here in
 the same change.
 
+**Names** (2026-12-24): the product is OniSlicer in prose; `onislicer` for the app binary, the
+Wayland app id and the repository; `oni-*` for the crates; `oni` for the command line; `.oni` for
+projects; `com.onislicer.OniSlicer` for the macOS bundle; `ONI_*` for environment variables.
+
 ## Mission & non-goals
 
 OniSlicer is a performance-focused, **free software (AGPL-3.0-or-later)**,
@@ -65,7 +69,7 @@ Only `cli`, `app` (and future `server`) are native-only.
 | `oni-formats` | `FormatWriter` trait, `PrintArtifactMeta`, `GooWriter`, `SvgWriter`, registry. | ✅ |
 | `oni-scene` | **The document, headless** (2026-11): objects on the plate, the `Command`s that edit them, undo/redo with transactions, unsaved-change tracking, and the background work their built geometry needs, as data. No UI, no threads. The desktop app is built on this. See "The scene crate" below. | ✅ |
 | `oni-core` | `SliceJob` façade tying geo→slice→formats; progress/cancel. | ✅ |
-| `oni-project` | `.onislicer` (3MF/OPC ZIP) project read/write: meshes + `<build>` transforms + an `onislicer.json` metadata part. zip+roxmltree+serde_json. | ❌ (native; not in wasm gate) |
+| `oni-project` | `.oni` (3MF/OPC ZIP) project read/write: meshes + `<build>` transforms + an `onislicer.json` metadata part. zip+roxmltree+serde_json. | ❌ (native; not in wasm gate) |
 | `oni-cli` | `oni slice model.stl --printer <id> -o out.goo`; `oni inspect file.goo [--compare other.goo]` (see "Inspecting `.goo` files"). | ❌ |
 | `oni-gui` | **The desktop app** (2026-11), on `oni-scene`. Binary `onislicer`, `make app`. See "The new app" below. | ❌ |
 
@@ -2182,7 +2186,9 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   (plate-filling layer, re-sliced per clip-drag frame on the UI thread): ~1.5/20/80 ms — raster is
   bbox-limited, so typical models cost far less. **Settings + a recent-projects list persist**
   across sessions via eframe storage (`App::save`/`get_value`, keys `settings` + `recent` + `user_profiles`).
-  **Projects** Open/Save as `.onislicer` (a 3MF/OPC package — `oni-project`): meshes + build
+  **The extension is `.oni`** (2026-12-24, owner; its only other known use is OpenNI depth-camera
+  recordings; `.osl` was rejected, Blender uses it for shaders).
+  **Projects** Open/Save as `.oni` (a 3MF/OPC package — `oni-project`): meshes + build
   transforms in standard 3MF parts, our printer/settings/placement **+ the selected resin id** in
   `Metadata/onislicer.json` (the saved resin is re-selected on load if present; its `base` is then
   the active settings). **Save** (`Ctrl+S`, File ▸ Save) overwrites the open file in place — the live
@@ -2246,7 +2252,7 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   Next GUI steps: gizmo polish (always-on-top pass, mesh-accurate picking), snapping, capping the cut
   face. GUI graphics: egui/eframe/egui-wgpu 0.36, wgpu 30 (see `oni-gui/src/render.rs`).
 - Phase 2 (in progress): **`.ctb` + NanoDLP + 3MF import done** (validate `.ctb` in UVtools, NanoDLP
-  by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.onislicer`,
+  by import). **3MF import** (`oni_project::import_3mf{,_path}`) reads any `.3mf`/`.oni`,
   parses every `<object>`'s mesh + its `<build>` item transform (12-float row-vector → glam, baked
   into the returned mesh), and the GUI's **"➕ Add model…"** loads STL *or* 3MF — 3MF imports keep
   their source XY layout (each object's baked centroid) and just drop to the plate; STL adds plate-
