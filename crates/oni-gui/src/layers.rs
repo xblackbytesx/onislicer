@@ -324,6 +324,24 @@ pub fn cap_mesh(bitmap: &LayerBitmap, window: &Window, z: f32) -> Mesh {
     Mesh::new(triangles)
 }
 
+/// Where the readout goes: 14 px in from the bottom left corner, level with the toolbar, or
+/// above the toolbar when a card as wide as `widest` would not fit beside it.
+fn readout_card(
+    view: egui::Rect,
+    size: egui::Vec2,
+    widest: f32,
+    toolbar: Option<egui::Rect>,
+) -> egui::Rect {
+    const GAP: f32 = 8.0;
+    let left = view.left() + 14.0;
+    let right = left + size.x.max(widest);
+    let bottom = match toolbar {
+        Some(bar) if right + GAP > bar.left() => bar.top() - GAP,
+        _ => view.bottom() - 14.0,
+    };
+    egui::Rect::from_min_size(egui::pos2(left, bottom - size.y), size)
+}
+
 /// Show the layer view in the central area.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let size = ui.available_size();
@@ -546,19 +564,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // --- Readout ---
     let lh_mm = job.layer_height_um as f32 / 1000.0;
+    let line = |what: &str| {
+        let z = (index + 1) as f32 * lh_mm;
+        format!("Layer {} of {count} · {z:.3} mm · {what}", index + 1)
+    };
+    let preview = "preview, zoom in for printer pixels";
     let mut text = if count == 0 {
         "The plate is empty".to_owned()
     } else {
-        format!(
-            "Layer {} of {count} · {:.3} mm · {}",
-            index + 1,
-            (index + 1) as f32 * lh_mm,
-            if window.native {
-                "printer pixels"
-            } else {
-                "preview, zoom in for printer pixels"
-            }
-        )
+        line(if window.native {
+            "printer pixels"
+        } else {
+            preview
+        })
     };
     if let Some(pos) = hover {
         let p = to_world(&view, pos);
@@ -574,11 +592,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     // The readout on its own card, so the plate outline never runs through it.
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.5), theme::MUTED);
-    // The card sits 14 px in from the corner, its bottom level with the toolbar's.
+    let lay = |s: String| painter.layout_no_wrap(s, egui::FontId::proportional(12.5), theme::MUTED);
+    // Room is kept for the longest first line, so zooming does not move the card.
+    let widest = lay(line(preview)).size().x;
+    let galley = lay(text);
     let pad = egui::vec2(10.0, 6.0);
-    let at = rect.left_bottom() + egui::vec2(14.0 + pad.x, -14.0 - pad.y - galley.size().y);
-    let card = egui::Rect::from_min_size(at, galley.size()).expand2(pad);
+    let toolbar = ui
+        .ctx()
+        .memory(|m| m.area_rect(egui::Id::new(crate::view3d::TOOLBAR)));
+    let card = readout_card(
+        rect,
+        galley.size() + 2.0 * pad,
+        widest + 2.0 * pad.x,
+        toolbar,
+    );
+    let at = card.min + pad;
     painter.rect_filled(card, 8.0, theme::CARD);
     painter.rect_stroke(
         card,
@@ -728,6 +756,29 @@ mod tests {
         let bitmap = render(&cube(), 100, &window, &job).unwrap();
         let grown = area(&cap_mesh(&bitmap, &window, 5.05));
         assert!((grown - 20.6 * 20.6).abs() < 2.5, "{grown}");
+    }
+
+    #[test]
+    fn the_readout_keeps_clear_of_the_toolbar() {
+        let size = egui::vec2(300.0, 28.0);
+        let place = |width: f32, widest: f32| {
+            let view = egui::Rect::from_min_size(egui::pos2(400.0, 40.0), egui::vec2(width, 900.0));
+            let bar = egui::Rect::from_center_size(
+                view.center_bottom() - egui::vec2(0.0, 34.0),
+                egui::vec2(250.0, 40.0),
+            );
+            let card = readout_card(view, size, widest, Some(bar));
+            assert!(!card.intersects(bar) && view.contains_rect(card));
+            (card, bar)
+        };
+        // Beside it where there is room, above it where there is not.
+        let (card, bar) = place(1400.0, 330.0);
+        assert_eq!(card.bottom(), bar.bottom());
+        let (card, bar) = place(800.0, 330.0);
+        assert!(card.bottom() < bar.top());
+        // Where only the longest text would touch, a shorter one is above it already.
+        let (card, bar) = place(920.0, 330.0);
+        assert!(card.right() < bar.left() && card.bottom() < bar.top());
     }
 
     #[test]

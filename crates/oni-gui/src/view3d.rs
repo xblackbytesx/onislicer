@@ -511,13 +511,16 @@ fn view_cube(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         });
 }
 
+/// Id of the toolbar's area; the layer readout looks up where it is.
+pub const TOOLBAR: &str = "view-toolbar";
+
 /// Height of everything in the toolbar, so the row is even.
 const TOOL: f32 = 30.0;
 
 /// One pill at the bottom center: which view, then what to do with it. Every button is the
 /// same size; the view switch is a segmented pair; thin dividers group the rest.
 fn toolbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
-    egui::Area::new(egui::Id::new("view-toolbar"))
+    egui::Area::new(egui::Id::new(TOOLBAR))
         .fixed_pos(rect.center_bottom() + egui::vec2(0.0, -14.0))
         .pivot(egui::Align2::CENTER_BOTTOM)
         .show(ui.ctx(), |ui| {
