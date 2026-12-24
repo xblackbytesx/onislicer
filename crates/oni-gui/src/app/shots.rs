@@ -368,31 +368,3 @@ fn readme_screenshots_dragon() {
     s.app().library.open = true;
     s.shoot("library");
 }
-
-#[test]
-#[ignore]
-fn tmp_readout() {
-    for (name, w) in [("narrow", 1600.0), ("wide", 2400.0)] {
-        let mut h = Harness::builder()
-            .with_size([w, 1000.0])
-            .with_pixels_per_point(1.0)
-            .with_max_steps(u64::MAX)
-            .wgpu()
-            .build_eframe(|cc| App::new(cc, Vec::new()));
-        h.state_mut().acts.extend([
-            Act::SetPrinter(Some(ProfileId(PRINTER.into()))),
-            Act::SetResin(Some(ProfileId("elegoo/standard-grey".into()))),
-            Act::AddPrimitive(Primitive::Cube),
-        ]);
-        for _ in 0..40 {
-            h.step();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        h.state_mut().view2d = true;
-        for _ in 0..40 {
-            h.step();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        h.render().unwrap().save(format!("{}/{name}.png", std::env::var("ONI_SHOTS_OUT").unwrap())).unwrap();
-    }
-}
