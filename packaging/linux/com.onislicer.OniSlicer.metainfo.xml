@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What software centers show. Every release needs a <release> line; package.sh checks it. -->
+<component type="desktop-application">
+  <id>com.onislicer.OniSlicer</id>
+  <name>OniSlicer</name>
+  <summary>Slicer for resin 3D printers</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <developer id="com.onislicer">
+    <name>The OniSlicer contributors</name>
+  </developer>
+  <description>
+    <p>
+      OniSlicer prepares 3D models for resin printers. Load a model, orient it, hollow it, add
+      supports, check it for problems and export a file your printer understands. It needs no
+      account, no subscription and no cloud.
+    </p>
+    <ul>
+      <li>Automatic supports, and tools to add or change them by hand</li>
+      <li>Hollowing with infill and drain holes</li>
+      <li>Checks for islands, resin traps and suction cups</li>
+      <li>Layer view and print simulator</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">onislicer.desktop</launchable>
+  <icon type="stock">onislicer</icon>
+  <categories>
+    <category>Graphics</category>
+    <category>3DGraphics</category>
+    <category>Engineering</category>
+  </categories>
+  <url type="homepage">https://github.com/xblackbytesx/onislicer</url>
+  <url type="bugtracker">https://github.com/xblackbytesx/onislicer/issues</url>
+  <url type="vcs-browser">https://github.com/xblackbytesx/onislicer</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>A model on a raft with automatic supports</caption>
+      <image>https://raw.githubusercontent.com/xblackbytesx/onislicer/master/docs/screenshots/supports.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The layer view</caption>
+      <image>https://raw.githubusercontent.com/xblackbytesx/onislicer/master/docs/screenshots/layers.png</image>
+    </screenshot>
+  </screenshots>
+  <provides>
+    <binary>onislicer</binary>
+    <binary>oni</binary>
+    <mediatype>application/x-onislicer-project</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-25"/>
+  </releases>
+</component>

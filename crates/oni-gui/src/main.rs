@@ -32,6 +32,14 @@ const APP_ID: &str = "onislicer";
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
+    // Answered before a window opens, so a package can be checked on a machine without a screen.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--version" || a == "-V")
+    {
+        println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // Files to open, from a file manager or the command line. Absolute, because a project's path
     // is remembered.
     let files: Vec<std::path::PathBuf> = std::env::args_os()

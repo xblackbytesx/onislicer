@@ -1,0 +1,74 @@
+name: Release
+
+# A version tag builds the downloads and puts them in a **draft** release. Nothing is public until
+# someone reads the draft and presses Publish. Started by hand, it only builds and tries them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    name: Linux packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+          packaging/release-notes.sh "$version" > /dev/null
+      - name: Builder image
+        run: make image
+      - name: Build and package
+        run: make package-linux TTY=
+      # On real systems, since only their package managers can say whether the dependencies exist.
+      - name: Install on Debian
+        run: packaging/linux/try.sh debian:12
+      - name: Install on Ubuntu
+        run: packaging/linux/try.sh ubuntu:22.04
+      - name: Install on Fedora
+        run: packaging/linux/try.sh fedora:latest
+      - name: Install on openSUSE
+        run: packaging/linux/try.sh opensuse/tumbleweed
+      - name: Install on Arch
+        run: packaging/linux/try.sh archlinux:latest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/release/
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [checks, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Signed proof that the files were built here, from this commit (`gh attestation verify`).
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+          path: release
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release/*
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          packaging/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+          gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag \
+            --title "OniSlicer ${GITHUB_REF_NAME#v}" --notes-file notes.md

@@ -5,6 +5,8 @@ on:
     # The repository's default branch is `master`; with `main` here no push ever ran CI.
     branches: [master]
   pull_request:
+  # A release runs the same checks first.
+  workflow_call:
 
 # Every job only reads the code.
 permissions:

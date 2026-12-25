@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Makes .oni files known to the desktop, so a double click opens them in OniSlicer. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-onislicer-project">
+    <comment>OniSlicer project</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.oni"/>
+    <icon name="onislicer"/>
+  </mime-type>
+</mime-info>

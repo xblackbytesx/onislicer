@@ -1,0 +1,16 @@
+OniSlicer is licensed under the GNU AGPL, version 3 or later; see LICENSE and NOTICE. The programs
+in this package also contain the software of others, listed here with its licenses. The parts
+named oni-* are OniSlicer's own.
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

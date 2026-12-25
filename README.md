@@ -5,6 +5,7 @@ hollow it, add supports, check it for problems and export a file your printer
 understands. No account, no subscription, no cloud.
 
 [![CI](https://github.com/xblackbytesx/onislicer/actions/workflows/ci.yml/badge.svg)](https://github.com/xblackbytesx/onislicer/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xblackbytesx/onislicer?sort=semver)](https://github.com/xblackbytesx/onislicer/releases/latest)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Rust 1.99](https://img.shields.io/badge/Rust-1.99-B7410E?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![Built with egui](https://img.shields.io/badge/GUI-egui_%2B_wgpu-7B61FF)](https://github.com/emilk/egui)
@@ -12,8 +13,7 @@ understands. No account, no subscription, no cloud.
 ![A small dragon model on a raft, held up by braced supports, with the support settings beside it](docs/screenshots/supports.png)
 
 > **Early days.** The app is complete enough to prepare and slice real models,
-> but there is no packaged release yet, so for now you [build it yourself](#build).
-> Development and testing happen on Linux. Check your first files in
+> but it is young. Development and testing happen on Linux. Check your first files in
 > [UVtools](https://github.com/sn4k3/UVtools) before you print them, and start
 > with something small.
 
@@ -113,6 +113,27 @@ If you get a good print out of a printer or format that isn't confirmed here,
 [please report it](https://github.com/xblackbytesx/onislicer/issues). That is
 one of the most useful things you can do for the project.
 
+## Install
+
+Get the file for your system from the
+[latest release](https://github.com/xblackbytesx/onislicer/releases/latest).
+
+| Your system | File | How |
+|---|---|---|
+| Any Linux | `.AppImage` | Make it executable and start it |
+| Debian, Ubuntu, Mint | `.deb` | `sudo apt install ./onislicer_*.deb` |
+| Fedora | `.rpm` | `sudo dnf install ./onislicer-*.rpm` |
+| openSUSE | `.rpm` | `sudo zypper install --allow-unsigned-rpm ./onislicer-*.rpm` |
+| Arch, CachyOS, Manjaro | `.pkg.tar.zst` | `sudo pacman -U ./onislicer-*.pkg.tar.zst` |
+| Any Linux | `.tar.gz` | Unpack it and start `bin/onislicer` |
+
+The downloads are for 64-bit Intel and AMD computers. For Windows, macOS and ARM
+you build it yourself for now.
+
+**Dropping files on the window** does not work in a native Wayland session,
+because the window library [doesn't support it yet](https://github.com/rust-windowing/winit/issues/1881).
+Use **Add model**, or start the app with `env -u WAYLAND_DISPLAY onislicer`.
+
 ## Build
 
 The only thing you need is Docker. The Rust toolchain lives in a builder image.
@@ -135,13 +156,10 @@ If you already have Rust, this works too. The right version is picked up from
 cargo run --release -p oni-gui
 ```
 
-**Dropping files on the window** does not work in a native Wayland session,
-because the window library [doesn't support it yet](https://github.com/rust-windowing/winit/issues/1881).
-Use **Add model**, or start the app with `env -u WAYLAND_DISPLAY ./dist/onislicer`.
-
 ## Command line
 
-`make build` puts the `oni` command for Linux and Windows in `dist/`.
+The packages include the `oni` command. `make build` builds it for Linux and
+Windows, in `dist/`.
 
 ```sh
 oni profiles list                                # the printers and resins it knows
@@ -155,7 +173,7 @@ pictures and a score.
 
 ## What's next
 
-- Packages for Linux, Windows and macOS
+- Packages for Windows and macOS
 - More printers and file formats
 - Slicing on the GPU
 

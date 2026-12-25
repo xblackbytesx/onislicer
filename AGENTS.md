@@ -1762,6 +1762,7 @@ The host needs **only Docker** — no local Rust. Everything runs in the builder
 - `make image` — build the builder (zig + cargo-zigbuild + targets). Run once.
 - `make build` — cross-compile the CLI (Linux x86_64+arm64, Windows x86_64) + wasm gate → `./dist`.
 - `make app` — build the native GUI for this host.
+- `make package-linux` — the Linux release downloads, see "Releases".
 - `make test` / `make clippy` / `make fmt` / `make clean`.
 - `make screenshots` — the README pictures (`docs/screenshots/*.png`, 2026-12-02, user). Ignored
   tests in `crates/oni-gui/src/app/shots.rs` drive the real `oni-gui` app through
@@ -1785,6 +1786,24 @@ we can *build* mac binaries from Linux, but **cannot codesign/notarize** without
 + a paid Developer ID → Gatekeeper flags them. Plan: build via Docker now; sign on a macOS CI
 runner only at release; document `xattr -d com.apple.quarantine` for early adopters. The GUI for
 macOS additionally needs the macOS SDK/frameworks, so it is built on a mac runner, not via zigbuild.
+
+### Releases (2026-12-25)
+
+- **Linux first**, x86_64: AppImage, `.deb`, `.rpm`, Arch package and `.tar.gz`, all from one build
+  and one staged tree (`packaging/linux/package.sh`, run by `make package-linux`, output in
+  `dist/release`). The release workflow calls the same make target, so a download can be
+  reproduced at home. Windows and macOS come after it, ARM when someone asks.
+- **The app links only the C library**, and zig pins that to glibc 2.28. Everything else (Wayland,
+  X11, EGL, Vulkan, D-Bus) is opened at startup, so no packaging tool sees it: the dependencies in
+  `packaging/linux/nfpm.yaml` are kept by hand, and `packaging/linux/try.sh` checks them in clean
+  containers of five distributions. For the same reason the AppImage bundles no libraries.
+- **To release**: set the version in `Cargo.toml` and `packaging/Info.plist`, add a `CHANGELOG.md`
+  section (it becomes the release page) and a `<release>` line in the metainfo file, then push the
+  tag `vX.Y.Z`. The workflow runs all CI checks, builds, and makes a **draft**; publishing it is
+  done by hand. A tag that differs from `Cargo.toml` fails.
+- **Third-party licenses** go into every package (`packaging/about.toml`, cargo-about). A dependency
+  under a license that is not on the list stops the packaging.
+- `onislicer --version` answers without a window, for checking a package.
 
 Toolchain is pinned in `rust-toolchain.toml` for reproducibility: **1.99.0** as of 2026-10 (raised
 from 1.92; egui 0.36 needs 1.95). The same version is pinned in four places that must move together:

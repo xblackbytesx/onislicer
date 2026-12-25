@@ -6,6 +6,7 @@
 #   make image     build the builder image (run once / when Dockerfile changes)
 #   make build     cross-compile the CLI (linux x86_64+arm64, windows x86_64) + wasm gate
 #   make app       build the native desktop GUI for THIS host (needs a local toolchain or the image)
+#   make package-linux    the release downloads for Linux (AppImage, deb, rpm, Arch, tar.gz) in dist/release
 #   make install-desktop  install the launcher entry + icon (gives the window its title-bar icon)
 #   make bundle-macos     assemble dist/OniSlicer.app (run on macOS)
 #   make icons     regenerate the app icons (png/ico/icns) after changing the artwork
@@ -20,12 +21,13 @@
 
 IMAGE   ?= onislicer-builder
 DOCKER  ?= docker
+TTY     ?= -t
 PWD_DIR := $(shell pwd)
 
 # Run a command inside the builder image, mounting the repo and caching cargo/target.
 # `target/` is a named volume (fast, no host clutter), so artifacts must be copied to the
 # bind-mounted ./dist from *inside* the container. HOST_UID/GID let us chown them back.
-RUN = $(DOCKER) run --rm -t \
+RUN = $(DOCKER) run --rm $(TTY) \
 	-e HOST_UID=$(shell id -u) -e HOST_GID=$(shell id -g) \
 	-v "$(PWD_DIR)":/src \
 	-v onislicer-cargo-registry:/usr/local/cargo/registry \
@@ -34,7 +36,7 @@ RUN = $(DOCKER) run --rm -t \
 
 WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-support -p oni-hollow -p oni-scene -p oni-profiles -p oni-formats -p oni-core
 
-.PHONY: image build build-linux build-windows build-wasm app install-desktop uninstall-desktop bundle-macos icons test test-goo screenshots compare clippy fmt fmt-check clean clean-cache dist-dirs
+.PHONY: image build build-linux build-windows build-wasm app package-linux install-desktop uninstall-desktop bundle-macos icons test test-goo screenshots compare clippy fmt fmt-check clean clean-cache dist-dirs
 
 image:
 	$(DOCKER) build -t $(IMAGE) -f docker/builder.Dockerfile .
@@ -70,6 +72,19 @@ app: dist-dirs
 	@cp packaging/onislicer.desktop dist/
 	@cp crates/oni-gui/assets/icon.png dist/onislicer.png
 	@echo "==> dist/onislicer  (run 'make install-desktop' for the title-bar icon + launcher entry)"
+
+# The release downloads for Linux, x86_64. The `.2.28` is the oldest C library they run on (Debian
+# 10, Ubuntu 20.04, RHEL 8); zig links against it, so the build machine's own version is irrelevant.
+LINUX_TARGET = x86_64-unknown-linux-gnu
+package-linux: dist-dirs
+	@rm -rf dist/release
+	$(RUN) sh -c 'set -e; \
+		cargo zigbuild --locked --release -p oni-gui -p oni-cli --target $(LINUX_TARGET).2.28; \
+		cargo about generate --locked --fail --workspace -c packaging/about.toml \
+			packaging/about.hbs -o target/THIRD-PARTY-LICENSES.txt; \
+		SOURCE_DATE_EPOCH=$(shell git log -1 --format=%ct) packaging/linux/package.sh \
+			target/$(LINUX_TARGET)/release target/THIRD-PARTY-LICENSES.txt dist/release; \
+		chown -R $$HOST_UID:$$HOST_GID dist'
 
 # Install the desktop entry + icon into the user's XDG dirs. This is what gives the window its
 # **title-bar icon and proper name on Wayland**: compositors resolve those by matching the window's
