@@ -2445,7 +2445,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oni-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "oni-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "oni-formats",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "oni-formats"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "cbc",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "oni-geo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "rustc-hash 2.1.5",
@@ -2502,8 +2502,9 @@ dependencies = [
 
 [[package]]
 name = "oni-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "block2 0.6.2",
  "bytemuck",
  "eframe",
  "egui",
@@ -2515,6 +2516,9 @@ dependencies = [
  "image",
  "log",
  "naga",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "oni-core",
  "oni-geo",
  "oni-profiles",
@@ -2532,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "oni-hollow"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "oni-geo",
@@ -2542,7 +2546,7 @@ dependencies = [
 
 [[package]]
 name = "oni-profiles"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oni-types",
  "serde",
@@ -2552,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "oni-project"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "oni-geo",
@@ -2568,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "oni-scene"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "oni-geo",
@@ -2582,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "oni-slice"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "oni-geo",
@@ -2593,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "oni-support"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "oni-geo",
@@ -2604,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "oni-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
 ]

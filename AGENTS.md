@@ -1460,8 +1460,12 @@ tried them. Logic is covered without a window (`app::tests`).
   that follows is cancelled, the work is still there and still unsaved.
 - **Files given at startup are opened** (`App::open_given`, 2026-12-23): the first project, then
   every model onto its plate, instead of what was open last. This is what the desktop entry's
-  `%F` and "Open with" on Windows use. macOS hands files over as an Apple event, which winit
-  0.30 does not pass on, so there it only works from the command line.
+  `%F` and "Open with" on Windows use. The same function takes files dropped on the window and
+  files opened from Finder; a project then goes through the unsaved-changes prompt.
+- **macOS requests** (`src/macos.rs`, 2026-12-25): winit 0.30 passes on neither the files Finder
+  opens nor a request to quit, and Cmd+Q would have ended the app without asking about unsaved
+  work. winit's application delegate is made an instance of a subclass with those two methods.
+  When winit gains them (0.31 lets an app bring its own delegate), this file can go.
 - **Recent projects** (8, newest first) are kept in eframe storage under `recent`.
 - **Fix from an issue** (`Act::FixIssue`, tested end to end): each Issues row has a Fix button.
   An island or unreached point gets a hand-placed support on the surface nearest to it
@@ -1781,27 +1785,37 @@ The host needs **only Docker** — no local Rust. Everything runs in the builder
   path (`VK_ICD_FILENAMES`). Screenshots use the app's default support settings, so nothing
   stands on the model.
 
-Cross-compilation uses **cargo-zigbuild** (Zig as the cross C linker). macOS caveat:
-we can *build* mac binaries from Linux, but **cannot codesign/notarize** without Apple tooling
-+ a paid Developer ID → Gatekeeper flags them. Plan: build via Docker now; sign on a macOS CI
-runner only at release; document `xattr -d com.apple.quarantine` for early adopters. The GUI for
-macOS additionally needs the macOS SDK/frameworks, so it is built on a mac runner, not via zigbuild.
+Cross-compilation of the CLI and the Linux app uses **cargo-zigbuild** (Zig as the cross C linker).
+The Windows and macOS apps are built on their own systems, on GitHub's runners: Apple's frameworks
+are not in the image, and MSVC is what the Windows graphics libraries are made for.
 
 ### Releases (2026-12-25)
 
 - **Linux first**, x86_64: AppImage, `.deb`, `.rpm`, Arch package and `.tar.gz`, all from one build
   and one staged tree (`packaging/linux/package.sh`, run by `make package-linux`, output in
   `dist/release`). The release workflow calls the same make target, so a download can be
-  reproduced at home. Windows and macOS come after it, ARM when someone asks.
+  reproduced at home. ARM Linux when someone asks.
+- **Windows** (0.1.1), x86_64: `packaging/windows/package.ps1` makes an Inno Setup installer and a
+  `.zip`. The C library is linked in (`+crt-static`), so Microsoft's runtime is not needed. The
+  installer is per user by default and needs no administrator. `.oni` opens in OniSlicer; for STL
+  and 3MF it only joins "Open with".
+- **macOS** (0.1.1): `packaging/macos/package.sh` makes **one** disk image for Apple Silicon and
+  Intel, so nobody has to know which Mac they have. macOS 11 or newer.
+- **Neither is signed** with a paid certificate, so both systems warn once (README, Install). The
+  macOS app has an ad-hoc signature, because Apple Silicon starts nothing without one.
+- **Neither is tried by hand while developing.** The release run stands in: it
+  installs each download, slices with it, opens files in the window and keeps pictures of the
+  screen (artifacts `pictures-*`). Look at them before publishing. GitHub's Intel Macs may have no
+  usable graphics, so there a window that does not open is not a failure.
 - **The app links only the C library**, and zig pins that to glibc 2.28. Everything else (Wayland,
   X11, EGL, Vulkan, D-Bus) is opened at startup, so no packaging tool sees it: the dependencies in
   `packaging/linux/nfpm.yaml` are kept by hand, and `packaging/linux/try.sh` checks them in clean
   containers of five distributions. For the same reason the AppImage bundles no libraries.
-- **To release**: set the version in `Cargo.toml` and `packaging/Info.plist`, add a `CHANGELOG.md`
-  section (it becomes the release page) and a `<release>` line in the metainfo file, then push the
+- **To release**: set the version in `Cargo.toml` (a build then updates `Cargo.lock`), add a
+  `CHANGELOG.md` section (it becomes the release page) and a `<release>` line in the metainfo file, then push the
   tag `vX.Y.Z`. The workflow runs all CI checks, builds, and makes a **draft**; publishing it is
   done by hand. A tag that differs from `Cargo.toml` fails.
-- **Third-party licenses** go into every package (`packaging/about.toml`, cargo-about). A dependency
+- **Third-party licenses** go into every package (`packaging/notices.sh`, cargo-about). A dependency
   under a license that is not on the list stops the packaging.
 - `onislicer --version` answers without a window, for checking a package.
 
@@ -2308,7 +2322,7 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   **Windows** an icon resource compiled into the `.exe` by `crates/oni-gui/build.rs` (uses
   `winresource`; gated on `CARGO_CFG_TARGET_OS` — **not** `cfg!(windows)`, since a build script runs on
   the *host* and we cross-compile from Linux — and **non-fatal** if no resource compiler exists),
-  **macOS** `Contents/Resources/icon.icns` in the bundle from `make bundle-macos` +
+  **macOS** `Contents/Resources/icon.icns` in the bundle from `packaging/macos/bundle.sh` +
   `packaging/Info.plist` (must run on a Mac; macOS ignores the window-level `with_icon`). All artwork
   comes from **one resolution-independent drawing** in `packaging/icongen/` (workspace-`exclude`d dev
   tool, `make icons`) which emits png/ico/icns at every size — no resampling; `--preview` renders a

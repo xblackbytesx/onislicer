@@ -3,7 +3,7 @@
 //!
 //! Panels read the app and push [`Act`]s. None of them changes the document directly.
 
-use crate::app::{Act, App, IssueKind, Stage};
+use crate::app::{keys, Act, App, IssueKind, Stage};
 use crate::theme::{self, form, icon, section};
 use crate::tools::Tool;
 use egui::RichText;
@@ -59,17 +59,24 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new("OniSlicer").size(14.0).strong());
             ui.add_space(6.0);
             ui.menu_button("File", |ui| {
-                fn item(app: &mut App, ui: &mut egui::Ui, label: &str, keys: &str, act: Act) {
+                fn item(
+                    app: &mut App,
+                    ui: &mut egui::Ui,
+                    label: &str,
+                    keys: Option<egui::KeyboardShortcut>,
+                    act: Act,
+                ) {
+                    let keys = keys.map(|k| ui.ctx().format_shortcut(&k));
                     if ui
-                        .add(egui::Button::new(label).shortcut_text(keys))
+                        .add(egui::Button::new(label).shortcut_text(keys.unwrap_or_default()))
                         .clicked()
                     {
                         app.acts.push(act);
                         ui.close();
                     }
                 }
-                item(app, ui, "New project", "Ctrl+N", Act::New);
-                item(app, ui, "Open project…", "Ctrl+O", Act::Open);
+                item(app, ui, "New project", Some(keys::NEW), Act::New);
+                item(app, ui, "Open project…", Some(keys::OPEN), Act::Open);
                 let recent = app.recent.clone();
                 ui.add_enabled_ui(!recent.is_empty(), |ui| {
                     ui.menu_button("Open recent", |ui| {
@@ -89,24 +96,31 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                 });
-                item(app, ui, "Save project", "Ctrl+S", Act::Save);
-                item(app, ui, "Save project as…", "Ctrl+Shift+S", Act::SaveAs);
+                item(app, ui, "Save project", Some(keys::SAVE), Act::Save);
+                item(
+                    app,
+                    ui,
+                    "Save project as…",
+                    Some(keys::SAVE_AS),
+                    Act::SaveAs,
+                );
                 ui.separator();
-                item(app, ui, "Add model…", "", Act::AddModelDialog);
-                item(app, ui, "Add plate", "", Act::AddPlate);
+                item(app, ui, "Add model…", None, Act::AddModelDialog);
+                item(app, ui, "Add plate", None, Act::AddPlate);
                 ui.separator();
-                item(app, ui, "Slice…", "", Act::Slice);
+                item(app, ui, "Slice…", None, Act::Slice);
                 if app.editor.scene().plates().len() > 1 {
-                    item(app, ui, "Slice all plates…", "", Act::SliceAll);
+                    item(app, ui, "Slice all plates…", None, Act::SliceAll);
                 }
                 ui.separator();
-                item(app, ui, "Quit", "", Act::Quit);
+                item(app, ui, "Quit", None, Act::Quit);
             });
             ui.menu_button("Edit", |ui| {
                 if ui
                     .add_enabled(
                         app.editor.can_undo(),
-                        egui::Button::new("Undo").shortcut_text("Ctrl+Z"),
+                        egui::Button::new("Undo")
+                            .shortcut_text(ui.ctx().format_shortcut(&keys::UNDO)),
                     )
                     .clicked()
                 {
@@ -116,7 +130,8 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
                 if ui
                     .add_enabled(
                         app.editor.can_redo(),
-                        egui::Button::new("Redo").shortcut_text("Ctrl+Y"),
+                        egui::Button::new("Redo")
+                            .shortcut_text(ui.ctx().format_shortcut(&keys::REDO)),
                     )
                     .clicked()
                 {

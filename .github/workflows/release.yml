@@ -14,8 +14,8 @@ jobs:
   checks:
     uses: ./.github/workflows/ci.yml
 
-  linux:
-    name: Linux packages
+  prepare:
+    name: Version and license notices
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -25,6 +25,116 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
           packaging/release-notes.sh "$version" > /dev/null
+      - uses: dtolnay/rust-toolchain@1.99.0
+      # The version and checksum the builder image pins, so there is one place to update.
+      - name: Get cargo-about
+        run: |
+          version=$(sed -n 's/^ARG ABOUT_VERSION=//p' docker/builder.Dockerfile)
+          sum=$(sed -n 's/^ARG ABOUT_SHA256_X86_64=//p' docker/builder.Dockerfile)
+          name="cargo-about-$version-x86_64-unknown-linux-musl"
+          curl -fsSL "https://github.com/EmbarkStudios/cargo-about/releases/download/$version/$name.tar.gz" -o "$RUNNER_TEMP/about.tar.gz"
+          echo "$sum  $RUNNER_TEMP/about.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-about"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Write the notices
+        run: |
+          mkdir notices
+          packaging/notices.sh windows notices/windows.txt
+          packaging/notices.sh macos notices/macos.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: notices/
+          if-no-files-found: error
+
+  windows:
+    name: Windows packages
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: notices
+      - name: Build and package
+        shell: pwsh
+        run: packaging/windows/package.ps1 -Licenses notices/windows.txt -Out dist/release
+      - name: Install, open a model, uninstall
+        shell: pwsh
+        run: packaging/windows/try.ps1 -Release dist/release -Pictures dist/pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-windows
+          path: dist/pictures/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dist/release/
+          if-no-files-found: error
+
+  macos:
+    name: macOS package
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: notices
+      - name: Build and package
+        run: packaging/macos/package.sh notices/macos.txt dist/release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dist/release/
+          if-no-files-found: error
+
+  # The one disk image, on both kinds of Mac.
+  try-macos:
+    name: Install on ${{ matrix.name }}
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Apple Silicon, id: arm64, os: macos-latest, screen: true }
+          # GitHub's Intel machines may have no graphics the app can use, so a window that does
+          # not open there proves nothing.
+          - { name: Intel Mac, id: x86_64, os: macos-15-intel, screen: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-macos
+          path: dist/release
+      - name: Install and slice
+        run: packaging/macos/try.sh dist/release
+      - name: Open files in the window
+        continue-on-error: ${{ !matrix.screen }}
+        timeout-minutes: 10
+        run: packaging/macos/try-window.sh dist/pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-macos-${{ matrix.id }}
+          path: dist/pictures/
+          if-no-files-found: ignore
+
+  linux:
+    name: Linux packages
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - name: Builder image
         run: make image
       - name: Build and package
@@ -42,14 +152,14 @@ jobs:
         run: packaging/linux/try.sh archlinux:latest
       - uses: actions/upload-artifact@v7
         with:
-          name: linux
+          name: release-linux
           path: dist/release/
           if-no-files-found: error
 
   draft:
     name: Draft release
     if: github.ref_type == 'tag'
-    needs: [checks, linux]
+    needs: [checks, linux, windows, macos, try-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -60,8 +170,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: linux
+          pattern: release-*
           path: release
+          merge-multiple: true
+      # The Linux build comes with its own list; this one is about every file.
+      - name: Checksums
+        working-directory: release
+        run: |
+          rm SHA256SUMS
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+          cat SHA256SUMS
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: release/*

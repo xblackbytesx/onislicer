@@ -4,7 +4,10 @@
 //! The document lives in `oni-scene`; this crate is the window around it. Modules by concern:
 //! `app` (state and the frame), `panels` (everything that is not the 3D view), `view3d` (the 3D
 //! view and its input), `layers` (the 2D layer view), `draw` (scene to draw list), `render` (wgpu), `camera`, `pick`,
-//! `workers` (background threads), `theme`.
+//! `workers` (background threads), `theme`, `macos` (requests only macOS makes).
+
+// Without this Windows opens a console next to the window. Debug builds keep it, for the log.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod camera;
@@ -13,6 +16,8 @@ mod draw;
 mod gizmo;
 mod layers;
 mod library;
+#[cfg(target_os = "macos")]
+mod macos;
 mod panels;
 mod pick;
 mod presets;
@@ -64,9 +69,23 @@ fn main() -> eframe::Result<()> {
         persistence_path: eframe::storage_dir(APP_NAME).map(|d| d.join("studio.ron")),
         ..Default::default()
     };
-    eframe::run_native(
+    #[cfg(target_os = "macos")]
+    macos::listen();
+    let ran = eframe::run_native(
         APP_NAME,
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc, files)))),
-    )
+    );
+    // Started from an icon there is no terminal to read the error in.
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Err(e) = &ran {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(APP_NAME)
+            .set_description(format!(
+                "OniSlicer could not start: {e}\n\nUpdating the graphics driver may help."
+            ))
+            .show();
+    }
+    ran
 }

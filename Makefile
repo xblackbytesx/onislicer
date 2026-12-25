@@ -80,8 +80,7 @@ package-linux: dist-dirs
 	@rm -rf dist/release
 	$(RUN) sh -c 'set -e; \
 		cargo zigbuild --locked --release -p oni-gui -p oni-cli --target $(LINUX_TARGET).2.28; \
-		cargo about generate --locked --fail --workspace -c packaging/about.toml \
-			packaging/about.hbs -o target/THIRD-PARTY-LICENSES.txt; \
+		packaging/notices.sh linux target/THIRD-PARTY-LICENSES.txt; \
 		SOURCE_DATE_EPOCH=$(shell git log -1 --format=%ct) packaging/linux/package.sh \
 			target/$(LINUX_TARGET)/release target/THIRD-PARTY-LICENSES.txt dist/release; \
 		chown -R $$HOST_UID:$$HOST_GID dist'
@@ -106,19 +105,13 @@ uninstall-desktop:
 	@update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
 	@echo "==> Removed launcher + icon."
 
-# macOS .app bundle — the Dock/Finder counterpart of the Linux .desktop entry (macOS reads the icon
-# from the bundle, never from the window). Must run **on a Mac**: it builds natively rather than in
-# the Linux builder image, since we don't cross-compile Darwin.
+# The app for this Mac, as Finder and the Dock want it. Must run **on a Mac**: Apple's frameworks are
+# not in the builder image. The release download is packaging/macos/package.sh, the Windows one
+# packaging/windows/package.ps1; both run on GitHub.
 bundle-macos: dist-dirs
-	@cargo build --release -p oni-gui
-	@rm -rf dist/OniSlicer.app
-	@mkdir -p dist/OniSlicer.app/Contents/MacOS
-	@mkdir -p dist/OniSlicer.app/Contents/Resources
-	@cp packaging/Info.plist dist/OniSlicer.app/Contents/Info.plist
-	@cp crates/oni-gui/assets/icon.icns dist/OniSlicer.app/Contents/Resources/icon.icns
-	@cp target/release/onislicer dist/OniSlicer.app/Contents/MacOS/onislicer
-	@touch dist/OniSlicer.app
-	@echo "==> dist/OniSlicer.app (unsigned — Gatekeeper needs right-click > Open on first launch)"
+	@cargo build --locked --release -p oni-gui -p oni-cli
+	@packaging/macos/bundle.sh target/release dist/OniSlicer.app
+	@echo "==> dist/OniSlicer.app"
 
 # Regenerate the app icons (png/ico/icns) from the single source drawing. Only needed when the artwork
 # changes; the outputs are committed. `--preview` writes a magnified sheet of the small sizes.

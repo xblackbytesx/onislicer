@@ -18,6 +18,6 @@ accepted = [
     "AGPL-3.0",
     "AGPL-3.0-or-later",
 ]
-targets = ["x86_64-unknown-linux-gnu"]
+# The systems come from notices.sh.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true

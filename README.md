@@ -120,6 +120,9 @@ Get the file for your system from the
 
 | Your system | File | How |
 |---|---|---|
+| Windows 10 and 11 | `-setup.exe` | Start it and follow the steps |
+| Windows, nothing to install | `-windows-x86_64.zip` | Unpack it and start `onislicer.exe` |
+| macOS 11 or newer | `.dmg` | Open it and drag OniSlicer to Applications |
 | Any Linux | `.AppImage` | Make it executable and start it |
 | Debian, Ubuntu, Mint | `.deb` | `sudo apt install ./onislicer_*.deb` |
 | Fedora | `.rpm` | `sudo dnf install ./onislicer-*.rpm` |
@@ -127,8 +130,19 @@ Get the file for your system from the
 | Arch, CachyOS, Manjaro | `.pkg.tar.zst` | `sudo pacman -U ./onislicer-*.pkg.tar.zst` |
 | Any Linux | `.tar.gz` | Unpack it and start `bin/onislicer` |
 
-The downloads are for 64-bit Intel and AMD computers. For Windows, macOS and ARM
-you build it yourself for now.
+The macOS download runs on both Apple Silicon and Intel. The others are for
+64-bit Intel and AMD computers.
+
+**Windows and macOS warn you the first time**, because the downloads are not
+signed with a paid certificate:
+
+- **Windows**: choose **More info**, then **Run anyway**.
+- **macOS**: start OniSlicer once and close the warning. Then open **System
+  Settings > Privacy & Security**, scroll down and choose **Open Anyway**.
+
+OniSlicer is developed on Linux. The Windows and macOS versions are new and pass
+the same tests, but few people have used them yet, so
+[tell us](https://github.com/xblackbytesx/onislicer/issues) what you run into.
 
 **Dropping files on the window** does not work in a native Wayland session,
 because the window library [doesn't support it yet](https://github.com/rust-windowing/winit/issues/1881).
@@ -158,8 +172,9 @@ cargo run --release -p oni-gui
 
 ## Command line
 
-The packages include the `oni` command. `make build` builds it for Linux and
-Windows, in `dist/`.
+The downloads include the `oni` command. The Linux packages put it on your
+`PATH`. On Windows it is next to `onislicer.exe`, and on macOS it is
+`/Applications/OniSlicer.app/Contents/MacOS/oni`. The AppImage leaves it out.
 
 ```sh
 oni profiles list                                # the printers and resins it knows
@@ -173,7 +188,6 @@ pictures and a score.
 
 ## What's next
 
-- Packages for Windows and macOS
 - More printers and file formats
 - Slicing on the GPU
 

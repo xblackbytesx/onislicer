@@ -448,6 +448,12 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+        // A file double-clicked in Finder is not among the arguments.
+        #[cfg(target_os = "macos")]
+        let files = {
+            crate::macos::wake(&cc.egui_ctx);
+            [files, crate::macos::take().0].concat()
+        };
         crate::theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let renderer = cc.wgpu_render_state.as_ref().map(|rs| {
@@ -500,7 +506,7 @@ impl App {
         }
         match app.recent.first().cloned() {
             // Files to open come before what was open last.
-            _ if !files.is_empty() => app.open_given(files),
+            _ if !files.is_empty() => app.open_given(files, 0.0),
             Some(path) if app.prefs.reopen_last => app.open_project(path),
             Some(path) if app.prefs.offer_last => app.resume_offer = Some(path),
             _ => {}
@@ -509,14 +515,20 @@ impl App {
         app
     }
 
-    /// Open the files the app was started with ("Open with" in a file manager, or the command
-    /// line): the first project, then every model onto its plate. Models wait for the project.
-    fn open_given(&mut self, files: Vec<PathBuf>) {
+    /// Open files from outside: those the app was started with ("Open with" in a file manager,
+    /// or the command line), dropped on the window, or opened from Finder. The first project,
+    /// then every model onto its plate. Models wait for the project.
+    fn open_given(&mut self, files: Vec<PathBuf>, now: f64) {
         let (projects, models): (Vec<_>, Vec<_>) = files
             .into_iter()
             .partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("oni")));
         if let Some(project) = projects.into_iter().next() {
-            self.open_project(project);
+            self.run(Act::OpenPath(project), now);
+            if self.pending.is_some() {
+                // Asking about unsaved work first. The models are for the project, which may
+                // not come.
+                return;
+            }
         }
         for model in models {
             self.add_model_file(&model);
@@ -804,6 +816,7 @@ impl App {
 
     fn say(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
+        log::info!("{}", self.status);
     }
 
     fn apply(&mut self, cmd: Command) -> Option<ObjectId> {
@@ -2290,23 +2303,21 @@ impl App {
         let focus = self.focus;
         let acts = &mut self.acts;
         ctx.input_mut(|i| {
-            use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
-            if i.consume_shortcut(&Sc::new(M::COMMAND | M::SHIFT, Key::Z))
-                || i.consume_shortcut(&Sc::new(M::COMMAND, Key::Y))
-            {
+            use egui::{Key, Modifiers as M};
+            if i.consume_shortcut(&keys::REDO_SHIFT) || i.consume_shortcut(&keys::REDO) {
                 acts.push(Act::Redo);
-            } else if i.consume_shortcut(&Sc::new(M::COMMAND, Key::Z)) {
+            } else if i.consume_shortcut(&keys::UNDO) {
                 acts.push(Act::Undo);
             }
-            if i.consume_shortcut(&Sc::new(M::COMMAND | M::SHIFT, Key::S)) {
+            if i.consume_shortcut(&keys::SAVE_AS) {
                 acts.push(Act::SaveAs);
-            } else if i.consume_shortcut(&Sc::new(M::COMMAND, Key::S)) {
+            } else if i.consume_shortcut(&keys::SAVE) {
                 acts.push(Act::Save);
             }
-            if i.consume_shortcut(&Sc::new(M::COMMAND, Key::N)) {
+            if i.consume_shortcut(&keys::NEW) {
                 acts.push(Act::New);
             }
-            if i.consume_shortcut(&Sc::new(M::COMMAND, Key::O)) {
+            if i.consume_shortcut(&keys::OPEN) {
                 acts.push(Act::Open);
             }
             if i.key_pressed(Key::F) {
@@ -2365,6 +2376,18 @@ impl App {
     }
 }
 
+/// The shortcuts the menus name.
+pub mod keys {
+    use egui::{Key, KeyboardShortcut as Sc, Modifiers as M};
+    pub const NEW: Sc = Sc::new(M::COMMAND, Key::N);
+    pub const OPEN: Sc = Sc::new(M::COMMAND, Key::O);
+    pub const SAVE: Sc = Sc::new(M::COMMAND, Key::S);
+    pub const SAVE_AS: Sc = Sc::new(M::COMMAND.plus(M::SHIFT), Key::S);
+    pub const UNDO: Sc = Sc::new(M::COMMAND, Key::Z);
+    pub const REDO: Sc = Sc::new(M::COMMAND, Key::Y);
+    pub const REDO_SHIFT: Sc = Sc::new(M::COMMAND.plus(M::SHIFT), Key::Z);
+}
+
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let job = self.editor.job();
@@ -2388,6 +2411,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let started = std::time::Instant::now();
         self.ui_frame(ui, frame);
+        #[cfg(target_os = "macos")]
+        crate::macos::set_unsaved(self.saving() || self.editor.has_unsaved_changes());
         self.frame_stats.end(started);
         // A frame this long is what makes the desktop offer to kill the window. Nothing should
         // take it any more (files are read and written on their own thread); if something
@@ -2428,7 +2453,6 @@ impl App {
             ctx.request_repaint();
         }
         self.shortcuts(&ctx);
-        // Files dropped on the window are added to the plate.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -2437,8 +2461,18 @@ impl App {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        for path in dropped {
-            self.add_model_file(&path);
+        if !dropped.is_empty() {
+            self.open_given(dropped, now);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (files, quit) = crate::macos::take();
+            if !files.is_empty() {
+                self.open_given(files, now);
+            }
+            if quit {
+                self.run(Act::Quit, now);
+            }
         }
 
         // Closing the window with unsaved changes asks first. While a project is being written
@@ -3268,15 +3302,21 @@ mod tests {
         std::fs::write(&model, stl).unwrap();
 
         let mut app = self::app();
-        app.open_given(vec![model.clone(), project.clone()]);
+        app.open_given(vec![model.clone(), project.clone()], 0.0);
         land_files(&mut app);
         assert_eq!(app.editor.scene().objects().len(), 2, "{}", app.status);
         assert_eq!(app.project_path.as_ref(), Some(&project));
         assert!(app.editor.has_unsaved_changes(), "the model is new to it");
 
+        // Given to a running app with unsaved work, it asks before the project replaces that.
+        app.open_given(vec![project.clone(), model.clone()], 0.0);
+        assert!(matches!(app.pending, Some(Pending::OpenPath(_))));
+        land_files(&mut app);
+        assert_eq!(app.editor.scene().objects().len(), 2, "nothing was touched");
+
         // A file that is not there says so and leaves the app usable.
         let mut app = self::app();
-        app.open_given(vec![dir.join("gone.stl")]);
+        app.open_given(vec![dir.join("gone.stl")], 0.0);
         land_files(&mut app);
         assert!(app.editor.scene().objects().is_empty());
         assert!(app.status.contains("gone.stl"), "{}", app.status);

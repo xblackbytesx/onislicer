@@ -33,6 +33,28 @@ jobs:
       - name: Test
         run: cargo test --workspace --features oni-core/parallel
 
+  # The same tests where the other downloads are for. Clippy too, because the Linux job never sees
+  # the code that is only for these.
+  platforms:
+    name: Test & lint (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features oni-core/parallel
+      - name: Test
+        run: cargo test --workspace --features oni-core/parallel --no-fail-fast
+
   wasm-clean:
     name: wasm-clean gate
     runs-on: ubuntu-latest

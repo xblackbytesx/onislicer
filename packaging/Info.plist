@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  macOS bundle metadata for `make bundle-macos`. This is the macOS counterpart of the Linux
+  macOS bundle metadata, copied in by packaging/macos/bundle.sh. This is the macOS counterpart of the Linux
   `.desktop` entry: it's what gives the app its Dock/Finder icon and name. macOS takes the icon from
   CFBundleIconFile inside the bundle — the window-level `with_icon()` call in main() is ignored here.
 -->
@@ -23,36 +23,67 @@
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <!-- bundle.sh fills in both from Cargo.toml. -->
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>0</string>
+    <!-- package.sh builds for this version too. -->
     <key>LSMinimumSystemVersion</key>
-    <string>10.15</string>
+    <string>11.0</string>
     <!-- Without this the app renders blurry on Retina displays. -->
     <key>NSHighResolutionCapable</key>
     <true/>
-    <!-- Lets Finder "Open With" hand STL/3MF models to the app (mirrors the Linux MimeType=). -->
+    <!-- Finder offers the app for models and opens projects with it (the Linux MimeType=). The
+         files arrive through src/macos.rs. -->
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>3D Model</string>
+            <string>OniSlicer project</string>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
             <key>LSHandlerRank</key>
-            <string>Alternate</string>
+            <string>Owner</string>
             <key>LSItemContentTypes</key>
             <array>
-                <string>public.standard-tesselated-geometry-format</string>
-                <string>com.microsoft.3mf</string>
+                <string>com.onislicer.project</string>
             </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>3D model</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <!-- By extension: with LSItemContentTypes here macOS would ignore the list, and 3MF
+                 has no type name of the system's own. -->
             <key>CFBundleTypeExtensions</key>
             <array>
                 <string>stl</string>
                 <string>3mf</string>
-                <string>oni</string>
             </array>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.onislicer.project</string>
+            <key>UTTypeDescription</key>
+            <string>OniSlicer project</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>oni</string>
+                </array>
+            </dict>
         </dict>
     </array>
 </dict>

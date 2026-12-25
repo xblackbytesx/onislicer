@@ -51,3 +51,21 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # eframe pulls in (see the workspace manifest). Linux-only; a no-op elsewhere.
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { workspace = true }
+
+# Opening files from Finder and asking before Cmd+Q (src/macos.rs). The versions eframe uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSDictionary",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSURL",
+    "NSUserDefaults",
+] }

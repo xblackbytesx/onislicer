@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.1.1
+
+You can now get OniSlicer for Windows and macOS too. The macOS download runs on both Apple
+Silicon and Intel.
+
+**Which file do I need?**
+
+| Your system | File |
+|---|---|
+| Windows 10 and 11 | `-setup.exe` |
+| Windows, nothing to install | `-windows-x86_64.zip` |
+| macOS 11 or newer, Apple Silicon or Intel | `.dmg` |
+| Any Linux, nothing to install | `.AppImage` |
+| Debian, Ubuntu, Mint | `.deb` |
+| Fedora, openSUSE | `.rpm` |
+| Arch, CachyOS, Manjaro | `.pkg.tar.zst` |
+| Any Linux, unpack it yourself | `.tar.gz` |
+
+**The first start on Windows and macOS**
+
+The downloads are not signed with a paid certificate, so both systems warn you once.
+
+- Windows: choose **More info**, then **Run anyway**.
+- macOS: start OniSlicer once and close the warning. Then open **System Settings > Privacy &
+  Security**, scroll down and choose **Open Anyway**.
+
+The Windows and macOS versions pass the same tests as the Linux one, but few people have used
+them yet. Please [report](https://github.com/xblackbytesx/onislicer/issues) what you run into.
+
+**Also new**
+
+- You can drop a project on the window to open it.
+- The menus show the shortcuts of your system, so Cmd instead of Ctrl on a Mac.
+
 ## 0.1.0
 
 The first release of OniSlicer, a free and open source slicer for resin 3D printers.

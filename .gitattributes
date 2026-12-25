@@ -1,0 +1,7 @@
+# The same bytes on every system. Git for Windows would otherwise rewrite line endings, also in
+# files the program embeds.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.goo binary
