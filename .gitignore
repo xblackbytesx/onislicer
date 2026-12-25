@@ -20,15 +20,20 @@ target/
 /*.nanodlp
 /*.svg
 
+# ---- Models and projects ----
+# Often someone else's work: never commit one by accident from the root.
+/*.stl
+/*.3mf
+/*.oni
+
 # ---- Review screenshots ----
-# Local only: screenshots for reviewing the app. Never committed (purged from history 2026-11-17).
+# Local only: screenshots for reviewing the app, test models and reference files. Never committed.
 /screenshots/
 /feedback-screenshots/
 /feedback-data/
 
 # ---- Reference software ----
-# Other slicers' installers kept at the root for comparison. Local only (purged from history
-# 2026-11-17).
+# Other slicers' installers kept at the root for comparison. Local only.
 /*.AppImage
 /*.exe
 
@@ -49,3 +54,5 @@ Thumbs.db
 # ---- Misc ----
 *.log
 .env
+.env.*
+/.claude/

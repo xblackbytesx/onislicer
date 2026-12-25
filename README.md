@@ -1,106 +1,169 @@
-<h1 align="center">OniSlicer</h1>
+# OniSlicer
 
-<p align="center">A fast, open-source, cross-platform MSLA resin slicer in Rust.</p>
+A fast, open source slicer for resin 3D printers. Load a model, orient it,
+hollow it, add supports, check it for problems and export a file your printer
+understands. No account, no subscription, no cloud.
 
----
+[![CI](https://github.com/xblackbytesx/onislicer/actions/workflows/ci.yml/badge.svg)](https://github.com/xblackbytesx/onislicer/actions/workflows/ci.yml)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![Rust 1.99](https://img.shields.io/badge/Rust-1.99-B7410E?logo=rust&logoColor=white)](rust-toolchain.toml)
+[![Built with egui](https://img.shields.io/badge/GUI-egui_%2B_wgpu-7B61FF)](https://github.com/emilk/egui)
 
-OniSlicer turns 3D models into the per-layer images that MSLA (LCD/DLP) resin printers
-expose, and writes them in real printer formats. It's a free software
-(**AGPL-3.0-or-later**) alternative to closed tools like Chitubox and LycheeSlicer, designed
-to be performant and welcoming to contributions.
+![A small dragon model on a raft, held up by braced supports, with the support settings beside it](docs/screenshots/supports.png)
 
-> **Status: early Phase 1.** The CLI slices an STL to Elegoo `.goo` (and `.svg` for inspection).
-> The desktop GUI and more formats are landing next.
+> **Early days.** The app is complete enough to prepare and slice real models,
+> but there is no packaged release yet, so for now you [build it yourself](#build).
+> Development and testing happen on Linux. Check your first files in
+> [UVtools](https://github.com/sn4k3/UVtools) before you print them, and start
+> with something small.
+
+## What it does
+
+- **Automatic supports** that go where the model needs them, reach around it
+  and are checked against it before they are placed. Their thickness follows how hard
+  the print pulls on them.
+- **Supports by hand**: click to add one, select one to change or remove it.
+  Your edits survive when the rest is generated again.
+- **Rafts** in four styles (solid, grid, lip and web), with a sloped edge that
+  a scraper can get under.
+- **Hollowing** with a wall thickness you choose, lattice infill, and drain
+  holes you place with a click.
+- **Auto-orient**, which can keep a side you mark free of supports.
+- **Problem checks** for islands, resin traps and suction cups. Each one is
+  listed, shown on the model, and can be fixed from the list.
+- **Mesh repair** for holes, flipped faces and loose debris.
+- **Layer view and print simulator**, sliced by the same code as the export.
+- **Several plates per project**, each with its own resin and layer height.
+- **Resin profiles that say where they come from**, so you can tell a tested
+  setting from an estimate. Your own changes never overwrite the original.
+- **A command line** to slice without the app, and to inspect or compare
+  `.goo` files from any slicer.
 
 ## Screenshots
 
-<p align="center"><img src="docs/screenshots/supports.png" alt="Generated supports on a raft" width="900"></p>
-<p align="center"><b>Supports.</b> Generated from the plate up, braced, and checked so that none cuts into the model.</p>
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/layout.png" alt="Four dragons on one build plate, each with a different raft"></td>
+    <td width="50%"><img src="docs/screenshots/orient.png" alt="A large bust, tilted by auto-orient, with a green arrow on the side to keep clean"></td>
+  </tr>
+  <tr>
+    <td align="center">Layout, with several models and plates</td>
+    <td align="center">Auto-orient, keeping the marked side clean</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/edit.png" alt="One support selected, with its strength and tip depth in the panel"></td>
+    <td><img src="docs/screenshots/raft.png" alt="A web raft that connects the feet of the supports"></td>
+  </tr>
+  <tr>
+    <td align="center">Editing a single support</td>
+    <td align="center">A web raft</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/hollow.png" alt="A hollow bust cut open, showing the lattice inside"></td>
+    <td><img src="docs/screenshots/layers.png" alt="One layer seen from above, with the walls, the infill and the supports"></td>
+  </tr>
+  <tr>
+    <td align="center">Hollow, with infill, cut open</td>
+    <td align="center">The layer view</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/simulator.png" alt="The dragon hanging upside down from the plate, partly printed"></td>
+    <td><img src="docs/screenshots/export.png" alt="The export panel with resin use, weight, print time and the list of problems"></td>
+  </tr>
+  <tr>
+    <td align="center">The print simulator</td>
+    <td align="center">Export, with the estimate and the checks</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/settings.png" alt="Exposure and wait times for one resin on one printer"></td>
+    <td><img src="docs/screenshots/library.png" alt="The list of resins, with the settings of one of them per printer and layer height"></td>
+  </tr>
+  <tr>
+    <td align="center">Print settings</td>
+    <td align="center">The printer and resin library</td>
+  </tr>
+</table>
 
-| | |
-|---|---|
-| <img src="docs/screenshots/raft.png" alt="Raft settings"> | <img src="docs/screenshots/edit.png" alt="Editing one support"> |
-| **Rafts.** Solid, grid, lip or web, fitted to the supports or a plain rectangle. | **Edit supports.** Click to add one, select one to change its strength and tip depth, or remove it. |
-| <img src="docs/screenshots/layout.png" alt="Several models and plates"> | <img src="docs/screenshots/orient.png" alt="Auto-orient with a side kept clean"> |
-| **Layout.** Several models, each with its own supports and raft, arranged over as many plates as you need. | **Orient.** Mark the side to keep clean; auto-orient tilts for the fewest supports and keeps them off it. |
-| <img src="docs/screenshots/hollow.png" alt="Hollowed, with infill, and cut open"> | <img src="docs/screenshots/layers.png" alt="Layer view"> |
-| **Hollow.** Wall thickness and infill to choose, drain holes where you want them, and the layer as it will print where the view is cut. | **Layers.** Any layer from above, sliced by the same code as the export. |
-| <img src="docs/screenshots/simulator.png" alt="Print simulator"> | <img src="docs/screenshots/export.png" alt="Export stage"> |
-| **Simulator.** The print played back as the printer holds it. | **Export.** Resin, weight and print time, the checks, and the file. |
-| <img src="docs/screenshots/settings.png" alt="Print settings"> | <img src="docs/screenshots/library.png" alt="Printer and resin library"> |
-| **Print settings.** Per bottle, printer and layer height, with where the numbers come from. | **Library.** Bundled printers and resins, your own beside them, import and export. |
+<sub>Models: Sukuna by Bulkamancer and the Cali Dragon by McGybeer. They are
+not included in this repository.</sub>
 
-<sub>Models: Sukuna by Bulkamancer and the Cali Dragon test print by McGybeer, not included in
-this repository. The pictures are rendered from the app itself by `make screenshots`, the same way
-on every machine.</sub>
+## Printers and formats
 
-## Features (Phase 1)
+OniSlicer opens **STL** and **3MF** files and saves projects as `.oni`.
 
-- Load binary/ASCII **STL**, place it on the build plate, set layer height + exposure.
-- Add models the easy way: **drag-and-drop** straight from your file manager, or the **+ Add model**
-  button.<sup>[†](#-drag-and-drop-on-linux)</sup>
-- **CPU slicer** (active-edge-table scanline fill), streaming + RLE so memory stays flat even
-  on huge prints.
-- Export **`.goo`** (Elegoo) and **`.svg`** (visual debug).
-- Decoupled, shareable **printer / resin / matched profiles**, with a bundled Elegoo
-  Mars / Saturn / Jupiter set.
+| Output | Used by | State |
+|---|---|---|
+| `.goo` | Elegoo | Compared layer by layer with LycheeSlicer's output for the Saturn 4 Ultra |
+| `.ctb` | ChiTu based printers | Written and tested in code, not yet confirmed on a printer |
+| `.ctb` (encrypted) | Newer ChiTu based printers | Same |
+| NanoDLP | NanoDLP machines | Same |
+| `.svg` | Looking at layers | For checking, not for printing |
 
-> <a id="-drag-and-drop-on-linux"></a>**† Drag-and-drop on Linux:** file drops work on Windows, macOS,
-> and X11/XWayland, but **not on a native Wayland session** — the underlying windowing library
-> ([winit](https://github.com/rust-windowing/winit/issues/1881)) doesn't support it yet. On Wayland
-> (e.g. GNOME's default) you'll get a "forbidden" cursor; either use the **+ Add model** button
-> (always works) or launch under XWayland with `env -u WAYLAND_DISPLAY ./dist/onislicer`.
+Printers that come with the app:
 
-> **Desktop integration:** the app uses your **native window decorations** on every platform — it never
-> draws its own title bar. Each OS takes its icon from a different place, so there's one step per
-> platform:
->
-> | Platform | Icon comes from | What to run |
-> |---|---|---|
-> | **Linux** | an installed `.desktop` entry matched to the window's `app_id` (`onislicer`) — the windowing library has no Wayland icon protocol, so the binary alone can't supply one | `make install-desktop` (required on Wayland; on X11 the embedded icon already works) |
-> | **Windows** | an icon resource compiled into `onislicer.exe` | nothing — `build.rs` embeds it (needs `windres`/`llvm-rc`/`rc.exe`; it warns and continues if absent) |
-> | **macOS** | `Contents/Resources/icon.icns` inside the `.app` bundle | `make bundle-macos` (run on a Mac) |
->
-> All three come from one source drawing; `make icons` regenerates `icon.png`/`.ico`/`.icns` if you
-> replace the artwork.
+- **Elegoo**: Mars 3, 3 Pro, 4 Ultra, 4 Max, 5 and 5 Ultra. Saturn 2, 3 12K,
+  3 Ultra, 4 12K, 4 Ultra 12K and 4 Ultra 16K. Jupiter.
+- **Phrozen**: Sonic Mini 8K, Mighty 8K and Mega 8K.
 
-## Output formats
+You can add your own in the library. Resin settings are included for bottles
+from Elegoo, Anycubic, SUNLU and Siraya Tech. Many of them are estimates, and
+the app shows which. Anycubic's own file formats are not supported yet.
 
-| Format | Status |
-|---|---|
-| Elegoo `.goo` | Phase 1 (validate against UVtools) |
-| `.svg` (vector / debug) | Phase 1 |
-| Chitubox `.ctb` | Phase 2 |
-| NanoDLP | Phase 2 |
+If you get a good print out of a printer or format that isn't confirmed here,
+[please report it](https://github.com/xblackbytesx/onislicer/issues). That is
+one of the most useful things you can do for the project.
 
-## Build — you only need Docker
+## Build
 
-There is **no local Rust dependency**. The whole toolchain runs in a builder image.
+The only thing you need is Docker. The Rust toolchain lives in a builder image.
 
 ```sh
-make image     # once: builds the cross-compilation builder image
-make build     # cross-compiles the CLI (Linux/Windows) + verifies the wasm gate -> ./dist
-make app       # builds the native desktop GUI for your machine
-make test
+git clone https://github.com/xblackbytesx/onislicer.git
+cd onislicer
+make image             # once, builds the builder image
+make app               # builds the desktop app
+./dist/onislicer
 ```
 
-## Usage (CLI)
+On Linux, `make install-desktop` adds the icon and a launcher entry. The
+launcher expects `onislicer` on your `PATH`.
+
+If you already have Rust, this works too. The right version is picked up from
+`rust-toolchain.toml`.
 
 ```sh
+cargo run --release -p oni-gui
+```
+
+**Dropping files on the window** does not work in a native Wayland session,
+because the window library [doesn't support it yet](https://github.com/rust-windowing/winit/issues/1881).
+Use **Add model**, or start the app with `env -u WAYLAND_DISPLAY ./dist/onislicer`.
+
+## Command line
+
+`make build` puts the `oni` command for Linux and Windows in `dist/`.
+
+```sh
+oni profiles list                                # the printers and resins it knows
 oni slice model.stl --printer elegoo/saturn-3-ultra --layer-height 50 -o model.goo
-oni slice model.stl --format svg -o model.svg     # inspect cross-sections
-oni profiles list                                  # show bundled printers/resins
-oni inspect print.goo                              # settings, layer table, supports, islands, integrity
-oni inspect ours.goo --compare lychee.goo          # the same model from two slicers, side by side
-oni inspect ours.goo --compare lychee.goo --report cmp.html  # pixel-by-pixel, with pictures and a score
-make compare OURS=ours.goo REF=lychee.goo                       # the same, inside the builder image
+oni inspect print.goo                            # settings, layers, islands and integrity
+oni inspect ours.goo --compare other.goo --report report.html
 ```
+
+The last one compares two files pixel by pixel and writes a page with
+pictures and a score.
+
+## What's next
+
+- Packages for Linux, Windows and macOS
+- More printers and file formats
+- Slicing on the GPU
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md): every commit is signed
-off under the [Developer Certificate of Origin](./DCO), and code from other projects comes in
-only under a license compatible with ours. How the code is built is in [AGENTS.md](./AGENTS.md).
+Bug reports, printer profiles and code are all welcome.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the checks and the sign-off, and
+[AGENTS.md](AGENTS.md) describes how the code is put together and why.
 
 While researching the idea for OniSlicer I came across
 [mslicer](https://github.com/connorslade/mslicer), another open source resin
@@ -108,15 +171,18 @@ slicer written in Rust. It's a lovely project, and its
 [write-up](https://connorslade.com/projects/mslicer) is a great read if you want
 to know how resin slicing works.
 
+OniSlicer owes a lot to the file format knowledge gathered by
+[UVtools](https://github.com/sn4k3/UVtools) and
+[catibo](https://github.com/cbiffle/catibo). Its Elegoo files are checked against
+the [goo](https://github.com/connorslade/goo) library by the author of mslicer.
+
 ## License
 
-OniSlicer is free software under the
-[GNU Affero General Public License, version 3 or later](./LICENSE), with the additional terms
-in [NOTICE](./NOTICE): forks keep a "Based on OniSlicer" attribution and mark themselves as
-modified versions. You may use, study, change and share it; a version you distribute or offer
-over a network must come with its source under the same license.
+OniSlicer is free software under the [GNU AGPL, version 3 or later](LICENSE),
+with the additional terms in [NOTICE](NOTICE). You may use, study, change and
+share it. If you distribute a version of it, or offer one over a network, its
+source has to come with it under the same license.
 
-The name and logo are not covered by the license: forks are welcome under a name of their own.
-See [TRADEMARKS.md](./TRADEMARKS.md).
-
-The bundled printer and resin profiles are CC0-1.0, free for any tool to use.
+The name and logo are not part of that license, so forks need a name of their
+own. See [TRADEMARKS.md](TRADEMARKS.md). The bundled printer and resin profiles
+are CC0-1.0 and free for any tool to use.

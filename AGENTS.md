@@ -1240,8 +1240,8 @@ row down the same logarithmic curve (normal x0.77 / x0.67, bottom x0.88 / x0.82;
 The merely estimated 35 µm rows were dropped (18 of them). 35 µm stays where it is more than our
 estimate of nothing: Elegoo Standard Grey (the height Elegoo publishes beside 50, and the anchor
 of the curve) and the SUNLU ABS-Like Black community row for the Saturn 4 Ultra. That SUNLU
-bottle's 30 µm row on the Saturn 4 Ultra uses the researched 2.0 s / 28 s
-(`/workspace/resin-profiles`). Added the same day: Anycubic ABS-Like Pro 2 Black (50 µm from the
+bottle's 30 µm row on the Saturn 4 Ultra uses the researched 2.0 s / 28 s.
+Added the same day: Anycubic ABS-Like Pro 2 Black (50 µm from the
 upper part of Anycubic's range for its own printers, 2.0 to 2.6 s). **Print-verified row (2026-12-02, user):** Anycubic ABS-Like Pro 2 Black on the Saturn 4
 Ultra 12K at 20 µm is `Provenance::Verified`, `tuned_for` that printer: the Lychee community
 profile verbatim (3 x 18.5 s bottom, 6 transition, 1.8 s, waits 1/0 s, bottom 3/0 s), which the
