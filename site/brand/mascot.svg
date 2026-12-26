@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 532 600" role="img" aria-label="A small red oni with two ringed horns and a grin, holding a studded club">
+  <defs>
+    <clipPath id="skirt"><path d="M126 432 Q220 456 314 432 L322 492 L300 478 L276 498 L250 482 L220 502 L190 482 L164 498 L140 478 L118 492Z"/></clipPath>
+    <clipPath id="hl"><path d="M112 178 Q74 104 100 22 Q132 92 176 146Z"/></clipPath>
+    <clipPath id="hr"><path d="M328 178 Q366 104 340 22 Q308 92 264 146Z"/></clipPath>
+  </defs>
+  <g stroke="#2a0f0c" stroke-width="9" stroke-linejoin="round" stroke-linecap="round">
+    <!-- club -->
+    <g transform="translate(70 0)"><path fill="#3d6f94" d="M388 566 L382 330 L366 196 Q366 160 401 160 Q436 160 436 196 L420 330 L414 566Z"/>
+    <rect x="374" y="550" width="54" height="34" rx="15" fill="#3d6f94"/></g>
+    <!-- legs -->
+    <path fill="#e23d28" d="M142 470 L134 548 Q96 552 96 578 Q96 588 110 588 L196 588 Q206 588 206 576 L210 480Z"/>
+    <path fill="#e23d28" d="M298 470 L306 548 Q344 552 344 578 Q344 588 330 588 L244 588 Q234 588 234 576 L230 480Z"/>
+    <!-- arms -->
+    <path fill="#e23d28" d="M148 362 Q50 364 42 412 Q46 450 128 468 L134 432 Q90 424 86 412 Q94 400 146 402Z"/>
+    <path fill="#e23d28" d="M292 366 Q352 374 446 392 L442 436 Q352 438 286 414Z"/>
+    <!-- body -->
+    <path fill="#e23d28" d="M140 350 Q118 400 126 452 Q220 476 314 452 Q322 400 300 350Z"/>
+    <!-- tiger skin -->
+    <path fill="#f6b13c" d="M126 432 Q220 456 314 432 L322 492 L300 478 L276 498 L250 482 L220 502 L190 482 L164 498 L140 478 L118 492Z"/>
+  </g>
+  <g clip-path="url(#skirt)" fill="none" stroke="#2a0f0c" stroke-width="8" stroke-linecap="round">
+    <path d="M112 456 L150 460 M186 458 L252 462 M288 460 L330 454 M130 476 L168 476 M206 480 L238 480 M272 478 L312 472"/>
+  </g>
+  <path d="M212 418 q8 8 16 0" fill="none" stroke="#2a0f0c" stroke-width="7" stroke-linecap="round"/>
+  <g stroke="#2a0f0c" stroke-width="9" stroke-linejoin="round" stroke-linecap="round">
+    <!-- hand on the club -->
+    <g transform="translate(70 0)"><path fill="#e23d28" d="M372 386 Q360 412 374 440 L422 440 Q438 412 424 386Z"/>
+    <path fill="none" stroke-width="7" d="M392 404 h30 M392 422 h30"/></g>
+    <!-- ears -->
+    <path fill="#e23d28" d="M58 270 Q26 240 6 188 Q52 200 76 226Z"/>
+    <path fill="#e23d28" d="M382 270 Q414 240 434 188 Q388 200 364 226Z"/>
+    <!-- hair behind the face -->
+    <path fill="#2f3b52" d="M66 262 Q34 236 58 208 Q42 172 82 158 Q88 122 128 128 Q150 98 184 112 Q220 88 256 112 Q290 98 312 128 Q352 122 358 158 Q398 172 382 208 Q406 236 374 262Z"/>
+    <!-- horns -->
+    <path fill="#fff3da" d="M112 178 Q74 104 100 22 Q132 92 176 146Z"/>
+    <path fill="#fff3da" d="M328 178 Q366 104 340 22 Q308 92 264 146Z"/>
+    <!-- head -->
+    <path fill="#e23d28" d="M220 168 Q246 196 282 176 Q306 204 344 194 Q376 232 372 280 Q366 366 220 366 Q74 366 68 280 Q64 232 96 194 Q134 204 158 176 Q194 196 220 168Z"/>
+  </g>
+  <!-- horn rings -->
+  <g fill="#f6a52a">
+    <g clip-path="url(#hl)"><path d="M60 62h140v14H60z M60 90h140v14H60z M60 118h140v14H60z"/></g>
+    <g clip-path="url(#hr)"><path d="M240 62h140v14H240z M240 90h140v14H240z M240 118h140v14H240z"/></g>
+  </g>
+  <g fill="none" stroke="#2a0f0c" stroke-width="9" stroke-linejoin="round">
+    <path d="M100 176 Q76 100 100 22 Q132 92 172 142"/><path d="M340 176 Q364 100 340 22 Q308 92 268 142"/>
+  </g>
+  <!-- cheeks -->
+  <g fill="#ff7a59"><ellipse cx="106" cy="296" rx="22" ry="13"/><ellipse cx="334" cy="296" rx="22" ry="13"/></g>
+  <!-- eyes -->
+  <g stroke="#2a0f0c" stroke-width="8"><ellipse cx="158" cy="260" rx="31" ry="33" fill="#fff8ea"/><ellipse cx="282" cy="260" rx="31" ry="33" fill="#fff8ea"/></g>
+  <g fill="#2a0f0c"><circle cx="165" cy="264" r="15"/><circle cx="275" cy="264" r="15"/></g>
+  <g fill="#fff8ea"><circle cx="171" cy="258" r="5"/><circle cx="281" cy="258" r="5"/></g>
+  <!-- brows -->
+  <g fill="none" stroke="#2f3b52" stroke-width="20" stroke-linecap="round"><path d="M118 214 Q152 212 192 238"/><path d="M322 214 Q288 212 248 238"/></g>
+  <!-- nose, grin, fangs -->
+  <path d="M202 284 Q220 270 238 284 Q240 300 220 300 Q200 300 202 284Z" fill="#ff7a59" stroke="#2a0f0c" stroke-width="7"/>
+  <path d="M128 306 Q220 346 312 306 Q296 350 220 350 Q144 350 128 306Z" fill="#2a0f0c" stroke="#2a0f0c" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M168 348 L176 306 L192 350Z M272 348 L264 306 L248 350Z" fill="#fff8ea" stroke="#2a0f0c" stroke-width="5" stroke-linejoin="round"/>
+  <!-- studs -->
+  <g fill="#8fc3e6" stroke="#2a0f0c" stroke-width="5" transform="translate(70 0)"><circle cx="386" cy="198" r="8"/><circle cx="416" cy="198" r="8"/><circle cx="401" cy="228" r="8"/><circle cx="388" cy="258" r="8"/><circle cx="414" cy="258" r="8"/><circle cx="401" cy="288" r="8"/><circle cx="391" cy="318" r="7"/><circle cx="411" cy="318" r="7"/></g>
+</svg>

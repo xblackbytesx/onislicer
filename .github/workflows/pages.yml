@@ -1,0 +1,46 @@
+name: Website
+
+on:
+  push:
+    branches: [master]
+    paths: ["site/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, and never stop one halfway.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Publish site/
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: pages
+        uses: actions/configure-pages@v6
+      # The address comes from the repository's Pages settings, so the domain is written down in
+      # one place only.
+      - name: Put the page together
+        env:
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          rm -r site/tools site/README.md
+          sed -i "s|SITE_URL|${SITE_URL%/}|g" site/index.html
+          if grep -n SITE_URL site/index.html; then exit 1; fi
+          test -n "$SITE_URL"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

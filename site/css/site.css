@@ -1,0 +1,250 @@
+/* What only this page has: the oni, the layers, and the places the screenshots go. */
+@layer page {
+  /* The amber lid, cut into layers where it meets the dark. The same cut as in the logo. */
+  .hero {
+    --edge: clamp(3.5rem, 9vw, 7rem);
+    padding-block: 0;
+    overflow-x: clip;
+  }
+  .hero-body {
+    display: grid;
+    align-items: end;
+    gap: var(--space-4);
+    padding-block-start: var(--space-4);
+
+    & .prose {
+      padding-block-end: var(--space-3);
+    }
+    & h1 {
+      max-inline-size: 12ch;
+    }
+  }
+  .hero-oni {
+    justify-self: center;
+    inline-size: min(68%, 17rem);
+    /* Its feet on the first cut. */
+    margin-block-end: calc(-0.24 * var(--edge) - 2.2%);
+  }
+  @container band (inline-size > 44rem) {
+    .hero-body {
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+
+      & .prose {
+        padding-block: var(--space-4) var(--space-5);
+      }
+    }
+    .hero-oni {
+      inline-size: min(100%, 27rem);
+    }
+  }
+  .top {
+    padding-block: var(--space-3) 0;
+  }
+  .sliced-edge {
+    --cut: var(--brand-ink);
+    block-size: var(--edge);
+    margin-inline: calc(-1 * var(--gutter));
+    background: linear-gradient(
+      transparent 0 24%,
+      var(--cut) 0 29%,
+      transparent 0 45%,
+      var(--cut) 0 53%,
+      transparent 0 66%,
+      var(--cut) 0 77%,
+      transparent 0 86%,
+      var(--cut) 0
+    );
+  }
+
+  /* The app itself. On a phone the picture shows the middle of the window, large enough to see. */
+  .app-window {
+    padding-block-start: var(--space-4);
+
+    & img {
+      aspect-ratio: 1;
+      object-fit: cover;
+      object-position: 57% 50%;
+    }
+    @container band (inline-size > 44rem) {
+      & img {
+        aspect-ratio: 8 / 5;
+      }
+    }
+  }
+
+  /* Climbing through the print. Both films hold 24 frames, one above the other, and scrolling
+     moves them a frame at a time. Without scroll-driven animations, or with less motion asked
+     for, they stand still at one good frame. */
+  .climb {
+    --frames: 24;
+    --rest: 10;
+    --last: 22; /* The very top is thinner than a pixel: an empty layer. */
+  }
+  .climb-stage {
+    display: grid;
+    gap: var(--space-4);
+    align-content: center;
+  }
+  .films {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
+  .film {
+    aspect-ratio: 1;
+    min-block-size: 0; /* Or the film would stretch its own frame. */
+    overflow: clip;
+    border-radius: var(--radius);
+    border: var(--line) solid var(--rule);
+
+    & img {
+      inline-size: 100%;
+      translate: 0 calc(-100% * var(--rest) / var(--frames));
+    }
+  }
+  .films figcaption {
+    margin-block-start: var(--space-2);
+    font-size: var(--size-small);
+    color: var(--text-soft);
+  }
+  @container band (inline-size > 60rem) {
+    .climb-stage {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+      align-items: center;
+    }
+  }
+  @supports (animation-timeline: view()) {
+    @media (prefers-reduced-motion: no-preference) {
+      .climb {
+        view-timeline: --climb block;
+        padding-block: 0;
+        block-size: 320vh;
+        block-size: 320lvh;
+
+        & .band-inner {
+          position: sticky;
+          inset-block-start: 0;
+        }
+        & .climb-stage {
+          min-block-size: 100vh;
+          min-block-size: 100svh;
+          padding-block: var(--space-4);
+        }
+        & .film img {
+          animation: climb steps(calc(var(--last) + 1), jump-none) both;
+          animation-timeline: --climb;
+          animation-range: contain 0% contain 96%;
+        }
+      }
+    }
+  }
+  @keyframes climb {
+    from {
+      translate: 0 0;
+    }
+    to {
+      translate: 0 calc(-100% * var(--last) / var(--frames));
+    }
+  }
+
+  /* The steps of a job, in order. Text and picture side by side once there is room for both. */
+  .steps {
+    display: grid;
+    gap: var(--space-5);
+    margin-block-start: var(--space-4);
+    counter-reset: step;
+  }
+  .step {
+    display: grid;
+    gap: var(--space-3) var(--space-4);
+    align-items: center;
+    counter-increment: step;
+
+    & h3::before {
+      content: counter(step) ". " / "";
+      color: var(--accent);
+    }
+    & .prose {
+      max-inline-size: 32rem;
+    }
+    & img {
+      aspect-ratio: 4 / 3;
+      object-fit: cover;
+    }
+  }
+  @container band (inline-size > 48rem) {
+    .step {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+
+      &:nth-child(even) {
+        grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+
+        & .shot {
+          order: -1;
+        }
+      }
+    }
+  }
+
+  .also {
+    margin-block-start: var(--space-5);
+    gap: var(--space-3) var(--space-4);
+
+    & h3 {
+      margin-block-end: var(--space-1);
+    }
+    & li {
+      border-block-start: var(--line) solid var(--rule);
+      padding-block-start: var(--space-3);
+      color: var(--text-soft);
+    }
+    & h3 {
+      color: var(--text);
+    }
+  }
+
+  .story {
+    display: grid;
+    gap: var(--space-4);
+    align-items: center;
+
+    & img {
+      inline-size: min(70%, 16rem);
+      justify-self: center;
+    }
+    @container band (inline-size > 44rem) {
+      & {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+      }
+      & img {
+        inline-size: min(100%, 22rem);
+      }
+    }
+  }
+
+  .downloads {
+    --min: 15rem;
+    margin-block: var(--space-4);
+
+    & li {
+      display: grid;
+      align-content: start;
+      gap: var(--space-2);
+      padding: var(--space-3);
+      background: var(--surface-raised);
+      border-radius: var(--radius);
+    }
+  }
+
+  .questions {
+    max-inline-size: 52rem;
+
+    & h2 {
+      margin-block-end: var(--space-4);
+    }
+  }
+
+  .home-greeting {
+    font: 400 var(--size-h3) / 1.3 var(--font-display);
+  }
+}

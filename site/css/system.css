@@ -1,0 +1,358 @@
+/*
+  The system: base styles and components, the same for every project. No colors or fonts by name
+  here; they come from tokens.css. Mobile first. Things size themselves from their content and
+  their container: flex-wrap and auto-fit first, a container query where that is not enough, and no
+  media queries on width.
+*/
+@layer reset, tokens, base, components, page;
+
+@font-face {
+  font-family: "Dela Gothic One";
+  src: url("../fonts/dela.woff2") format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: "M PLUS 2";
+  src: url("../fonts/mplus2.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@layer reset {
+  *,
+  ::before,
+  ::after {
+    box-sizing: border-box;
+  }
+  * {
+    margin: 0;
+  }
+  img,
+  svg {
+    display: block;
+    max-inline-size: 100%;
+    block-size: auto;
+  }
+  ul[role="list"],
+  ol[role="list"] {
+    padding: 0;
+    list-style: none;
+  }
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: none;
+    text-size-adjust: none;
+    scroll-padding-block-start: var(--space-4);
+    /* Lets <details> open to its own height, where the browser can. */
+    interpolate-size: allow-keywords;
+  }
+  body {
+    font: 400 var(--size-body) / 1.65 var(--font-text);
+    background: var(--surface);
+    color: var(--text);
+    overflow-wrap: break-word;
+  }
+  [data-surface] {
+    background: var(--surface);
+    color: var(--text);
+  }
+  h1,
+  h2 {
+    font-family: var(--font-display);
+    font-weight: 400;
+    line-height: 1.12;
+    text-wrap: balance;
+  }
+  h1 {
+    font-size: var(--size-h1);
+    letter-spacing: -0.02em;
+  }
+  h2 {
+    font-size: var(--size-h2);
+    letter-spacing: -0.01em;
+  }
+  h3 {
+    font-size: var(--size-h3);
+    font-weight: 700;
+    line-height: 1.3;
+    text-wrap: balance;
+  }
+  p,
+  dd {
+    max-inline-size: var(--measure);
+    text-wrap: pretty;
+  }
+  a {
+    color: inherit;
+    text-decoration-color: var(--accent);
+    text-decoration-thickness: 0.12em;
+    text-underline-offset: 0.2em;
+
+    &:hover {
+      text-decoration-thickness: 0.2em;
+    }
+  }
+  :focus-visible {
+    outline: var(--focus) solid var(--accent);
+    outline-offset: 3px;
+    border-radius: 2px;
+  }
+  :lang(ja) {
+    font-style: normal; /* Japanese has no italics. */
+  }
+  code {
+    font: 0.9em / 1.5 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+  }
+  ::selection {
+    background: var(--action);
+    color: var(--on-action);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
+  }
+}
+
+@layer components {
+  /* A band across the page. Its content sits in a centered column and can ask how wide that is. */
+  .band {
+    padding: var(--space-5) var(--gutter);
+  }
+  .band-inner {
+    container: band / inline-size;
+    max-inline-size: var(--page);
+    margin-inline: auto;
+  }
+
+  /* Text that belongs together. */
+  .prose > * + * {
+    margin-block-start: var(--space-3);
+  }
+  .prose > h2 + * {
+    margin-block-start: var(--space-4);
+  }
+  .lead {
+    font-size: var(--size-lead);
+    line-height: 1.5;
+    max-inline-size: 46ch;
+  }
+  .note {
+    font-size: var(--size-small);
+    color: var(--text-soft);
+  }
+
+  .skip {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: var(--gutter);
+    z-index: 2;
+    padding: var(--space-2) var(--space-3);
+    background: var(--action);
+    color: var(--on-action);
+    translate: 0 -120%;
+
+    &:focus {
+      translate: 0 0;
+    }
+  }
+
+  /* Name on one side, links on the other; the links go below when they do not fit. */
+  .site-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-1) var(--space-4);
+  }
+  .site-name {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font: 400 1.25rem / 1 var(--font-display);
+    text-decoration: none;
+
+    & svg {
+      inline-size: 2.75rem;
+    }
+  }
+  .link-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 clamp(0.25rem, 2vw, var(--space-3));
+    font-size: 1rem;
+    margin-inline-start: -0.25rem;
+
+    & a {
+      display: block;
+      padding: 0.6rem 0.25rem;
+      text-decoration-color: transparent;
+
+      &:hover {
+        text-decoration-color: currentColor;
+      }
+    }
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 3rem;
+    padding: 0.7rem 1.4rem;
+    border: 2px solid var(--action);
+    border-radius: var(--radius-small);
+    background: var(--action);
+    color: var(--on-action);
+    font-weight: 700;
+    line-height: 1.2;
+    text-decoration: none;
+    transition: translate var(--quick);
+
+    &:hover {
+      translate: 0 -2px;
+    }
+    &:active {
+      translate: 0 0;
+    }
+  }
+  .button-quiet {
+    background: transparent;
+    color: var(--text);
+  }
+
+  /* As many columns as fit; --min is the narrowest a column may be. */
+  .columns {
+    --min: 17rem;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--min)), 1fr));
+    gap: var(--space-4);
+  }
+
+  /* A picture with what it shows. */
+  .shot {
+    & img {
+      inline-size: 100%;
+      border: var(--line) solid var(--rule);
+      border-radius: var(--radius);
+      background: var(--surface-raised);
+    }
+    & figcaption {
+      margin-block-start: var(--space-2);
+      font-size: var(--size-small);
+      color: var(--text-soft);
+    }
+  }
+
+  /* A table that keeps its meaning on a phone: rows become short blocks. */
+  .facts {
+    inline-size: 100%;
+    border-collapse: collapse;
+    text-align: start;
+
+    & caption {
+      text-align: start;
+      font-weight: 700;
+      font-size: var(--size-h3);
+      margin-block-end: var(--space-2);
+    }
+    & th,
+    & td {
+      text-align: start;
+      vertical-align: baseline;
+    }
+    & thead {
+      position: absolute;
+      clip-path: inset(50%);
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      white-space: nowrap;
+    }
+    & tbody tr {
+      display: grid;
+      padding-block: var(--space-2);
+      border-block-start: var(--line) solid var(--rule);
+    }
+    @container (inline-size > 38rem) {
+      & thead {
+        position: static;
+        clip-path: none;
+        display: table-header-group;
+        color: var(--text-soft);
+        font-size: var(--size-small);
+      }
+      & tbody tr {
+        display: table-row;
+      }
+      & th,
+      & td {
+        padding: var(--space-2) var(--space-3) var(--space-2) 0;
+      }
+    }
+  }
+
+  /* Questions that open in place. The same name on each keeps one open at a time. */
+  .question {
+    border-block-start: var(--line) solid var(--rule);
+
+    &:last-of-type {
+      border-block-end: var(--line) solid var(--rule);
+    }
+    & summary {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: var(--space-3);
+      padding-block: var(--space-3);
+      cursor: pointer;
+      list-style: none;
+
+      &::-webkit-details-marker {
+        display: none;
+      }
+      &::after {
+        content: "+" / "";
+        color: var(--accent);
+        font: 400 1.6rem / 0.8 var(--font-text);
+      }
+    }
+    &[open] summary::after {
+      content: "\2013" / "";
+    }
+    & h3 {
+      display: inline;
+      font-size: var(--size-lead);
+    }
+    & .prose {
+      padding-block-end: var(--space-4);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      &::details-content {
+        block-size: 0;
+        overflow: clip;
+        transition:
+          block-size 220ms,
+          content-visibility 220ms allow-discrete;
+      }
+      &[open]::details-content {
+        block-size: auto;
+      }
+    }
+  }
+
+  .site-footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: end;
+    gap: var(--space-4);
+  }
+}

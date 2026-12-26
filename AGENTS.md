@@ -1768,6 +1768,7 @@ The host needs **only Docker** — no local Rust. Everything runs in the builder
 - `make app` — build the native GUI for this host.
 - `make package-linux` — the Linux release downloads, see "Releases".
 - `make test` / `make clippy` / `make fmt` / `make clean`.
+- `make site` / `make site-pictures` — the website, locally, and its pictures (see "The website").
 - `make screenshots` — the README pictures (`docs/screenshots/*.png`, 2026-12-02, user). Ignored
   tests in `crates/oni-gui/src/app/shots.rs` drive the real `oni-gui` app through
   `egui_kittest` at a fixed size, job, camera and order of steps, wait for all background work,
@@ -1949,6 +1950,28 @@ its constraints are not obvious:
 - **CTB exposure tables carry the transition ramp** (plain CTB v2 has no header field for it; the
   encrypted container has per-layer settings on and `TransitionLayerCount = 0`, so the table is the
   only ramp either board sees).
+
+## The website (`site/`, 2026-12-26)
+
+Plain HTML and CSS, published to GitHub Pages by `.github/workflows/pages.yml`; `site/README.md`
+has the layout and the domain setup. Decided with the owner:
+
+- **No JavaScript, no build step, nothing from another host.** Fonts are subset and served from
+  `site/fonts`. Questions are `<details name>`, the climb through the layers is a CSS scroll-driven
+  animation that stands still where that is not supported or less motion is asked for.
+- **A design system other projects can reuse.** `tokens.css` holds the brand and what its colors are
+  for, per surface (`data-surface`); `system.css` holds components and names no color or font;
+  `site.css` is only this page. `design.html` shows it all. Mobile first, intrinsic sizes, container
+  queries instead of width media queries.
+- **Humble words.** What the app does today, what is unconfirmed, and other open source tools by name.
+- **The mascot is an oni**, because it was in the name. `brand/mascot.svg` is the drawing,
+  `site/tools/oni.py` the same character as a printable mesh, `brand/mark.svg` the logo: an oni mask
+  cut into layers. The model is red in the drawing and the supports are blue in the app, after the
+  story of the red oni and his blue friend.
+- **Pictures come from the app**, of our own model: `make site-pictures` runs the ignored
+  `site_pictures` test (`shots.rs`). A red model in them means the app found the mesh broken.
+- The domain is written down only in the repository's Pages settings; the workflow fills it in.
+- When there is documentation, add its link to the `nav` in `index.html` (a comment marks the place).
 
 ## Inspecting `.goo` files (2026-10-16)
 

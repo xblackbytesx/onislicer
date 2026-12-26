@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="OniSlicer">
+  <defs>
+    <mask id="s" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <path fill="#fff" d="M0 0h256v156H0z M0 164h256v18H0z M0 192h256v14H0z M0 218h256v20H0z"/>
+    </mask>
+  </defs>
+  <g mask="url(#s)">
+    <path fill="#f2a62e" d="M54 112 Q14 66 42 8 Q62 58 112 84Z M202 112 Q242 66 214 8 Q194 58 144 84Z"/>
+    <path fill="#e23d28" d="M128 78 Q216 78 222 150 Q222 236 128 236 Q34 236 34 150 Q40 78 128 78Z"/>
+    <path fill="#fff3da" d="M62 122 L116 146 Q108 166 88 164 Q66 160 62 122Z M194 122 L140 146 Q148 166 168 164 Q190 160 194 122Z"/>
+    <path fill="#fff3da" d="M78 210 L88 176 L102 210Z M178 210 L168 176 L154 210Z"/>
+  </g>
+</svg>

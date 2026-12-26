@@ -12,6 +12,8 @@
 #   make icons     regenerate the app icons (png/ico/icns) after changing the artwork
 #   make test      run the test suite inside the builder
 #   make screenshots  render the README pictures into docs/screenshots (software GPU, reproducible)
+#   make site      look at the website on http://localhost:8000
+#   make site-pictures  render the website's pictures into site/img, from our own mascot
 #   make compare OURS=a.goo REF=b.goo [REPORT=page.html]  pixel-compare two slices into an HTML page
 #   make clippy    lint
 #   make fmt       format
@@ -36,7 +38,7 @@ RUN = $(DOCKER) run --rm $(TTY) \
 
 WASM_CRATES = -p oni-types -p oni-geo -p oni-slice -p oni-support -p oni-hollow -p oni-scene -p oni-profiles -p oni-formats -p oni-core
 
-.PHONY: image build build-linux build-windows build-wasm app package-linux install-desktop uninstall-desktop bundle-macos icons test test-goo screenshots compare clippy fmt fmt-check clean clean-cache dist-dirs
+.PHONY: image build build-linux build-windows build-wasm app package-linux install-desktop uninstall-desktop bundle-macos icons test test-goo screenshots site site-pictures compare clippy fmt fmt-check clean clean-cache dist-dirs
 
 image:
 	$(DOCKER) build -t $(IMAGE) -f docker/builder.Dockerfile .
@@ -131,6 +133,30 @@ screenshots:
 		[ -n "$$icd" ] || { echo "No lavapipe in the builder image: run make image first."; exit 1; }; \
 		VK_ICD_FILENAMES=$$icd cargo test --release -p oni-gui readme_screenshots -- --ignored --nocapture && \
 		chown -R $$HOST_UID:$$HOST_GID docs/screenshots Cargo.lock'
+
+# The website (site/, published by .github/workflows/pages.yml) is plain files: nothing to build.
+SITE_PORT    ?= 8000
+PYTHON_IMAGE ?= python:3.13-slim
+PYTHON = $(DOCKER) run --rm $(TTY) -v "$(PWD_DIR)":/src -w /src $(PYTHON_IMAGE)
+site:
+	@echo "==> http://localhost:$(SITE_PORT)"
+	@$(DOCKER) run --rm $(TTY) --init -v "$(PWD_DIR)/site":/site:ro -p 127.0.0.1:$(SITE_PORT):8000 \
+		$(PYTHON_IMAGE) python3 -m http.server --directory /site
+
+# Its pictures, in three steps: sculpt the mascot, let the real app slice and photograph it (as
+# `screenshots` does), then crop and compress.
+site-pictures:
+	@mkdir -p site/build
+	$(PYTHON) sh -c 'pip install -q --root-user-action=ignore -r site/tools/requirements.txt && \
+		python3 site/tools/oni.py site/build/oni.stl'
+	$(RUN) sh -c 'icd=$$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -n1); \
+		[ -n "$$icd" ] || { echo "No lavapipe in the builder image: run make image first."; exit 1; }; \
+		VK_ICD_FILENAMES=$$icd ONI_SHOTS_OUT=/src/site/build/shots \
+			cargo test --release -p oni-gui site_pictures -- --ignored --nocapture && \
+		chown -R $$HOST_UID:$$HOST_GID site/build Cargo.lock'
+	$(PYTHON) sh -c 'pip install -q --root-user-action=ignore -r site/tools/requirements.txt && \
+		python3 site/tools/pictures.py site/build/shots site/img && \
+		chown -R $(shell id -u):$(shell id -g) site/build site/img'
 
 # Compare our slice with another slicer's of the same plate and write an HTML page (verdicts,
 # score, pictures). Both files must sit inside the repo (it is all the container sees), e.g. the

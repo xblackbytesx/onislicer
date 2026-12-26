@@ -40,6 +40,10 @@ target/
 # ---- Web frontend (Phase 3) ----
 node_modules/
 
+# ---- Website ----
+# The sculpted mascot and the raw screenshots; the finished pictures in site/img are committed.
+/site/build/
+
 # ---- Editors & tooling ----
 /.idea/
 /.vscode/

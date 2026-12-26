@@ -1,0 +1,84 @@
+/*
+  Tokens: everything that makes a site look like this project and not another.
+
+  To market another project, copy css/ and change this file. Part 1 is the brand. Part 2 says what
+  the brand's colors are used for, once per surface. Part 3 is the rhythm, which can usually stay.
+  Components (system.css) only read parts 2 and 3, never part 1.
+*/
+@layer tokens {
+  :root {
+    /* 1. Brand ------------------------------------------------------------------------- */
+    --brand-ink: #0f1116;
+    --brand-ink-raised: #1a1d24;
+    --brand-lid: #f2a62e; /* The amber cover of a resin printer. The app's accent too. */
+    --brand-red: #e23d28; /* The oni. */
+    --brand-steel: #7fb6dc; /* The supports. */
+    --brand-paper: #fff3da; /* Horns, eyes and teeth. */
+
+    --font-display: "Dela Gothic One", "Arial Black", system-ui, sans-serif;
+    --font-text: "M PLUS 2", system-ui, sans-serif;
+
+    /* 3. Rhythm ------------------------------------------------------------------------ */
+    /* Sizes grow with the window but keep a rem part, so zoom and a larger base font work. */
+    --size-small: 0.9rem;
+    --size-body: clamp(1.05rem, 1rem + 0.2vw, 1.18rem);
+    --size-lead: clamp(1.15rem, 1.05rem + 0.55vw, 1.45rem);
+    --size-h3: clamp(1.2rem, 1.1rem + 0.45vw, 1.5rem);
+    --size-h2: clamp(1.75rem, 1.35rem + 1.9vw, 3.1rem);
+    --size-h1: clamp(2.3rem, 1.5rem + 4vw, 5rem);
+
+    --space-1: 0.375rem;
+    --space-2: 0.75rem;
+    --space-3: 1.25rem;
+    --space-4: clamp(1.5rem, 1.2rem + 1.4vw, 2.5rem);
+    --space-5: clamp(3.5rem, 2.5rem + 5vw, 7rem);
+    --gutter: clamp(1.1rem, 0.6rem + 2.4vw, 3rem);
+
+    --measure: 62ch;
+    --page: 76rem;
+    --radius: 0.75rem;
+    --radius-small: 0.4rem;
+    --line: 1px;
+    --focus: 3px;
+    --quick: 160ms;
+  }
+
+  /* 2. Surfaces -------------------------------------------------------------------------- */
+  /* Put data-surface on any element: everything inside takes its colors from it. */
+  :root,
+  [data-surface="ink"] {
+    color-scheme: dark;
+    --surface: var(--brand-ink);
+    --surface-raised: var(--brand-ink-raised);
+    --text: #f1ede4;
+    --text-soft: #b9b7b2;
+    --rule: #343842;
+    --accent: var(--brand-lid);
+    --action: var(--brand-lid);
+    --on-action: #1c1406;
+  }
+
+  [data-surface="lid"] {
+    color-scheme: light;
+    --surface: var(--brand-lid);
+    --surface-raised: #f9bf5c;
+    --text: #1c1406;
+    --text-soft: #3d2b0b;
+    --rule: #a86d10;
+    --accent: #1c1406;
+    --action: #1c1406;
+    --on-action: var(--brand-paper);
+  }
+
+  [data-surface="paper"] {
+    color-scheme: light;
+    --surface: var(--brand-paper);
+    --surface-raised: #fffaf0;
+    --text: #1f1a14;
+    --text-soft: #574c3e;
+    --rule: #d9c7a3;
+    --accent: #b42a18;
+    --action: #1f1a14;
+    --on-action: var(--brand-paper);
+  }
+}

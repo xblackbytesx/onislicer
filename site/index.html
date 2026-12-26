@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>OniSlicer, an open source slicer for resin 3D printers</title>
+    <meta name="description" content="Prepare 3D models for resin printing: orient, hollow, support, check and slice. Free software for Linux, Windows and macOS. No account and no cloud.">
+    <meta name="theme-color" content="#f2a62e">
+    <!-- The deploy workflow fills in the address of the site for SITE_URL. -->
+    <link rel="canonical" href="SITE_URL/">
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="SITE_URL/">
+    <meta property="og:title" content="OniSlicer">
+    <meta property="og:description" content="An open source slicer for resin 3D printers.">
+    <meta property="og:image" content="SITE_URL/img/social.png">
+    <meta property="og:image:alt" content="The OniSlicer mascot, a small red oni with a studded club, beside the name OniSlicer">
+    <meta name="twitter:card" content="summary_large_image">
+    <link rel="icon" href="brand/mark.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="img/touch-icon.png">
+    <link rel="preload" href="fonts/dela.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="css/system.css">
+    <link rel="stylesheet" href="css/tokens.css">
+    <link rel="stylesheet" href="css/site.css">
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to the content</a>
+
+    <header class="band top" data-surface="lid">
+      <div class="band-inner site-header">
+        <a class="site-name" href="./"><svg viewBox="0 0 256 256" width="256" height="256" aria-hidden="true"><defs><mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256"><path fill="#fff" d="M0 0h256v156H0z M0 164h256v18H0z M0 192h256v14H0z M0 218h256v20H0z"/></mask></defs><g mask="url(#cut)"><path fill="currentColor" d="M54 112 Q14 66 42 8 Q62 58 112 84Z M202 112 Q242 66 214 8 Q194 58 144 84Z"/><path fill="#e23d28" d="M128 78 Q216 78 222 150 Q222 236 128 236 Q34 236 34 150 Q40 78 128 78Z"/><path fill="#fff3da" d="M62 122 L116 146 Q108 166 88 164 Q66 160 62 122Z M194 122 L140 146 Q148 166 168 164 Q190 160 194 122Z"/><path fill="#fff3da" d="M78 210 L88 176 L102 210Z M178 210 L168 176 L154 210Z"/></g></svg>OniSlicer</a>
+        <nav aria-label="Main">
+          <ul class="link-row" role="list">
+            <li><a href="#steps">Features</a></li>
+            <li><a href="#printers">Printers</a></li>
+            <li><a href="#questions">Questions</a></li>
+            <!-- <li><a href="docs/">Documentation</a></li> when it is there -->
+            <li><a href="https://github.com/xblackbytesx/onislicer">GitHub</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <div class="band hero" data-surface="lid">
+        <div class="band-inner">
+          <div class="hero-body">
+            <div class="prose">
+              <h1>An open slicer for resin printers</h1>
+              <p class="lead">OniSlicer gets your 3D models ready to print in resin. It is free software, it runs on your own computer, and there is no account to make.</p>
+              <p class="actions">
+                <a class="button" href="#download">Download</a>
+                <a class="button button-quiet" href="https://github.com/xblackbytesx/onislicer">See the source</a>
+              </p>
+              <p class="note">For Linux, Windows and macOS. It is still young, so <a href="#printers">see where it stands</a> first.</p>
+            </div>
+            <img class="hero-oni" src="brand/mascot.svg" width="532" height="600" alt="The OniSlicer mascot: a small red oni with ringed horns, a wide grin and a studded club.">
+          </div>
+        </div>
+        <div class="sliced-edge"></div>
+      </div>
+
+      <div class="band app-window">
+        <figure class="band-inner shot">
+          <picture>
+            <source type="image/avif" srcset="img/app-1000.avif 1000w, img/app-2000.avif 2000w" sizes="(width > 80rem) 76rem, 160vw">
+            <img src="img/app-2000.webp" width="2000" height="1250" fetchpriority="high" alt="The OniSlicer window. The oni leans back on braced blue supports, with the support settings on the left and the list of objects on the right.">
+          </picture>
+          <figcaption>The oni is a real model, so we slice it in OniSlicer. Every screenshot on this page is made that way.</figcaption>
+        </figure>
+      </div>
+
+      <section class="band climb" aria-labelledby="climb-title">
+        <div class="band-inner">
+          <div class="climb-stage">
+            <div class="prose">
+              <h2 id="climb-title">A model goes in, a stack of pictures comes out</h2>
+              <p>A resin printer shows one picture for each layer, and the resin hardens where the picture is lit. Making those pictures well is most of what a slicer does.</p>
+              <p>You can look at every one of them before you print. The layer view uses the same code as the exported file.</p>
+            </div>
+            <div class="films">
+              <figure>
+                <div class="film">
+                  <picture>
+                    <source type="image/avif" srcset="img/climb-model.avif">
+                    <img src="img/climb-model.webp" width="560" height="13440" loading="lazy" alt="The oni in 3D, cut open at one height.">
+                  </picture>
+                </div>
+                <figcaption>The model, cut at one height</figcaption>
+              </figure>
+              <figure>
+                <div class="film">
+                  <picture>
+                    <source type="image/avif" srcset="img/climb-layer.avif">
+                    <img src="img/climb-layer.webp" width="560" height="13440" loading="lazy" alt="The layer at that height: the outline of the oni and its supports, lit on a dark screen.">
+                  </picture>
+                </div>
+                <figcaption>The layer the printer shows there</figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="steps" aria-labelledby="steps-title">
+        <div class="band-inner">
+          <div class="prose">
+            <h2 id="steps-title">From model to printer</h2>
+            <p class="lead">Open an STL or 3MF file and work through it in order, or skip what you don't need.</p>
+          </div>
+          <ol class="steps" role="list">
+            <li class="step">
+              <div class="prose">
+                <h3>Turn it the right way</h3>
+                <p>Auto-orient looks for a position that needs few supports. Mark the side you care about, like a face, and it keeps the supports away from it.</p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source type="image/avif" srcset="img/orient.avif">
+                  <img src="img/orient.webp" width="1040" height="780" loading="lazy" alt="The oni tilted on the build plate by auto-orient, with an arrow that marks its face as the side to keep clean.">
+                </picture>
+              </figure>
+            </li>
+            <li class="step">
+              <div class="prose">
+                <h3>Hollow it out</h3>
+                <p>Save resin with a wall as thick as you choose and a lattice inside to hold it up. Click where you want the drain holes.</p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source type="image/avif" srcset="img/hollow.avif">
+                  <img src="img/hollow.webp" width="1040" height="780" loading="lazy" alt="The hollow oni cut open at the head, with an even wall around a lattice.">
+                </picture>
+              </figure>
+            </li>
+            <li class="step">
+              <div class="prose">
+                <h3>Hold it up</h3>
+                <p>Automatic supports go where the model needs them and find their way around it. Add, change or remove any of them by hand. Your edits stay when you generate the rest again.</p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source type="image/avif" srcset="img/supports.avif">
+                  <img src="img/supports.webp" width="1040" height="780" loading="lazy" alt="A close look at the support tips where they touch the oni.">
+                </picture>
+              </figure>
+            </li>
+            <li class="step">
+              <div class="prose">
+                <h3>Look for trouble</h3>
+                <p>OniSlicer looks for islands, trapped resin and suction cups, and lists what it finds. Then play the print in the simulator and watch it grow, upside down, as it will in your printer.</p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source type="image/avif" srcset="img/simulator.avif">
+                  <img src="img/simulator.webp" width="1040" height="780" loading="lazy" alt="The simulator: the oni hangs upside down from the build plate by its supports, almost finished.">
+                </picture>
+              </figure>
+            </li>
+            <li class="step">
+              <div class="prose">
+                <h3>Export it</h3>
+                <p>See the resin, weight and time a print will take, then save the file for your printer. Many of the included resin settings are estimates, and the app tells you which.</p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source type="image/avif" srcset="img/export.avif">
+                  <img src="img/export.webp" width="1040" height="780" loading="lazy" alt="The export panel with the resin, weight and print time of the oni.">
+                </picture>
+              </figure>
+            </li>
+          </ol>
+          <ul class="columns also" role="list">
+            <li><h3>Four kinds of raft</h3>Solid, grid, lip and web, with a sloped edge for your scraper.</li>
+            <li><h3>Several plates</h3>Keep a whole job in one project, each plate with its own resin.</li>
+            <li><h3>Mesh repair</h3>Closes holes, turns flipped faces and removes loose bits.</li>
+            <li><h3>A command line</h3>Slice without the app, or compare two <code>.goo</code> files from any slicer.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="band" id="printers" data-surface="paper" aria-labelledby="printers-title">
+        <div class="band-inner prose">
+          <h2 id="printers-title">Where it stands</h2>
+          <p class="lead">OniSlicer is young. It can prepare and slice real models, but few people have used it yet.</p>
+          <p>Check your first files in <a href="https://github.com/sn4k3/UVtools">UVtools</a>, and start with something small.</p>
+          <table class="facts">
+            <caption>File formats</caption>
+            <thead>
+              <tr><th scope="col">Format</th><th scope="col">Used by</th><th scope="col">State</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row"><code>.goo</code></th><td>Elegoo</td><td>Compared layer by layer with LycheeSlicer's output for the Saturn 4 Ultra</td></tr>
+              <tr><th scope="row"><code>.ctb</code></th><td>ChiTu based printers, with or without encryption</td><td>Tested in code, not yet confirmed on a printer</td></tr>
+              <tr><th scope="row">NanoDLP</th><td>NanoDLP machines</td><td>Tested in code, not yet confirmed on a printer</td></tr>
+            </tbody>
+          </table>
+          <h3>Printers that come with it</h3>
+          <p>Elegoo Mars 3, 3 Pro, 4 Ultra, 4 Max, 5 and 5 Ultra. Saturn 2, 3 12K, 3 Ultra, 4 12K, 4 Ultra 12K and 4 Ultra 16K. Jupiter. Phrozen Sonic Mini 8K, Mighty 8K and Mega 8K. You can add your own.</p>
+          <p>Did you get a good print from a printer that isn't confirmed yet? <a href="https://github.com/xblackbytesx/onislicer/issues">Please tell us</a>. It is one of the most useful things you can do for the project.</p>
+        </div>
+      </section>
+
+      <section class="band" id="download" data-surface="lid" aria-labelledby="download-title">
+        <div class="band-inner">
+          <div class="prose">
+            <h2 id="download-title">Try it</h2>
+            <p class="lead">All downloads are on one page. This is the file to look for.</p>
+          </div>
+          <ul class="columns downloads" role="list">
+            <li><h3>Linux</h3><p><code>.AppImage</code> for any system, or a <code>.deb</code>, <code>.rpm</code> or Arch package.</p></li>
+            <li><h3>Windows</h3><p><code>-setup.exe</code> for Windows 10 and 11, or a <code>.zip</code> with nothing to install.</p></li>
+            <li><h3>macOS</h3><p><code>.dmg</code> for macOS 11 or newer, on Apple Silicon and Intel.</p></li>
+          </ul>
+          <div class="prose">
+            <p class="actions"><a class="button" href="https://github.com/xblackbytesx/onislicer/releases/latest">Go to the downloads</a></p>
+            <p class="note">Windows and macOS warn you the first time. <a href="#warning">Here is why</a>.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="questions" aria-labelledby="questions-title">
+        <div class="band-inner questions">
+          <h2 id="questions-title">Questions</h2>
+          <details class="question" name="questions">
+            <summary><h3>Why make another slicer?</h3></summary>
+            <div class="prose">
+              <p>Most slicers for resin printers are closed source. Several of them are very good, but you can't see how they work, fix them or be sure they will stay free.</p>
+              <p>We think there should be one that you can. If you are happy with the slicer you have, that's fine too.</p>
+            </div>
+          </details>
+          <details class="question" name="questions">
+            <summary><h3>Is it really free?</h3></summary>
+            <div class="prose">
+              <p>Yes. There is no paid version. The code is under the <a href="https://github.com/xblackbytesx/onislicer/blob/master/LICENSE">GNU AGPL</a>: you may use, study, change and share it, and changed versions that are shared have to stay open as well.</p>
+            </div>
+          </details>
+          <details class="question" name="questions">
+            <summary><h3>Do my models leave my computer?</h3></summary>
+            <div class="prose">
+              <p>No. Everything happens on your own computer, and it works without an internet connection.</p>
+            </div>
+          </details>
+          <details class="question" name="questions">
+            <summary><h3>Can I open my Lychee or ChiTuBox projects?</h3></summary>
+            <div class="prose">
+              <p>No. OniSlicer opens STL and 3MF models and has its own project files. If you can still export the model from your old project, you can start from there.</p>
+            </div>
+          </details>
+          <details class="question" name="questions">
+            <summary><h3>Why do Windows and macOS warn me?</h3></summary>
+            <div class="prose" id="warning">
+              <p>The downloads are not signed with a paid certificate, so your system doesn't know who made them.</p>
+              <p>On Windows, choose <strong>More info</strong>, then <strong>Run anyway</strong>. On macOS, start OniSlicer once and close the warning. Then open <strong>System Settings</strong>, go to <strong>Privacy &amp; Security</strong>, scroll down and choose <strong>Open Anyway</strong>.</p>
+            </div>
+          </details>
+          <details class="question" name="questions">
+            <summary><h3>Are there other open source tools for this?</h3></summary>
+            <div class="prose">
+              <p>Yes, and they are worth a look. <a href="https://github.com/connorslade/mslicer">mslicer</a> is another resin slicer written in Rust. <a href="https://github.com/sn4k3/UVtools">UVtools</a> inspects and repairs sliced files, and OniSlicer owes a lot to what its makers found out about file formats.</p>
+            </div>
+          </details>
+          <details class="question" name="questions">
+            <summary><h3>How can I help?</h3></summary>
+            <div class="prose">
+              <p>Print something and <a href="https://github.com/xblackbytesx/onislicer/issues">tell us how it went</a>. Printer profiles, bug reports and code are welcome too, and the <a href="https://github.com/xblackbytesx/onislicer/blob/master/CONTRIBUTING.md">contributing guide</a> gets you started.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="band" data-surface="paper" aria-labelledby="story-title">
+        <div class="band-inner">
+          <div class="story">
+            <img src="brand/mascot.svg" width="532" height="600" alt="" loading="lazy">
+            <div class="prose">
+              <h2 id="story-title">Why an oni?</h2>
+              <p>Oni are the horned, club-carrying ogres of Japanese folklore. They look fierce, but plenty of stories give them a good heart.</p>
+              <p>In a well-loved children's story, <cite lang="ja">泣いた赤鬼</cite> (The Red Oni Who Cried), a blue oni gives up a lot so that his red friend can be welcomed by the people in the village.</p>
+              <p>Our oni is red. The supports that hold it up, and that you throw away afterwards, are blue.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="band">
+      <div class="band-inner site-footer">
+        <div class="prose">
+          <p class="home-greeting"><span lang="ja">鬼は内</span></p>
+          <p class="note">"Oni, come in." At the Setsubun festival most people chase them out.</p>
+        </div>
+        <nav aria-label="Project">
+          <ul class="link-row" role="list">
+            <li><a href="https://github.com/xblackbytesx/onislicer">Source</a></li>
+            <li><a href="https://github.com/xblackbytesx/onislicer/issues">Report a problem</a></li>
+            <li><a href="https://github.com/xblackbytesx/onislicer/blob/master/LICENSE">License</a></li>
+            <li><a href="https://github.com/xblackbytesx/onislicer/blob/master/TRADEMARKS.md">Name and logo</a></li>
+          </ul>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

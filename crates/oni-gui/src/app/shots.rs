@@ -368,3 +368,116 @@ fn readme_screenshots_dragon() {
     s.app().library.open = true;
     s.shoot("library");
 }
+
+/// The pictures of the website (`make site-pictures`): our own mascot, sculpted by
+/// `site/tools/oni.py`, so nothing on the site depends on someone else's model. Written raw to
+/// `site/build/shots`; `site/tools/pictures.py` crops and compresses them.
+#[test]
+#[ignore = "renders the website's pictures; run through `make site-pictures`"]
+fn site_pictures() {
+    /// Steps of the climb through the layers. `pictures.py` and the site's CSS count them too.
+    const STEPS: usize = 24;
+    let mut s = start();
+    let path = root().join("site/build/oni.stl");
+    let bytes = std::fs::read(&path).expect("run site/tools/oni.py first");
+    let mesh = oni_geo::load_stl_bytes(&bytes).expect("parse the oni");
+    s.job("elegoo/standard-grey", 50);
+    let id = s.add("Oni", Some(mesh));
+
+    // Orient, with the face marked as the side to keep clean.
+    s.act(Act::LayoutTool(LayoutTool::Orient));
+    s.act(Act::Cmd(Command::SetProtectedSide(
+        id,
+        Some(oni_geo::ProtectedSide {
+            dir: -Vec3::Y,
+            reach_deg: oni_geo::ProtectedSide::DEFAULT_REACH_DEG,
+        }),
+    )));
+    s.act(Act::Orient(id));
+    s.view(-60.0, 14.0, 1.1);
+    if s.shoot("site-orient") {
+        return;
+    }
+
+    // Leaning back, so the supports stay off its face.
+    s.turn(id, [-38.0, 0.0, 0.0]);
+    s.app().stage = Stage::Prepare;
+    s.act(Act::PrepareTool(PrepareTool::Supports));
+    s.support(id, Some(RaftStyle::Solid));
+    s.view(-112.0, 8.0, 0.98);
+    if s.shoot("site-supports") {
+        return;
+    }
+
+    // The tips, up close.
+    let plate = s.app().plate();
+    let feet = Vec3::new(plate.x * 0.5, plate.y * 0.5 - 6.0, 12.0);
+    s.camera(feet, -125.0, -2.0, 62.0);
+    if s.shoot("site-tips") {
+        return;
+    }
+
+    // The climb: the same moment in 3D and as the picture the printer shows.
+    let height = s.app().plate_height_mm;
+    let cut = |i: usize| height * (i as f32 + 1.0) / STEPS as f32 - 0.03;
+    s.view(-112.0, 18.0, 0.92);
+    for i in 0..STEPS {
+        s.app().clip_mm = Some(cut(i));
+        s.shoot(&format!("climb-model-{i:02}"));
+    }
+    s.app().view2d = true;
+    {
+        let app = s.app();
+        let plate = app.plate();
+        app.layers.fit = false;
+        app.layers.center_mm = glam::Vec2::new(plate.x * 0.5, plate.y * 0.5);
+        app.layers.mm_per_pt = 0.07;
+    }
+    for i in 0..STEPS {
+        s.app().clip_mm = Some(cut(i));
+        s.shoot(&format!("climb-layer-{i:02}"));
+    }
+    s.app().view2d = false;
+    s.app().clip_mm = None;
+
+    // The simulator: hanging from the plate, nearly done.
+    s.act(Act::Simulate);
+    if let Some(sim) = s.app().sim.as_mut() {
+        sim.playing = false;
+        sim.t = sim.total() * 0.97;
+    }
+    let plate = s.app().plate();
+    let middle = Vec3::new(plate.x * 0.5, plate.y * 0.5, height * 0.42);
+    s.camera(middle, 112.0, -6.0, height * 2.2);
+    if s.shoot("site-simulator") {
+        return;
+    }
+    s.act(Act::StopSimulation);
+
+    // Hollow, cut open through the head.
+    s.act(Act::PrepareTool(PrepareTool::Hollow));
+    s.app().acts.extend([
+        Act::Cmd(Command::SetHollow(id, Some(1.6))),
+        Act::Cmd(Command::SetInfill(id, Some(oni_geo::Infill::default()))),
+    ]);
+    s.settle();
+    // Drain what is trapped, as the Fix button in the list does.
+    for _ in 0..4 {
+        let trap = |i: &Issue| matches!(i.kind, IssueKind::Trap { .. });
+        match s.app().issues().iter().position(trap) {
+            Some(i) => s.act(Act::FixIssue(i)),
+            None => break,
+        }
+    }
+    s.app().clip_mm = Some(height * 0.66);
+    s.view(-112.0, 38.0, 0.8);
+    if s.shoot("site-hollow") {
+        return;
+    }
+    s.app().clip_mm = None;
+
+    // Export: estimate, format, checks.
+    s.app().stage = Stage::Export;
+    s.view(-112.0, 10.0, 0.95);
+    s.shoot("site-export");
+}
