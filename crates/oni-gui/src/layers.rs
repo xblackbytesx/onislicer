@@ -11,6 +11,7 @@
 //! does optically.
 
 use crate::app::{Act, App, IssueKind};
+use crate::sliced;
 use crate::theme;
 use glam::{Vec2, Vec3};
 use oni_geo::{Mesh, Triangle};
@@ -163,6 +164,10 @@ pub struct LayerView {
     pub mm_per_pt: f32,
     /// Keep the whole plate in view until the user pans or zooms.
     pub fit: bool,
+    /// Fit what is on the plate rather than the plate: a small print is a dot on a big one.
+    pub fit_models: bool,
+    /// A spot to bring into view on the next frame, when it is known how much room there is.
+    aim: Option<Vec2>,
     slicer: Option<(SceneKey, MultiSlicer)>,
     /// World XY box of everything the slicer holds, supports and rafts included.
     extent: Option<(Vec2, Vec2)>,
@@ -178,6 +183,8 @@ impl Default for LayerView {
             center_mm: Vec2::ZERO,
             mm_per_pt: 0.1,
             fit: true,
+            fit_models: false,
+            aim: None,
             slicer: None,
             extent: None,
             texture: None,
@@ -188,6 +195,15 @@ impl Default for LayerView {
 }
 
 impl LayerView {
+    /// Bring a spot to the middle of what the card at the top leaves free, close enough to see something small there.
+    pub fn look_at(&mut self, at: Vec2) {
+        const CLOSE: f32 = 0.025; // mm per point: some 25 mm across the view
+        self.aim = Some(at);
+        self.mm_per_pt = self.mm_per_pt.min(CLOSE);
+        self.fit = false;
+        self.fit_models = false;
+    }
+
     /// The slicer for the plate as it stands, rebuilt only when what prints has changed.
     fn slicer(&mut self, editor: &oni_scene::Editor) -> &MultiSlicer {
         let key: SceneKey = editor
@@ -370,31 +386,50 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let pitch = Vec2::new(job.pixel_size_um.0, job.pixel_size_um.1) / 1000.0;
 
     // --- Pan, zoom, fit ---
+    const TOOLBAR: f32 = 76.0;
     let mut view = std::mem::take(&mut app.layers);
     if response.double_clicked() {
         view.fit = true;
+        view.fit_models = false;
     }
     if view.fit {
+        view.slicer(&app.editor);
+        let (lo, hi) = match view.extent.filter(|_| view.fit_models) {
+            Some((lo, hi)) => (lo, hi),
+            None => (Vec2::ZERO, Vec2::new(plate.x, plate.y)),
+        };
+        let span = hi - lo;
         // The plate fits the view less the strip the toolbar floats over at the bottom, and
         // sits centered in what is left.
         // Also clear of the layer slider on the right edge.
-        const TOOLBAR: f32 = 76.0;
         const SLIDER: f32 = 92.0;
         let usable = egui::vec2(
             (rect.width() - SLIDER).max(rect.width() * 0.5),
             (rect.height() - TOOLBAR).max(rect.height() * 0.5),
         );
-        view.mm_per_pt = (plate.x / usable.x).max(plate.y / usable.y).max(1e-4) / 0.94;
+        view.mm_per_pt = (span.x / usable.x).max(span.y / usable.y).max(1e-4) / 0.94;
+        if view.fit_models {
+            view.mm_per_pt /= 0.85; // Air around it, and room for the cards.
+        }
         let shift = egui::vec2(rect.width() - usable.x, rect.height() - usable.y) * 0.5;
         // Screen right is world +X and screen down is world -Y: moving the view's center right
         // and down puts the plate left of and above the middle.
-        view.center_mm =
-            Vec2::new(plate.x, plate.y) * 0.5 + Vec2::new(shift.x, -shift.y) * view.mm_per_pt;
+        view.center_mm = (lo + hi) * 0.5 + Vec2::new(shift.x, -shift.y) * view.mm_per_pt;
+    }
+    if let Some(at) = view.aim.take() {
+        let card = app.shown_report().and_then(|_| {
+            ui.ctx()
+                .memory(|m| m.area_rect(egui::Id::new(sliced::CARD)))
+        });
+        let top = card.map_or(rect.top(), |c| c.bottom());
+        let free = (top + rect.bottom() - TOOLBAR) * 0.5;
+        view.center_mm = at + Vec2::new(0.0, free - rect.center().y) * view.mm_per_pt;
     }
     if response.dragged() {
         let d = response.drag_delta();
         view.center_mm += Vec2::new(-d.x, d.y) * view.mm_per_pt;
         view.fit = false;
+        app.stop_following();
     }
     let to_world = |view: &LayerView, pos: egui::Pos2| {
         view.center_mm
@@ -414,6 +449,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             view.mm_per_pt = (view.mm_per_pt * (-scroll * ZOOM_SPEED).exp()).clamp(min, max);
             view.center_mm += before - to_world(&view, pos);
             view.fit = false;
+            app.stop_following();
         }
     }
     let to_screen = |view: &LayerView, p: Vec2| {
@@ -562,6 +598,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
+    // --- What the slice itself found on this layer ---
+    if let Some(report) = app.shown_report() {
+        for (p, sliced) in report.plates.iter().enumerate() {
+            if sliced.plate != app.editor.plate() || app.as_sliced(sliced.plate) != sliced.of {
+                continue;
+            }
+            for (i, island) in sliced.islands.iter().enumerate() {
+                if island.layer == index {
+                    let width = if report.at == Some((p, i)) { 2.5 } else { 1.5 };
+                    let at = to_screen(&view, island.pos_mm);
+                    painter.circle_stroke(at, 12.0, egui::Stroke::new(width, theme::DANGER));
+                }
+            }
+        }
+    }
+
     // --- Readout ---
     let lh_mm = job.layer_height_um as f32 / 1000.0;
     let line = |what: &str| {
@@ -616,8 +668,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
     painter.galley(at, galley, theme::MUTED);
     if !app.editor.is_settled() {
+        // Below the card of a slice, when there is one.
+        let card = (app.slice.is_some() || app.shown_report().is_some())
+            .then(|| {
+                ui.ctx()
+                    .memory(|m| m.area_rect(egui::Id::new(sliced::CARD)))
+            })
+            .flatten();
         painter.text(
-            rect.center_top() + egui::vec2(0.0, 14.0),
+            egui::pos2(
+                rect.center().x,
+                card.map_or(rect.top() + 14.0, |c| c.bottom() + 8.0),
+            ),
             egui::Align2::CENTER_TOP,
             "Supports or hollowing are still being computed; this layer is not final.",
             egui::FontId::proportional(12.5),
@@ -641,6 +703,67 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     app.layers = view;
     crate::view3d::overlay(app, ui, rect);
     crate::view3d::clip_slider(app, ui, rect);
+    slice_card(app, ui, rect);
+    sliced::card(app, ui, rect);
+}
+
+/// The slice that is running, at the top of the layer view: how far it is, and whether the view
+/// goes along with it.
+fn slice_card(app: &mut App, ui: &mut egui::Ui, view: egui::Rect) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(run) = &app.slice else { return };
+    let (done, total) = (run.done.load(Relaxed), run.total.load(Relaxed));
+    // In a narrow view only what is needed; the status bar has the rest.
+    let short = view.width() < 560.0;
+    let what = match &run.label {
+        _ if short => format!("{done} of {total}"),
+        Some(plate) => format!("Slicing {plate}: {done} of {total}"),
+        None => format!("Slicing: {done} of {total}"),
+    };
+    egui::Area::new(egui::Id::new(sliced::CARD))
+        .fixed_pos(egui::pos2(
+            view.center().x,
+            sliced::card_top(ui.ctx(), view),
+        ))
+        .pivot(egui::Align2::CENTER_TOP)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(what);
+                    if !short {
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                                .fill(theme::ACCENT)
+                                .desired_width(140.0)
+                                .desired_height(6.0),
+                        );
+                    }
+                    // One button that says what it does; always there, so the card keeps its size.
+                    let (following, can) = (app.is_following(), app.can_follow());
+                    let button = egui::Button::selectable(following, "Follow");
+                    let r = ui.add_enabled(can, button).on_disabled_hover_text(
+                        "The plate has changed since this slice started, so these are not the \
+                         layers being written.",
+                    );
+                    let r = r.on_hover_text(if following {
+                        "The view goes along with the slice. Move the slider, or drag or zoom the \
+                         layer, to look around; slicing goes on."
+                    } else {
+                        "Go along with the slice again"
+                    });
+                    if r.clicked() {
+                        if following {
+                            app.stop_following();
+                        } else {
+                            app.acts.push(Act::FollowSlice);
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        app.acts.push(Act::CancelSlice);
+                    }
+                });
+            });
+        });
 }
 
 #[cfg(test)]

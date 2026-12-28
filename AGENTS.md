@@ -145,8 +145,8 @@ longer discards hollowing and supports.
   deepest first, `ARRANGE_GAP_MM` apart, centred, one undo step, and reports whether everything
   fits. Locked objects stay put. (The old app spread objects over a fixed grid of equal cells,
   whatever their size.)
-- **`Work::run_unless(&cancelled)`** lets a host abandon a long island scan the moment its object
-  changes; other work ignores the flag.
+- **`Work::run_unless(&cancelled)`** lets a host abandon a check the moment its object changes or a
+  slice starts; other work ignores the flag.
 
 - **The print job is three choices: printer, resin, layer height** (`PrintJob`, `Editor::set_printer`
   / `set_resin` / `set_layer_height`). The settings are found from them, never picked, and
@@ -1448,6 +1448,31 @@ tried them. Logic is covered without a window (`app::tests`).
   about the cursor, double-click fits the plate. The layer shown is the 3D view's cut height
   (`App::clip_mm`, `layers::layer_at`), so both views share the slider; arrow up/down step one
   layer, Page up/down ten (`Act::StepLayer`).
+- **A slice never waits for the checks** (2026-12-27, user): a trusted, presupported STL has to go
+  from file to sliced without delay, and the export scans every layer for islands anyway.
+  - It waits only for supports and hollowing on the plates being sliced (`is_plate_settled`), not
+    on the others.
+  - Before it starts, `App::concerns_on` shows what is **known by then**. Only too tall blocks;
+    off the plate (past an edge, or sunk below it), islands and traps can be sliced anyway.
+    Suction cups are not in the prompt: too many harmless ones are found.
+  - While slicing, checks are held (`Editor::hold_checks`): the ones running are stopped, and handed
+    out again afterwards. Automatic checks off means off; the export's own scan always runs.
+  - Afterwards `sliced.rs` shows a card that stays until closed: the export's islands, each going
+    to its layer, and the resin traps once that check is done. It says so when the plate has
+    changed since, and its rows no longer go anywhere.
+- **The layer view follows a slice** (2026-12-27, user): it opens when a slice starts
+  (`Prefs::follow_slice`, on by default) and shows the layer the slice has come to, at most ten a
+  second (`FOLLOW_EVERY`); a film of every layer would be a blur. The view slices what it shows
+  itself, so the export is not touched and any layer can be looked at meanwhile. Rules to keep:
+  - Whatever the user does to look around (slider, step, pan, zoom, an Issues row) ends the
+    following (`App::stop_following`) and leaves the layer; Follow on the card resumes.
+  - Only while the plate is as it was when the slice started (`SliceRun::of`), or the layers shown
+    would not be the ones being written.
+  - Back to 3D, a cancelled or a failed slice puts the cut back where it was
+    (`App::end_following`). Followed to the end, the layer view stays, uncut.
+  - It opens zoomed to the models (`LayerView::fit_models`), not the plate, unless the user had
+    zoomed in on something. Fit and double-click show the plate.
+  - Slicing all plates goes through them and ends on the plate it started from.
 - **`Act::Generate` turns the automatic supports back on** when the object was hand-supported
   only (`manual_only`), then generates. Points the generator could not reach are Issues rows
   (`IssueKind::Unreached`).

@@ -32,7 +32,8 @@ understands. No account, no subscription, no cloud.
 - **Problem checks** for islands, resin traps and suction cups. Each one is
   listed, shown on the model, and can be fixed from the list.
 - **Mesh repair** for holes, flipped faces and loose debris.
-- **Layer view and print simulator**, sliced by the same code as the export.
+- **Layer view and print simulator**, sliced by the same code as the export. The layer view
+  follows along while you slice.
 - **Several plates per project**, each with its own resin and layer height.
 - **Resin profiles that say where they come from**, so you can tell a tested
   setting from an estimate. Your own changes never overwrite the original.

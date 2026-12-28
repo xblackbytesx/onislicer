@@ -27,6 +27,6 @@ pub use rle::{runs, Run, Runs};
 pub use slicer::{whole_um_cell, SliceError, SliceParams, SlicedLayer, Slicer};
 pub use timings::SliceTimings;
 pub use trap::{
-    detect_preflight, dilate3x3, Island, PreflightReport, ResinTrap, SuctionCup, TrapParams,
-    VoxelBlob,
+    detect_preflight, detect_preflight_unless, dilate3x3, Island, PreflightReport, ResinTrap,
+    SuctionCup, TrapParams, VoxelBlob,
 };

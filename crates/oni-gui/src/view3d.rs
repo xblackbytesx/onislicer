@@ -271,6 +271,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     }
     overlay(app, ui, rect);
     clip_slider(app, ui, rect);
+    crate::sliced::card(app, ui, rect);
     resume_offer(app, ui, rect);
 }
 
@@ -322,7 +323,9 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         return; // the simulator's own bar moves through the layers
     }
     if top <= 0.0 || rect.height() < 330.0 {
-        app.clip_mm = None;
+        if !app.is_following() {
+            app.clip_mm = None;
+        }
         return;
     }
     let layer_mm = app.editor.job().layer_height_um as f32 / 1000.0;
@@ -342,6 +345,9 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                                 .show_value(false),
                         )
                         .on_hover_text("Cut the view away from the top down to look inside");
+                    if r.is_pointer_button_down_on() {
+                        app.stop_following();
+                    }
                     if r.changed() {
                         // At the very top nothing is cut: back to showing everything.
                         app.clip_mm = (z < top - layer_mm * 0.5).then_some(z);
@@ -362,6 +368,7 @@ pub(crate) fn clip_slider(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         .on_hover_text("Show the whole model again")
                         .clicked()
                     {
+                        app.stop_following();
                         app.clip_mm = None;
                     }
                 });
@@ -381,10 +388,13 @@ pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     }
 }
 
+/// The plate strip's area, so other cards can keep clear of it.
+pub(crate) const PLATE_STRIP: &str = "plate-strip";
+
 /// The build plates, top left: one numbered chip per plate, the current one lit, and a button
 /// for another. A plate's chip says what is on it on hover, and removes it from its menu.
 fn plate_strip(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
-    egui::Area::new(egui::Id::new("plate-strip"))
+    egui::Area::new(egui::Id::new(PLATE_STRIP))
         .fixed_pos(rect.left_top() + egui::vec2(14.0, 12.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::NONE
@@ -562,6 +572,9 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             })
                             .min_size(egui::vec2(62.0, TOOL));
                             if ui.add(button).on_hover_text(hint).clicked() {
+                                if !on {
+                                    app.end_following();
+                                }
                                 app.view2d = on;
                             }
                         }
@@ -574,6 +587,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                                 "Fit the plate in view (double-click)",
                             ) {
                                 app.layers.fit = true;
+                                app.layers.fit_models = false;
                             }
                         } else {
                             if icon_button(ui, theme::icon::HOME, false, "The home view") {

@@ -24,6 +24,7 @@ mod presets;
 mod render;
 mod settings;
 mod sim;
+mod sliced;
 mod theme;
 mod tools;
 mod view3d;

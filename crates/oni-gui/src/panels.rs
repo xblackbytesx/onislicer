@@ -363,12 +363,19 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                         use std::sync::atomic::Ordering::Relaxed;
                         let (done, total) = (run.done.load(Relaxed), run.total.load(Relaxed));
                         ui.add(egui::Spinner::new().size(12.0));
-                        match &run.label {
-                            Some(plate) => {
-                                ui.label(format!("Slicing {plate}: layer {done} of {total}"))
-                            }
-                            None => ui.label(format!("Slicing layer {done} of {total}")),
+                        let text = match &run.label {
+                            Some(plate) => format!("Slicing {plate}: layer {done} of {total}"),
+                            None => format!("Slicing layer {done} of {total}"),
                         };
+                        if app.view2d || !app.can_follow() {
+                            ui.label(text);
+                        } else if ui
+                            .link(text)
+                            .on_hover_text("Follow it in the layer view")
+                            .clicked()
+                        {
+                            app.acts.push(Act::FollowSlice);
+                        }
                     } else if let Some(task) = &app.file_task {
                         ui.add(egui::Spinner::new().size(12.0));
                         ui.label(RichText::new(format!("{}…", task.what)).color(theme::MUTED));
@@ -1904,9 +1911,14 @@ pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
                 "Check for islands, traps and suction cups after every change",
             )
             .on_hover_text(
-                "Off: the plate is checked when you ask in the Issues panel, and before a slice. \
-                 Worth turning off for very large plates.",
+                "Slicing never waits for this. Off: the plate is checked when you ask in the Issues \
+                 panel. Slicing looks for islands either way.",
             );
+            ui.checkbox(&mut prefs.follow_slice, "Show the layers while slicing")
+                .on_hover_text(
+                    "Opens the layer view when a slice starts and follows it. Off: click the \
+                     progress at the bottom right to do the same.",
+                );
             form(ui, "prefs-work", |ui| {
                 ui.label("Auto-orient").on_hover_text(
                 "How many orientations auto-orient tries. Thorough can take a few seconds on a large model.",
@@ -1962,29 +1974,39 @@ pub fn slice_prompt(app: &mut App, ctx: &egui::Context) {
     let Some(concerns) = app.slice_concerns.clone() else {
         return;
     };
+    let blocked = concerns.iter().any(|c| c.blocks);
     let mut answer = None;
     let close = theme::dialog(
         ctx,
         &mut answer,
         theme::Dialog {
             id: "slice-concerns",
-            title: "Before you slice",
+            title: if blocked {
+                "This does not fit the printer"
+            } else {
+                "Before you slice"
+            },
             width: 480.0,
             body: theme::DialogBody::Scroll,
         },
         |_, ui| {
-            for line in &concerns {
-                ui.label(RichText::new(format!("{} {line}", icon::WARN)).color(theme::WARN));
+            for c in &concerns {
+                let color = if c.blocks { theme::DANGER } else { theme::WARN };
+                ui.label(RichText::new(format!("{} {}", icon::WARN, c.text)).color(color));
             }
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Each one is listed under Issues, with a Fix where there is one.")
-                    .color(theme::MUTED),
+                RichText::new(if blocked {
+                    "Lower, tilt or scale what is too tall, then slice again."
+                } else {
+                    "What the checks found is listed under Issues, with a Fix where there is one."
+                })
+                .color(theme::MUTED),
             );
         },
         |answer, ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::accent_button(ui, "Slice anyway").clicked() {
+                if !blocked && theme::accent_button(ui, "Slice anyway").clicked() {
                     *answer = Some(Act::SliceAnyway);
                 }
                 if ui.button("Cancel").clicked() {
@@ -2156,11 +2178,23 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
         count(|k| matches!(k, IssueKind::Trap { .. })),
         count(|k| matches!(k, IssueKind::Cup { .. })),
     );
-    if !app.editor.is_checked() {
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(12.0));
-            ui.label("Checking the plate…");
-        });
+    if !app.editor.is_plate_checked(app.editor.plate()) {
+        if app.editor.checks_held() {
+            ui.label(RichText::new("Paused while slicing.").weak());
+        } else if app.editor.wants_checks() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label("Checking the plate…");
+            });
+            ui.label(RichText::new("You can slice without waiting for this.").weak());
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Not checked.").weak());
+                if ui.button("Check now").clicked() {
+                    app.acts.push(Act::CheckNow);
+                }
+            });
+        }
     } else if issues.is_empty() {
         ui.label(
             RichText::new(format!("{} No islands, traps or suction cups", icon::OK))
@@ -2186,7 +2220,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
     } else if app.slice_wanted {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(12.0));
-            ui.label("Finishing supports and checks, then slicing…");
+            ui.label("Finishing supports and hollowing, then slicing…");
             if ui.button("Cancel").clicked() {
                 app.acts.push(Act::CancelSlice);
             }
@@ -2470,15 +2504,20 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
     if issues.is_empty() {
         let text = if app.editor.plate_is_empty() {
             "Checks run on their own once there is something to check."
-        } else if app.editor.is_checked() {
+        } else if app.editor.is_plate_checked(app.editor.plate()) {
             "Nothing found."
-        } else if app.prefs.auto_check {
+        } else if app.editor.checks_held() {
+            "Paused while slicing."
+        } else if app.editor.wants_checks() {
             "Checking…"
         } else {
             "Not checked. Automatic checks are off in Preferences."
         };
         ui.label(RichText::new(text).weak());
-        if !app.prefs.auto_check && !app.editor.is_checked() && ui.button("Check now").clicked() {
+        if !app.editor.wants_checks()
+            && !app.editor.is_plate_checked(app.editor.plate())
+            && ui.button("Check now").clicked()
+        {
             app.acts.push(Act::CheckNow);
         }
         return;
@@ -2503,7 +2542,7 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                 IssueKind::Island { layer, area_mm2 } => (
                     theme::DANGER,
                     match (layer, area_mm2) {
-                        (Some(l), Some(a)) => format!("layer {l} · {a:.2} mm²"),
+                        (Some(l), Some(a)) => format!("layer {} · {a:.2} mm²", l + 1),
                         _ => format!("at {:.1} mm", issue.pos.z),
                     },
                     "Add a support on the surface at this spot",

@@ -246,3 +246,78 @@ fn open_phases(project: &Path) {
         println!("  open: prepare (analysis + supports) {:.0} ms", ms(t));
     }
 }
+
+/// What following a slice costs it: the same plate sliced with the view following and with it left
+/// alone, in turn. Reads the mascot (`site/tools/oni.py`) unless `ONI_SHOTS_MODEL` says otherwise.
+#[test]
+#[ignore = "measures a slice on a heavy model"]
+fn follow_cost() {
+    let model = std::env::var_os("ONI_SHOTS_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/build/oni.stl"));
+    if !model.exists() {
+        println!("no model at {}, skipped", model.display());
+        return;
+    }
+    let mut h = Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_max_steps(u64::MAX)
+        .build_eframe(|cc| App::new(cc, Vec::new()));
+    h.state_mut().prefs.auto_check = false;
+    h.state_mut().editor.set_auto_check(false);
+    h.state_mut().acts.extend([
+        Act::SetPrinter(Some(ProfileId("elegoo/saturn-4-ultra".into()))),
+        Act::SetResin(Some(ProfileId("elegoo/standard-grey".into()))),
+        Act::SetLayerHeight(50),
+    ]);
+    h.step();
+    let mesh = oni_geo::load_stl_bytes(&std::fs::read(&model).unwrap()).unwrap();
+    h.state_mut().add_mesh("model", mesh);
+    h.step();
+    let id = h.state_mut().editor.selection().expect("selected");
+    h.state_mut().acts.push(Act::Generate(id));
+    for _ in 0..3 {
+        h.step();
+    }
+    while !h.state_mut().editor.is_settled() || h.state_mut().workers.activity().is_some() {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = std::env::temp_dir().join(format!("oni-follow-cost-{}.goo", std::process::id()));
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    for round in 0..3 {
+        for follow in [false, true] {
+            let app = h.state_mut();
+            app.view2d = false;
+            app.clip_mm = None;
+            app.layers = Default::default();
+            app.prefs.follow_slice = follow;
+            let plate = app.editor.plate();
+            let start = Instant::now();
+            app.slice_plate(plate, out.clone(), None);
+            assert_eq!(app.is_following(), follow);
+            let (mut worst, mut busy, mut layers) = (Duration::ZERO, Duration::ZERO, Vec::new());
+            while h.state_mut().slice.is_some() {
+                let t = Instant::now();
+                h.step();
+                worst = worst.max(t.elapsed());
+                busy += t.elapsed();
+                layers.push(h.state_mut().clip_mm.map(f32::to_bits));
+                std::thread::sleep(Duration::from_millis(16).saturating_sub(t.elapsed()));
+            }
+            layers.dedup();
+            println!(
+                "round {round}, following {follow}: {:.2} s, {} layers shown, UI busy {:.2} s, \
+                 longest frame {:.0} ms",
+                start.elapsed().as_secs_f32(),
+                layers.len(),
+                busy.as_secs_f32(),
+                worst.as_secs_f64() * 1e3
+            );
+            files.push(std::fs::read(&out).unwrap());
+        }
+    }
+    std::fs::remove_file(&out).unwrap();
+    // The header carries the time it was written, so compare the size of all and the layers.
+    assert!(files.iter().all(|f| f.len() == files[0].len()));
+}

@@ -15,8 +15,8 @@
 use glam::{Vec2, Vec3};
 use oni_geo::PositionedModel;
 use oni_slice::{
-    detect_preflight, IslandParams, IslandScanner, MultiSlicer, ResinTrap, SliceParams, Slicer,
-    SuctionCup, TrapParams,
+    detect_preflight_unless, IslandParams, IslandScanner, MultiSlicer, ResinTrap, SliceParams,
+    Slicer, SuctionCup, TrapParams,
 };
 use oni_types::{AntiAlias, Mirror, Resolution};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,14 +82,16 @@ pub struct IslandReport {
     pub print_resolution: bool,
 }
 
-/// Find traps and cups in one object as it will print.
-pub(crate) fn find_voids(model: &PositionedModel) -> VoidReport {
-    let r = detect_preflight(std::slice::from_ref(model), &TrapParams::default());
-    VoidReport {
+/// Find traps and cups in one object as it will print. `None` when `cancelled` was set before it
+/// finished.
+pub(crate) fn find_voids(model: &PositionedModel, cancelled: &AtomicBool) -> Option<VoidReport> {
+    let model = std::slice::from_ref(model);
+    let r = detect_preflight_unless(model, &TrapParams::default(), cancelled);
+    (!cancelled.load(Ordering::Relaxed)).then(|| VoidReport {
         traps: r.traps,
         cups: r.cups,
         coarse_islands: r.islands.into_iter().map(|i| i.pos).collect(),
-    }
+    })
 }
 
 impl VoidReport {

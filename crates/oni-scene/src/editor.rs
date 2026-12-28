@@ -162,6 +162,8 @@ pub struct Editor {
     pub(crate) auto_check: bool,
     /// A check was asked for explicitly and is still owed.
     pub(crate) check_requested: bool,
+    /// No checks are handed out for now (see [`Editor::hold_checks`]).
+    pub(crate) checks_held: bool,
     /// The print job of every plate. The printer and the output format are the same on all of
     /// them; resin and layer height are each plate's own. Like `grids`, entries outlive their
     /// plates.
@@ -185,6 +187,7 @@ impl Default for Editor {
             grids: BTreeMap::new(),
             auto_check: true,
             check_requested: false,
+            checks_held: false,
             jobs: BTreeMap::from([(PlateId::default(), PrintJob::default())]),
             saved_jobs: vec![PrintJob::default()],
         }

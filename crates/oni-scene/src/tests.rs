@@ -845,6 +845,26 @@ fn checks_can_be_on_request_only() {
     );
 }
 
+/// Held checks are handed out again afterwards, also the ones that were out and got abandoned, and
+/// a plate can be sliced without them.
+#[test]
+fn held_checks_come_back() {
+    let mut e = Editor::new();
+    let a = cube(&mut e);
+    let out = e.take_work();
+    assert!(!out.is_empty() && out.iter().all(Work::is_check));
+    e.hold_checks(true);
+    assert!(e.take_work().is_empty());
+    assert!(e.is_plate_settled(e.plate()) && !e.is_plate_checked(e.plate()));
+    // Abandoned: no answer.
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert!(out.into_iter().all(|w| w.run_unless(&stop).is_none()));
+    e.hold_checks(false);
+    e.run_to_completion();
+    assert!(e.is_plate_checked(e.plate()));
+    assert!(e.scene().get(a).unwrap().voids().is_some());
+}
+
 /// Supports ground what they hold: an island with a support under it is no longer one.
 #[test]
 fn a_supported_island_is_no_longer_reported() {
@@ -1200,18 +1220,23 @@ fn auto_orient_reduces_the_overhang() {
     );
 }
 
-/// A cancelled scan yields nothing; other work ignores the flag.
+/// A cancelled check yields nothing; work that builds geometry ignores the flag.
 #[test]
-fn a_scan_can_be_cancelled() {
+fn a_check_can_be_cancelled() {
     use std::sync::atomic::AtomicBool;
     let mut e = Editor::new();
     e.set_print_grid(Some(grid()));
     e.add_mesh("table", table(true), Placement::default())
         .unwrap();
+    let solid = cube(&mut e);
+    e.apply(Command::SetHollow(solid, Some(2.0))).unwrap();
     let cancelled = AtomicBool::new(true);
-    for w in e.take_work() {
-        let is_scan = matches!(w, Work::Islands(..));
-        assert_eq!(w.run_unless(&cancelled).is_none(), is_scan);
+    let work = e.take_work();
+    assert_eq!(work.iter().filter(|w| w.is_check()).count(), 2);
+    assert_eq!(work.len(), 3, "both checks of the table, and the hollowing");
+    for w in work {
+        let is_check = w.is_check();
+        assert_eq!(w.run_unless(&cancelled).is_none(), is_check);
     }
 }
 

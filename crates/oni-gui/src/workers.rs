@@ -12,6 +12,7 @@ struct Running {
     object: ObjectId,
     kind: Discriminant<Work>,
     cancel: Arc<AtomicBool>,
+    check: bool,
     label: &'static str,
 }
 
@@ -90,6 +91,16 @@ impl Workers {
         }
     }
 
+    /// Stop and forget every check. The editor hands out what is still owed later.
+    fn drop_checks(&mut self) {
+        self.queue.retain(|w| !w.is_check());
+        for (_, r) in &self.running {
+            if r.check {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Start queued work while there is room.
     fn start(&mut self) {
         while self.running.len() < self.limit {
@@ -105,6 +116,7 @@ impl Workers {
                     object: work.object(),
                     kind: discriminant(&work),
                     cancel: cancel.clone(),
+                    check: work.is_check(),
                     label: label(&work),
                 },
             ));
@@ -129,6 +141,9 @@ impl Workers {
         }
         let (quick, slow): (Vec<Work>, Vec<Work>) =
             editor.take_work().into_iter().partition(Work::is_quick);
+        if editor.checks_held() {
+            self.drop_checks();
+        }
         // A re-route on a warm detection session takes milliseconds: do it now, so the click
         // that caused it shows its result in the same frame.
         for work in quick {

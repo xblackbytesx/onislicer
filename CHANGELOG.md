@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Slicing starts right away and no longer waits for the checks. When it is done, a card shows the
+  islands and resin traps that were found, and takes you to each one.
+- Before slicing, you are told when a model sticks out of the plate or is not on it. A plate that is
+  too tall for the printer can no longer be sliced.
+- With automatic checks turned off, slicing no longer runs them anyway.
+- The Issues panel now counts layers from 1, like the layer slider does.
+- The layer view opens when you slice and follows along. Move the slider or zoom in to look around
+  while slicing goes on, and choose **Follow** to catch up again. You can turn this off in
+  Preferences.
+
 ## 0.1.1
 
 You can now get OniSlicer for Windows and macOS too. The macOS download runs on both Apple

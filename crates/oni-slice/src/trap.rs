@@ -36,6 +36,7 @@ use crate::slicer::{whole_um_cell, SliceParams, Slicer};
 use glam::{Vec2, Vec3};
 use oni_geo::{Aabb, PositionedModel};
 use oni_types::{AntiAlias, Mirror, Resolution};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The **shape** of a detected void, as a compact local voxel mask.
 ///
@@ -222,7 +223,11 @@ struct Occupancy {
 /// and dimensions are identical between the masks and the index math stays single-sourced. The
 /// model-only mask just carries extra empty margin where the supports were, which is harmless — it
 /// is exterior, and the trap flood reaches it from the boundary.
-fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Occupancy> {
+fn build_occupancy(
+    models: &[PositionedModel],
+    params: &TrapParams,
+    cancelled: &AtomicBool,
+) -> Option<Occupancy> {
     // Size the grid to the **full printable geometry** (base mesh + hollow shell + supports/raft),
     // not just the base mesh — `world_aabb` alone drops the supports/raft, so island grounding
     // would never see what actually anchors the model (and the whole model would read as floating).
@@ -291,6 +296,9 @@ fn build_occupancy(models: &[PositionedModel], params: &TrapParams) -> Option<Oc
     let mut occ_model = vec![false; nx * ny * nz];
     let mut occ_full = vec![false; nx * ny * nz];
     for k in 0..nz {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         fill(&model_slicer, k, &mut occ_model);
         fill(&full_slicer, k, &mut occ_full);
     }
@@ -351,7 +359,17 @@ fn shifted_up(m: &PositionedModel, dz: f32) -> PositionedModel {
 /// Traps and cups work from one flood of the outside, so they can never disagree about what
 /// counts as outside.
 pub fn detect_preflight(models: &[PositionedModel], params: &TrapParams) -> PreflightReport {
-    let Some(g) = build_occupancy(models, params) else {
+    detect_preflight_unless(models, params, &AtomicBool::new(false))
+}
+
+/// Like [`detect_preflight`], but gives up once `cancelled` is set. What it returns then means
+/// nothing: the caller has to look at the flag.
+pub fn detect_preflight_unless(
+    models: &[PositionedModel],
+    params: &TrapParams,
+    cancelled: &AtomicBool,
+) -> PreflightReport {
+    let Some(g) = build_occupancy(models, params, cancelled) else {
         return PreflightReport::default();
     };
     let Occupancy {

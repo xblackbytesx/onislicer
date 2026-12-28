@@ -9,6 +9,7 @@
 use crate::camera::{Camera, ViewPreset};
 use crate::gizmo::{Drag, Mode};
 use crate::render::Renderer;
+use crate::sliced::{SliceReport, SlicedPlate};
 use crate::tools::Tool;
 use crate::workers::Workers;
 use glam::Vec3;
@@ -77,6 +78,15 @@ pub enum Act {
     /// Slice every plate with something on it, each to its own file in one folder.
     SliceAll,
     CancelSlice,
+    /// Show the layers of the slice that is running, as they are made.
+    FollowSlice,
+    CloseSliceReport,
+    /// Open the layers of what was just sliced.
+    ViewSliced,
+    /// Go to an island the slice found: which plate of the report, which of its islands.
+    ShowSlicedIsland(usize, usize),
+    /// Go to the first resin trap on a plate.
+    ShowTrap(PlateId),
     SetTool(Tool),
     /// Work on this plate.
     SetPlate(PlateId),
@@ -230,8 +240,11 @@ pub struct Prefs {
     pub invert_zoom: bool,
     /// How hard auto-orient looks for the best orientation.
     pub orient_quality: OrientQuality,
-    /// Check for islands, traps and suction cups after every change. Off: only when asked.
+    /// Check for islands, traps and suction cups after every change. Off: only when asked. A slice
+    /// looks for islands either way.
     pub auto_check: bool,
+    /// Open the layer view on every slice and follow it through the layers.
+    pub follow_slice: bool,
     /// Open the most recent project when the app starts.
     pub reopen_last: bool,
     /// The left (tools) and right (objects and issues) panels folded away to a strip.
@@ -255,6 +268,7 @@ impl Default for Prefs {
             invert_zoom: false,
             orient_quality: OrientQuality::Balanced,
             auto_check: true,
+            follow_slice: true,
             reopen_last: false,
             left_collapsed: false,
             right_collapsed: false,
@@ -303,6 +317,18 @@ pub enum IssueKind {
     },
 }
 
+/// Something to know before slicing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Concern {
+    pub text: String,
+    /// It cannot be printed like this at all, so there is no slicing anyway.
+    pub blocks: bool,
+}
+
+/// How far (mm) something may stick out of the plate before it is worth a word: rounding, not a
+/// part that is cut off.
+const OUTSIDE_MM: f32 = 0.05;
+
 /// A slice running on its own thread.
 pub struct SliceRun {
     rx: Receiver<Result<SliceOutcome, String>>,
@@ -312,7 +338,40 @@ pub struct SliceRun {
     path: PathBuf,
     /// Which plate, when slicing more than one: "Plate 2 of 3".
     pub label: Option<String>,
+    plate: PlateId,
+    /// What is being sliced: the plate as it stood when the slice started.
+    of: Sliced,
 }
+
+/// Everything on a plate that decides its layers.
+pub type Sliced = (oni_scene::PrintJob, Vec<(ObjectId, oni_scene::PrintKey)>);
+
+/// The layer view and the slice that is running. Kept until the slice ends, also when the user has
+/// taken over, so what was shown before it can come back.
+struct Follow {
+    /// Going along now; false while the user looks around.
+    on: bool,
+    /// The plate that was open before a slice of several plates went through them, and its cut.
+    home: PlateId,
+    cut: Option<f32>,
+    /// When the layer last changed.
+    moved_at: f64,
+}
+
+/// "Dragon", "Dragon and Knight", "Dragon, Knight and 3 more".
+fn names(of: &[String]) -> String {
+    match of {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+    }
+}
+
+/// Seconds between the layers shown while following. Slicing makes far more layers than anyone can
+/// look at, so the ones in between are skipped; this is calm to watch and costs little.
+const FOLLOW_EVERY: f64 = 0.1;
 
 pub struct App {
     pub editor: Editor,
@@ -333,6 +392,7 @@ pub struct App {
     /// Object being renamed in the list, with the text so far.
     pub rename: Option<(ObjectId, String)>,
     pub slice: Option<SliceRun>,
+    follow: Option<Follow>,
     /// What the last slice wrote and found.
     pub last_slice: Option<String>,
     /// A unit sphere, drawn scaled as the island marker.
@@ -375,8 +435,8 @@ pub struct App {
     pub view2d: bool,
     /// The start of the suggested file name for a slice; kept in the project.
     pub name_prefix: String,
-    /// Slice was asked for while supports, hollowing or checks were still running: it starts
-    /// when they are done.
+    /// Slice was asked for while supports or hollowing were still being built: it starts when they
+    /// are done.
     pub slice_wanted: bool,
     /// The plate the views were last showing.
     shown_plate: PlateId,
@@ -387,7 +447,9 @@ pub struct App {
     /// Files written so far by a slice of every plate.
     slice_written: Vec<PathBuf>,
     /// What is wrong with the plate, shown before slicing until the user decides.
-    pub slice_concerns: Option<Vec<String>>,
+    pub slice_concerns: Option<Vec<Concern>>,
+    /// What the last slice wrote and found, until it is closed.
+    pub slice_report: Option<SliceReport>,
     /// Cured volume of the plate (mm³) and what it was measured for.
     volume: Option<(Vec<(ObjectId, oni_scene::PrintKey)>, f32)>,
     pub library: crate::library::Library,
@@ -561,6 +623,7 @@ impl App {
             rename: None,
             slice: None,
             last_slice: None,
+            follow: None,
             marker: Arc::new(marker),
             plate_height_mm: 0.0,
             support_tops: Default::default(),
@@ -609,6 +672,7 @@ impl App {
             slice_queue: VecDeque::new(),
             slice_written: Vec::new(),
             slice_concerns: None,
+            slice_report: None,
             volume: None,
             new_layer_um: 30,
             layers: Default::default(),
@@ -620,7 +684,8 @@ impl App {
         }
     }
 
-    /// The build volume (mm) of the chosen printer, or a stand-in while there is none.
+    /// The build volume (mm) of the chosen printer, or a stand-in while there is none. The same
+    /// for every plate: they share the printer.
     pub fn plate(&self) -> Vec3 {
         self.editor
             .job()
@@ -642,7 +707,7 @@ impl App {
     }
 
     /// What the checks found on one plate.
-    fn issues_on(&self, plate: PlateId) -> Vec<Issue> {
+    pub fn issues_on(&self, plate: PlateId) -> Vec<Issue> {
         let mut out = Vec::new();
         for o in self.editor.scene().on_plate(plate) {
             let report: Option<IslandReport> = self.editor.islands(o.id());
@@ -796,7 +861,7 @@ impl App {
     }
 
     /// "Plate 2", for messages.
-    fn plate_name(&self, plate: PlateId) -> String {
+    pub fn plate_name(&self, plate: PlateId) -> String {
         format!(
             "Plate {}",
             self.editor.scene().plate_number(plate).unwrap_or(1)
@@ -1158,25 +1223,87 @@ impl App {
         )
     }
 
-    /// Everything about the plate that makes a failed print likely, one line each. Slicing is
-    /// never refused over these, but never starts before the user has seen them.
-    fn concerns_on(&self, plate: PlateId) -> Vec<String> {
-        let mut out = Vec::new();
-        let issues = self.issues_on(plate);
+    pub fn document(&self) -> u64 {
+        self.document
+    }
+
+    /// How tall the plate is, when that is more than the printer builds.
+    fn too_tall(&self, plate: PlateId) -> Option<f32> {
         // The current plate's height is already measured.
         let height = if plate == self.editor.plate() {
             self.plate_height_mm
         } else {
             self.height_of(plate)
         };
+        (height > self.plate().z + 1e-3).then_some(height)
+    }
+
+    /// The objects that are wholly off the plate, and the ones with a part cut off: past an edge,
+    /// or sunk below the plate. Supports and raft count, they have to print too.
+    fn off_the_plate(&self, plate: PlateId) -> (Vec<String>, Vec<String>) {
+        let size = self.plate();
+        let (mut gone, mut cut) = (Vec::new(), Vec::new());
+        for o in self.editor.scene().on_plate(plate) {
+            let mut all: Option<(Vec3, Vec3)> = None;
+            for v in o.positioned_for_slice().world_triangles().iter().flatten() {
+                let (lo, hi) = all.get_or_insert((*v, *v));
+                (*lo, *hi) = (lo.min(*v), hi.max(*v));
+            }
+            let Some((lo, hi)) = all else { continue };
+            let e = OUTSIDE_MM;
+            if hi.x <= e || hi.y <= e || hi.z <= e || lo.x >= size.x - e || lo.y >= size.y - e {
+                gone.push(o.name().to_string());
+            } else if lo.min_element() < -e || hi.x > size.x + e || hi.y > size.y + e {
+                cut.push(o.name().to_string());
+            }
+        }
+        (gone, cut)
+    }
+
+    /// What is known to be wrong with a plate, one line each, for before a slice. A slice does not
+    /// wait for the checks, so this is what they have found by now; the rest is on the card
+    /// afterwards. Suction cups are left to the Issues panel: most of them print fine.
+    fn concerns_on(&self, plate: PlateId) -> Vec<Concern> {
+        let mut out = Vec::new();
+        if let Some(height) = self.too_tall(plate) {
+            out.push(Concern {
+                text: format!(
+                    "The plate is {height:.1} mm tall and this printer builds {:.0} mm.",
+                    self.plate().z
+                ),
+                blocks: true,
+            });
+        }
+        let lines = self.warnings_on(plate).into_iter();
+        out.extend(lines.map(|text| Concern {
+            text,
+            blocks: false,
+        }));
+        out
+    }
+
+    fn warnings_on(&self, plate: PlateId) -> Vec<String> {
+        let mut out = Vec::new();
+        let issues = self.issues_on(plate);
         let count = |f: fn(&IssueKind) -> bool| issues.iter().filter(|i| f(&i.kind)).count();
         let plural =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        if height > self.plate().z + 1e-3 {
+        let (gone, cut) = self.off_the_plate(plate);
+        if !gone.is_empty() {
+            let is = if gone.len() == 1 { "is" } else { "are" };
             out.push(format!(
-                "The plate is {:.1} mm tall; this printer builds {:.0} mm.",
-                height,
-                self.plate().z
+                "{} {is} off the plate and will not print.",
+                names(&gone)
+            ));
+        }
+        if !cut.is_empty() {
+            let (sticks, its) = match cut.len() {
+                1 => ("sticks", "that part"),
+                _ => ("stick", "those parts"),
+            };
+            out.push(format!(
+                "{} {sticks} out of the plate. The file will be missing {its}.",
+                names(&cut)
             ));
         }
         let broken = self
@@ -1219,19 +1346,13 @@ impl App {
                 plural(n, "resin trap", "resin traps")
             ));
         }
-        let n = count(|k| matches!(k, IssueKind::Cup { .. }));
-        if n > 0 {
-            out.push(format!(
-                "{}: pockets that pull against every peel.",
-                plural(n, "suction cup", "suction cups")
-            ));
-        }
         out
     }
 
     /// Slice was asked for, of the current plate or (with `slice_all`) of every plate: wait for
-    /// the plates to settle and be checked, show what is wrong if anything is, and only then
-    /// start.
+    /// supports and hollowing, show what is known to be wrong if anything is, and only then start.
+    /// The checks are not waited for: a model known to print well should not have to be, and the
+    /// slice looks for islands itself.
     fn request_slice(&mut self) {
         if self.slice.is_some() {
             return;
@@ -1251,23 +1372,20 @@ impl App {
                 });
             }
         }
-        if !(self.editor.is_settled() && self.editor.is_checked()) {
-            if !self.prefs.auto_check {
-                // A slice is always preceded by the checks, also when they are not automatic.
-                self.editor.request_check();
-            }
+        if !self.targets_settled() {
             self.slice_wanted = true;
-            return self.say("Finishing supports and checks first; the slice starts after.");
+            return self.say("Finishing supports and hollowing first; the slice starts after.");
         }
         self.slice_wanted = false;
-        let concerns: Vec<String> = if plates.len() > 1 {
+        let concerns: Vec<Concern> = if plates.len() > 1 {
             plates
                 .iter()
                 .flat_map(|p| {
                     let name = self.plate_name(*p);
-                    self.concerns_on(*p)
-                        .into_iter()
-                        .map(move |c| format!("{name}: {c}"))
+                    self.concerns_on(*p).into_iter().map(move |c| Concern {
+                        text: format!("{name}: {}", c.text),
+                        ..c
+                    })
                 })
                 .collect()
         } else {
@@ -1291,6 +1409,11 @@ impl App {
         }
     }
 
+    fn targets_settled(&self) -> bool {
+        let settled = |p: &PlateId| self.editor.is_plate_settled(*p);
+        self.slice_targets().iter().all(settled)
+    }
+
     fn start_slice(&mut self) {
         self.slice_concerns = None;
         if self.slice.is_some() {
@@ -1300,7 +1423,7 @@ impl App {
         let Some(&plate) = plates.first() else {
             return self.say("Nothing to slice: the plate is empty.");
         };
-        if !self.editor.is_settled() {
+        if !self.targets_settled() {
             return self.say("Still computing supports or hollowing; slice when it has finished.");
         }
         if self.slice_all {
@@ -1383,9 +1506,18 @@ impl App {
             .map(|o| o.positioned_for_slice())
             .collect();
         // The plate may have changed while the dialog was open.
-        if models.is_empty() || !self.editor.is_settled() {
+        if models.is_empty() || !self.editor.is_plate_settled(plate) {
             self.slice_queue.clear();
             return self.say("The plate changed while choosing the file; slice again.");
+        }
+        if let Some(height) = self.too_tall(plate) {
+            self.slice_queue.clear();
+            return self.say(format!(
+                "Cannot slice: {height:.1} mm is taller than this printer builds."
+            ));
+        }
+        if self.slice_written.is_empty() {
+            self.slice_report = None;
         }
         let cfg = JobConfig {
             printer: job.printer.clone(),
@@ -1419,7 +1551,126 @@ impl App {
             cancel,
             path,
             label,
+            plate,
+            of: self.as_sliced(plate),
         });
+        // The first plate is followed when the user wants that; the next ones only while they
+        // have not taken over.
+        if self.is_following() || (self.slice_written.is_empty() && self.prefs.follow_slice) {
+            self.follow_slice();
+        }
+    }
+
+    pub fn as_sliced(&self, plate: PlateId) -> Sliced {
+        let objects = self.editor.scene().on_plate(plate);
+        (
+            self.editor.job_of(plate).clone(),
+            objects.map(|o| (o.id(), o.print_key())).collect(),
+        )
+    }
+
+    pub fn is_following(&self) -> bool {
+        self.follow.as_ref().is_some_and(|f| f.on)
+    }
+
+    /// The layers on screen would be the ones being written: the plate has not changed since the
+    /// slice started.
+    pub fn can_follow(&self) -> bool {
+        self.sim.is_none()
+            && self
+                .slice
+                .as_ref()
+                .is_some_and(|run| run.of == self.as_sliced(run.plate))
+    }
+
+    /// Open the layer view on the slice that is running and stay with it.
+    fn follow_slice(&mut self) {
+        if !self.can_follow() {
+            return;
+        }
+        let Some(plate) = self.slice.as_ref().map(|run| run.plate) else {
+            return;
+        };
+        let follow = self.follow.take().unwrap_or(Follow {
+            on: true,
+            home: self.editor.plate(),
+            cut: self.clip_mm,
+            moved_at: f64::NEG_INFINITY,
+        });
+        self.follow = Some(Follow {
+            on: true,
+            moved_at: f64::NEG_INFINITY,
+            ..follow
+        });
+        self.show_plate(plate);
+        if !self.view2d {
+            self.view2d = true;
+            self.layers.fit = true;
+        }
+        // Someone who had zoomed in on something keeps that.
+        self.layers.fit_models |= self.layers.fit;
+        self.clip_mm = Some(self.editor.job().layer_height_um as f32 / 1000.0);
+    }
+
+    /// The user looks around for themselves: the layer stays where it is, the slice goes on.
+    pub fn stop_following(&mut self) {
+        if let Some(f) = &mut self.follow {
+            f.on = false;
+        }
+    }
+
+    /// Following is over without the user having picked a layer: the cut is what it was.
+    pub fn end_following(&mut self) {
+        if let Some(f) = self.follow.take().filter(|f| f.on) {
+            self.clip_mm = f.cut.filter(|_| f.home == self.editor.plate());
+        }
+    }
+
+    /// Once per frame: show the layer the slice has come to.
+    fn tick_follow(&mut self, now: f64) {
+        if !self.is_following() {
+            return;
+        }
+        let Some(run) = &self.slice else {
+            return self.end_following();
+        };
+        if run.plate != self.editor.plate() || !self.can_follow() {
+            return self.stop_following();
+        }
+        let done = run.done.load(Ordering::Relaxed);
+        let total = run.total.load(Ordering::Relaxed);
+        let lh = self.editor.job().layer_height_um as f32 / 1000.0;
+        if let Some(f) = self.follow.as_mut().filter(|_| done > 0) {
+            if now - f.moved_at >= FOLLOW_EVERY {
+                f.moved_at = now;
+                self.clip_mm = (done < total).then_some(done as f32 * lh);
+            }
+        }
+    }
+
+    /// Go to a plate. What was shown of the last one does not carry over.
+    fn show_plate(&mut self, plate: PlateId) {
+        if self.editor.plate() != plate && self.editor.set_plate(plate) {
+            self.enter_plate();
+            self.refresh_plate_height();
+        }
+    }
+
+    fn enter_plate(&mut self) {
+        self.shown_plate = self.editor.plate();
+        self.clip_mm = None;
+        self.focused_issue = None;
+        self.layers.fit = true;
+        self.layers.fit_models = false;
+    }
+
+    /// The last slice is done. Someone who followed it to the end keeps the layer view, on the
+    /// whole of the plate they came from.
+    fn followed_to_the_end(&mut self) {
+        if let Some(f) = self.follow.take().filter(|f| f.on) {
+            self.clip_mm = None;
+            self.show_plate(f.home);
+        }
     }
 
     fn poll_slice(&mut self) {
@@ -1431,6 +1682,7 @@ impl App {
             Err(TryRecvError::Disconnected) => Err("the slicer stopped unexpectedly".into()),
         };
         let path = run.path.clone();
+        let (plate, of) = (run.plate, run.of.clone());
         self.slice = None;
         match result {
             Ok(out) => {
@@ -1443,6 +1695,23 @@ impl App {
                         out.islands.specks
                     )
                 };
+                let document = self.document;
+                let report = self.slice_report.get_or_insert_with(|| SliceReport {
+                    document,
+                    plates: Vec::new(),
+                    at: None,
+                });
+                report.plates.push(SlicedPlate {
+                    plate,
+                    layer_height_um: of.0.layer_height_um,
+                    of,
+                    path: path.clone(),
+                    layers: out.summary.layer_count,
+                    islands: out.islands.islands.clone(),
+                });
+                if self.slice_queue.is_empty() {
+                    self.followed_to_the_end();
+                }
                 if self.slice_written.is_empty() && self.slice_queue.is_empty() {
                     let msg = format!(
                         "Wrote {} ({} layers); {found}.",
@@ -1464,6 +1733,11 @@ impl App {
                 self.say(msg);
             }
             Err(e) => {
+                let home = self.follow.as_ref().filter(|f| f.on).map(|f| f.home);
+                if let Some(home) = home {
+                    self.show_plate(home);
+                }
+                self.end_following();
                 let written = self.slice_written.len();
                 self.slice_queue.clear();
                 self.slice_written.clear();
@@ -1758,6 +2032,7 @@ impl App {
             }
             Act::FocusIssue(i) => {
                 if let Some(issue) = self.issues().get(i).cloned() {
+                    self.stop_following();
                     self.focused_issue = Some(i);
                     self.editor.select(Some(issue.object));
                     if self.view2d {
@@ -2158,6 +2433,7 @@ impl App {
                         "Still computing supports or hollowing; simulate when it has finished.",
                     );
                 }
+                self.end_following();
                 self.sim = Some(crate::sim::Sim::new(&job, layers, self.clip_mm));
                 self.tool = Tool::Select;
                 // The simulator is something to watch: give it the window.
@@ -2190,7 +2466,50 @@ impl App {
                     sim.toggle();
                 }
             }
+            Act::FollowSlice => self.follow_slice(),
+            Act::CloseSliceReport => self.slice_report = None,
+            Act::ViewSliced => {
+                let plate = self.slice_report.as_ref().and_then(|r| r.plates.first());
+                if let Some(plate) = plate.map(|p| p.plate) {
+                    // On a plate of the slice already: stay there.
+                    if self
+                        .slice_report
+                        .as_ref()
+                        .is_some_and(|r| r.plates.iter().all(|p| p.plate != self.editor.plate()))
+                    {
+                        self.show_plate(plate);
+                    }
+                    self.view2d = true;
+                    self.layers.fit = true;
+                    self.layers.fit_models = true;
+                }
+            }
+            Act::ShowSlicedIsland(p, i) => {
+                let Some(report) = &mut self.slice_report else {
+                    return;
+                };
+                let Some(plate) = report.plates.get(p) else {
+                    return;
+                };
+                let Some(island) = plate.islands.get(i).copied() else {
+                    return;
+                };
+                let (id, um) = (plate.plate, plate.layer_height_um);
+                report.at = Some((p, i));
+                self.show_plate(id);
+                self.focused_issue = None;
+                self.view2d = true;
+                self.clip_mm = Some((island.layer + 1) as f32 * um as f32 / 1000.0);
+                self.layers.look_at(island.pos_mm);
+            }
+            Act::ShowTrap(plate) => {
+                self.show_plate(plate);
+                if let Some(i) = self.traps_on(plate).next() {
+                    self.run(Act::FocusIssue(i), now);
+                }
+            }
             Act::StepLayer(by) => {
+                self.stop_following();
                 let lh = self.editor.job().layer_height_um as f32 / 1000.0;
                 let top = self.plate_height_mm;
                 if lh > 0.0 && top > 0.0 {
@@ -2432,7 +2751,9 @@ impl App {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
-        // Results from the background, and the work the scene now needs.
+        // Results from the background, and the work the scene now needs. While slicing, the slicer
+        // has the processor to itself.
+        self.editor.hold_checks(self.slice.is_some());
         let delivered = self.workers.pump(&mut self.editor);
         // A landed shell or support structure changes what is on the plate.
         let landed = !delivered.is_empty();
@@ -2440,13 +2761,14 @@ impl App {
             self.report(d);
         }
         self.poll_slice();
+        self.tick_follow(now);
         self.poll_dialog(now);
         let files_landed = self.poll_files(now);
         self.tick_simulation(ctx.input(|i| i.stable_dt));
         if self.sim.as_ref().is_some_and(|s| s.playing) {
             ctx.request_repaint();
         }
-        if self.slice_wanted && self.editor.is_settled() && self.editor.is_checked() {
+        if self.slice_wanted && self.targets_settled() {
             self.request_slice();
         }
         if self.animate_camera(now) || self.slice.is_some() {
@@ -2553,13 +2875,10 @@ impl App {
             // Another plate (picked, added, removed, or brought back by undo): what was shown
             // of the last one does not carry over.
             if self.editor.plate() != self.shown_plate {
-                self.shown_plate = self.editor.plate();
                 if self.sim.is_some() {
                     self.run(Act::StopSimulation, now);
                 }
-                self.clip_mm = None;
-                self.focused_issue = None;
-                self.layers.fit = true;
+                self.enter_plate();
             }
             self.refresh_plate_height();
             // The issue the user was looking at may be gone.
@@ -2580,6 +2899,7 @@ mod shots;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sliced::Traps;
 
     fn app() -> App {
         App::with(None, || {})
@@ -2628,8 +2948,8 @@ mod tests {
         );
     }
 
-    /// A clean plate has nothing to warn about; a sealed hollow ball that is too tall for the
-    /// printer has two things, and asking to slice shows them instead of starting.
+    /// A clean plate has nothing to warn about; a sealed hollow cube has a resin trap, and asking
+    /// to slice shows it instead of starting. Too tall for the printer cannot be waved away.
     #[test]
     fn slicing_a_plate_with_problems_asks_first() {
         let mut app = app();
@@ -2655,7 +2975,7 @@ mod tests {
 
         let cube = app.editor.scene().objects()[0].id();
         app.run(Act::Cmd(Command::SetHollow(cube, Some(2.0))), 0.0);
-        // Asked while hollowing and checks still run: it waits, then shows what it found.
+        // Asked while hollowing still runs: it waits for that.
         app.run(Act::Slice, 0.0);
         assert!(app.slice_wanted && app.slice_concerns.is_none());
         settle(&mut app);
@@ -2666,11 +2986,128 @@ mod tests {
             .slice_concerns
             .clone()
             .expect("problems are shown first");
-        assert!(shown.iter().any(|l| l.contains("tall")), "{shown:?}");
-        assert!(shown.iter().any(|l| l.contains("resin trap")), "{shown:?}");
+        let has = |what: &str, blocks| {
+            let mut found = shown.iter().filter(|c| c.text.contains(what));
+            found.next().is_some_and(|c| c.blocks == blocks)
+        };
+        assert!(has("tall", true), "{shown:?}");
+        assert!(has("resin trap", false), "{shown:?}");
         assert!(app.slice.is_none(), "nothing started");
         app.run(Act::CancelSlice, 0.0);
         assert!(app.slice_concerns.is_none());
+    }
+
+    /// A part cut off by an edge of the plate, one that is not on it at all and one sunk below it
+    /// are each named before slicing, and can be sliced anyway.
+    #[test]
+    fn what_is_off_the_plate_is_named() {
+        let mut app = cube_app();
+        let plate = app.editor.plate();
+        let id = app.editor.scene().objects()[0].id();
+        let at = |app: &mut App, x: f32, z: f32| {
+            let mut p = app.editor.scene().get(id).unwrap().placement();
+            let (lo, _) = app.bounds(Some(id)).unwrap();
+            p.pos_mm[0] += x - lo.x;
+            p.pos_mm[2] += z - lo.z;
+            app.run(Act::Cmd(Command::SetPlacement(id, p)), 0.0);
+            app.refresh_plate_height();
+            app.concerns_on(plate)
+        };
+        let wide = app.plate().x;
+        assert!(at(&mut app, 0.0, 0.0).is_empty(), "flush with the edge");
+        assert!(at(&mut app, wide - 20.0, 0.0).is_empty());
+        for (x, z, what) in [
+            (-1.0, 0.0, "sticks out"),
+            (wide - 19.0, 0.0, "sticks out"),
+            (50.0, -1.0, "sticks out"),
+            (-30.0, 0.0, "is off the plate"),
+            (wide + 5.0, 0.0, "is off the plate"),
+        ] {
+            let found = at(&mut app, x, z);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].text.contains(what) && !found[0].blocks,
+                "{found:?}"
+            );
+        }
+        let n = |k: usize| names(&["A", "B", "C", "D"].map(String::from)[..k]);
+        assert_eq!(n(2), "A and B");
+        assert_eq!(n(3), "A, B and C");
+        assert_eq!(n(4), "A, B and 2 more");
+    }
+
+    /// Slice starts at once, with the checks still owed. What it finds itself is on the card, and
+    /// a row there goes to the island's layer.
+    #[test]
+    fn a_slice_does_not_wait_for_the_checks() {
+        use egui_kittest::kittest::Queryable;
+        let path = std::env::temp_dir().join(format!("oni-at-once-{}.goo", std::process::id()));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1400.0, 900.0])
+            .with_max_steps(u64::MAX)
+            .build_eframe(|cc| App::new(cc, Vec::new()));
+        let app = h.state_mut();
+        app.prefs.follow_slice = false;
+        for act in [
+            Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())),
+            Act::SetResin(Some("elegoo/standard-grey".into())),
+            Act::SetLayerHeight(50),
+            Act::AddPrimitive(Primitive::Cube),
+        ] {
+            app.run(act, 0.0);
+        }
+        // A small cube that hangs 1 mm above the plate.
+        let id = app.editor.scene().objects()[0].id();
+        let mut p = app.editor.scene().get(id).unwrap().placement();
+        p.scale_pct = [10.0; 3];
+        p.pos_mm[2] = 1.0;
+        app.run(Act::Cmd(Command::SetPlacement(id, p)), 0.0);
+        let plate = app.editor.plate();
+        assert!(!app.editor.is_plate_checked(plate));
+        app.fake_pick = vec![path.clone()];
+        app.run(Act::Slice, 0.0);
+        assert!(!app.slice_wanted && app.slice_concerns.is_none());
+        answer(app);
+        assert!(app.slice.is_some() && !app.editor.is_plate_checked(plate));
+        while h.state_mut().slice.is_some() {
+            h.step();
+            if h.state_mut().slice.is_some() {
+                assert!(h.state_mut().editor.checks_held());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        // The checks carry on by themselves, and the card says so until they are done.
+        for _ in 0..20_000 {
+            h.step();
+            if h.state_mut().editor.is_plate_checked(plate) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        h.step();
+        h.get_by_label_contains("1 island found");
+        h.get_by_label_contains("No resin traps");
+        assert!(!h.state_mut().view2d, "it stays in the view it was in");
+        h.get_by_label("Layer 21").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        let app = h.state_mut();
+        assert!(app.view2d);
+        assert_eq!(crate::layers::layer_at(app.clip_mm, 50, 60), 20);
+
+        // Another state of the plate: the rows would point at the wrong thing.
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        let report = app.slice_report.as_ref().unwrap();
+        assert_eq!(app.traps_after(&report.plates[0]), Traps::Changed);
+        h.step();
+        h.get_by_label("Close").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(h.state_mut().slice_report.is_none());
     }
 
     /// A second plate starts with the first one's resin and layer height and then has its own;
@@ -3326,6 +3763,196 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
+    /// A cube on a plate that is ready to slice.
+    fn cube_app() -> App {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::SetLayerHeight(50), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        settle(&mut app);
+        app
+    }
+
+    /// A slice of the current plate that goes only as far as the test says.
+    fn stand_in_slice(app: &mut App) -> std::sync::mpsc::Sender<Result<SliceOutcome, String>> {
+        let (tx, rx) = channel();
+        let plate = app.editor.plate();
+        app.slice = Some(SliceRun {
+            rx,
+            done: Arc::default(),
+            total: Arc::new(AtomicU32::new(400)),
+            cancel: CancelToken::new(),
+            path: PathBuf::from("x.goo"),
+            label: None,
+            plate,
+            of: app.as_sliced(plate),
+        });
+        tx
+    }
+
+    /// The layer view goes along with a slice until the user takes over, and never shows layers
+    /// that are not the ones being written.
+    #[test]
+    fn the_layer_view_follows_the_slice() {
+        let mut app = cube_app();
+        app.clip_mm = Some(5.0);
+        let tx = stand_in_slice(&mut app);
+        let shown = |app: &App| crate::layers::layer_at(app.clip_mm, 50, 400) + 1;
+        let made = |app: &App, n| app.slice.as_ref().unwrap().done.store(n, Ordering::Relaxed);
+
+        app.run(Act::FollowSlice, 0.0);
+        assert!(app.is_following() && app.view2d);
+        assert_eq!(shown(&app), 1);
+        made(&app, 64);
+        app.tick_follow(1.0);
+        assert_eq!(shown(&app), 64);
+        // Layers in between are skipped, not queued.
+        made(&app, 100);
+        app.tick_follow(1.01);
+        assert_eq!(shown(&app), 64);
+        made(&app, 128);
+        app.tick_follow(1.2);
+        assert_eq!(shown(&app), 128);
+
+        // Stepping takes over; the slice goes on and the view stays.
+        app.run(Act::StepLayer(-1), 0.0);
+        made(&app, 192);
+        app.tick_follow(2.0);
+        assert!(!app.is_following() && app.slice.is_some());
+        assert_eq!(shown(&app), 127);
+        app.run(Act::FollowSlice, 0.0);
+        app.tick_follow(3.0);
+        assert_eq!(shown(&app), 192);
+
+        // A plate that has changed is not the one being sliced.
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        app.tick_follow(4.0);
+        assert!(!app.is_following() && !app.can_follow());
+        app.run(Act::FollowSlice, 0.0);
+        assert!(!app.is_following());
+        app.run(Act::Undo, 0.0);
+        assert!(app.can_follow());
+
+        // A slice that ends early puts the cut back where it was.
+        app.clip_mm = Some(5.0);
+        app.run(Act::FollowSlice, 0.0);
+        app.tick_follow(5.0);
+        assert_eq!(shown(&app), 192);
+        tx.send(Err("cancelled".into())).unwrap();
+        app.poll_slice();
+        assert!(!app.is_following());
+        assert_eq!(app.clip_mm, Some(5.0));
+    }
+
+    /// Slicing every plate goes through them with the view, and ends on the plate it started from.
+    #[test]
+    fn following_every_plate_comes_back_to_the_first() {
+        let dir = std::env::temp_dir().join(format!("oni-follow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = cube_app();
+        let first = app.editor.plate();
+        app.run(Act::AddPlate, 0.0);
+        let second = app.editor.plate();
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        app.run(Act::SetPlate(first), 0.0);
+        for o in [0, 1] {
+            let id = app.editor.scene().objects()[o].id();
+            let p = app.editor.scene().get(id).unwrap().placement();
+            let small = Placement {
+                scale_pct: [10.0; 3],
+                ..p
+            };
+            app.run(Act::Cmd(Command::SetPlacement(id, small)), 0.0);
+        }
+        settle(&mut app);
+
+        let slice_all = |app: &mut App, take_over: bool| {
+            let mut seen = Vec::new();
+            app.slice_all_to(dir.clone());
+            while app.slice.is_some() {
+                seen.push((app.editor.plate(), app.is_following()));
+                if take_over {
+                    app.stop_following();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                app.poll_slice();
+                app.tick_follow(0.0);
+            }
+            seen.dedup();
+            seen
+        };
+        assert_eq!(slice_all(&mut app, false), [(first, true), (second, true)]);
+        assert_eq!(app.editor.plate(), first);
+        assert_eq!(app.clip_mm, None);
+        assert!(app.view2d && !app.is_following());
+
+        // Someone who looks around during the first plate is not taken to the second.
+        let seen = slice_all(&mut app, true);
+        assert!(seen.iter().all(|(p, _)| *p == first), "{seen:?}");
+        // Turned off, a slice leaves the view alone.
+        app.view2d = false;
+        app.prefs.follow_slice = false;
+        assert_eq!(slice_all(&mut app, false), [(first, false)]);
+        assert!(!app.view2d);
+        for f in std::fs::read_dir(&dir).unwrap() {
+            std::fs::remove_file(f.unwrap().path()).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// The card on the layer view and the progress in the status bar, clicked for real.
+    #[test]
+    fn the_slice_card_follows_and_lets_go() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1400.0, 900.0])
+            .with_max_steps(u64::MAX)
+            .build_eframe(|cc| {
+                let mut app = App::new(cc, Vec::new());
+                app.editor.set_auto_check(false);
+                app.prefs = Prefs {
+                    auto_check: false,
+                    ..Prefs::default()
+                };
+                app.acts.extend([
+                    Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())),
+                    Act::SetResin(Some("elegoo/standard-grey".into())),
+                    Act::SetLayerHeight(50),
+                    Act::AddPrimitive(Primitive::Cube),
+                ]);
+                app
+            });
+        for _ in 0..4 {
+            h.step();
+        }
+        let _tx = stand_in_slice(h.state_mut());
+        let run = h.state_mut().slice.as_ref().unwrap();
+        run.done.store(120, Ordering::Relaxed);
+        h.step();
+        h.get_by_label("Slicing layer 120 of 400").click();
+        for _ in 0..12 {
+            h.step();
+        }
+        assert!(h.state_mut().view2d && h.state_mut().is_following());
+        assert!((h.state_mut().clip_mm.unwrap() - 6.0).abs() < 0.03);
+
+        let click = |h: &mut egui_kittest::Harness<'_, App>, what: &str| {
+            h.get_by_label(what).click();
+            for _ in 0..3 {
+                h.step();
+            }
+        };
+        click(&mut h, "Follow");
+        assert!(!h.state_mut().is_following());
+        click(&mut h, "Follow");
+        assert!(h.state_mut().is_following());
+        // Back to 3D: the model is whole again, as it was before.
+        click(&mut h, "3D");
+        assert!(!h.state_mut().is_following());
+        assert_eq!(h.state_mut().clip_mm, None);
+    }
+
     /// A slice whose thread died ends as a failed slice, so the next one can start.
     #[test]
     fn a_slice_that_dies_does_not_block_the_next() {
@@ -3339,6 +3966,8 @@ mod tests {
             cancel: CancelToken::new(),
             path: PathBuf::from("x.goo"),
             label: None,
+            plate: app.editor.plate(),
+            of: app.as_sliced(app.editor.plate()),
         });
         app.slice_queue
             .push_back((app.editor.plate(), PathBuf::from("y.goo")));

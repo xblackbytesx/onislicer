@@ -10,9 +10,10 @@
 use crate::check::{self, IslandReport, PrintGrid, VoidReport};
 use crate::editor::{Command, CommandError, Editor};
 use crate::object::{
-    HollowKey, MeshAsset, ObjectId, Placement, PrintKey, SessionCache, ShellBuild, Stamp,
+    HollowKey, MeshAsset, Object, ObjectId, Placement, PrintKey, SessionCache, ShellBuild, Stamp,
     SupportBuild, SupportInputs,
 };
+use crate::PlateId;
 use glam::Mat4;
 use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
 use oni_geo::{Mesh, PositionedModel};
@@ -237,7 +238,7 @@ impl Work {
             Work::Voids(w) => WorkResult::Voids {
                 id: w.id,
                 key: w.key,
-                report: Ok(Arc::new(check::find_voids(&w.model))),
+                report: Ok(Arc::new(check::find_voids(&w.model, cancelled)?)),
             },
             Work::Islands(w, grid) => WorkResult::Islands {
                 id: w.id,
@@ -439,6 +440,10 @@ pub enum Delivery {
     },
 }
 
+fn object_settled(o: &Object) -> bool {
+    o.mesh().is_empty() || (o.support_wanted.is_none() && o.is_hollowed())
+}
+
 impl Editor {
     /// The work the scene needs that has not been handed out yet. Call it after applying commands
     /// (and after delivering results); run each piece and [`deliver`](Self::deliver) what comes
@@ -512,7 +517,7 @@ impl Editor {
         }
         // Checks, once what an object prints as is final. Checking a state that is about to be
         // replaced by a landing shell or support structure would be thrown away.
-        if self.auto_check || self.check_requested {
+        if self.wants_checks() && !self.checks_held {
             for o in &self.scene.objects {
                 if o.mesh().is_empty() || !o.is_built() {
                     continue;
@@ -623,17 +628,38 @@ impl Editor {
         self.check_requested = true;
     }
 
+    /// Hand out no checks for now, and forget the ones that are out: a slice needs the processor
+    /// more. What is still owed is handed out again once this is off.
+    pub fn hold_checks(&mut self, hold: bool) {
+        self.checks_held = hold;
+    }
+
+    pub fn checks_held(&self) -> bool {
+        self.checks_held
+    }
+
+    /// Whether a check that is missing will come: checks are automatic, or were asked for.
+    pub fn wants_checks(&self) -> bool {
+        self.auto_check || self.check_requested
+    }
+
     /// True when every object has been checked as it stands: [`islands`](Self::islands) and
     /// [`Object::voids`] answer for the whole plate.
     pub fn is_checked(&self) -> bool {
-        self.is_settled()
-            && self.scene.objects.iter().all(|o| {
-                o.mesh().is_empty()
-                    || (o.voids().is_some()
-                        && self
-                            .grid_of(o.plate)
-                            .is_none_or(|g| o.island_scan(&g).is_some()))
-            })
+        self.is_settled() && self.scene.objects.iter().all(|o| self.object_checked(o))
+    }
+
+    /// [`is_checked`](Self::is_checked) for the objects on one plate.
+    pub fn is_plate_checked(&self, plate: PlateId) -> bool {
+        self.is_plate_settled(plate) && self.scene.on_plate(plate).all(|o| self.object_checked(o))
+    }
+
+    fn object_checked(&self, o: &Object) -> bool {
+        o.mesh().is_empty()
+            || (o.voids().is_some()
+                && self
+                    .grid_of(o.plate)
+                    .is_none_or(|g| o.island_scan(&g).is_some()))
     }
 
     /// The islands in an object as it stands, or `None` if that has not been established yet.
@@ -649,12 +675,12 @@ impl Editor {
     /// True when nothing is owed: every hollow shell and support structure matches its object.
     /// Slice only when this holds, or the export silently misses what is still computing.
     pub fn is_settled(&self) -> bool {
-        !self.in_transaction()
-            && self
-                .scene
-                .objects
-                .iter()
-                .all(|o| o.mesh().is_empty() || (o.support_wanted.is_none() && o.is_hollowed()))
+        !self.in_transaction() && self.scene.objects.iter().all(object_settled)
+    }
+
+    /// [`is_settled`](Self::is_settled) for the objects on one plate: enough to slice that plate.
+    pub fn is_plate_settled(&self, plate: PlateId) -> bool {
+        !self.in_transaction() && self.scene.on_plate(plate).all(object_settled)
     }
 
     /// Hand a finished result back. Applying one is not an undo step of its own: it completes the
