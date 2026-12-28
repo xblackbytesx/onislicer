@@ -7,6 +7,8 @@
 - Before slicing, you are told when a model sticks out of the plate or is not on it. A plate that is
   too tall for the printer can no longer be sliced.
 - With automatic checks turned off, slicing no longer runs them anyway.
+- You are told when two models run into each other, with the layer where they meet. Overlapping rafts
+  and supports are fine and are left out, also in presupported files.
 - Suction cups are now the ones that really pull. Hollow parts that are open toward the plate and
   stand on supports are no longer reported, and tubes, domes and bowls that seal while they print
   now are. **Fix** drills the vent on the plate side, and small ones are only listed when you ask.

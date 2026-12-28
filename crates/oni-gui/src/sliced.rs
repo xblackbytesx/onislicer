@@ -134,6 +134,9 @@ pub fn card(app: &mut App, ui: &mut egui::Ui, view: egui::Rect) {
                 }
                 for (p, t) in report.plates.iter().zip(&traps) {
                     trap_line(app, ui, p, *t, many, &mut acts);
+                    if *t != Traps::Changed {
+                        collision_line(app, ui, p, &mut acts);
+                    }
                 }
                 if traps.contains(&Traps::Changed) {
                     ui.label(
@@ -249,6 +252,30 @@ fn trap_line(
             });
         }
     }
+}
+
+/// Models that run into each other, if any are known to. The check is often still running when a
+/// slice is asked for, so this can be the first time it is said.
+fn collision_line(app: &App, ui: &mut egui::Ui, p: &SlicedPlate, acts: &mut Vec<Act>) {
+    let hits = app.collisions_on(p.plate);
+    let text = match hits.as_slice() {
+        [] => return,
+        [one] => one.clone(),
+        all => format!("{} pairs of models collide", all.len()),
+    };
+    // The button first: long names give way to it.
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Show").clicked() {
+                acts.push(Act::ShowCollision(p.plate));
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let text = RichText::new(format!("{} {text}", icon::WARN)).color(theme::WARN);
+                ui.add(egui::Label::new(text).truncate())
+                    .on_hover_text(hits.join("\n"));
+            });
+        });
+    });
 }
 
 impl App {

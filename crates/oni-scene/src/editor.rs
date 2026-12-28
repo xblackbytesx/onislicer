@@ -6,7 +6,7 @@ use crate::job::PrintJob;
 use crate::object::{
     Counters, DrainHoleLocal, MeshAsset, Object, ObjectId, Placement, PlateId, Stamp,
 };
-use crate::work::Ticket;
+use crate::work::{CheckedPair, Ticket};
 use oni_geo::support::{SupportConfig, SupportEdits};
 use oni_geo::{Infill, Mesh};
 use std::collections::BTreeMap;
@@ -155,6 +155,8 @@ pub struct Editor {
     open: Option<Snapshot>,
     saved: Stamp,
     pub(crate) in_flight: Vec<Ticket>,
+    /// The pairs of objects looked at for collisions, for as long as both stand as they did.
+    pub(crate) pairs: Vec<CheckedPair>,
     /// Per plate: the printer's pixel grid and that plate's layer height, when a printer and
     /// resin are chosen. Kept for plates an undo removed, so a redo finds them again.
     pub(crate) grids: BTreeMap<PlateId, PrintGrid>,
@@ -184,6 +186,7 @@ impl Default for Editor {
             open: None,
             saved: Stamp::default(),
             in_flight: Vec::new(),
+            pairs: Vec::new(),
             grids: BTreeMap::new(),
             auto_check: true,
             check_requested: false,

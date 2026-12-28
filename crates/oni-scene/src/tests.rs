@@ -845,6 +845,63 @@ fn checks_can_be_on_request_only() {
     );
 }
 
+/// Two objects in the same place are found, only the pairs that change are looked at again, and
+/// objects on different plates have nothing to do with each other.
+#[test]
+fn colliding_objects_are_found_and_only_what_moved_is_rechecked() {
+    let mut e = Editor::new();
+    let at = |x: f32| Placement {
+        pos_mm: [x, 0.0, 0.0],
+        ..Placement::default()
+    };
+    let mut add = |name: &str, x: f32| {
+        let mesh = oni_geo::Primitive::Cube.build(10.0);
+        e.add_mesh(name, mesh, at(x)).unwrap()
+    };
+    let (a, b, c) = (add("a", 0.0), add("b", 6.0), add("c", 40.0));
+    let pairs = |work: &[Work]| -> Vec<_> {
+        work.iter()
+            .filter_map(|w| Some((w.object(), w.other_object()?)))
+            .collect()
+    };
+    let work = e.take_work();
+    assert_eq!(pairs(&work), [(a, b)], "c is nowhere near");
+    assert!(work.iter().all(Work::is_check));
+    for w in work {
+        assert!(!e.is_checked());
+        e.deliver(w.run());
+    }
+    assert!(e.is_checked());
+    let plate = e.plate();
+    let found = e.collisions(plate);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].0, found[0].1), (a, b));
+    assert!(found[0].2.start.z < 0.6);
+
+    // c comes to stand in b: only that pair is new.
+    let cmd = moved(&e, c, |p| p.pos_mm[0] = 12.0);
+    e.apply(cmd).unwrap();
+    assert_eq!(pairs(&e.take_work()), [(b, c)]);
+    // While that is out, a moves off b. The answer for b and c still counts.
+    let cmd = moved(&e, a, |p| p.pos_mm[0] = -30.0);
+    e.apply(cmd).unwrap();
+    assert!(e.collisions(plate).is_empty(), "about how a stood before");
+    assert!(!e.is_plate_checked(plate));
+    e.hold_checks(true);
+    e.take_work();
+    e.hold_checks(false);
+    e.run_to_completion();
+    assert_eq!(e.collisions(plate).len(), 1);
+    assert!(e.is_checked());
+
+    // On a plate of its own it is in nobody's way.
+    let second = e.add_plate().unwrap();
+    e.apply(Command::MoveToPlate(c, second)).unwrap();
+    e.run_to_completion();
+    assert!(e.collisions(plate).is_empty() && e.collisions(second).is_empty());
+    assert!(e.is_checked());
+}
+
 /// Held checks are handed out again afterwards, also the ones that were out and got abandoned, and
 /// a plate can be sliced without them.
 #[test]

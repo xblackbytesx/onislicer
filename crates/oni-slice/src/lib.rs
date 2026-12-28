@@ -9,6 +9,7 @@
 //!   layers to a [`LayerSink`] so memory stays bounded regardless of layer count.
 
 pub mod bitmap;
+pub mod collide;
 pub mod cpu;
 pub mod driver;
 pub mod island_scan;
@@ -19,6 +20,7 @@ pub mod timings;
 pub mod trap;
 
 pub use bitmap::LayerBitmap;
+pub use collide::{find_collision, Body, Collision};
 pub use cpu::CpuSlicer;
 pub use driver::{CancelToken, LayerSink, SliceDriver, SliceSummary};
 pub use island_scan::{IslandParams, IslandScan, IslandScanner, PrintIsland};

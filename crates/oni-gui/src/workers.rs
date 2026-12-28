@@ -8,9 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
+/// What a piece of work is about: a newer one about the same replaces it.
+type About = (ObjectId, Option<ObjectId>, Discriminant<Work>);
+
+fn about(work: &Work) -> About {
+    (work.object(), work.other_object(), discriminant(work))
+}
+
 struct Running {
-    object: ObjectId,
-    kind: Discriminant<Work>,
+    about: About,
     cancel: Arc<AtomicBool>,
     check: bool,
     label: &'static str,
@@ -35,6 +41,7 @@ fn label(work: &Work) -> &'static str {
         Work::Supports(_) => "Generating supports",
         Work::Voids(_) => "Checking for traps",
         Work::Islands(..) => "Scanning for islands",
+        Work::Collision(_) => "Checking for collisions",
         Work::Repair(_) => "Repairing",
         Work::Orient(..) => "Finding the best orientation",
     }
@@ -63,19 +70,15 @@ impl Workers {
     /// running is for a state that no longer exists: those are dropped or told to stop.
     pub fn submit(&mut self, work: Vec<Work>) {
         // Per kind of check: a new island scan says nothing about a trap check still waiting,
-        // which the editor counts as handed out and would never hand out again.
-        let rechecked: Vec<(ObjectId, Discriminant<Work>)> = work
-            .iter()
-            .filter(|w| w.is_check())
-            .map(|w| (w.object(), discriminant(w)))
-            .collect();
+        // which the editor counts as handed out and would never hand out again. And per pair: an
+        // object is held against each of its neighbors on its own.
+        let rechecked: Vec<About> = work.iter().filter(|w| w.is_check()).map(about).collect();
         for (_, r) in &self.running {
-            if rechecked.contains(&(r.object, r.kind)) {
+            if rechecked.contains(&r.about) {
                 r.cancel.store(true, Ordering::Relaxed);
             }
         }
-        self.queue
-            .retain(|w| !rechecked.contains(&(w.object(), discriminant(w))));
+        self.queue.retain(|w| !rechecked.contains(&about(w)));
         for w in work {
             if w.is_check() {
                 self.queue.push_back(w);
@@ -113,8 +116,7 @@ impl Workers {
             self.running.push((
                 id,
                 Running {
-                    object: work.object(),
-                    kind: discriminant(&work),
+                    about: about(&work),
                     cancel: cancel.clone(),
                     check: work.is_check(),
                     label: label(&work),
@@ -173,7 +175,8 @@ impl Workers {
 
     /// Whether anything is queued or running for this object.
     pub fn busy_with(&self, object: ObjectId) -> bool {
-        self.running.iter().any(|(_, r)| r.object == object)
-            || self.queue.iter().any(|w| w.object() == object)
+        let concerns = |(a, b, _): About| a == object || b == Some(object);
+        self.running.iter().any(|(_, r)| concerns(r.about))
+            || self.queue.iter().any(|w| concerns(about(w)))
     }
 }

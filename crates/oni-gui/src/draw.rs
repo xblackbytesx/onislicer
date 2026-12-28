@@ -365,7 +365,8 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             // looked at is drawn, or all of them while the drain tool is open to deal with them.
             IssueKind::Trap { .. } | IssueKind::Cup { .. }
                 if !(focused || app.tool == Tool::Drain) => {}
-            IssueKind::Trap { .. } | IssueKind::Cup { .. } => {
+            IssueKind::Collision { .. } if !focused => {}
+            IssueKind::Trap { .. } | IssueKind::Cup { .. } | IssueKind::Collision { .. } => {
                 let color = match (issue.kind, focused) {
                     (_, true) => view::ISLAND_FOCUS,
                     (IssueKind::Trap { .. }, _) => view::TRAP,

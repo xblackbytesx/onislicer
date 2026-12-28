@@ -696,6 +696,20 @@ longer discards hollowing and supports.
   - `SuctionCup::is_serious` is 100 mm², about 10 N for a perfect vacuum. Smaller ones are only
     listed on request (`Act::ShowSmallCups`).
   - **Model-only mask, like traps**: there is no drilling a hole into a support or raft cell.
+- **Colliding models** (`oni-slice/collide.rs`, `Work::Collision`, 2026-12-28, user). Overlapping
+  rafts and crossing supports are how a plate gets full and must never warn; a knee inside a bust
+  must. In a presupported file those are one mesh, so the test is thickness: 0.5 mm voxels, closed
+  hollows filled in per layer, everything nowhere 2 mm thick dropped (`THIN_MM`), and what is left
+  of both in one place is a collision. Overlaps only below 3 mm (`RAFT_ZONE_MM`) are ignored, and so
+  is something standing free inside a hollow. Our own supports are left out exactly.
+  - Measured on the four horns pushed into each other: with 1.5 mm it warned about their supports
+    (1.4 mm thick), with 2.5 mm it missed more. **Measure again before moving `THIN_MM`.** Known
+    limits: supports or rafts over 2 mm can warn, blades and hair under 2 mm are not seen.
+  - **Per pair, not per plate**: moving one object only rechecks its own pairs. Slicing a body is
+    nearly all the cost, so `Body` does it once and all pairs of an object share it. `workers.rs`
+    tells checks apart by both objects; by the first alone, one pair would cancel another for good.
+  - A warning, never a block: in the slice prompt when known by then, in Issues, and on the card
+    after a slice.
 - **Voids are drawn as their own shape, not a bounding box** (2026-07, user — "seeing a wireframed
   fluid mesh inside the model is the best way to convey something residing inside"). Both `ResinTrap`
   and `SuctionCup` carry a `VoxelBlob`: the component's cells cropped to their own extent with one
@@ -1410,7 +1424,7 @@ tried them. Logic is covered without a window (`app::tests`).
   `the_index_agrees_with_testing_every_triangle`.
 - **The job bar** shows printer, resin (grouped by vendor, one entry per bottle) and layer height,
   and next to them which settings row is in use and whether it needs an exposure test.
-- **Issues panel** (right, every stage): each island, trap and suction cup as a row with layer and
+- **Issues panel** (right, every stage): each island, trap, suction cup and collision as a row with layer and
   size (small suction cups only on request); a click flies the camera to it from outside the part. Islands are drawn as markers, voids
   as boxes seen through the model.
 - **Gizmos** (`gizmo`, tested): Move / Rotate / Scale on the selected, unlocked object in Layout
@@ -1445,7 +1459,8 @@ tried them. Logic is covered without a window (`app::tests`).
   - It waits only for supports and hollowing on the plates being sliced (`is_plate_settled`), not
     on the others.
   - Before it starts, `App::concerns_on` shows what is **known by then**. Only too tall blocks;
-    off the plate (past an edge, or sunk below it), islands and traps can be sliced anyway.
+    off the plate (past an edge, or sunk below it), collisions, islands and traps can be sliced
+    anyway.
     Suction cups are not in the prompt, only in the Issues panel.
   - While slicing, checks are held (`Editor::hold_checks`): the ones running are stopped, and handed
     out again afterwards. Automatic checks off means off; the export's own scan always runs.

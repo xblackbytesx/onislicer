@@ -646,6 +646,15 @@ impl Object {
         pm
     }
 
+    /// A world box the mesh certainly fits in, at no cost: around its own box, turned with it.
+    pub(crate) fn loose_box(&self) -> (Vec3, Vec3) {
+        let m = glam::Mat3::from_mat4(self.transform);
+        let half = self.asset.size_mm * 0.5;
+        let reach = m.x_axis.abs() * half.x + m.y_axis.abs() * half.y + m.z_axis.abs() * half.z;
+        let c = self.transform.transform_point3(self.asset.center);
+        (c - reach, c + reach)
+    }
+
     pub(crate) fn refresh_transform(&mut self) {
         let p = self.placement;
         let frame =

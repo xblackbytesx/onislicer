@@ -29,8 +29,8 @@ understands. No account, no subscription, no cloud.
 - **Hollowing** with a wall thickness you choose, lattice infill, and drain
   holes you place with a click.
 - **Auto-orient**, which can keep a side you mark free of supports.
-- **Problem checks** for islands, resin traps and suction cups. Each one is
-  listed, shown on the model, and can be fixed from the list.
+- **Problem checks** for islands, resin traps, suction cups and colliding models. Each one is
+  listed and shown on the model, and most can be fixed from the list.
 - **Mesh repair** for holes, flipped faces and loose debris.
 - **Layer view and print simulator**, sliced by the same code as the export. The layer view
   follows along while you slice.

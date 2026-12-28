@@ -18,6 +18,7 @@ use glam::Mat4;
 use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
 use oni_geo::{Mesh, PositionedModel};
 use oni_geo::{OrientQuality, OrientResult, RepairReport};
+use oni_slice::{Body, Collision};
 use oni_support::SupportSession;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -29,6 +30,16 @@ pub(crate) enum Ticket {
     Supports(ObjectId, Stamp),
     Voids(ObjectId, PrintKey),
     Islands(ObjectId, PrintKey, PrintGrid),
+    Collision(PairKey),
+}
+
+/// Two objects, in list order, each as it stood.
+pub(crate) type PairKey = [(ObjectId, PrintKey); 2];
+
+/// What looking at a pair of objects for a collision found.
+pub(crate) struct CheckedPair {
+    key: PairKey,
+    found: Option<Collision>,
 }
 
 /// One self-contained computation. `Send`, so it can be moved to any thread.
@@ -39,6 +50,8 @@ pub enum Work {
     Voids(CheckWork),
     /// Slice the object at print resolution and look for islands.
     Islands(CheckWork, PrintGrid),
+    /// See whether two objects run into each other.
+    Collision(Box<PairWork>),
     /// Repair the mesh. Asked for with [`Editor::repair_work`].
     Repair(RequestedWork),
     /// Find the rotation needing the least support. Asked for with [`Editor::orient_work`].
@@ -61,6 +74,12 @@ pub struct CheckWork {
     id: ObjectId,
     key: PrintKey,
     model: PositionedModel,
+}
+
+/// Two objects to hold against each other. The bodies are shared by all pairs an object is in.
+pub struct PairWork {
+    key: PairKey,
+    bodies: [Arc<Body>; 2],
 }
 
 pub struct HollowWork {
@@ -97,14 +116,26 @@ impl Work {
             Work::Hollow(w) => w.id,
             Work::Supports(w) => w.id,
             Work::Voids(w) | Work::Islands(w, _) => w.id,
+            Work::Collision(w) => w.key[0].0,
             Work::Repair(w) | Work::Orient(w, _) => w.id,
+        }
+    }
+
+    /// The other object, for a check of two.
+    pub fn other_object(&self) -> Option<ObjectId> {
+        match self {
+            Work::Collision(w) => Some(w.key[1].0),
+            _ => None,
         }
     }
 
     /// True for a check, as opposed to work that builds printable geometry. A host with one
     /// worker should run builds first: checks only start once an object's builds have landed.
     pub fn is_check(&self) -> bool {
-        matches!(self, Work::Voids(_) | Work::Islands(..))
+        matches!(
+            self,
+            Work::Voids(_) | Work::Islands(..) | Work::Collision(_)
+        )
     }
 
     /// True when this takes milliseconds (supports re-routed on a warm detection session), so a
@@ -173,6 +204,13 @@ impl Work {
                     key,
                     grid,
                     report: Err(error),
+                })
+            }
+            Work::Collision(w) => {
+                let key = w.key;
+                Box::new(move |error| WorkResult::Collision {
+                    key,
+                    found: Err(error),
                 })
             }
             Work::Repair(w) => {
@@ -245,6 +283,14 @@ impl Work {
                 key: w.key,
                 grid,
                 report: check::scan_islands(&w.model, &grid, cancelled)?.map(Arc::new),
+            },
+            Work::Collision(w) => WorkResult::Collision {
+                key: w.key,
+                found: Ok(check::find_collision(
+                    &w.bodies[0],
+                    &w.bodies[1],
+                    cancelled,
+                )?),
             },
             Work::Hollow(w) => {
                 let out = oni_hollow::hollow(&w.mesh, w.local_wall_mm);
@@ -320,6 +366,10 @@ pub enum WorkResult {
         key: PrintKey,
         grid: PrintGrid,
         report: Result<Arc<IslandReport>, String>,
+    },
+    Collision {
+        key: [(ObjectId, PrintKey); 2],
+        found: Result<Option<Collision>, String>,
     },
     Repaired {
         id: ObjectId,
@@ -408,6 +458,12 @@ pub enum Delivery {
         id: ObjectId,
         islands: usize,
         specks: u32,
+    },
+    /// Two objects were held against each other.
+    CollisionChecked {
+        a: ObjectId,
+        b: ObjectId,
+        found: Option<Collision>,
     },
     CheckFailed {
         id: ObjectId,
@@ -518,6 +574,26 @@ impl Editor {
         // Checks, once what an object prints as is final. Checking a state that is about to be
         // replaced by a landing shell or support structure would be thrown away.
         if self.wants_checks() && !self.checks_held {
+            let mut bodies: Vec<(ObjectId, Arc<Body>)> = Vec::new();
+            for (a, b) in self.near_pairs() {
+                let key = [(a.id, a.print_key()), (b.id, b.print_key())];
+                if !(a.is_built() && b.is_built()) || self.pair(&key).is_some() {
+                    continue;
+                }
+                let t = Ticket::Collision(key);
+                live.push(t);
+                if !self.in_flight.contains(&t) {
+                    let bodies = [a, b].map(|o| {
+                        if let Some((_, body)) = bodies.iter().find(|(id, _)| *id == o.id) {
+                            return body.clone();
+                        }
+                        let body = Arc::new(Body::new(o.positioned_for_slice()));
+                        bodies.push((o.id, body.clone()));
+                        body
+                    });
+                    out.push(Work::Collision(Box::new(PairWork { key, bodies })));
+                }
+            }
             for o in &self.scene.objects {
                 if o.mesh().is_empty() || !o.is_built() {
                     continue;
@@ -646,12 +722,65 @@ impl Editor {
     /// True when every object has been checked as it stands: [`islands`](Self::islands) and
     /// [`Object::voids`] answer for the whole plate.
     pub fn is_checked(&self) -> bool {
-        self.is_settled() && self.scene.objects.iter().all(|o| self.object_checked(o))
+        self.is_settled()
+            && self.scene.objects.iter().all(|o| self.object_checked(o))
+            && self.pairs_checked(None)
     }
 
     /// [`is_checked`](Self::is_checked) for the objects on one plate.
     pub fn is_plate_checked(&self, plate: PlateId) -> bool {
-        self.is_plate_settled(plate) && self.scene.on_plate(plate).all(|o| self.object_checked(o))
+        self.is_plate_settled(plate)
+            && self.scene.on_plate(plate).all(|o| self.object_checked(o))
+            && self.pairs_checked(Some(plate))
+    }
+
+    /// The pairs that may touch: on the same plate, with their boxes overlapping.
+    fn near_pairs(&self) -> impl Iterator<Item = (&Object, &Object)> {
+        let boxes: Vec<(&Object, (glam::Vec3, glam::Vec3))> = self
+            .scene
+            .objects
+            .iter()
+            .filter(|o| !o.mesh().is_empty())
+            .map(|o| (o, o.loose_box()))
+            .collect();
+        let mut near = Vec::new();
+        for (i, (a, (a_lo, a_hi))) in boxes.iter().enumerate() {
+            for (b, (b_lo, b_hi)) in &boxes[i + 1..] {
+                if a.plate == b.plate && a_lo.cmplt(*b_hi).all() && b_lo.cmplt(*a_hi).all() {
+                    near.push((*a, *b));
+                }
+            }
+        }
+        near.into_iter()
+    }
+
+    fn pair(&self, key: &PairKey) -> Option<&CheckedPair> {
+        self.pairs.iter().find(|p| p.key == *key)
+    }
+
+    fn pairs_checked(&self, plate: Option<PlateId>) -> bool {
+        self.near_pairs()
+            .filter(|(a, _)| plate.is_none_or(|p| a.plate == p))
+            .all(|(a, b)| {
+                self.pair(&[(a.id, a.print_key()), (b.id, b.print_key())])
+                    .is_some()
+            })
+    }
+
+    /// The objects on a plate that run into each other as they stand, as far as that is known.
+    pub fn collisions(&self, plate: PlateId) -> Vec<(ObjectId, ObjectId, Collision)> {
+        self.pairs
+            .iter()
+            .filter(|p| self.pair_stands(&p.key))
+            .filter(|p| self.scene.get(p.key[0].0).is_some_and(|o| o.plate == plate))
+            .filter_map(|p| Some((p.key[0].0, p.key[1].0, p.found?)))
+            .collect()
+    }
+
+    /// Whether both objects are still there, on one plate, just as they were.
+    fn pair_stands(&self, key: &PairKey) -> bool {
+        let [a, b] = key.map(|(id, k)| self.scene.get(id).filter(|o| o.print_key() == k));
+        matches!((a, b), (Some(a), Some(b)) if a.plate == b.plate)
     }
 
     fn object_checked(&self, o: &Object) -> bool {
@@ -797,6 +926,27 @@ impl Editor {
                         self.finish_check_request();
                         Delivery::CheckFailed { id, error }
                     }
+                }
+            }
+            WorkResult::Collision { key, found } => {
+                self.in_flight.retain(|t| *t != Ticket::Collision(key));
+                if !self.pair_stands(&key) {
+                    return Delivery::Stale;
+                }
+                // A failure is recorded as nothing found, for the reason given above.
+                let (found, error) = match found {
+                    Ok(found) => (found, None),
+                    Err(e) => (None, Some(e)),
+                };
+                let mut pairs = std::mem::take(&mut self.pairs);
+                pairs.retain(|p| p.key != key && self.pair_stands(&p.key));
+                pairs.push(CheckedPair { key, found });
+                self.pairs = pairs;
+                self.finish_check_request();
+                let [a, b] = key.map(|(id, _)| id);
+                match error {
+                    Some(error) => Delivery::CheckFailed { id: a, error },
+                    None => Delivery::CollisionChecked { a, b, found },
                 }
             }
             WorkResult::Hollow { id, key, outcome } => {

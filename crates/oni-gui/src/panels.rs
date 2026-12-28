@@ -1908,7 +1908,7 @@ pub fn prefs_window(app: &mut App, ctx: &egui::Context) {
             section(ui, "Work");
             ui.checkbox(
                 &mut prefs.auto_check,
-                "Check for islands, traps and suction cups after every change",
+                "Check for islands, traps, suction cups and collisions after every change",
             )
             .on_hover_text(
                 "Slicing never waits for this. Off: the plate is checked when you ask in the Issues \
@@ -2173,6 +2173,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
     section(ui, "Checks");
     let issues = app.issues();
     let count = |f: fn(&IssueKind) -> bool| issues.iter().filter(|i| f(&i.kind)).count();
+    let hits = count(|k| matches!(k, IssueKind::Collision { .. }));
     let (islands, traps, cups) = (
         count(|k| matches!(k, IssueKind::Island { .. })),
         count(|k| matches!(k, IssueKind::Trap { .. })),
@@ -2198,7 +2199,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
     } else if issues.is_empty() {
         ui.label(
             RichText::new(format!(
-                "{} No islands, traps or serious suction cups",
+                "{} No islands, traps, collisions or serious suction cups",
                 icon::OK
             ))
             .color(theme::OK),
@@ -2207,6 +2208,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
     for (n, what, bad) in [
         (islands, "island(s): parts that would print detached", true),
         (traps, "resin trap(s): sealed voids that cannot drain", true),
+        (hits, "collision(s): models that run into each other", false),
         (
             cups,
             "suction cup(s): hollows that pull on every peel",
@@ -2252,7 +2254,7 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
         {
             app.acts.push(Act::SliceAll);
         }
-        if islands + traps > 0 {
+        if islands + traps + hits > 0 {
             ui.label(
                 RichText::new("The plate has issues (see Issues). You can still slice.").weak(),
             );
@@ -2561,6 +2563,11 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     "Drill a drain hole into it by the shortest way from outside, \
                  with the diameter set under Drain holes",
                 ),
+                IssueKind::Collision { .. } => (
+                    theme::WARN,
+                    format!("layer {}", app.layer_at(app.editor.plate(), issue.pos.z)),
+                    "",
+                ),
                 IssueKind::Cup { area_mm2 } => (
                     theme::WARN,
                     format!("{area_mm2:.0} mm²"),
@@ -2584,6 +2591,18 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             });
+            // Which two, on a line of its own: the names are the user's and can be long.
+            if let IssueKind::Collision { with } = issue.kind {
+                let name = |id| app.editor.scene().get(id).map_or("", |o| o.name());
+                let both = format!("{} and {}", name(issue.object), name(with));
+                ui.add(
+                    egui::Label::new(RichText::new(&both).color(theme::MUTED).small()).truncate(),
+                )
+                .on_hover_text(format!(
+                    "{both} share the same space here. Supports and rafts are left out, as far as \
+                     they can be told from the model: a very thick one may still count."
+                ));
+            }
         };
     egui::ScrollArea::vertical()
         .id_salt("issues")
@@ -2596,6 +2615,7 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     IssueKind::Island { .. } => format!("{} Island", icon::WARN),
                     IssueKind::Trap { .. } => format!("{} Resin trap", icon::WARN),
                     IssueKind::Cup { .. } => format!("{} Suction cup", icon::WARN),
+                    IssueKind::Collision { .. } => format!("{} Collision", icon::WARN),
                 };
                 row(app, ui, i, issue, name);
             }

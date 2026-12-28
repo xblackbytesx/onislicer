@@ -575,9 +575,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 (IssueKind::Unreached | IssueKind::Overloaded, _) if near(0.3) => {
                     painter.circle_stroke(at, 7.0, egui::Stroke::new(width, theme::WARN));
                 }
-                (IssueKind::Trap { .. } | IssueKind::Cup { .. }, Some((lo, hi)))
-                    if z >= lo.z && z <= hi.z =>
-                {
+                (
+                    IssueKind::Trap { .. } | IssueKind::Cup { .. } | IssueKind::Collision { .. },
+                    Some((lo, hi)),
+                ) if z >= lo.z && z <= hi.z => {
                     let color = match issue.kind {
                         IssueKind::Trap { .. } => theme::DANGER,
                         _ => theme::WARN,

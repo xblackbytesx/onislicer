@@ -15,8 +15,8 @@
 use glam::{Vec2, Vec3};
 use oni_geo::PositionedModel;
 use oni_slice::{
-    detect_preflight_unless, IslandParams, IslandScanner, MultiSlicer, ResinTrap, SliceParams,
-    Slicer, SuctionCup, TrapParams,
+    detect_preflight_unless, Body, Collision, IslandParams, IslandScanner, MultiSlicer, ResinTrap,
+    SliceParams, Slicer, SuctionCup, TrapParams,
 };
 use oni_types::{AntiAlias, Mirror, Resolution};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +93,17 @@ pub(crate) fn find_voids(model: &PositionedModel, cancelled: &AtomicBool) -> Opt
         cups: r.cups,
         coarse_islands: r.islands.into_iter().map(|i| i.pos).collect(),
     })
+}
+
+/// Whether two objects run into each other, supports and rafts aside. The outer `None` when
+/// `cancelled` was set before it was known.
+pub(crate) fn find_collision(
+    a: &Body,
+    b: &Body,
+    cancelled: &AtomicBool,
+) -> Option<Option<Collision>> {
+    let found = oni_slice::find_collision(a, b, cancelled);
+    (!cancelled.load(Ordering::Relaxed)).then_some(found)
 }
 
 impl VoidReport {

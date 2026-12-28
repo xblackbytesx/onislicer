@@ -87,6 +87,8 @@ pub enum Act {
     ShowSlicedIsland(usize, usize),
     /// Go to the first resin trap on a plate.
     ShowTrap(PlateId),
+    /// Go to the first collision on a plate.
+    ShowCollision(PlateId),
     SetTool(Tool),
     /// Work on this plate.
     SetPlate(PlateId),
@@ -242,7 +244,7 @@ pub struct Prefs {
     pub invert_zoom: bool,
     /// How hard auto-orient looks for the best orientation.
     pub orient_quality: OrientQuality,
-    /// Check for islands, traps and suction cups after every change. Off: only when asked. A slice
+    /// Check for islands, traps, suction cups and collisions after every change. Off: only when asked. A slice
     /// looks for islands either way.
     pub auto_check: bool,
     /// Open the layer view on every slice and follow it through the layers.
@@ -313,6 +315,10 @@ pub enum IssueKind {
     },
     Trap {
         volume_mm3: f32,
+    },
+    /// It runs into this other object. The issue is at the place where they first meet.
+    Collision {
+        with: ObjectId,
     },
     Cup {
         area_mm2: f32,
@@ -728,6 +734,14 @@ impl App {
                 });
             }
         }
+        for (a, b, c) in self.editor.collisions(plate) {
+            out.push(Issue {
+                object: a,
+                kind: IssueKind::Collision { with: b },
+                pos: c.start,
+                bounds: Some((c.aabb.min, c.aabb.max)),
+            });
+        }
         for o in self.editor.scene().on_plate(plate) {
             for p in o.supports().iter().flat_map(|b| &b.structure.unsupported) {
                 out.push(Issue {
@@ -771,6 +785,26 @@ impl App {
             }
         }
         out
+    }
+
+    /// The layer (counting from 1) a height is on, printed as this plate will be.
+    pub fn layer_at(&self, plate: PlateId, z_mm: f32) -> u32 {
+        let lh = self.editor.job_of(plate).layer_height_um.max(1) as f32 / 1000.0;
+        // Just above it: a height on the line between two layers is the start of the upper one.
+        ((z_mm + 1e-3) / lh).max(0.0) as u32 + 1
+    }
+
+    /// "A and B collide from layer 1230", for every pair on a plate that does.
+    pub fn collisions_on(&self, plate: PlateId) -> Vec<String> {
+        let name = |id| self.editor.scene().get(id).map_or("", |o| o.name());
+        self.editor
+            .collisions(plate)
+            .into_iter()
+            .map(|(a, b, c)| {
+                let layer = self.layer_at(plate, c.start.z);
+                format!("{} and {} collide from layer {layer}", name(a), name(b))
+            })
+            .collect()
     }
 
     /// Suction cups on the current plate too small to be listed unasked.
@@ -1321,6 +1355,13 @@ impl App {
                 names(&cut)
             ));
         }
+        let mut hits = self.collisions_on(plate).into_iter();
+        out.extend(hits.by_ref().take(3).map(|h| format!("{h}.")));
+        match hits.count() {
+            0 => {}
+            1 => out.push("1 more pair of models collides.".into()),
+            n => out.push(format!("{n} more pairs of models collide.")),
+        }
         let broken = self
             .editor
             .scene()
@@ -1820,6 +1861,17 @@ impl App {
                     name(id, &self.editor)
                 )
             }
+            Delivery::CollisionChecked { found: None, .. } => return,
+            Delivery::CollisionChecked {
+                a,
+                b,
+                found: Some(c),
+            } => {
+                let plate = self.editor.scene().get(a).map(|o| o.plate());
+                let layer = self.layer_at(plate.unwrap_or(self.editor.plate()), c.start.z);
+                let (a, b) = (name(a, &self.editor), name(b, &self.editor));
+                format!("{a} and {b} collide from layer {layer}. See Issues.")
+            }
             Delivery::CheckFailed { error, .. } => format!("A check failed: {error}."),
             Delivery::HollowFailed { id, error } => format!(
                 "Hollowing {} failed: {error}. It stays solid.",
@@ -2055,6 +2107,9 @@ impl App {
                         let lh = self.editor.job().layer_height_um as f32 / 1000.0;
                         let z = match issue.kind {
                             IssueKind::Island { layer: Some(l), .. } => (l + 1) as f32 * lh,
+                            IssueKind::Collision { .. } => {
+                                self.layer_at(self.editor.plate(), issue.pos.z) as f32 * lh
+                            }
                             _ => issue.pos.z,
                         };
                         self.clip_mm = Some(z.max(lh));
@@ -2250,6 +2305,7 @@ impl App {
                         "Added a support there.",
                         "There is already a support at that spot; try a heavier one or one beside it.",
                     ),
+                    IssueKind::Collision { .. } => (None, "", "Move one of the two away."),
                     IssueKind::Overloaded => (
                         None,
                         "",
@@ -2521,6 +2577,13 @@ impl App {
                 self.view2d = true;
                 self.clip_mm = Some((island.layer + 1) as f32 * um as f32 / 1000.0);
                 self.layers.look_at(island.pos_mm);
+            }
+            Act::ShowCollision(plate) => {
+                self.show_plate(plate);
+                let hit = |i: &Issue| matches!(i.kind, IssueKind::Collision { .. });
+                if let Some(i) = self.issues().iter().position(hit) {
+                    self.run(Act::FocusIssue(i), now);
+                }
             }
             Act::ShowTrap(plate) => {
                 self.show_plate(plate);
@@ -3606,6 +3669,39 @@ mod tests {
         let o = app.editor.scene().get(ball).unwrap();
         assert_eq!(o.support_edits().added.len(), 1);
         assert_eq!(o.supports().unwrap().structure.tips.len(), 1);
+    }
+
+    /// Two models in the same place: said before a slice, listed, and a click goes to where they
+    /// meet.
+    #[test]
+    fn colliding_models_are_named_with_the_layer_they_meet_on() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::SetLayerHeight(50), 0.0);
+        for (name, x, z) in [("Bust", 60.0, 0.0), ("Leg", 72.0, 10.0)] {
+            let at = Placement {
+                pos_mm: [x, 60.0, z],
+                ..Placement::default()
+            };
+            let mesh = Primitive::Cube.build(20.0);
+            app.editor.add_mesh(name, mesh, at).unwrap();
+        }
+        settle(&mut app);
+        let plate = app.editor.plate();
+        // Layer 201 is the one that starts at 10 mm.
+        let said = "Bust and Leg collide from layer 201";
+        assert_eq!(app.collisions_on(plate), [said]);
+        assert!(app.warnings_on(plate).contains(&format!("{said}.")));
+        assert!(app.concerns_on(plate).iter().all(|c| !c.blocks));
+
+        app.view2d = true;
+        app.run(Act::ShowCollision(plate), 0.0);
+        let issue = app.issues()[app.focused_issue.unwrap()].clone();
+        assert!(matches!(issue.kind, IssueKind::Collision { .. }));
+        assert!((app.clip_mm.unwrap() - 201.0 * 0.05).abs() < 1e-3);
+        app.run(Act::FixIssue(app.focused_issue.unwrap()), 0.0);
+        assert_eq!(app.status, "Move one of the two away.");
     }
 
     /// A tube on the plate is a suction cup, and Fix vents it where it starts. One that pulls too

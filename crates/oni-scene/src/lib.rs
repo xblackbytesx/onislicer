@@ -42,10 +42,11 @@ pub use object::{
     SCALE_MIN_PCT,
 };
 pub use oni_geo::{OrientQuality, ProtectedSide, RepairReport};
+pub use oni_slice::Collision;
 pub use record::{ObjectRecord, PreparedRecord, StoredSupports, MAX_PLATES};
 pub use work::{
-    CheckWork, Delivery, HollowWork, ProtectedOutcome, RequestedWork, SupportResult, SupportWork,
-    Work, WorkResult,
+    CheckWork, Delivery, HollowWork, PairWork, ProtectedOutcome, RequestedWork, SupportResult,
+    SupportWork, Work, WorkResult,
 };
 
 #[cfg(test)]
