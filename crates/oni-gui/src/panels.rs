@@ -593,6 +593,15 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
                 app.acts.push(Act::AddModelDialog);
             }
             ui.menu_button(format!("{} Add shape", icon::SHAPE), |ui| {
+                if ui
+                    .button(crate::oni::NAME)
+                    .on_hover_text("Our mascot, a model to try things with")
+                    .clicked()
+                {
+                    app.acts.push(Act::AddOni);
+                    ui.close();
+                }
+                ui.separator();
                 for p in Primitive::ALL {
                     if ui.button(p.label()).clicked() {
                         app.acts.push(Act::AddPrimitive(p));

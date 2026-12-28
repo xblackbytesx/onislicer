@@ -82,7 +82,7 @@ impl Primitive {
             Primitive::Cone => "A flat base rising to a point: the tip is where under-exposure and stepping show up first.",
             Primitive::Tube => "A bore straight through. Standing on the plate it is a suction cup while it prints; raise it on supports and it is not.",
             Primitive::Dome => "A shell resting rim-down. On the plate it is a suction cup; raise it on supports and resin can flow in from below.",
-            Primitive::Daruma => "The mascot. Stands without supports at 45°, and its real form is a hollow shell — a good end-to-end test print.",
+            Primitive::Daruma => "Stands without supports at 45°, and its real form is a hollow shell — a good end-to-end test print.",
         }
     }
 
@@ -222,8 +222,8 @@ pub fn dome(r: f32, wall: f32) -> Mesh {
 const DARUMA_RADIAL: usize = 192;
 const DARUMA_RINGS: usize = 128;
 
-/// The project mascot: a daruma, `height_mm` tall, sitting flat on `z = 0` and facing **+Y** — the
-/// same direction as the viewport's front-of-plate marker, so it looks at you.
+/// A daruma, our first mascot, `height_mm` tall, sitting flat on `z = 0` and facing **-Y** — the
+/// front of the plate, so it looks at you.
 ///
 /// **It is a lathe with relief, not a sculpt.** A daruma is a body of revolution with a face on the
 /// front, so displacing the lathe radius by a function of (angle, height) gets the whole thing: one
@@ -247,7 +247,7 @@ pub fn daruma(height_mm: f32) -> Mesh {
         // Face-local millimeters: horizontal arc offset from dead ahead, and height above the base.
         // The horizontal scale is fixed to `r_max` rather than the local radius, so the face keeps
         // its proportions instead of pinching as the body narrows toward the crown.
-        let x = wrap_pi(theta - std::f32::consts::FRAC_PI_2) * r_max;
+        let x = wrap_pi(theta + std::f32::consts::FRAC_PI_2) * r_max;
         let t = (p.x / (0.25 * r_max)).clamp(0.0, 1.0);
         let taper = t * t * (3.0 - 2.0 * t); // → 0 at the poles, where a ring would split
         taper * daruma_face(x, p.y, h)
@@ -523,8 +523,8 @@ mod tests {
                     continue;
                 }
                 let r = (v.x * v.x + v.y * v.y).sqrt();
-                // The face looks along +Y.
-                if v.y >= 0.0 {
+                // The face looks along -Y, the front of the plate.
+                if v.y <= 0.0 {
                     fmax = fmax.max(r);
                     fmin = fmin.min(r);
                 } else {

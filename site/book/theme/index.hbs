@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="{{ language }}">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ chapter_title }} | OniSlicer documentation</title>
+    <meta name="theme-color" content="#f2a62e">
+    <link rel="icon" href="{{ path_to_root }}../brand/mark.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="{{ path_to_root }}../img/touch-icon.png">
+    <link rel="preload" href="{{ path_to_root }}../fonts/mplus2.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="{{ path_to_root }}../css/system.css">
+    <link rel="stylesheet" href="{{ path_to_root }}../css/tokens.css">
+    <link rel="stylesheet" href="{{ path_to_root }}../css/docs.css">
+    <script src="{{ path_to_root }}../css/docs.js" data-root="{{ path_to_root }}" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to the content</a>
+
+    <header class="band top" data-surface="lid">
+      <div class="band-inner site-header">
+        <a class="site-name" href="{{ path_to_root }}../"><!-- mark -->OniSlicer</a>
+        <nav aria-label="Main">
+          <ul class="link-row" role="list">
+            <li><a href="{{ path_to_root }}index.html">Documentation</a></li>
+            <li><a href="{{ path_to_root }}../#download">Download</a></li>
+            <li><a href="https://github.com/xblackbytesx/onislicer">GitHub</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <div class="band docs">
+      <div class="band-inner">
+        <div class="docs-columns">
+          <div class="docs-side">
+            <!-- docs.js shows the search. Without scripts there is the menu. -->
+            <form class="docs-search" role="search" hidden>
+              <label for="search">Search the documentation</label>
+              <input id="search" type="search" autocomplete="off" enterkeyhint="search">
+              <p class="note" role="status"></p>
+              <ol role="list"></ol>
+            </form>
+            <button class="button button-quiet docs-menu-button" type="button" popovertarget="docs-menu">All pages</button>
+            <nav class="docs-menu" id="docs-menu" aria-label="Documentation" popover>
+              <!-- menu -->
+            </nav>
+          </div>
+
+          <main class="docs-page" id="main">
+            {{{ content }}}
+
+            <nav class="docs-next" aria-label="Previous and next page">
+              {{#if previous}}<a rel="prev" href="{{ path_to_root }}{{ previous.link }}"><span class="note">Previous</span> {{ previous.title }}</a>{{/if}}
+              {{#if next}}<a rel="next" href="{{ path_to_root }}{{ next.link }}"><span class="note">Next</span> {{ next.title }}</a>{{/if}}
+            </nav>
+            <p class="note docs-edit">Something wrong or missing? <a href="https://github.com/xblackbytesx/onislicer/edit/master/docs/{{ path }}">Edit this page</a> or <a href="https://github.com/xblackbytesx/onislicer/issues">tell us</a>.</p>
+          </main>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

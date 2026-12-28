@@ -1093,7 +1093,11 @@ longer discards hollowing and supports.
   even-odd: a self-overlapping merge of separate solids would XOR-cancel into voids, the same
   invariant that keeps support solids separate. RADIAL = 64 puts the chord error at ~12 µm on a 10 mm
   radius — under one pixel on a 12K panel, so the facets can't print.
-  **The mascot is a daruma** (`Primitive::Daruma`, user's pick), and it is **a lathe with relief, not
+  **The oni is the exception** (2026-12-28, user): our mascot since the rename, at the top of the same
+  menu, and a file (`crates/oni-gui/assets/oni.3mf`, sculpted by `site/tools/oni.py`, `make oni`),
+  because it is too detailed to make on the spot. It has thin, hanging and large solid parts on
+  purpose, so people have something real to try. `the_oni_is_a_clean_model` keeps it free of defects.
+  **The first mascot was a daruma** (`Primitive::Daruma`, user's pick, still in the menu), and it is **a lathe with relief, not
   an SDF** — which retired the plan recorded here a day earlier. That plan was an SDF extracted
   through `VoxelGrid → dt → surface_nets → weld → smooth`, generated offline and committed as an
   asset because that pipeline sits in `oni-hollow`, *above* `oni-geo` in the DAG. Then the
@@ -1801,6 +1805,7 @@ The host needs **only Docker** — no local Rust. Everything runs in the builder
 - `make package-linux` — the Linux release downloads, see "Releases".
 - `make test` / `make clippy` / `make fmt` / `make clean`.
 - `make site` / `make site-pictures` — the website, locally, and its pictures (see "The website").
+- `make docs` / `make docs-pictures` — the documentation, built from `docs/`, and its pictures.
 - `make screenshots` — the README pictures (`docs/screenshots/*.png`, 2026-12-02, user). Ignored
   tests in `crates/oni-gui/src/app/shots.rs` drive the real `oni-gui` app through
   `egui_kittest` at a fixed size, job, camera and order of steps, wait for all background work,
@@ -1808,11 +1813,13 @@ The host needs **only Docker** — no local Rust. Everything runs in the builder
   involved, so the pixels are the same on every machine and change only when the app does.
   Two scripts, one per model (2026-12-23, user: a wider range of objects and features), each
   runnable alone by name: `readme_screenshots_sukuna` (Anycubic ABS-Like Pro 2 Black, 20 µm:
-  orient, hollow + infill, layers, settings, export) and `readme_screenshots_dragon` (Elegoo
-  Standard Grey, 50 µm: supports, edit, simulator, raft, layout, library). Neither model is ours
-  to ship: they are read from the ignored `screenshots/` (`option_1_torso_grin.stl`, exported
-  Y-up and stood up by the script; `Cali-Dragon_v1.3mf`), else the built-in daruma stands in.
-  The dragon takes minutes; Sukuna takes tens of minutes, almost all of it print-resolution
+  orient, hollow + infill, layers, settings) and `readme_screenshots_oni` (Elegoo Standard Grey,
+  50 µm: supports, edit, export, simulator, raft, layout, library). Since 2026-12-28 (user) our own
+  oni is the example everywhere, and Sukuna the one real-life print. Sukuna is not ours to ship: it
+  is read from the ignored `screenshots/` (`option_1_torso_grin.stl`, exported Y-up and stood up by
+  the script). **Our pictures show good practice**: the oni is hollow, drained, vented and
+  supported, and the scripts stop when anything is left under Issues.
+  The oni takes minutes; Sukuna takes tens of minutes, almost all of it print-resolution
   island scans of a 3 M-triangle mesh at 20 µm. `ONI_SHOTS_STOP_AFTER=<name>` stops a script
   after one picture, `ONI_SHOTS_OUT` redirects. Outside Docker it needs lavapipe on the loader
   path (`VK_ICD_FILENAMES`). Screenshots use the app's default support settings, so nothing
@@ -1991,7 +1998,7 @@ its constraints are not obvious:
 Plain HTML and CSS, published to GitHub Pages by `.github/workflows/pages.yml`; `site/README.md`
 has the layout and the domain setup. Decided with the owner:
 
-- **No JavaScript, no build step, nothing from another host.** Fonts are subset and served from
+- **No JavaScript and no build step on the front page, nothing from another host anywhere.** Fonts are subset and served from
   `site/fonts`. Questions are `<details name>`, the climb through the layers is a CSS scroll-driven
   animation that stands still where that is not supported or less motion is asked for.
 - **A design system other projects can reuse.** `tokens.css` holds the brand and what its colors are
@@ -2006,7 +2013,15 @@ has the layout and the domain setup. Decided with the owner:
 - **Pictures come from the app**, of our own model: `make site-pictures` runs the ignored
   `site_pictures` test (`shots.rs`). A red model in them means the app found the mesh broken.
 - The domain is written down only in the repository's Pages settings; the workflow fills it in.
-- When there is documentation, add its link to the `nav` in `index.html` (a comment marks the place).
+- **The documentation is part of the site** (2026-12-28), at `/docs/`: Markdown in `docs/`, turned into
+  pages by mdBook with our own template (`site/book`). `site/tools/docs.py` writes the menu into every
+  page, so reading needs no JavaScript; `css/docs.js` is only the search. It also checks the links.
+  One version, for the latest release; what is not out yet says "From 0.3.0".
+- **The example in the documentation is the built-in oni**, so anyone can follow along, and the
+  ignored `docs_pictures` test does the same steps for its pictures. Change them together: angle, wall
+  and holes were picked so that nothing is left under Issues.
+- **The documentation is about the slicer, not about resin printing** (2026-12-28, user), for people who
+  know the terms. Newcomers get a short explanation where a term first comes up.
 
 ## Inspecting `.goo` files (2026-10-16)
 

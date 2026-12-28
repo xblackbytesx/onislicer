@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The documentation: the Markdown in docs/, as pages of the website. Built by tools/docs.py.
+[book]
+title = "OniSlicer documentation"
+language = "en"
+src = "../../docs"
+
+[build]
+build-dir = "../docs"
+create-missing = false
+
+[output.html]
+theme = "theme"
+hash-files = false
+no-section-label = true
+
+[output.html.print]
+enable = false
+
+[output.html.search]
+limit-results = 8
+boost-title = 3

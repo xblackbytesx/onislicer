@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Add shape** has our mascot, the Oni: a model with thin, hanging and solid parts to try everything
+  with.
+- The resin estimate for hollow models was too high, because only a part of the hollow was taken off.
+  What was printed was always right.
+- The daruma faces the front of the plate.
+
 ## 0.2.0
 
 Slicing no longer makes you wait, you can watch the layers while it runs, and the checks only speak

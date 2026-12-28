@@ -43,6 +43,8 @@ node_modules/
 # ---- Website ----
 # The sculpted mascot and the raw screenshots; the finished pictures in site/img are committed.
 /site/build/
+# Built from docs/ by site/tools/docs.py.
+/site/docs/
 
 # ---- Editors & tooling ----
 /.idea/

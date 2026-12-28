@@ -4,13 +4,15 @@ A fast, open source slicer for resin 3D printers. Load a model, orient it,
 hollow it, add supports, check it for problems and export a file your printer
 understands. No account, no subscription, no cloud.
 
+**New here? [Read the documentation](https://onislicer.app/docs/).**
+
 [![CI](https://github.com/xblackbytesx/onislicer/actions/workflows/ci.yml/badge.svg)](https://github.com/xblackbytesx/onislicer/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/xblackbytesx/onislicer?sort=semver)](https://github.com/xblackbytesx/onislicer/releases/latest)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Rust 1.99](https://img.shields.io/badge/Rust-1.99-B7410E?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![Built with egui](https://img.shields.io/badge/GUI-egui_%2B_wgpu-7B61FF)](https://github.com/emilk/egui)
 
-![A small dragon model on a raft, held up by braced supports, with the support settings beside it](docs/screenshots/supports.png)
+![Our mascot, a small oni with a club, leaning back on a raft and held up by braced supports](docs/screenshots/supports.png)
 
 > **Early days.** The app is complete enough to prepare and slice real models,
 > but it is young. Development and testing happen on Linux. Check your first files in
@@ -44,7 +46,7 @@ understands. No account, no subscription, no cloud.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/layout.png" alt="Four dragons on one build plate, each with a different raft"></td>
+    <td width="50%"><img src="docs/screenshots/layout.png" alt="Four onis on one build plate, three of them on different rafts"></td>
     <td width="50%"><img src="docs/screenshots/orient.png" alt="A large bust, tilted by auto-orient, with a green arrow on the side to keep clean"></td>
   </tr>
   <tr>
@@ -68,7 +70,7 @@ understands. No account, no subscription, no cloud.
     <td align="center">The layer view</td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/simulator.png" alt="The dragon hanging upside down from the plate, partly printed"></td>
+    <td><img src="docs/screenshots/simulator.png" alt="The oni hanging upside down from the plate, partly printed"></td>
     <td><img src="docs/screenshots/export.png" alt="The export panel with resin use, weight, print time and the list of problems"></td>
   </tr>
   <tr>
@@ -85,8 +87,8 @@ understands. No account, no subscription, no cloud.
   </tr>
 </table>
 
-<sub>Models: Sukuna by Bulkamancer and the Cali Dragon by McGybeer. They are
-not included in this repository.</sub>
+<sub>Models: Sukuna by Bulkamancer, which is not included in this repository, and
+our own Oni, which you can add to the plate with **Add shape**.</sub>
 
 ## Printers and formats
 

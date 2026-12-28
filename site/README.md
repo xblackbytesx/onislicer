@@ -1,6 +1,7 @@
 # The OniSlicer website
 
-Plain HTML and CSS. No JavaScript, no build step, and nothing loaded from another site.
+Plain HTML and CSS, with nothing loaded from another site. The front page has no JavaScript and no
+build step. The documentation is built from `docs/`, and only its search uses a script.
 `make site` shows it on <http://localhost:8000>.
 
 | Path | What it is |
@@ -10,13 +11,26 @@ Plain HTML and CSS. No JavaScript, no build step, and nothing loaded from anothe
 | `css/tokens.css` | Colors, type and spacing. **The file to change for another project** |
 | `css/system.css` | Base styles and components, the same for every project |
 | `css/site.css` | What only this page has |
+| `css/docs.css`, `css/docs.js` | The layout and the search of the documentation |
+| `book/` | mdBook settings and the page template of the documentation. Not published |
 | `brand/` | The mascot and the logo |
 | `img/`, `fonts/` | Compressed pictures, and the two fonts with their licenses |
-| `tools/` | Makes the pictures. Not published |
+| `tools/` | Makes the pictures and the documentation. Not published |
+
+## Documentation
+
+The pages are Markdown files in `docs/`, readable on GitHub too. `docs/SUMMARY.md` is the menu: a page
+that is not in it is not published. `make docs` builds them into `site/docs` and stops on a link that
+goes nowhere.
+
+- Link to other pages with the `.md` file, so the link works in both places.
+- Something that is not released yet starts with "From 0.3.0".
+- `make docs-pictures` makes the screenshots in `docs/img` again.
 
 ## Publishing
 
-`.github/workflows/pages.yml` publishes this folder when it changes on `master`.
+`.github/workflows/pages.yml` publishes this folder and the documentation when either changes on
+`master`.
 
 1. **Settings > Pages > Build and deployment**: set the source to **GitHub Actions**.
 2. **Settings > Pages > Custom domain**: enter the domain and save.
@@ -36,8 +50,9 @@ registrar. `SITE_URL` in `index.html` is filled in from the Pages settings.
 
 ## Pictures
 
-`make site-pictures` makes them all again: `tools/oni.py` sculpts the mascot, the app slices it and
-takes the screenshots, and `tools/pictures.py` crops them. Run it when the look of the app changes.
+`make site-pictures` makes them all again: the app slices the built-in oni and takes the screenshots,
+and `tools/pictures.py` crops them. Run it when the look of the app changes. `make oni` sculpts the
+model itself with `tools/oni.py`, for when you change its shape.
 
 `img/social.png` (1200 x 630) and `img/touch-icon.png` (180 x 180) are browser screenshots of
 `tools/social.html` and `tools/touch-icon.html`.

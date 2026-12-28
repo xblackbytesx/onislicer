@@ -72,6 +72,22 @@ RUN set -eux; \
     tar -xzf /tmp/about.tar.gz -C /usr/local/bin --strip-components=1 "$about/cargo-about"; \
     rm /tmp/nfpm.tar.gz /tmp/about.tar.gz
 
+# mdBook makes the documentation of the website. The Website workflow reads this version too.
+ARG MDBOOK_VERSION=0.5.4
+ARG MDBOOK_SHA256_X86_64=5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89
+ARG MDBOOK_SHA256_AARCH64=753e5c5c363ee8a56972344dcf91466f005a51db84a7aeffe427ae3ef83d6d44
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) sum="$MDBOOK_SHA256_X86_64" ;; \
+      aarch64) sum="$MDBOOK_SHA256_AARCH64" ;; \
+      *) echo "no mdBook checksum for $arch"; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-${arch}-unknown-linux-musl.tar.gz" -o /tmp/mdbook.tar.gz; \
+    echo "$sum  /tmp/mdbook.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/mdbook.tar.gz -C /usr/local/bin mdbook; \
+    rm /tmp/mdbook.tar.gz
+
 # Pinned for reproducibility. 0.23.x requires rustc >= 1.88 (the base image is newer).
 RUN cargo install cargo-zigbuild --version 0.23.4 --locked
 

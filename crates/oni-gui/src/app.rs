@@ -58,6 +58,8 @@ pub enum Act {
     Select(Option<ObjectId>),
     AddModelDialog,
     AddPrimitive(Primitive),
+    /// Our mascot, to try things with.
+    AddOni,
     Arrange,
     Orient(ObjectId),
     Repair(ObjectId),
@@ -2004,6 +2006,7 @@ impl App {
                 }
             }
             Act::AddPrimitive(p) => self.add_mesh(p.label(), p.build(20.0)),
+            Act::AddOni => self.add_mesh(crate::oni::NAME, crate::oni::mesh()),
             Act::Arrange => {
                 let plate = self.plate();
                 let out = self.editor.arrange((plate.x, plate.y));

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Turns the raw screenshots of `site_pictures` into the pictures the website serves.
+"""Turns raw screenshots of the app into the pictures the website serves.
 
-    python3 pictures.py <raw folder> <img folder>
+    python3 pictures.py <raw folder> <img folder>          of `site_pictures`, for the front page
+    python3 pictures.py --docs <raw folder> <img folder>   of `docs_pictures`, for docs/
 
 Everything is cropped from a 2000 x 1250 picture of the app's window. AVIF first, WebP for browsers
-without it.
+without it. The documentation has WebP only, because GitHub shows its pages too.
 """
 import sys
 from pathlib import Path
@@ -25,6 +26,28 @@ CROPS = {
 }
 # The square around the oni in the climb: left, top, side.
 CLIMB = (630, 185, 905)
+
+# The documentation: name: (screenshot, left, top, width, height).
+DOCS = {
+    "window": ("docs-window", 0, 0, 2000, 1250),
+    "settings": ("docs-settings", 500, 80, 1000, 1090),
+    "rotate": ("docs-rotate", 0, 0, 1660, 1038),
+    "hollow": ("docs-hollow", 0, 0, 1660, 1038),
+    "drain": ("docs-drain", 0, 0, 1660, 1038),
+    "supports": ("docs-supports", 0, 0, 1660, 1038),
+    "placement": ("docs-placement", 0, 0, 1660, 1038),
+    "export": ("docs-export", 0, 0, 1660, 1038),
+    "sliced": ("docs-sliced", 0, 0, 2000, 1250),
+}
+
+
+def docs(raw, out):
+    out.mkdir(parents=True, exist_ok=True)
+    for name, (source, x, y, w, h) in DOCS.items():
+        picture = Image.open(raw / f"{source}.png").convert("RGB").crop((x, y, x + w, y + h))
+        file = out / f"{name}.webp"
+        picture.resize((1480, 1480 * h // w), Image.LANCZOS).save(file, quality=82, method=6)
+        print(f"{file.name}: {file.stat().st_size // 1024} KB")
 
 
 def save(image, path, quality=62):
@@ -56,6 +79,9 @@ def main(raw, out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    make = docs if args[:1] == ["--docs"] else main
+    folders = args[1:] if make is docs else args
+    if len(folders) != 2:
         sys.exit(__doc__)
-    main(Path(sys.argv[1]), Path(sys.argv[2]))
+    make(*map(Path, folders))
