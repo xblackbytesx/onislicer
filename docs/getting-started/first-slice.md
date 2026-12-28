@@ -11,10 +11,6 @@ The pictures use an Elegoo Saturn 4 Ultra with a standard gray resin at 50 µm.
 
 In **Layout**, choose **Add shape**, then **Oni**.
 
-> **From 0.3.0.** Older versions don't have it in the menu. Download
-> [oni.3mf](https://github.com/xblackbytesx/onislicer/raw/master/crates/oni-gui/assets/oni.3mf)
-> and open it with **Add model**.
-
 ## 2. Orient it
 
 Standing up, the soles and the chin would be large flat areas, and the supports would end up

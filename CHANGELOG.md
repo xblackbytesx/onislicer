@@ -1,12 +1,45 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Infill and drain holes now work well together, and there is a model in the app to try everything with.
+There is also [documentation](https://onislicer.app/docs/), which takes you from an empty plate to a
+sliced file.
+
+**What is new**
 
 - **Add shape** has our mascot, the Oni: a model with thin, hanging and solid parts to try everything
   with.
+- The daruma faces the front of the plate.
+
+**What is fixed**
+
+- Infill no longer leaves loose pieces around a drain hole. Struts that the hole would cut are left
+  out as a whole, where their upper halves used to start in mid-air. If you use infill together with
+  drain holes, slice those models again.
 - The resin estimate for hollow models was too high, because only a part of the hollow was taken off.
   What was printed was always right.
-- The daruma faces the front of the plate.
+
+**Which file do I need?**
+
+| Your system | File |
+|---|---|
+| Windows 10 and 11 | `-setup.exe` |
+| Windows, nothing to install | `-windows-x86_64.zip` |
+| macOS 11 or newer, Apple Silicon or Intel | `.dmg` |
+| Any Linux, nothing to install | `.AppImage` |
+| Debian, Ubuntu, Mint | `.deb` |
+| Fedora, openSUSE | `.rpm` |
+| Arch, CachyOS, Manjaro | `.pkg.tar.zst` |
+| Any Linux, unpack it yourself | `.tar.gz` |
+
+**The first start on Windows and macOS**
+
+The downloads are not signed with a paid certificate, so both systems warn you once.
+
+- Windows: choose **More info**, then **Run anyway**.
+- macOS: start OniSlicer once and close the warning. Then open **System Settings > Privacy &
+  Security**, scroll down and choose **Open Anyway**.
 
 ## 0.2.0
 

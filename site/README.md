@@ -24,7 +24,8 @@ that is not in it is not published. `make docs` builds them into `site/docs` and
 goes nowhere.
 
 - Link to other pages with the `.md` file, so the link works in both places.
-- Something that is not released yet starts with "From 0.3.0".
+- Something that is not released yet starts with "From" and the version it will
+  be in.
 - `make docs-pictures` makes the screenshots in `docs/img` again.
 
 ## Publishing
