@@ -7,6 +7,9 @@
 - Before slicing, you are told when a model sticks out of the plate or is not on it. A plate that is
   too tall for the printer can no longer be sliced.
 - With automatic checks turned off, slicing no longer runs them anyway.
+- Suction cups are now the ones that really pull. Hollow parts that are open toward the plate and
+  stand on supports are no longer reported, and tubes, domes and bowls that seal while they print
+  now are. **Fix** drills the vent on the plate side, and small ones are only listed when you ask.
 - The Issues panel now counts layers from 1, like the layer slider does.
 - The layer view opens when you slice and follows along. Move the slider or zoom in to look around
   while slicing goes on, and choose **Follow** to catch up again. You can turn this off in

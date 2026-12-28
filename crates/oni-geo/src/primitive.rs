@@ -10,10 +10,10 @@
 //! is the simplest thing that produces one of the failures the pre-flight looks for, so "show me what
 //! a suction cup is" stops requiring you to go find a model:
 //!
-//! - [`Primitive::Dome`] — a shell resting rim-down: a cavity sealed above and open below, which is
-//!   the definition of a suction cup.
-//! - [`Primitive::Tube`] — a vertical bore, the case that *looks* like a cup and isn't, because it
-//!   drains straight through. The pair is what makes the distinction concrete.
+//! - [`Primitive::Dome`] — a shell resting rim-down. The plate seals it while it prints, so it is a
+//!   suction cup; raised on supports it is not, because resin flows in from below.
+//! - [`Primitive::Tube`] — a vertical bore. Open at both ends once finished, but standing on the
+//!   plate it is a suction cup all the way up.
 //! - [`Primitive::Sphere`] — overhanging in every direction with a single tangent point on the plate;
 //!   the canonical "this needs supports". Hollow it and the enclosed void is a resin trap, which is
 //!   why there is no separate hollow-sphere primitive — the app's own Hollow button makes one, and
@@ -80,8 +80,8 @@ impl Primitive {
             Primitive::Sphere => "Overhangs in every direction on a single tangent point: the canonical support test. Hollow it to make a resin trap.",
             Primitive::Cylinder => "Vertical walls with a flat top and base — a clean exposure and dimensional-accuracy test.",
             Primitive::Cone => "A flat base rising to a point: the tip is where under-exposure and stepping show up first.",
-            Primitive::Tube => "A bore straight through. Looks like a suction cup but drains, so the pre-flight should stay quiet.",
-            Primitive::Dome => "A shell resting rim-down — sealed above, open below. A suction cup by construction.",
+            Primitive::Tube => "A bore straight through. Standing on the plate it is a suction cup while it prints; raise it on supports and it is not.",
+            Primitive::Dome => "A shell resting rim-down. On the plate it is a suction cup; raise it on supports and resin can flow in from below.",
             Primitive::Daruma => "The mascot. Stands without supports at 45°, and its real form is a hollow shell — a good end-to-end test print.",
         }
     }
@@ -481,7 +481,7 @@ mod tests {
         }
     }
 
-    /// The dome is a *shell*, which is the entire reason it makes a suction cup. A solid hemisphere
+    /// The dome is a *shell*, which is the entire reason it can make a suction cup. A solid hemisphere
     /// would just be a lump, so pin the cavity by volume: a thin shell holds far less than the solid
     /// it encloses.
     #[test]
@@ -496,7 +496,7 @@ mod tests {
         assert!(v > 0.0, "dome has no material at all");
     }
 
-    /// The tube's bore has to run right through, or it stops being the counter-example to the dome.
+    /// The tube's bore has to run right through.
     #[test]
     fn the_tube_is_open_at_both_ends() {
         let m = Primitive::Tube.build(20.0);

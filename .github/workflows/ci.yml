@@ -88,5 +88,16 @@ jobs:
           RUSTFLAGS: ""
       # Fails on any advisory affecting a locked dependency. Vet a new hit before
       # silencing it; `--ignore RUSTSEC-XXXX-NNNN` with a comment is the escape hatch.
+      #
+      # RUSTSEC-2026-0724 (zbus): only egui_kittest brings it in, for our tests, which never talk to
+      # D-Bus. There is no fixed version to move to while accesskit needs zbus 5. The next step
+      # makes sure that this stays true; drop both once accesskit has moved on.
       - name: Audit dependencies
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0724
+      - name: Check that zbus is not in the program
+        run: |
+          used=$(cargo tree --locked --workspace --target all -e normal,build -i zbus)
+          if [ -n "$used" ]; then
+            echo "$used"
+            exit 1
+          fi

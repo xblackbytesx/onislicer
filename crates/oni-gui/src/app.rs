@@ -128,6 +128,8 @@ pub enum Act {
     SetPrefs(Prefs),
     /// Check the plate now (with automatic checks off).
     CheckNow,
+    /// List the suction cups too small to matter as well, or leave them out again.
+    ShowSmallCups(bool),
     /// The user's name, vendor, density and price for a resin bottle.
     SetBottleDetails(oni_profiles::BottleDetails),
     /// A resin of the user's own, starting from the settings of `template`.
@@ -389,6 +391,8 @@ pub struct App {
     pub acts: Vec<Act>,
     pub show_supports: bool,
     pub focused_issue: Option<usize>,
+    /// Suction cups too small to matter are listed too.
+    pub small_cups: bool,
     /// Object being renamed in the list, with the text so far.
     pub rename: Option<(ObjectId, String)>,
     pub slice: Option<SliceRun>,
@@ -620,6 +624,7 @@ impl App {
             acts: Vec::new(),
             show_supports: true,
             focused_issue: None,
+            small_cups: false,
             rename: None,
             slice: None,
             last_slice: None,
@@ -754,7 +759,7 @@ impl App {
                     bounds: Some((t.aabb.min, t.aabb.max)),
                 });
             }
-            for c in &v.cups {
+            for c in v.cups.iter().filter(|c| c.is_serious() || self.small_cups) {
                 out.push(Issue {
                     object: o.id(),
                     kind: IssueKind::Cup {
@@ -766,6 +771,16 @@ impl App {
             }
         }
         out
+    }
+
+    /// Suction cups on the current plate too small to be listed unasked.
+    pub fn small_cup_count(&self) -> usize {
+        self.editor
+            .plate_objects()
+            .filter_map(|o| o.voids())
+            .flat_map(|v| &v.cups)
+            .filter(|c| !c.is_serious())
+            .count()
     }
 
     /// World bounds of one object, or of everything on the plate.
@@ -1262,7 +1277,7 @@ impl App {
 
     /// What is known to be wrong with a plate, one line each, for before a slice. A slice does not
     /// wait for the checks, so this is what they have found by now; the rest is on the card
-    /// afterwards. Suction cups are left to the Issues panel: most of them print fine.
+    /// afterwards. Suction cups are left to the Issues panel.
     fn concerns_on(&self, plate: PlateId) -> Vec<Concern> {
         let mut out = Vec::new();
         if let Some(height) = self.too_tall(plate) {
@@ -2245,17 +2260,17 @@ impl App {
                         "Drilled a drain hole into the trap.",
                         "Found no way to drill into that trap; place a hole by hand.",
                     ),
-                    IssueKind::Cup { .. } => {
-                        // Air has to get in at the top of the pocket.
-                        let top = issue
-                            .bounds
-                            .map_or(issue.pos, |(_, hi)| issue.pos.with_z(hi.z - 0.3));
-                        (
-                            crate::tools::open_void(o, top, true, self.drain_diameter_mm),
-                            "Drilled a vent hole at the top of the pocket.",
-                            "Found no way to vent that pocket from above; place a hole by hand.",
-                        )
-                    }
+                    // Resin has to get in where the pocket starts, before it can pull.
+                    IssueKind::Cup { .. } => (
+                        o.voids()
+                            .and_then(|v| v.cups.iter().find(|c| c.centroid == issue.pos))
+                            .map(|c| c.vent_spot(self.drain_diameter_mm * 0.5))
+                            .and_then(|at| {
+                                crate::tools::open_void(o, at, true, self.drain_diameter_mm)
+                            }),
+                        "Drilled a vent hole on the plate side of the pocket.",
+                        "Found no way to vent that pocket; place a hole near its plate side by hand.",
+                    ),
                 };
                 match cmd {
                     Some(cmd) => {
@@ -2461,6 +2476,11 @@ impl App {
                 self.editor.set_auto_check(self.prefs.auto_check);
             }
             Act::CheckNow => self.editor.request_check(),
+            Act::ShowSmallCups(on) => {
+                self.small_cups = on;
+                // The list changes under this index.
+                self.focused_issue = None;
+            }
             Act::ToggleSimulation => {
                 if let Some(sim) = &mut self.sim {
                     sim.toggle();
@@ -3586,6 +3606,42 @@ mod tests {
         let o = app.editor.scene().get(ball).unwrap();
         assert_eq!(o.support_edits().added.len(), 1);
         assert_eq!(o.supports().unwrap().structure.tips.len(), 1);
+    }
+
+    /// A tube on the plate is a suction cup, and Fix vents it where it starts. One that pulls too
+    /// little to matter is only listed when asked for.
+    #[test]
+    fn a_suction_cup_is_vented_on_the_plate_side_and_a_small_one_waits_to_be_asked() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Tube), 0.0);
+        let tube = app.editor.scene().objects()[0].id();
+        settle(&mut app);
+        let cup = |app: &App| {
+            app.issues()
+                .iter()
+                .position(|i| matches!(i.kind, IssueKind::Cup { .. }))
+        };
+        app.run(Act::FixIssue(cup(&app).expect("sealed by the plate")), 0.0);
+        settle(&mut app);
+        let holes = app.editor.scene().get(tube).unwrap().world_drain_holes();
+        assert_eq!(holes.len(), 1, "{}", app.status);
+        assert!(holes[0].a.z < 3.0, "near the plate: {}", holes[0].a);
+        assert_eq!(cup(&app), None);
+        assert_eq!(app.small_cup_count(), 0);
+
+        app.run(Act::Undo, 0.0);
+        let mut p = app.editor.scene().get(tube).unwrap().placement();
+        p.scale_pct = [50.0; 3];
+        app.run(Act::Cmd(Command::SetPlacement(tube, p)), 0.0);
+        settle(&mut app);
+        assert_eq!(cup(&app), None);
+        assert_eq!(app.small_cup_count(), 1);
+        app.run(Act::ShowSmallCups(true), 0.0);
+        assert!(cup(&app).is_some());
+        app.run(Act::ShowSmallCups(false), 0.0);
+        assert_eq!(cup(&app), None);
     }
 
     /// New with work on the plate waits for an answer; Cancel keeps the work, Discard goes ahead.

@@ -614,8 +614,8 @@ longer discards hollowing and supports.
   miniature to ~0.8 mm on a full plate, so a fixed "erode once" rule (≥3 cells) would silently get 3×
   more aggressive as models grow and start discarding millimetre-scale voids; in mm it means the same
   thing at every size and correctly becomes a **no-op** where one cell already exceeds it. Honest
-  framing: this one is a **heuristic**, not a correctness fix — a genuinely sealed thin gap is the
-  classic suction geometry (slot flow resistance goes as ~1/h³), so the threshold stays well under the
+  framing: this one is a **heuristic**, not a correctness fix — a genuinely sealed thin gap
+  traps resin too, so the threshold stays well under the
   1.9 mm default hollow wall. Regression-tested both ways (a support cage around open air yields no
   trap while a real cavity in the same scene still does; the same one-cell void is dropped at a fine
   cell and kept at a coarse one).
@@ -680,28 +680,22 @@ longer discards hollowing and supports.
   first; a clean plate slices with no modal. Verified end-to-end: one grid finds a trap + an island
   together; a floating box is flagged, the same box on the plate is grounded, a pillar clears it.
   Suction cups are **done** (see the bullet below). Follow-up: click-a-region-to-fix.
-- **Suction cups** (`trap.rs`, `SuctionCup` + `TrapParams.min_cup_volume_mm3`, default 2.0 mm³,
-  2026-07). The mirror image of a resin trap, and the reason both must exist: **a trap has no way
-  out; a cup has only a *downward* way out.** The cup drains eventually, but every peel has to pull
-  it open against a vacuum — the usual cause of a hollow model delaminating off its supports or
-  blowing out a wall. The flood can't see it *precisely because* it's connected to the outside.
-  **Detected per layer in 2D, then stacked** — a 3D flood can't isolate a cup (it never separates
-  into its own component). Each layer's empty cells are labelled; a component touching the layer
-  border is the outside air, anything else is a **hole**. Holes are stitched into columns by overlap
-  and judged by **why the column ends**: footprint above is **solid** ⇒ sealed above, open below ⇒
-  **cup**; opens into outside air ⇒ a through-channel that drains, ignored (this is what stops every
-  vertical bore being flagged); never exterior-reachable ⇒ a fully enclosed void the trap pass
-  already owns. So the two detectors **partition** the failure modes instead of overlapping —
-  regression-tested in all three directions. The layer-span + area shape of the answer also matches
-  what UVtools reports, so the two can be cross-checked.
-  **Model-only mask, like traps**, for the identical actionability reason: on the real plate UVtools
-  found **34** cups of which **31 were the Voronoi raft's lattice cells** — textbook cup geometry
-  that you cannot drill a drain hole into. Ours reports the 3 that are actually in the model.
-  (`exterior_mask` was factored out so traps and cups can never disagree about what "outside" is.)
-  **Not** filtered by `min_thickness_mm`: a thin wide pocket is the *worst* case for suction, not the
-  most negligible — slot flow resistance goes as ~1/h³ — so volume and cross-section rank severity
-  and thinness is never a reason to dismiss one. `area_mm2` is the largest single-layer
-  cross-section, since peel force scales with that rather than volume.
+- **Suction cups** (`trap.rs::cups_in_grid`, rewritten 2026-12-28). A pocket **nothing reaches from
+  the plate side while it prints**: its newest layer lies on the film, so if what is already printed
+  (or the plate) closes the rest, every peel pulls a vacuum over its whole area. A bowl standing
+  upright is one; so are a tube and a dome standing **on the plate**, which the plate seals.
+  **A hollow open toward the plate and held up on supports is not one, however big**: resin follows
+  in from behind. That is how presupported parts are hollowed. Until this date the check had it
+  upside down: it flagged the owner's four horns (`feedback-data/base_horns_*.stl`, 340 to 1100 mm²,
+  all printed fine) and missed the real cups. Turned upside down, the same four are flagged. UVtools
+  draws the same line (first pass up from the plate); never go back to "sealed above, open below".
+  - It follows the layers upward and keeps which empty space is open **without using a later layer**.
+    A vent ends the cup at the layer where it opens. Fully enclosed space stays with the traps.
+  - Pockets under `min_cup_height_mm` (2.0) are dropped: the raft in those files has dozens, under
+    1.5 mm deep and up to 80 mm², and the floor of a hollow part up to its vent is one.
+  - `SuctionCup::is_serious` is 100 mm², about 10 N for a perfect vacuum. Smaller ones are only
+    listed on request (`Act::ShowSmallCups`).
+  - **Model-only mask, like traps**: there is no drilling a hole into a support or raft cell.
 - **Voids are drawn as their own shape, not a bounding box** (2026-07, user — "seeing a wireframed
   fluid mesh inside the model is the best way to convey something residing inside"). Both `ResinTrap`
   and `SuctionCup` carry a `VoxelBlob`: the component's cells cropped to their own extent with one
@@ -787,9 +781,8 @@ longer discards hollowing and supports.
   index — previously each had its own browser over a different list, so the same index meant
   different findings depending on which you last touched. A topic that empties out drops you back to
   the overview rather than stranding you in an empty step.
-  **Each step carries its own remedy, and the verbs differ on purpose.** Traps *drain*; cups **vent**
-  — calling that "draining" was wrong, since a cup already drains, which is the entire distinction
-  from a trap (it's the vacuum on peel that hurts). `fix_focused_finding` dispatches: `drill_vent_at`
+  **Each step carries its own remedy, and the verbs differ on purpose.** Traps *drain*; cups **vent**:
+  a cup is open in the finished part, and it's the vacuum on peel that hurts. `fix_focused_finding` dispatches: `drill_vent_at`
   for cavities (closest surface point → drill along the line to the centroid, overshooting by
   `DRAIN_PENETRATION_MM` so it breaks through rather than stopping in the wall), `add_support_at_attention`
   for islands/overhangs. Both re-run the pre-flight so a fixed finding leaves the list.
@@ -1067,15 +1060,14 @@ longer discards hollowing and supports.
   the File menu), landing exactly like an STL import (plate centre → auto-arrange).
   **The set is chosen for resin, not for geometry class.** Each shape past the baselines is the
   simplest thing that produces one of the failures the pre-flight looks for, so "show me what a
-  suction cup is" stops requiring you to go find a model: the **Dome** is a shell resting rim-down —
-  sealed above, open below, a cup by construction; the **Tube** is the bore that *looks* like one and
-  isn't, because it drains straight through, and the pair is what makes the distinction concrete; the
+  suction cup is" stops requiring you to go find a model: the **Dome** (a shell
+  resting rim-down) and the **Tube** (a bore) are cups standing on the plate and not on supports; the
   **Sphere** is the canonical support test, and hollowing it makes a resin trap, which is why there is
   deliberately **no** hollow-sphere primitive — the app's own Hollow button makes one and walking that
   path teaches more than a pre-made shape.
   **`the_primitives_demonstrate_what_they_claim_to` (in `trap.rs`) checks those claims against the
-  real detector** rather than trusting the tooltips: dome ⇒ cup and no trap, tube ⇒ neither, cube ⇒
-  neither. It also gets the cup detector off synthetic grids for once — a lathed shell is real
+  real detector** rather than trusting the tooltips: dome and tube ⇒ cup on the plate, nothing when raised;
+  cube ⇒ neither. It also gets the cup detector off synthetic grids for once — a lathed shell is real
   tessellated geometry through the real voxelizer.
   **Implementation:** everything but the cube is one `revolve` of an `(r, z)` profile — open with both
   ends on the axis (genus 0, poles collapsing to single vertices, quads degenerating to triangles) or
@@ -1419,7 +1411,7 @@ tried them. Logic is covered without a window (`app::tests`).
 - **The job bar** shows printer, resin (grouped by vendor, one entry per bottle) and layer height,
   and next to them which settings row is in use and whether it needs an exposure test.
 - **Issues panel** (right, every stage): each island, trap and suction cup as a row with layer and
-  size; a click flies the camera to it from outside the part. Islands are drawn as markers, voids
+  size (small suction cups only on request); a click flies the camera to it from outside the part. Islands are drawn as markers, voids
   as boxes seen through the model.
 - **Gizmos** (`gizmo`, tested): Move / Rotate / Scale on the selected, unlocked object in Layout
   (keys from `Mode::key`, buttons above the transform fields). A left-drag that starts on a handle
@@ -1454,7 +1446,7 @@ tried them. Logic is covered without a window (`app::tests`).
     on the others.
   - Before it starts, `App::concerns_on` shows what is **known by then**. Only too tall blocks;
     off the plate (past an edge, or sunk below it), islands and traps can be sliced anyway.
-    Suction cups are not in the prompt: too many harmless ones are found.
+    Suction cups are not in the prompt, only in the Issues panel.
   - While slicing, checks are held (`Editor::hold_checks`): the ones running are stopped, and handed
     out again afterwards. Automatic checks off means off; the export's own scan always runs.
   - Afterwards `sliced.rs` shows a card that stays until closed: the export's islands, each going
@@ -1494,11 +1486,11 @@ tried them. Logic is covered without a window (`app::tests`).
 - **Recent projects** (8, newest first) are kept in eframe storage under `recent`.
 - **Fix from an issue** (`Act::FixIssue`, tested end to end): each Issues row has a Fix button.
   An island or unreached point gets a hand-placed support on the surface nearest to it
-  (`pick::closest_on_surface`). A resin trap gets a drain hole and a suction cup a vent at its
-  top, found by `pick::way_out`: 128 evenly spread directions from the void, each followed to the
+  (`pick::closest_on_surface`). A resin trap gets a drain hole and a suction cup a vent where it
+  starts, on the plate side (`SuctionCup::vent_spot`), found by `pick::way_out`: 128 evenly spread directions from the void, each followed to the
   **last** surface it crosses, shortest wins. Following to the last surface is what makes it work
   for a cavity that is part of the mesh, where the nearest surface is the cavity's own wall. Ways
-  out through the face on the plate are skipped; a vent only rises. The hole is
+  out through the face on the plate are skipped; a vent goes out a side. The hole is
   `DrainDepth::Fixed`, the full distance to the void. In the layer view, a click on a row goes to
   the issue's layer and centres it, and issues on the shown layer are outlined.
 - **Infill** is a switch with cell and strut size under Hollow, shown once the object is hollow.
@@ -1857,7 +1849,10 @@ against, which would silently raise the minimum distro. Bump it only together wi
 **Dependency currency is now enforced by CI** (2026-09). A `Security audit` job installs
 `cargo-audit` and fails on any advisory affecting a locked dependency; before it existed, 96
 packages had drifted behind their latest release unnoticed. Vet a new hit before silencing it,
-and prefer a bump over `--ignore`.
+and prefer a bump over `--ignore`. One is ignored: RUSTSEC-2026-0724 in zbus 5 (2026-12-28), which
+only `egui_kittest`'s `eframe` feature brings in, through accesskit, for the tests. Even egui 0.38
+and the latest accesskit need zbus 5. CI checks that zbus stays out of the program itself; remove
+the exception when accesskit moves to zbus 6.9 or newer.
 
 **Current GUI stack (2026-10):** egui/eframe/egui-wgpu **0.36**, wgpu **30**, egui-phosphor **0.14**,
 glam **0.34**. The step from 0.35 / wgpu 29 was small: wgpu 30 made `VertexState::buffers` a slice of
@@ -2421,7 +2416,7 @@ the standing "what's missing" list — pull from Tier 1 first.
   voxelization flags enclosed voids (magenta) and ungrounded solid (cyan); runs on demand and on
   Slice behind an acknowledgment gate; covers pre-supported/supportless models since it checks the
   final geometry, not the generator's output — see the Prepare contract note). **Suction cups —
-  DONE** (`trap.rs`, 2026-07; cyan boxes, per-layer hole columns sealed above, model-only). Islands
+  DONE** (`trap.rs`, see the bullet above). Islands
   are additionally checked at **print resolution** during export (`island_scan.rs`). Remaining: a
   per-layer **failure browser** in the simulator.
 - **Auto-orient — DONE** (`orient.rs`, 2026-07; Layout ▸ Transform button + `Settings.orient_quality`

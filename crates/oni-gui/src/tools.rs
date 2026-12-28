@@ -140,7 +140,7 @@ pub fn drain_click(o: &Object, point: Vec3, normal: Vec3, diameter_mm: f32) -> C
 }
 
 /// A hole from the open air into the void around world `target`: a drain for a resin trap, or,
-/// with `vent`, an air hole at the top of a suction cup. `None` when no way out was found.
+/// with `vent`, a hole out the side of a suction cup. `None` when no way out was found.
 pub fn open_void(o: &Object, target: Vec3, vent: bool, diameter_mm: f32) -> Option<Command> {
     let (exit, dir) = crate::pick::way_out(o, target, vent)?;
     let inv = o.transform().inverse();

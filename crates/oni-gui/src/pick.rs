@@ -125,9 +125,9 @@ pub fn closest_on_surface(obj: &Object, p: Vec3) -> Option<Vec3> {
 /// The shortest straight way from world `from`, a point inside `obj`, to the open air: where it
 /// leaves the model and the unit direction it travels. Every wall on the way counts, so a point
 /// in a cavity that is part of the mesh is led out through the outer surface, not to the
-/// cavity's own wall. `upward` keeps to directions that rise (a vent belongs at the top of a
-/// pocket). Ways out through the face resting on the plate are not offered.
-pub fn way_out(obj: &Object, from: Vec3, upward: bool) -> Option<(Vec3, Vec3)> {
+/// cavity's own wall. `level` leaves out directions that rise much: a vent belongs on the
+/// side of the plate, where the pocket starts. Ways out through the face resting on the plate are not offered.
+pub fn way_out(obj: &Object, from: Vec3, level: bool) -> Option<(Vec3, Vec3)> {
     const DIRECTIONS: usize = 128;
     let t = obj.transform();
     let inv = t.inverse();
@@ -139,7 +139,7 @@ pub fn way_out(obj: &Object, from: Vec3, upward: bool) -> Option<(Vec3, Vec3)> {
         let z = 1.0 - 2.0 * (i as f32 + 0.5) / DIRECTIONS as f32;
         let (r, a) = ((1.0 - z * z).sqrt(), golden * i as f32);
         let d = Vec3::new(r * a.cos(), r * a.sin(), z);
-        if upward && d.z < 0.35 {
+        if level && d.z > 0.2 {
             continue;
         }
         let ld = inv.transform_vector3(d);
@@ -188,9 +188,11 @@ mod tests {
         let from = Vec3::new(c.x, c.y + 4.0, 2.0);
         let (exit, _) = way_out(o, from, false).unwrap();
         assert!(exit.z >= 1.0, "{exit}");
-        // A vent rises.
+        // Near the top the shortest way is up, but a vent goes out a side.
+        let from = Vec3::new(c.x, c.y + 4.0, 18.0);
+        assert!(way_out(o, from, false).unwrap().1.z > 0.9);
         let (exit, dir) = way_out(o, from, true).unwrap();
-        assert!(dir.z >= 0.35 && exit.z > from.z);
+        assert!(dir.z <= 0.2 && exit.z < 19.5, "{exit}");
         // And the nearest surface point to something outside is on the face it is beside.
         let q = closest_on_surface(o, Vec3::new(c.x + 30.0, c.y + 1.0, 5.0)).unwrap();
         assert!((q - Vec3::new(c.x + 10.0, c.y + 1.0, 5.0)).length() < 1e-3);

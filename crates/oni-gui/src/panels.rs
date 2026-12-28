@@ -2197,14 +2197,21 @@ fn export_tools(app: &mut App, ui: &mut egui::Ui) {
         }
     } else if issues.is_empty() {
         ui.label(
-            RichText::new(format!("{} No islands, traps or suction cups", icon::OK))
-                .color(theme::OK),
+            RichText::new(format!(
+                "{} No islands, traps or serious suction cups",
+                icon::OK
+            ))
+            .color(theme::OK),
         );
     }
     for (n, what, bad) in [
         (islands, "island(s): parts that would print detached", true),
         (traps, "resin trap(s): sealed voids that cannot drain", true),
-        (cups, "suction cup(s): pockets that fight every peel", false),
+        (
+            cups,
+            "suction cup(s): hollows that pull on every peel",
+            false,
+        ),
     ] {
         if n > 0 {
             let color = if bad { theme::DANGER } else { theme::WARN };
@@ -2520,6 +2527,7 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
         {
             app.acts.push(Act::CheckNow);
         }
+        small_cups(app, ui);
         return;
     }
     if app.editor.print_grid().is_none() {
@@ -2556,8 +2564,8 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                 IssueKind::Cup { area_mm2 } => (
                     theme::WARN,
                     format!("{area_mm2:.0} mm²"),
-                    "Drill a vent hole into the top of the pocket, \
-                 with the diameter set under Drain holes",
+                    "Sealed while it prints, so every peel pulls a vacuum in it. Drill a vent hole \
+                 on the plate side, with the diameter set under Drain holes",
                 ),
             };
             ui.horizontal(|ui| {
@@ -2633,5 +2641,29 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             }
+            small_cups(app, ui);
         });
+}
+
+/// The suction cups too small to matter: only mentioned, and listed when asked for.
+fn small_cups(app: &mut App, ui: &mut egui::Ui) {
+    let n = app.small_cup_count();
+    if n == 0 {
+        return;
+    }
+    ui.add_space(4.0);
+    let text = match (app.small_cups, n) {
+        (true, _) => "Hide small suction cups".to_string(),
+        (false, 1) => "Show 1 small suction cup".to_string(),
+        (false, n) => format!("Show {n} small suction cups"),
+    };
+    if ui
+        .button(RichText::new(text).weak())
+        .on_hover_text(
+            "Hollows under 100 mm² that are sealed while they print. These rarely matter.",
+        )
+        .clicked()
+    {
+        app.acts.push(Act::ShowSmallCups(!app.small_cups));
+    }
 }

@@ -52,7 +52,8 @@ impl PrintGrid {
 pub struct VoidReport {
     /// Empty space sealed inside cured material: resin that can never drain.
     pub traps: Vec<ResinTrap>,
-    /// Pockets sealed above and open only downward: every peel has to pull them open.
+    /// Pockets sealed on the plate side while they print: every peel pulls a vacuum in them. Most
+    /// are harmless; see [`SuctionCup::is_serious`].
     pub cups: Vec<SuctionCup>,
     /// Detached material seen by the same coarse pass. Only a stand-in for the print-resolution
     /// scan, used while no [`PrintGrid`] is known.
