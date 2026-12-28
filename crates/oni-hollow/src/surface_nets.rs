@@ -134,6 +134,8 @@ pub fn extract(grid: &VoxelGrid, dist_mm: &[f32], wall_mm: f32) -> Vec<Triangle>
                 if j + 1 < ny {
                     let g1 = g(i, j + 1, k);
                     if s0 != (g1 > 0.0) {
+                        // These corners go around the other way than for x and z, so the flip is
+                        // the other way as well.
                         emit_quad(
                             [
                                 vert(ii - 1, jj, kk - 1),
@@ -141,7 +143,7 @@ pub fn extract(grid: &VoxelGrid, dist_mm: &[f32], wall_mm: f32) -> Vec<Triangle>
                                 vert(ii, jj, kk),
                                 vert(ii - 1, jj, kk),
                             ],
-                            g0 > g1,
+                            g0 < g1,
                             &mut tris,
                         );
                     }
@@ -286,7 +288,7 @@ mod tests {
                                     vert(ii, jj, kk),
                                     vert(ii - 1, jj, kk),
                                 ],
-                                g0 > g1,
+                                g0 < g1,
                                 &mut tris,
                             );
                         }

@@ -116,6 +116,37 @@ mod tests {
         Mesh::new(t)
     }
 
+    /// Every face of the shell looks into the cavity, so its signed volume is the cavity's. The
+    /// resin estimate subtracts that. With the faces along Y turned around it came to a fraction
+    /// of the cavity, and hollow models were said to need far more resin than they do.
+    #[test]
+    fn the_shell_encloses_the_whole_cavity() {
+        for (mesh, expected) in [
+            (oni_geo::Primitive::Cube.build(20.0), 16.0f32.powi(3)),
+            (
+                oni_geo::Primitive::Sphere.build(30.0),
+                4.0 / 3.0 * std::f32::consts::PI * 13.0f32.powi(3),
+            ),
+        ] {
+            let shell = hollow(&mesh, 2.0).shell.unwrap();
+            let got = -shell.signed_volume();
+            assert!(
+                (got - expected).abs() < 0.06 * expected,
+                "{got} mm³ of cavity, expected about {expected}"
+            );
+            let mut edges = std::collections::HashSet::new();
+            for t in &shell.triangles {
+                let v = t.vertices.map(|v| v.to_array().map(f32::to_bits));
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    assert!(
+                        edges.insert((v[a], v[b])),
+                        "two faces wound against each other"
+                    );
+                }
+            }
+        }
+    }
+
     /// The wall is the thickness that was asked for: exactly on flat faces, and on a sphere on
     /// average a little over and nowhere more than a few percent under. A wall that comes out
     /// thin is the failure that matters, and it used to be thin by half a voxel everywhere.
