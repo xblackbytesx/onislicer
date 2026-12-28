@@ -782,6 +782,15 @@ longer discards hollowing and supports.
   35 µm / 50 µm pitch both counts go to zero. Two things worth keeping: an absolute island assertion
   measures the mesh as much as the feature under test, and commensurate pixel/layer pitch turns a
   measure-zero rasterizer degeneracy into a systematic one.
+  **Struts a drain hole touches are left out from joint to joint** (`oni_geo::InfillField`,
+  2026-12-28). A hole goes 5 mm past the wall and used to cut struts in half: the upper halves hung in
+  the air as islands inside the cavity, where no support can reach. Measured on the Oni, every island
+  infill added lay on the surface of a drain hole, and infill without holes added none. Keeping the
+  struts whole inside the channel is not enough, because one that ended on the drilled wall then has
+  nothing under it. A joint needs one of its three struts going down; one that loses all three takes
+  the struts above it along. That stays within the box around the holes. Without holes the lattice is
+  exactly what it was. Checked on the Oni in six setups (angle, cell, strut): no island that was not
+  there without infill.
 - **Pre-flight is a set of focused steps, one per problem class** (`PreflightTopic`, 2026-07, user).
   It used to be one flat browser: a single critical island buried among twenty-six "may sag"
   overhangs, with traps and cups counted but not browsable at all — the important thing was the
@@ -2016,7 +2025,8 @@ has the layout and the domain setup. Decided with the owner:
 - **The documentation is part of the site** (2026-12-28), at `/docs/`: Markdown in `docs/`, turned into
   pages by mdBook with our own template (`site/book`). `site/tools/docs.py` writes the menu into every
   page, so reading needs no JavaScript; `css/docs.js` is only the search. It also checks the links.
-  One version, for the latest release; what is not out yet says "From 0.3.0".
+  One version, for the latest release; what is not out yet says "From" and the
+  version it will be in, and a release takes those remarks out.
 - **The example in the documentation is the built-in oni**, so anyone can follow along, and the
   ignored `docs_pictures` test does the same steps for its pictures. Change them together: angle, wall
   and holes were picked so that nothing is left under Issues.

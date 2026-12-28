@@ -471,12 +471,15 @@ mod tests {
     /// without it. An absolute "zero islands" would measure the *mesh* as much as the lattice — a
     /// box's triangulation diagonal can graze a scan line and emit a spurious one-pixel row, which
     /// would fail the test for a reason that has nothing to do with infill.
+    ///
+    /// With and without a drain hole, which used to cut struts in half and leave the upper halves
+    /// hanging (`oni_geo::infill_cut`).
     #[test]
     fn infill_struts_never_print_as_islands() {
-        use crate::cpu::CpuSlicer;
+        use crate::multi::MultiSlicer;
         use crate::slicer::Slicer;
         use glam::Vec3;
-        use oni_geo::{Infill, InfillPattern, Mesh, Triangle};
+        use oni_geo::{DrainHole, Infill, InfillPattern, Mesh, Triangle};
 
         /// A box from `lo` to `hi`, wound outward.
         fn cuboid(lo: Vec3, hi: Vec3) -> Mesh {
@@ -527,7 +530,7 @@ mod tests {
         // a shallow migrating beam, which is what a rotated model actually prints).
         for rot_deg in [[0.0f32; 3], [18.0, 27.0, 0.0]] {
             let rot = rot_deg.map(f32::to_radians);
-            let count = |infill: Option<Infill>| {
+            let count = |infill: Option<Infill>, drilled: bool| {
                 let mut pm = oni_geo::place_on_plate(
                     cuboid(Vec3::ZERO, Vec3::splat(20.0)),
                     Vec3::ONE,
@@ -536,8 +539,16 @@ mod tests {
                 );
                 pm.hollow_shell = Some(cuboid(Vec3::splat(2.0), Vec3::splat(18.0)).into());
                 pm.infill = infill;
+                if drilled {
+                    // Up from the underside, ending halfway along the struts it meets.
+                    pm.drain_holes.push(DrainHole {
+                        a: Vec3::new(11.0, 12.0, -0.5),
+                        b: Vec3::new(12.0, 12.0, 11.0),
+                        radius_mm: 1.5,
+                    });
+                }
                 let layers = (pm.world_aabb().unwrap().max.z / 0.07).ceil() as u32 + 1;
-                let slicer = CpuSlicer::new(&pm);
+                let slicer = MultiSlicer::new(&[pm]);
                 let mut s = IslandScanner::new(&p, IslandParams::default());
                 for k in 0..layers {
                     if let Ok(l) = slicer.slice_layer(k, &p) {
@@ -547,16 +558,22 @@ mod tests {
                 s.finish().total()
             };
 
-            let bare = count(None);
-            let filled = count(Some(Infill {
-                pattern: InfillPattern::Cubic,
-                cell_mm: 5.0,
-                strut_mm: 1.0,
-            }));
-            assert!(
-                filled <= bare,
-                "infill detached at rotation {rot_deg:?}: {bare} island(s) hollow → {filled} infilled"
-            );
+            for drilled in [false, true] {
+                let bare = count(None, drilled);
+                let filled = count(
+                    Some(Infill {
+                        pattern: InfillPattern::Cubic,
+                        cell_mm: 5.0,
+                        strut_mm: 1.0,
+                    }),
+                    drilled,
+                );
+                assert!(
+                    filled <= bare,
+                    "infill detached at rotation {rot_deg:?}, drilled {drilled}: \
+                     {bare} island(s) hollow → {filled} infilled"
+                );
+            }
         }
     }
 }

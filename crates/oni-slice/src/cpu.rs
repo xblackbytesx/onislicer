@@ -203,7 +203,7 @@ pub struct CpuSlicer {
     /// The hollow shell on its own, plus the lattice to put inside it — present only when the model
     /// has both. Group 0 already composites shell-carves-model into the printed wall; this is the
     /// *cavity* that carving leaves behind, which is the region the lattice is allowed to fill.
-    cavity: Option<(TriGroup, oni_geo::Infill, glam::Mat4)>,
+    cavity: Option<(TriGroup, oni_geo::InfillField, glam::Mat4)>,
     z_min: f32,
     z_max: f32,
     /// Phase timers (shared across a [`MultiSlicer`](crate::MultiSlicer)'s sub-slicers). A measurement
@@ -245,7 +245,10 @@ impl CpuSlicer {
             (Some(infill), Some(shell)) if !shell.is_empty() => {
                 let tris = model.shell_world_triangles();
                 let n = tris.len();
-                TriGroup::new(tris, n, Parity::All).map(|g| (g, infill, model.transform.inverse()))
+                // Struts a drain hole cuts are left out whole, or their upper halves would hang in
+                // the air. The holes themselves are erased later, from the whole plate.
+                let field = oni_geo::InfillField::new(infill, &model.transform, &model.drain_holes);
+                TriGroup::new(tris, n, Parity::All).map(|g| (g, field, model.transform.inverse()))
             }
             _ => None,
         };

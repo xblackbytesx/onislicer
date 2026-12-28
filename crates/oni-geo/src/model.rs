@@ -66,6 +66,16 @@ pub enum InfillPattern {
 }
 
 impl Infill {
+    /// Distance between neighboring struts (mm), never zero.
+    pub(crate) fn cell(&self) -> f32 {
+        self.cell_mm.max(0.1)
+    }
+
+    /// Strut radius (mm), always less than half a cell.
+    pub(crate) fn radius(&self) -> f32 {
+        (self.strut_mm.max(0.01) * 0.5).min(self.cell() * 0.49)
+    }
+
     /// Is local-space point `p` inside a strut?
     ///
     /// Evaluated in the model's **own** frame so rotating or moving the object doesn't reshuffle its
@@ -73,8 +83,7 @@ impl Infill {
     /// point is solid when its distance to the nearest rod centerline — measured in the two axes
     /// perpendicular to that rod — is under the strut radius.
     pub fn is_solid(&self, p: Vec3) -> bool {
-        let a = self.cell_mm.max(0.1);
-        let r = (self.strut_mm.max(0.01) * 0.5).min(a * 0.49);
+        let (a, r) = (self.cell(), self.radius());
         // Distance from each coordinate to the nearest lattice plane.
         let d = |t: f32| (t - a * (t / a).round()).abs();
         let (dx, dy, dz) = (d(p.x), d(p.y), d(p.z));
@@ -91,8 +100,7 @@ impl Infill {
     /// Three mutually-perpendicular rods per cell, minus the double-counted overlaps where they
     /// cross. Approximate — good enough to tell 2 % from 30 % while dragging a slider.
     pub fn solid_fraction(&self) -> f32 {
-        let a = self.cell_mm.max(0.1);
-        let r = (self.strut_mm.max(0.01) * 0.5).min(a * 0.49);
+        let (a, r) = (self.cell(), self.radius());
         let rods = 3.0 * std::f32::consts::PI * r * r * a;
         let overlap = 2.0 * (2.0 * r).powi(3);
         ((rods - overlap) / (a * a * a)).clamp(0.0, 1.0)
