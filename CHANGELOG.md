@@ -1,9 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Slicing no longer makes you wait, you can watch the layers while it runs, and the checks only speak
+up when something can really go wrong.
+
+**What is new**
 
 - Slicing starts right away and no longer waits for the checks. When it is done, a card shows the
   islands and resin traps that were found, and takes you to each one.
+- The layer view opens when you slice and follows along. Move the slider or zoom in to look around
+  while slicing goes on, and choose **Follow** to catch up again. You can turn this off in
+  Preferences.
 - Before slicing, you are told when a model sticks out of the plate or is not on it. A plate that is
   too tall for the printer can no longer be sliced.
 - With automatic checks turned off, slicing no longer runs them anyway.
@@ -13,9 +21,27 @@
   stand on supports are no longer reported, and tubes, domes and bowls that seal while they print
   now are. **Fix** drills the vent on the plate side, and small ones are only listed when you ask.
 - The Issues panel now counts layers from 1, like the layer slider does.
-- The layer view opens when you slice and follows along. Move the slider or zoom in to look around
-  while slicing goes on, and choose **Follow** to catch up again. You can turn this off in
-  Preferences.
+
+**Which file do I need?**
+
+| Your system | File |
+|---|---|
+| Windows 10 and 11 | `-setup.exe` |
+| Windows, nothing to install | `-windows-x86_64.zip` |
+| macOS 11 or newer, Apple Silicon or Intel | `.dmg` |
+| Any Linux, nothing to install | `.AppImage` |
+| Debian, Ubuntu, Mint | `.deb` |
+| Fedora, openSUSE | `.rpm` |
+| Arch, CachyOS, Manjaro | `.pkg.tar.zst` |
+| Any Linux, unpack it yourself | `.tar.gz` |
+
+**The first start on Windows and macOS**
+
+The downloads are not signed with a paid certificate, so both systems warn you once.
+
+- Windows: choose **More info**, then **Run anyway**.
+- macOS: start OniSlicer once and close the warning. Then open **System Settings > Privacy &
+  Security**, scroll down and choose **Open Anyway**.
 
 ## 0.1.1
 
