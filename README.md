@@ -96,9 +96,9 @@ OniSlicer opens **STL** and **3MF** files and saves projects as `.oni`.
 
 | Output | Used by | State |
 |---|---|---|
-| `.goo` | Elegoo | Compared layer by layer with LycheeSlicer's output for the Saturn 4 Ultra |
-| `.ctb` | ChiTu based printers | Written and tested in code, not yet confirmed on a printer |
-| `.ctb` (encrypted) | Newer ChiTu based printers | Same |
+| `.goo` | Newer Elegoo printers | Compared layer by layer with LycheeSlicer's output for the Saturn 4 Ultra |
+| `.ctb` | Older ChiTu based printers | Written and tested in code, not yet confirmed on a printer |
+| `.ctb` (encrypted) | Newer ChiTu based printers, such as the Elegoo Mars 3, Saturn 2 and Jupiter | Same |
 | NanoDLP | NanoDLP machines | Same |
 | `.svg` | Looking at layers | For checking, not for printing |
 

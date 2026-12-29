@@ -1535,6 +1535,31 @@ mod tests {
         assert!(!out.contains("short_name"), "None must not serialize");
     }
 
+    /// A printer does not even list a file it cannot read. Elegoo's own table: these four take only
+    /// CTB, every other Elegoo we bundle takes GOO.
+    #[test]
+    fn every_elegoo_gets_a_format_it_reads() {
+        use oni_types::FormatId;
+        let ctb_only =
+            ["mars-3", "mars-3-pro", "saturn-2", "jupiter"].map(|m| format!("elegoo/{m}"));
+        let reg = ProfileRegistry::with_bundled();
+        let elegoo = reg
+            .printers()
+            .filter(|p| p.meta.id.0.starts_with("elegoo/"));
+        let mut found = 0;
+        for p in elegoo {
+            let ctb = ctb_only.contains(&p.meta.id.0);
+            found += usize::from(ctb);
+            let want = if ctb {
+                FormatId::CtbEncrypted
+            } else {
+                FormatId::Goo
+            };
+            assert_eq!(p.default_format, want, "{}", p.meta.id);
+        }
+        assert_eq!(found, ctb_only.len());
+    }
+
     #[test]
     fn bundled_printer_specs_are_consistent() {
         use oni_types::FormatId;
@@ -1543,7 +1568,10 @@ mod tests {
             let id = &p.meta.id.0;
             // Bundled printers must target a container the slicer actually writes for real hardware.
             assert!(
-                matches!(p.default_format, FormatId::Goo | FormatId::Ctb),
+                matches!(
+                    p.default_format,
+                    FormatId::Goo | FormatId::Ctb | FormatId::CtbEncrypted
+                ),
                 "{id}: bundled printer format must be goo or ctb, got {:?}",
                 p.default_format
             );

@@ -25,10 +25,12 @@
 //! RLE are unit-tested (settings/signature round-trip through decrypt; RLE round-trips), but two
 //! things depend on the target machine and can only be confirmed there: the **machine-name string**
 //! must match what the printer expects for its model (it is taken from the printer profile name),
-//! and the **projector/mirror** convention is written to match [`crate::ctb`] (no extra mirror), on
-//! the assumption the rasterizer already orients for the LCD.
+//! and the **projector/mirror** flag, which only declares what the printer profile says
+//! ([`projector_type`]); the pixels are already the right way round.
 
-use crate::ctb_common::{check_size, encode_rle15_solid, f32, print_time_s, u16, u32, u64};
+use crate::ctb_common::{
+    check_size, encode_rle15_solid, f32, print_time_s, projector_type, u16, u32, u64,
+};
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
 use oni_slice::{runs, SlicedLayer};
 use oni_types::FormatId;
@@ -231,7 +233,7 @@ impl FormatWriter for CtbEncryptedWriter {
         // With per-layer settings on, the board runs exactly the model's per-layer exposures and
         // waits, so the header time is the plain estimate.
         u32(&mut set, print_time_s(&meta, s, n)); // PrintTime (seconds)
-        u32(&mut set, 0); // ProjectorType (0 = normal; rasterizer already orients — see module doc)
+        u32(&mut set, projector_type(&meta.printer)); // ProjectorType (see its doc)
         let lh = s.lift.lift_height_mm;
         let ls = s.lift.lift_speed_mm_min;
         let rs = s.lift.retract_speed_mm_min;

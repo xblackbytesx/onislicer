@@ -11,7 +11,9 @@
 //! in the low 7 bits (bit 0 is dropped on decode → effectively 6-bit gray, exact for bilevel).
 //! Encryption is intentionally disabled (`encryption_key = 0`).
 
-use crate::ctb_common::{check_size, encode_rle15_solid, f32, print_time_s, u16, u32, zeros};
+use crate::ctb_common::{
+    check_size, encode_rle15_solid, f32, print_time_s, projector_type, u16, u32, zeros,
+};
 use crate::{FormatError, FormatWriter, PrintArtifactMeta};
 use oni_slice::{runs, SlicedLayer};
 use oni_types::FormatId;
@@ -139,7 +141,7 @@ impl FormatWriter for CtbWriter {
             &mut buf,
             print_time_s(&meta, &without_rests(s), layers.len()),
         ); // print_time_s
-        u32(&mut buf, 0); // mirror
+        u32(&mut buf, projector_type(&meta.printer)); // projector_type
         u32(&mut buf, off_ext as u32);
         u32(&mut buf, EXT_CONFIG_SIZE as u32);
         u32(&mut buf, 1); // level_set_count (no AA in 7-bit)

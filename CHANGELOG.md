@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- The Elegoo Mars 3, Mars 3 Pro, Saturn 2 and Jupiter now get an encrypted `.ctb` file. They cannot
+  read the `.goo` file they got before.
+- Prints on the Phrozen Sonic Mighty 8K were 1.8% too large.
+- The Phrozen Sonic 8K printers now get the encrypted `.ctb` file they expect.
+- The Elegoo Saturn 3 Ultra can use its full height of 260 mm.
+- A `.ctb` file now says that its layers are mirrored, like other slicers do for these printers.
+
 ## 0.3.0
 
 Infill and drain holes now work well together, and there is a model in the app to try everything with.

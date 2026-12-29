@@ -5,12 +5,13 @@
 #
 # ACCURACY NOTES:
 #  * `resolution` x `pixel_size_um` = `build_volume_mm` (self-consistent). Vendor build volumes are
-#    rounded up a touch (e.g. Mighty 8K advertised 218x123, derived 215.04x120.96 at square 28 µm).
-#  * `default_format = "ctb"` writes the unencrypted (v2) container. If a unit's firmware rejects it
-#    and wants the encrypted v4 container, switch the export format to encrypted CTB.
-#  * `mirror = "none"` — Phrozen's LCD orientation is not verified here; **confirm on the first
-#    print** (a wrong mirror flips the model left-right) and set the mirror in the printer editor if
-#    your prints come out mirrored.
+#    rounded.
+#  * `default_format = "ctb_encrypted"`: UVtools' profiles use that container for all three, and the
+#    plain one for older Phrozen machines (2026-12-29). Not confirmed on a printer.
+#  * `mirror = "none"` + `file_mirror = "x"`: UVtools mirrors these exactly like the Saturn 4 Ultra,
+#    whose pixels are proven by a print (see `elegoo.toml`), and declares it in the header. Not
+#    confirmed on a printer: check the first print, and set the mirror in the printer editor if it
+#    comes out as its mirror image.
 
 [[printers]]
 meta = { id = "phrozen/sonic-mini-8k", schema_version = 1, name = "Phrozen Sonic Mini 8K", short_name = "sonicmini8k", source = "bundled", license = "CC0-1.0" }
@@ -19,16 +20,19 @@ build_volume_mm = [165.0, 71.28, 180.0]
 resolution = { x = 7500, y = 3240 }
 pixel_size_um = [22.0, 22.0]
 mirror = "none"
-default_format = "ctb"
+file_mirror = "x"
+default_format = "ctb_encrypted"
 
 [[printers]]
 meta = { id = "phrozen/sonic-mighty-8k", schema_version = 1, name = "Phrozen Sonic Mighty 8K", short_name = "sonicmighty8k", source = "bundled", license = "CC0-1.0" }
-# 10.1" 8K. 7680x4320 @ 28 µm -> 215.04 x 120.96 (advertised 218x123x235).
-build_volume_mm = [215.04, 120.96, 235.0]
+# 10.1" 8K. 7680x4320 @ 28.5 µm -> 218.88 x 123.12 (advertised 218x123x235, and a pitch rounded
+# to 28 µm, which would make every print 1.8 % too large).
+build_volume_mm = [218.88, 123.12, 235.0]
 resolution = { x = 7680, y = 4320 }
-pixel_size_um = [28.0, 28.0]
+pixel_size_um = [28.5, 28.5]
 mirror = "none"
-default_format = "ctb"
+file_mirror = "x"
+default_format = "ctb_encrypted"
 
 [[printers]]
 meta = { id = "phrozen/sonic-mega-8k", schema_version = 1, name = "Phrozen Sonic Mega 8K", short_name = "sonicmega8k", source = "bundled", license = "CC0-1.0" }
@@ -37,4 +41,5 @@ build_volume_mm = [330.24, 185.76, 400.0]
 resolution = { x = 7680, y = 4320 }
 pixel_size_um = [43.0, 43.0]
 mirror = "none"
-default_format = "ctb"
+file_mirror = "x"
+default_format = "ctb_encrypted"

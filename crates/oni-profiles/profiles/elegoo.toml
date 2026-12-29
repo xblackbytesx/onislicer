@@ -15,6 +15,10 @@
 #    that file has no lettering, so its pixels never showed handedness, and our pixels came out
 #    as the mirror image of Lychee's. Applied to every Elegoo printer (same vendor, same optics),
 #    but only the Saturn 4 Ultra 12K is evidence; re-check on another model if text prints backwards.
+#  * **Formats** (2026-12-29) are Elegoo's own list of what each machine reads (wiki.elegoo.com,
+#    "USB Drive Not Inserted"): the Mars 3, Mars 3 Pro, Saturn 2 and Jupiter read only CTB, the
+#    others read GOO. CHITUBOX's list agrees, and also covers the Saturn 3, which Elegoo leaves out.
+#    That these four want the encrypted container is what UVtools' printer profiles say.
 #  * **`peel = "tilt"`** on the Saturn 4 Ultras: that machine tilts the vat instead of lifting the
 #    plate. The same reference file writes one layer height in the lift and retract distance and
 #    speed fields; those describe nothing, so the resin's lift settings are never executed. Other
@@ -35,7 +39,7 @@ resolution = { x = 4098, y = 2560 }
 pixel_size_um = [35.0, 35.0]
 mirror = "none"
 file_mirror = "y"
-default_format = "goo"
+default_format = "ctb_encrypted"
 
 [[printers]]
 meta = { id = "elegoo/mars-3-pro", schema_version = 1, name = "Elegoo Mars 3 Pro", short_name = "mars3pro", source = "bundled", license = "CC0-1.0" }
@@ -44,7 +48,7 @@ resolution = { x = 4098, y = 2560 }
 pixel_size_um = [35.0, 35.0]
 mirror = "none"
 file_mirror = "y"
-default_format = "goo"
+default_format = "ctb_encrypted"
 
 [[printers]]
 meta = { id = "elegoo/mars-4-ultra", schema_version = 1, name = "Elegoo Mars 4 Ultra", short_name = "mars4ultra", source = "bundled", license = "CC0-1.0" }
@@ -92,7 +96,7 @@ resolution = { x = 7680, y = 4320 }
 pixel_size_um = [28.5, 28.5]
 mirror = "none"
 file_mirror = "y"
-default_format = "goo"
+default_format = "ctb_encrypted"
 
 [[printers]]
 meta = { id = "elegoo/saturn-3", schema_version = 1, name = "Elegoo Saturn 3 12K", short_name = "saturn312k", source = "bundled", license = "CC0-1.0" }
@@ -106,7 +110,7 @@ default_format = "goo"
 
 [[printers]]
 meta = { id = "elegoo/saturn-3-ultra", schema_version = 1, name = "Elegoo Saturn 3 Ultra", short_name = "saturn3ultra", source = "bundled", license = "CC0-1.0" }
-build_volume_mm = [218.88, 122.88, 220.0]
+build_volume_mm = [218.88, 122.88, 260.0]
 resolution = { x = 11520, y = 5120 }
 pixel_size_um = [19.0, 24.0]
 mirror = "none"
@@ -161,7 +165,7 @@ resolution = { x = 5448, y = 3064 }
 pixel_size_um = [51.0, 51.0]
 mirror = "none"
 file_mirror = "y"
-default_format = "goo"
+default_format = "ctb_encrypted"
 
 # ----------------------------------------------------------------------------- Elegoo resins
 #

@@ -2123,6 +2123,13 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   / in UVtools**: the per-layer `data_len` convention (currently marker+data+checksum), lift-speed
   units (mm/min vs mm/s; moot on tilt machines, which write one layer height there) are the likely tweaks. The
   transition ramp question is settled: the per-layer table carries it (see the `ROOK.goo` bullet).
+- **Which format a printer gets comes from its maker, not from another slicer** (2026-12-29). We wrote
+  `.goo` for every Elegoo, but the Mars 3, 3 Pro, Saturn 2 and Jupiter only read CTB (Elegoo's wiki,
+  "USB Drive Not Inserted"; CHITUBOX's printer list agrees). Pinned by
+  `every_elegoo_gets_a_format_it_reads`. The encrypted container for those and for the Phrozen 8K
+  machines comes from UVtools' profiles. The CTB mirror flag (`projector_type`) follows `file_mirror`:
+  UVtools and DragonFruit both write 1 for mirrored printers. No CTB file is confirmed on a printer yet.
+  Check a vendor's pixel pitch against its build volume: the Mighty 8K's "28 µm" is 28.5.
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
 - **`.ctb`**: `oni-formats/src/ctb.rs` writes **unencrypted** CTB (magic `0x12FD0086` v2,

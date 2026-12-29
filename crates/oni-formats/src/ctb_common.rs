@@ -27,6 +27,13 @@ pub(crate) fn print_time_s(
         .round() as u32
 }
 
+/// Whether the file declares its layers mirrored (1) or not (0). Like the flags in a `.goo` header it
+/// is a label, copied from what other slicers write for the same machine; it changes no pixel.
+pub(crate) fn projector_type(printer: &oni_profiles::PrinterProfile) -> u32 {
+    let declared = printer.file_mirror.unwrap_or(printer.mirror);
+    u32::from(declared != oni_types::Mirror::None)
+}
+
 // ---- little-endian writers ----
 pub(crate) fn u16(b: &mut Vec<u8>, v: u16) {
     b.extend_from_slice(&v.to_le_bytes());
@@ -76,5 +83,19 @@ mod tests {
             check_size(u32::MAX as usize + 1),
             Err(FormatError::TooLarge)
         ));
+    }
+
+    /// Every printer here that reads `.ctb` is declared mirrored by UVtools, and so by us.
+    #[test]
+    fn ctb_printers_are_declared_mirrored() {
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let mut printer = reg.printer("elegoo/mars-3").unwrap().clone();
+        assert_eq!(projector_type(&printer), 1);
+        printer.file_mirror = None;
+        assert_eq!(projector_type(&printer), 0);
+        assert_eq!(
+            projector_type(reg.printer("phrozen/sonic-mini-8k").unwrap()),
+            1
+        );
     }
 }
