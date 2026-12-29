@@ -3,9 +3,9 @@
 //!
 //! Each function turns a click into a [`Command`], so the tools are tested without a window.
 
-use glam::Vec3;
+use glam::{DQuat, DVec3, EulerRot, Vec3};
 use oni_geo::support::{ManualSupport, SupportEdits, SupportStrength, SupportTip};
-use oni_scene::{Command, DrainDepth, DrainHoleLocal, Object};
+use oni_scene::{Command, DrainDepth, DrainHoleLocal, Object, Placement};
 
 /// A click within this distance (mm) of an existing hole or support acts on it instead of
 /// adding a new one beside it.
@@ -20,7 +20,7 @@ pub enum LayoutTool {
     Move,
     Rotate,
     Scale,
-    /// Auto-orient, and the side to keep clean.
+    /// Auto-orient, place on a face, and the side to keep clean.
     Orient,
 }
 
@@ -100,6 +100,57 @@ impl PrepareTool {
             _ => Tool::Select,
         }
     }
+}
+
+/// What the next click on a model in the Layout stage chooses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidePick {
+    /// The side auto-orient keeps away from the supports.
+    KeepClean,
+    /// The face to put on the plate.
+    Down,
+}
+
+/// `o` turned so that the face at world `point` (outward unit `normal`) looks straight down. It
+/// turns the shortest way, so the model keeps facing where it did as far as it can.
+///
+/// A scan or a sculpted base is never quite flat, and one small triangle can be far off. So the
+/// direction is that of everything that lies in the plane of the clicked triangle, by area.
+pub fn face_down(o: &Object, point: Vec3, normal: Vec3) -> Placement {
+    const FLAT_MM: f32 = 0.1;
+    const FLAT_DEG: f32 = 3.0;
+    let t = o.transform();
+    let level = FLAT_DEG.to_radians().cos();
+    let mut sum = DVec3::ZERO;
+    for tri in &o.mesh().triangles {
+        let w = tri.vertices.map(|v| t.transform_point3(v));
+        if w.iter().any(|p| (*p - point).dot(normal).abs() > FLAT_MM) {
+            continue;
+        }
+        // As long as the triangle is large.
+        let n = (w[1] - w[0]).cross(w[2] - w[0]);
+        if n.normalize_or_zero().dot(normal) >= level {
+            sum += n.as_dvec3();
+        }
+    }
+    let out = if sum.length_squared() > 0.0 {
+        sum.normalize()
+    } else {
+        normal.as_dvec3().normalize()
+    };
+    let mut p = o.placement();
+    let [x, y, z] = p.rot_deg.map(|d| f64::from(d).to_radians());
+    let turn = if out.z > 1.0 - 1e-9 {
+        // Straight up: every way round is as short. Tip it over sideways.
+        DQuat::from_rotation_x(std::f64::consts::PI)
+    } else {
+        DQuat::from_rotation_arc(out, DVec3::NEG_Z)
+    };
+    let (x, y, z) = (turn * DQuat::from_euler(EulerRot::XYZ, x, y, z)).to_euler(EulerRot::XYZ);
+    // To a ten-thousandth of a degree, so the fields show 90 and not 89.99999. Adding zero
+    // turns -0 into 0.
+    p.rot_deg = [x, y, z].map(|r| ((r.to_degrees() * 1e4).round() / 1e4) as f32 + 0.0);
+    p
 }
 
 /// The tool that owns clicks on the model in the Prepare stage.

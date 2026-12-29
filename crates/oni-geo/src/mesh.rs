@@ -193,6 +193,35 @@ impl Mesh {
         }
     }
 
+    /// The mirror image, by negating coordinate `axis` (0, 1 or 2) and turning every triangle
+    /// round, so the outside stays outside. Negating rounds nothing: mirroring twice gives back
+    /// the same mesh, and corners that met still meet.
+    pub fn mirrored(&self, axis: usize) -> Mesh {
+        let flip = |mut v: Vec3| {
+            v[axis] = -v[axis];
+            v
+        };
+        Mesh {
+            triangles: self
+                .triangles
+                .iter()
+                .map(|t| Triangle {
+                    vertices: [
+                        flip(t.vertices[0]),
+                        flip(t.vertices[2]),
+                        flip(t.vertices[1]),
+                    ],
+                    normal: flip(t.normal),
+                })
+                .collect(),
+            // Every face turns round together, so what agreed still agrees.
+            wound: self.wound.clone(),
+            faults: self.faults.clone(),
+            rays: OnceLock::new(),
+            extent: OnceLock::new(),
+        }
+    }
+
     /// Signed volume enclosed by the mesh — the tetrahedron/divergence sum `Σ v0·(v1×v2) / 6`
     /// (accumulated in `f64` so a large watertight mesh doesn't lose precision). For a watertight
     /// mesh the **magnitude** is the enclosed volume; the sign follows the winding, so callers
@@ -254,6 +283,28 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
         );
         assert!(t.normal.z > 0.9);
+    }
+
+    /// A mirror image keeps the outside outside, and mirroring twice changes nothing at all.
+    #[test]
+    fn mirroring_is_exact_and_keeps_the_outside_out() {
+        let m = crate::Primitive::Cone
+            .build(17.3)
+            .transformed(&Mat4::from_translation(Vec3::new(3.1, -7.7, 0.3)));
+        for axis in 0..3 {
+            let other = m.mirrored(axis);
+            assert!((other.signed_volume() - m.signed_volume()).abs() < 1e-2);
+            assert!(other.signed_volume() > 0.0);
+            assert!(other.is_consistently_wound());
+            let (a, b) = (m.aabb().unwrap(), other.aabb().unwrap());
+            assert_eq!(b.center()[axis], -a.center()[axis]);
+            for t in &other.triangles {
+                let fresh = Triangle::new(t.vertices[0], t.vertices[1], t.vertices[2]);
+                assert!((fresh.normal - t.normal).length() < 1e-5);
+            }
+            // The second turn swaps the same two corners back.
+            assert_eq!(other.mirrored(axis), m);
+        }
     }
 
     #[test]

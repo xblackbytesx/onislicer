@@ -10,7 +10,7 @@ use crate::camera::{Camera, ViewPreset};
 use crate::gizmo::{Drag, Mode};
 use crate::render::Renderer;
 use crate::sliced::{SliceReport, SlicedPlate};
-use crate::tools::Tool;
+use crate::tools::{SidePick, Tool};
 use crate::workers::Workers;
 use glam::Vec3;
 use oni_core::{CancelToken, JobConfig, SliceOutcome};
@@ -117,8 +117,19 @@ pub enum Act {
     Focus(bool),
     /// Turn the view to look from this direction (the view cube).
     ViewFrom(Vec3),
-    /// Start or stop choosing the side to protect: the next click on a model marks it.
-    PickProtectedSide(bool),
+    /// Start or stop choosing a side: the next click on a model marks it, or puts it down.
+    PickSide(Option<SidePick>),
+    /// Turn `object` so that the face at world `point`, looking along `normal`, lies on the plate.
+    PlaceOnFace {
+        object: ObjectId,
+        point: Vec3,
+        normal: Vec3,
+    },
+    Mirror(ObjectId, oni_scene::MirrorAxis),
+    /// Add this many copies beside the object, as far as there is room.
+    Duplicate(ObjectId, usize),
+    /// Add a plate with a copy of the object on it, in the same place.
+    DuplicateToNewPlate(ObjectId),
     /// Mark the side of `object` that faces along world `normal` as the one to protect.
     Protect {
         object: ObjectId,
@@ -494,8 +505,10 @@ pub struct App {
     pub focus: bool,
     /// Focus mode was turned on by the simulator, which turns it off again when it closes.
     focus_by_sim: bool,
-    /// The next click on a model marks its side to protect (Layout).
-    pub protect_pick: bool,
+    /// How many copies the Duplicate button adds.
+    pub copies: usize,
+    /// What the next click on a model chooses, if it is about one of its sides (Layout).
+    pub side_pick: Option<SidePick>,
     pub prefs: Prefs,
     pub show_prefs: bool,
     /// Frame times for the readout (see [`Prefs::show_frame_stats`]); always measured, it costs
@@ -672,7 +685,8 @@ impl App {
             prepare_tool: Default::default(),
             focus: false,
             focus_by_sim: false,
-            protect_pick: false,
+            copies: 1,
+            side_pick: None,
             prefs: Prefs::default(),
             show_prefs: false,
             frame_stats: Default::default(),
@@ -2462,16 +2476,111 @@ impl App {
                     sim.set_layer((sim.layer() as i64 + by as i64).max(0) as u32);
                 }
             }
-            Act::PickProtectedSide(on) => {
-                self.protect_pick = on;
-                if on {
-                    self.say(
+            Act::PickSide(pick) => {
+                self.side_pick = pick;
+                match pick {
+                    Some(SidePick::KeepClean) => self.say(
                         "Click the model on the side that should come out clean. Esc cancels.",
-                    );
+                    ),
+                    Some(SidePick::Down) => {
+                        self.say("Click the face to put on the plate. Esc cancels.");
+                    }
+                    None => {}
+                }
+            }
+            Act::PlaceOnFace {
+                object,
+                point,
+                normal,
+            } => {
+                self.side_pick = None;
+                self.editor.select(Some(object));
+                let Some(o) = self.selected() else {
+                    return;
+                };
+                let local = o.transform().inverse().transform_point3(point);
+                let turned = crate::tools::face_down(o, point, normal);
+                if o.locked() {
+                    return self.say("This model is locked, so it stays as it is.");
+                }
+                self.apply(Command::SetPlacement(object, turned));
+                // A face in a hollow looks down now, but the model stands on what sticks out.
+                let height = self.selected().map_or(0.0, |o| {
+                    o.transform().transform_point3(local).z - o.lift_mm()
+                });
+                self.say(if height > 0.1 {
+                    "That face looks down now, but the model stands on a lower part."
+                } else {
+                    "Placed on that face."
+                });
+            }
+            Act::Mirror(id, axis) => {
+                if self.editor.scene().get(id).is_some_and(|o| o.locked()) {
+                    return self.say("This model is locked, so it stays as it is.");
+                }
+                self.apply(Command::Mirror(id, axis));
+                self.support_sel = None;
+                self.say("Mirrored.");
+            }
+            Act::Duplicate(id, count) => {
+                let plate = self.plate();
+                // A slice that was waiting for the plate to settle was asked for before this.
+                self.slice_wanted = false;
+                match self.editor.duplicate(id, count, (plate.x, plate.y)) {
+                    Ok(copies) => {
+                        self.support_sel = None;
+                        self.say(match copies.len() {
+                            0 => "No free spot for a copy. Arrange may make room, or right-click the \
+                                  object to put one on a new plate."
+                                .to_string(),
+                            n if n < count => {
+                                format!(
+                                    "Added {n} of {count} copies: no free spot is left. Arrange \
+                                     may make room."
+                                )
+                            }
+                            1 => "Added a copy.".to_string(),
+                            n => format!("Added {n} copies."),
+                        });
+                    }
+                    Err(e) => self.say(format!("Cannot copy it: {e}.")),
+                }
+            }
+            Act::DuplicateToNewPlate(id) => {
+                let Some(placement) = self.editor.scene().get(id).map(|o| o.placement()) else {
+                    return;
+                };
+                self.slice_wanted = false;
+                if self.editor.in_transaction() {
+                    self.editor.commit();
+                }
+                self.editor.begin();
+                let made = self.editor.add_plate().and_then(|plate| {
+                    let copy = self
+                        .editor
+                        .apply(Command::Duplicate(id, placement))?
+                        .expect("Duplicate returns the copy's id");
+                    self.editor.apply(Command::MoveToPlate(copy, plate))?;
+                    Ok((copy, plate))
+                });
+                match made {
+                    Ok((copy, plate)) => {
+                        self.editor.commit();
+                        self.support_sel = None;
+                        self.editor.select(Some(copy));
+                        self.say(format!(
+                            "The copy is on {}, a new plate.",
+                            self.plate_name(plate)
+                        ));
+                    }
+                    Err(e) => {
+                        self.editor.cancel();
+                        self.say(format!("Cannot add a plate: {e}."));
+                    }
                 }
             }
             Act::Protect { object, normal } => {
-                self.protect_pick = false;
+                self.side_pick = None;
                 let Some(o) = self.editor.scene().get(object) else {
                     return;
                 };
@@ -2606,7 +2715,7 @@ impl App {
             }
             Act::LayoutTool(tool) => {
                 self.layout_tool = tool;
-                self.protect_pick = false;
+                self.side_pick = None;
                 if let Some(mode) = tool.mode() {
                     self.gizmo_mode = mode;
                 }
@@ -2704,7 +2813,7 @@ impl App {
         let selection = self.editor.selection();
         let (tool, stage) = (self.tool, self.stage);
         let simulating = self.sim.is_some();
-        let picking = self.protect_pick;
+        let picking = self.side_pick.is_some();
         let focus = self.focus;
         let acts = &mut self.acts;
         ctx.input_mut(|i| {
@@ -2724,6 +2833,12 @@ impl App {
             }
             if i.consume_shortcut(&keys::OPEN) {
                 acts.push(Act::Open);
+            }
+            if i.consume_shortcut(&keys::DUPLICATE) {
+                // Adding a model belongs to these two stages, like removing one.
+                if let Some(id) = selection.filter(|_| !simulating && stage != Stage::Export) {
+                    acts.push(Act::Duplicate(id, 1));
+                }
             }
             if i.key_pressed(Key::F) {
                 acts.push(if selection.is_some() {
@@ -2761,7 +2876,7 @@ impl App {
                 acts.push(if simulating {
                     Act::StopSimulation
                 } else if picking {
-                    Act::PickProtectedSide(false)
+                    Act::PickSide(None)
                 } else if focus && tool == Tool::Select {
                     Act::Focus(false)
                 } else if tool != Tool::Select {
@@ -2788,6 +2903,7 @@ pub mod keys {
     pub const OPEN: Sc = Sc::new(M::COMMAND, Key::O);
     pub const SAVE: Sc = Sc::new(M::COMMAND, Key::S);
     pub const SAVE_AS: Sc = Sc::new(M::COMMAND.plus(M::SHIFT), Key::S);
+    pub const DUPLICATE: Sc = Sc::new(M::COMMAND, Key::D);
     pub const UNDO: Sc = Sc::new(M::COMMAND, Key::Z);
     pub const REDO: Sc = Sc::new(M::COMMAND, Key::Y);
     pub const REDO_SHIFT: Sc = Sc::new(M::COMMAND.plus(M::SHIFT), Key::Z);
@@ -2908,7 +3024,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.stage != Stage::Layout {
-            self.protect_pick = false;
+            self.side_pick = None;
         }
         // A click tool belongs to the Prepare stage; leaving the stage puts it down.
         self.tool = if self.stage == Stage::Prepare {
@@ -3260,6 +3376,104 @@ mod tests {
         panic!("the dialog never answered");
     }
 
+    /// Any face can be put down, from any rotation, and ends up level on the plate.
+    #[test]
+    fn a_clicked_face_lies_flat_on_the_plate() {
+        let mut app = app();
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        let id = app.editor.scene().objects()[0].id();
+        let start = app.editor.scene().get(id).unwrap().placement();
+        for rot_deg in [
+            [0.0; 3],
+            [90.0, 0.0, 0.0],
+            [20.0, -35.0, 110.0],
+            [0.0, 90.0, 45.0],
+        ] {
+            for local in [
+                Vec3::X,
+                Vec3::NEG_X,
+                Vec3::Y,
+                Vec3::NEG_Y,
+                Vec3::Z,
+                Vec3::NEG_Z,
+            ] {
+                let p = Placement {
+                    rot_deg,
+                    scale_pct: [100.0, 150.0, 70.0],
+                    ..start
+                };
+                app.run(Act::Cmd(Command::SetPlacement(id, p)), 0.0);
+                app.run(Act::PickSide(Some(SidePick::Down)), 0.0);
+                let o = app.editor.scene().get(id).unwrap();
+                let half = o.asset().size_mm * 0.5;
+                let at = o.asset().center + local * half;
+                let act = Act::PlaceOnFace {
+                    object: id,
+                    point: o.transform().transform_point3(at),
+                    normal: (glam::Mat3::from_mat4(o.transform()).inverse().transpose() * local)
+                        .normalize(),
+                };
+                app.run(act, 0.0);
+                assert!(app.side_pick.is_none());
+                assert_eq!(app.status, "Placed on that face.", "{rot_deg:?} {local}");
+                let t = app.editor.scene().get(id).unwrap().transform();
+                let sides = [
+                    local.any_orthonormal_vector(),
+                    local.any_orthonormal_vector().cross(local),
+                ];
+                for s in [sides[0], -sides[0], sides[1], -sides[1]] {
+                    let z = t.transform_point3(at + s * half).z;
+                    assert!(z.abs() < 1e-3, "{z} from {rot_deg:?}, face {local}");
+                }
+            }
+        }
+        // A locked model does not turn.
+        app.run(Act::Cmd(Command::SetLocked(id, true)), 0.0);
+        let before = app.editor.scene().get(id).unwrap().placement();
+        app.run(
+            Act::PlaceOnFace {
+                object: id,
+                point: Vec3::ZERO,
+                normal: Vec3::X,
+            },
+            0.0,
+        );
+        assert_eq!(app.editor.scene().get(id).unwrap().placement(), before);
+    }
+
+    /// Copies fill the plate and stop when it is full, and one can go to a plate of its own.
+    #[test]
+    fn copies_go_where_there_is_room() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        let first = app.editor.selection().unwrap();
+        app.run(Act::Duplicate(first, 1), 0.0);
+        assert_eq!(app.status, "Added a copy.");
+        assert_eq!(app.editor.plate_objects().count(), 2);
+        app.run(Act::Duplicate(first, 100), 0.0);
+        assert!(
+            app.status.contains("no free spot is left"),
+            "{}",
+            app.status
+        );
+        let full = app.editor.plate_objects().count();
+        app.run(Act::Duplicate(first, 1), 0.0);
+        assert!(app.status.starts_with("No free spot"), "{}", app.status);
+        assert_eq!(app.editor.plate_objects().count(), full);
+
+        app.run(Act::DuplicateToNewPlate(first), 0.0);
+        assert_eq!(app.editor.scene().plates().len(), 2);
+        assert_eq!(app.editor.plate_objects().count(), 1);
+        assert_eq!(
+            app.editor.selection(),
+            app.editor.plate_objects().next().map(|o| o.id())
+        );
+        app.run(Act::Undo, 0.0);
+        assert_eq!(app.editor.scene().plates().len(), 1);
+        assert_eq!(app.editor.plate_objects().count(), full);
+    }
+
     /// Marking a side and auto-orienting turns that side up and away from the plate, wherever it
     /// started, and the status line says how the side fared. The mark is in the model's own
     /// frame, survives save and load, and is one undo step.
@@ -3274,7 +3488,7 @@ mod tests {
         app.run(Act::Cmd(Command::SetPlacement(id, p)), 0.0);
         let t = app.editor.scene().get(id).unwrap().transform();
         let base_out = t.transform_vector3(Vec3::NEG_Z).normalize();
-        app.run(Act::PickProtectedSide(true), 0.0);
+        app.run(Act::PickSide(Some(SidePick::KeepClean)), 0.0);
         app.run(
             Act::Protect {
                 object: id,
@@ -3282,7 +3496,7 @@ mod tests {
             },
             0.0,
         );
-        assert!(!app.protect_pick);
+        assert!(app.side_pick.is_none());
         let side = app
             .editor
             .scene()

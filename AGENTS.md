@@ -1838,6 +1838,21 @@ Cross-compilation of the CLI and the Linux app uses **cargo-zigbuild** (Zig as t
 The Windows and macOS apps are built on their own systems, on GitHub's runners: Apple's frameworks
 are not in the image, and MSVC is what the Windows graphics libraries are made for.
 
+### Duplicate, mirror and place on face (2026-12-29)
+
+- **Mirror flips the mesh, not the transform** (`Mesh::mirrored`: one coordinate negated, triangles
+  turned round). No negative scale reaches slicing, hollowing or the project file, and negating
+  rounds nothing, so mirroring twice is the identical mesh. The user mirrors along the **plate's** axis:
+  the mesh is mirrored along its own axis of the same name and the other two rotations change sign.
+- Holes, the marked side, support edits and the shell go along. Built supports are mirrored too for X
+  and Y, so tuned supports are not lost to a new detection; for Z they are generated again. The infill
+  lattice is its own mirror image about the mesh's origin, which keeps supports inside standing on it.
+- **A copy shares the mesh, shell and supports** with the original (`Object::duplicate`). It goes to
+  the nearest free spot (`arrange.rs`, `free_spot`) and never moves what is there. Not in the
+  project file yet: each copy writes its own mesh.
+- **Place on face** levels everything within 0.1 mm and 3 degrees of the clicked triangle by area
+  (`tools::face_down`), because one triangle of a scanned base can be far off.
+
 ### Releases (2026-12-25)
 
 - **Linux first**, x86_64: AppImage, `.deb`, `.rpm`, Arch package and `.tar.gz`, all from one build

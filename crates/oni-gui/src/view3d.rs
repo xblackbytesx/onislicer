@@ -11,7 +11,7 @@ use crate::camera::{Projection, ViewPreset};
 use crate::gizmo::Gizmo;
 use crate::pick::pick;
 use crate::theme;
-use crate::tools::Tool;
+use crate::tools::{SidePick, Tool};
 use glam::{Vec2, Vec3};
 use oni_scene::Command;
 
@@ -182,8 +182,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
                     .push(Act::SelectSupport(column.map(|(contact, _)| contact)));
             }
             // Choosing the side to protect: the face that was clicked says which way it looks.
-            Some(h) if app.protect_pick => app.acts.push(Act::Protect {
+            Some(h) if app.side_pick == Some(SidePick::KeepClean) => app.acts.push(Act::Protect {
                 object: h.object,
+                normal: h.normal,
+            }),
+            Some(h) if app.side_pick == Some(SidePick::Down) => app.acts.push(Act::PlaceOnFace {
+                object: h.object,
+                point: h.point,
                 normal: h.normal,
             }),
             // A Prepare tool owns clicks on the selected object; any other click still selects.
@@ -197,7 +202,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             _ => app.acts.push(Act::Select(hit.map(|h| h.object))),
         }
     }
-    if (app.tool != Tool::Select || app.protect_pick) && response.hovered() {
+    if (app.tool != Tool::Select || app.side_pick.is_some()) && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
 

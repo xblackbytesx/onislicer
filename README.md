@@ -30,7 +30,9 @@ understands. No account, no subscription, no cloud.
   a scraper can get under.
 - **Hollowing** with a wall thickness you choose, lattice infill, and drain
   holes you place with a click.
-- **Auto-orient**, which can keep a side you mark free of supports.
+- **Auto-orient**, which can keep a side you mark free of supports, or click the face
+  that goes on the plate.
+- **Copies and mirror images** of a model, with its supports and drain holes.
 - **Problem checks** for islands, resin traps, suction cups and colliding models. Each one is
   listed and shown on the model, and most can be fixed from the list.
 - **Mesh repair** for holes, flipped faces and loose debris.

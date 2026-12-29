@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Duplicate** adds copies of a model where there is room, with its hollow, drain holes and supports.
+  Press `Ctrl+D` for one, or set a number under **Plate**. Right-click an object to put a copy on a
+  new plate.
+- **Mirror**, under **Rotate**, turns a model into its mirror image. Drain holes and supports by hand
+  go along. From left to right or front to back, the supports are mirrored just as they are.
+- **Place on face**, under **Orient**, puts the face you click flat on the plate.
+
 ## 0.3.1
 
 Some Elegoo and Phrozen printers were set up wrong. If you have one of the printers below, please

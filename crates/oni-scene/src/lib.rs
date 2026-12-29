@@ -37,9 +37,9 @@ pub use check::{IslandFinding, IslandReport, PrintGrid, VoidReport};
 pub use editor::{Command, CommandError, Editor, SavePoint, Scene, HISTORY_CAP};
 pub use job::{JobChange, JobProblem, PrintJob, ResolvedJob, DEFAULT_LAYER_HEIGHT_UM};
 pub use object::{
-    DrainDepth, DrainHoleLocal, HollowKey, HollowState, MeshAsset, Object, ObjectId, Placement,
-    PlateId, PrintKey, Stamp, SupportBuild, DEFAULT_WALL_MM, DRAIN_PENETRATION_MM, SCALE_MAX_PCT,
-    SCALE_MIN_PCT,
+    DrainDepth, DrainHoleLocal, HollowKey, HollowState, MeshAsset, MirrorAxis, Object, ObjectId,
+    Placement, PlateId, PrintKey, Stamp, SupportBuild, DEFAULT_WALL_MM, DRAIN_PENETRATION_MM,
+    SCALE_MAX_PCT, SCALE_MIN_PCT,
 };
 pub use oni_geo::{OrientQuality, ProtectedSide, RepairReport};
 pub use oni_slice::Collision;

@@ -4,7 +4,7 @@
 use crate::check::PrintGrid;
 use crate::job::PrintJob;
 use crate::object::{
-    Counters, DrainHoleLocal, MeshAsset, Object, ObjectId, Placement, PlateId, Stamp,
+    Counters, DrainHoleLocal, MeshAsset, MirrorAxis, Object, ObjectId, Placement, PlateId, Stamp,
 };
 use crate::work::{CheckedPair, Ticket};
 use oni_geo::support::{SupportConfig, SupportEdits};
@@ -71,6 +71,20 @@ impl Scene {
         self.objects.is_empty()
     }
 
+    /// A name for a copy of `name`: "Oni" becomes "Oni 2", and "Oni 2" the next one free.
+    fn free_name(&self, name: &str) -> String {
+        let base = name
+            .rsplit_once(' ')
+            .filter(|(b, n)| {
+                !b.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+            })
+            .map_or(name, |(b, _)| b);
+        (2..)
+            .map(|n| format!("{base} {n}"))
+            .find(|n| self.objects.iter().all(|o| o.name != *n))
+            .expect("a free number")
+    }
+
     pub(crate) fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object> {
         self.objects.iter_mut().find(|o| o.id == id)
     }
@@ -95,6 +109,12 @@ pub enum Command {
     SetProtectedSide(ObjectId, Option<oni_geo::ProtectedSide>),
     /// Move, rotate or scale. Refused on a locked object.
     SetPlacement(ObjectId, Placement),
+    /// Turn an object into its mirror image, where it stands. Drain holes, the marked side,
+    /// supports set by hand and the hollow go along. Refused on a locked object.
+    Mirror(ObjectId, MirrorAxis),
+    /// Put a copy of an object on the same plate, with everything set on it. The copy is not
+    /// locked. Its id is returned by [`Editor::apply`]; [`Editor::duplicate`] finds it a place.
+    Duplicate(ObjectId, Placement),
     /// Swap the mesh for another (a repair). Hollowing and supports are rebuilt for the new mesh.
     ReplaceMesh(ObjectId, Arc<MeshAsset>),
     /// Hollow to this wall thickness in millimeters, or `None` to make solid again.
@@ -536,6 +556,25 @@ impl Editor {
                     o.refresh_transform();
                 }
                 changed
+            }
+            Mirror(id, axis) => {
+                let o = object(scene, id)?;
+                if o.locked {
+                    return Err(CommandError::Locked(id));
+                }
+                o.mirror(axis, counters);
+                true
+            }
+            Duplicate(id, placement) => {
+                if !placement.is_finite() {
+                    return Err(CommandError::Invalid("placement is not finite"));
+                }
+                let o = scene.get(id).ok_or(CommandError::NoSuchObject(id))?;
+                let name = scene.free_name(&o.name);
+                let copy = o.duplicate(name, placement.clamped(), counters);
+                created = Some(copy.id);
+                scene.objects.push(copy);
+                true
             }
             ReplaceMesh(id, asset) => {
                 let o = object(scene, id)?;

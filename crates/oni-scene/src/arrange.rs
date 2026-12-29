@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Laying objects out on the plate.
 
-use crate::editor::{Command, Editor};
+use crate::editor::{Command, CommandError, Editor};
 use crate::object::{Object, ObjectId};
 use glam::Vec2;
 
@@ -41,7 +41,90 @@ fn footprint(o: &Object) -> Option<(Vec2, Vec2)> {
     (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
 }
 
+/// A corner for a `size` box on the plate that keeps [`ARRANGE_GAP_MM`] from the plate's edge and
+/// from every box in `taken`, as near to `from` as there is one.
+///
+/// Such a place can always be pushed against a neighbor or the edge, or lined up with `from`, so
+/// only those corners are tried.
+fn free_spot(from: Vec2, size: Vec2, taken: &[(Vec2, Vec2)], plate: Vec2) -> Option<Vec2> {
+    // Boxes laid out a gap apart must count as clear of each other.
+    const SLACK: f32 = 1e-3;
+    let gap = Vec2::splat(ARRANGE_GAP_MM);
+    let last = plate - gap - size;
+    let along = |axis: usize| -> Vec<f32> {
+        let mut at = vec![from[axis], ARRANGE_GAP_MM];
+        for (lo, hi) in taken {
+            at.push(hi[axis] + ARRANGE_GAP_MM);
+            at.push(lo[axis] - ARRANGE_GAP_MM - size[axis]);
+        }
+        at.retain(|v| *v >= ARRANGE_GAP_MM - SLACK && *v <= last[axis] + SLACK);
+        at.sort_by(f32::total_cmp);
+        at.dedup();
+        at
+    };
+    let ys = along(1);
+    let mut spots: Vec<Vec2> = along(0)
+        .into_iter()
+        .flat_map(|x| ys.iter().map(move |y| Vec2::new(x, *y)))
+        .collect();
+    // Nearest first; at the same distance to the right, then to the front.
+    spots.sort_by(|a, b| {
+        (a.distance_squared(from))
+            .total_cmp(&b.distance_squared(from))
+            .then(b.x.total_cmp(&a.x))
+            .then(a.y.total_cmp(&b.y))
+    });
+    spots.into_iter().find(|s| {
+        let (lo, hi) = (*s - gap + SLACK, *s + size + gap - SLACK);
+        taken
+            .iter()
+            .all(|(a, b)| hi.x <= a.x || lo.x >= b.x || hi.y <= a.y || lo.y >= b.y)
+    })
+}
+
 impl Editor {
+    /// Put up to `count` copies of an object on its plate, each in the nearest free place, and
+    /// select the last one. One undo step. Returns the copies made: fewer than asked when the
+    /// plate is full, and none when not even one fits.
+    pub fn duplicate(
+        &mut self,
+        id: ObjectId,
+        count: usize,
+        plate_mm: (f32, f32),
+    ) -> Result<Vec<ObjectId>, CommandError> {
+        let o = self.scene.get(id).ok_or(CommandError::NoSuchObject(id))?;
+        let placement = o.placement();
+        let Some((lo, hi)) = footprint(o) else {
+            return Err(CommandError::Invalid("the object is empty"));
+        };
+        let mut taken: Vec<_> = self
+            .scene
+            .on_plate(o.plate())
+            .filter_map(footprint)
+            .collect();
+        let was_open = self.in_transaction();
+        self.begin();
+        let mut copies = Vec::new();
+        while copies.len() < count {
+            let Some(spot) = free_spot(lo, hi - lo, &taken, plate_mm.into()) else {
+                break;
+            };
+            let mut p = placement;
+            p.pos_mm[0] += spot.x - lo.x;
+            p.pos_mm[1] += spot.y - lo.y;
+            let copy = self.apply(Command::Duplicate(id, p))?;
+            copies.push(copy.expect("Duplicate returns the copy's id"));
+            taken.push((spot, spot + hi - lo));
+        }
+        if !was_open {
+            self.commit();
+        }
+        if let Some(last) = copies.last() {
+            self.select(Some(*last));
+        }
+        Ok(copies)
+    }
+
     /// Lay the unlocked objects on the current plate out in rows on a plate of `plate_mm` (X, Y), by their real
     /// footprints, so that nothing overlaps, and center the result. One undo step. Supports move
     /// with their objects; nothing has to be regenerated.

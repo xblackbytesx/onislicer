@@ -1718,3 +1718,254 @@ fn a_failed_scan_ends_an_explicit_check() {
     e.apply(Command::SetPlacement(id, p)).unwrap();
     assert!(e.take_work().is_empty());
 }
+
+/// Do all the work the editor hands out, until there is none.
+fn build(e: &mut Editor) {
+    loop {
+        let work = e.take_work();
+        if work.is_empty() {
+            return;
+        }
+        for w in work {
+            e.deliver(w.run());
+        }
+    }
+}
+
+/// A lopsided table, hollowed, drilled, marked, turned and supported, with an edit by hand.
+fn dressed(e: &mut Editor) -> ObjectId {
+    let id = e
+        .add_mesh(
+            "table",
+            table(true),
+            Placement {
+                rot_deg: [12.0, -20.0, 35.0],
+                scale_pct: [150.0, 200.0, 180.0],
+                pos_mm: [60.0, 70.0, 0.0],
+            },
+        )
+        .unwrap();
+    e.apply(Command::SetHollow(id, Some(1.0))).unwrap();
+    e.apply(Command::SetInfill(id, Some(oni_geo::Infill::default())))
+        .unwrap();
+    e.apply(Command::AddDrainHole(
+        id,
+        DrainHoleLocal {
+            point: Vec3::new(2.0, 0.5, 5.0),
+            dir: Vec3::NEG_X,
+            radius_mm: 1.0,
+            depth: DrainDepth::ThroughWall,
+        },
+    ))
+    .unwrap();
+    e.apply(Command::SetProtectedSide(
+        id,
+        Some(ProtectedSide {
+            dir: Vec3::new(1.0, 2.0, 3.0).normalize(),
+            reach_deg: 40.0,
+        }),
+    ))
+    .unwrap();
+    e.apply(Command::SetSupportEdits(
+        id,
+        SupportEdits {
+            added: vec![ManualSupport {
+                pos: Vec3::new(6.0, 3.0, 10.0),
+                strength: None,
+                depth_mm: None,
+            }],
+            ..SupportEdits::default()
+        },
+    ))
+    .unwrap();
+    build(e);
+    id
+}
+
+/// The mirror image stands where the model stood, with every part of it mirrored: surface,
+/// shell, drain holes, marked side and supports. Sideways nothing is built again.
+#[test]
+fn a_mirror_image_takes_everything_along() {
+    for (axis, i) in [(MirrorAxis::X, 0), (MirrorAxis::Y, 1), (MirrorAxis::Z, 2)] {
+        let mut e = builds_only();
+        let id = dressed(&mut e);
+        let before = e.scene().get(id).unwrap().clone();
+        assert!(before.is_built() && before.hollow_shell().is_some());
+        let tips = before.supports().unwrap().structure.tips.len();
+        assert!(tips > 0);
+
+        e.apply(Command::Mirror(id, axis)).unwrap();
+        let after = e.scene().get(id).unwrap().clone();
+        // Across the vertical plane through the pivot; top and bottom, back down on the plate.
+        let c = before.pivot();
+        let shift = after.pivot().z - if i == 2 { 0.0 } else { c.z };
+        let flip = |mut p: Vec3| {
+            if i == 2 {
+                p.z = shift - (p.z - c.z);
+            } else {
+                p[i] = 2.0 * c[i] - p[i];
+                p.z += shift;
+            }
+            p
+        };
+        let near = |a: Vec3, b: Vec3| assert!((a - b).length() < 1e-3, "{axis:?}: {a} and {b}");
+        let (s, t) = (before.transform(), after.transform());
+        for (a, b) in before.mesh().triangles.iter().zip(&after.mesh().triangles) {
+            for (k, l) in [(0, 0), (1, 2), (2, 1)] {
+                near(
+                    flip(s.transform_point3(a.vertices[k])),
+                    t.transform_point3(b.vertices[l]),
+                );
+            }
+        }
+        let (a, b) = (before.world_drain_holes(), after.world_drain_holes());
+        near(flip(a[0].a), b[0].a);
+        near(flip(a[0].b), b[0].b);
+        near(
+            flip(before.world_support_edits().added[0].pos),
+            after.world_support_edits().added[0].pos,
+        );
+        let mut dir = before.protected_side().unwrap().dir;
+        dir[i] = -dir[i];
+        assert_eq!(after.protected_side().unwrap().dir, dir);
+        // The shell needs no carving, and is what carving would give.
+        let shell = after.hollow_shell().expect("mirrored along");
+        assert!(
+            (shell.signed_volume() - before.hollow_shell().unwrap().signed_volume()).abs() < 0.1
+        );
+
+        if axis == MirrorAxis::Z {
+            assert!(after.supports_pending());
+            build(&mut e);
+            assert!(e.scene().get(id).unwrap().is_built());
+        } else {
+            assert!(after.is_built(), "nothing is owed");
+            assert!(e.take_work().is_empty());
+            let (a, b) = (before.supports().unwrap(), after.supports().unwrap());
+            assert_eq!(b.structure.tips.len(), tips);
+            for (a, b) in a.structure.tips.iter().zip(&b.structure.tips) {
+                near(flip(a.contact), b.contact);
+                near(flip(a.base), b.base);
+            }
+            for (a, b) in a.structure.solids.iter().zip(&b.structure.solids) {
+                let (a, b) = (a.signed_volume(), b.signed_volume());
+                assert!(
+                    (a - b).abs() < 1e-2 + a.abs() * 1e-3,
+                    "inside out: {a} and {b}"
+                );
+            }
+        }
+
+        // Twice is the model as it was, to the bit.
+        e.apply(Command::Mirror(id, axis)).unwrap();
+        let back = e.scene().get(id).unwrap();
+        assert_eq!(back.mesh(), before.mesh());
+        assert_eq!(back.placement(), before.placement());
+        assert_eq!(back.drain_holes(), before.drain_holes());
+        assert_eq!(back.support_edits(), before.support_edits());
+        e.undo();
+        e.undo();
+        assert_eq!(e.scene().get(id).unwrap().mesh(), before.mesh());
+
+        e.apply(Command::SetLocked(id, true)).unwrap();
+        assert_eq!(
+            e.apply(Command::Mirror(id, axis)),
+            Err(CommandError::Locked(id))
+        );
+    }
+}
+
+/// The lattice inside a hollow model is its own mirror image, so mirrored supports in there
+/// still stand on it.
+#[test]
+fn the_infill_lattice_is_its_own_mirror_image() {
+    let infill = oni_geo::Infill::default();
+    for i in 0..40 * 40 * 40 {
+        let p = Vec3::new((i % 40) as f32, (i / 40 % 40) as f32, (i / 1600) as f32) * 0.37 + 0.11;
+        let here = infill.is_solid(p);
+        for m in [
+            Vec3::new(-1.0, 1.0, 1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+        ] {
+            assert_eq!(infill.is_solid(p * m), here);
+        }
+    }
+}
+
+/// A copy has everything the original has, shares what was built, and is its own object.
+#[test]
+fn copies_share_what_was_built_and_never_overlap() {
+    let mut e = builds_only();
+    let id = dressed(&mut e);
+    e.apply(Command::SetLocked(id, true)).unwrap();
+    let copies = e.duplicate(id, 4, (218.0, 200.0)).unwrap();
+    assert_eq!(copies.len(), 4);
+    assert_eq!(e.selection(), copies.last().copied());
+    assert!(e.take_work().is_empty(), "nothing to build again");
+    let original = e.scene().get(id).unwrap();
+    for (n, c) in copies.iter().enumerate() {
+        let c = e.scene().get(*c).unwrap();
+        assert_eq!(c.name(), format!("table {}", n + 2));
+        assert!(!c.locked() && c.is_built());
+        assert!(std::sync::Arc::ptr_eq(c.mesh(), original.mesh()));
+        assert!(std::sync::Arc::ptr_eq(
+            c.hollow_shell().unwrap(),
+            original.hollow_shell().unwrap()
+        ));
+        assert_eq!(c.drain_holes(), original.drain_holes());
+        assert_eq!(c.support_edits(), original.support_edits());
+    }
+    let boxes: Vec<_> = e
+        .scene()
+        .objects()
+        .iter()
+        .map(|o| {
+            let mut bb = o.positioned().world_aabb().unwrap();
+            for s in &o.supports().unwrap().structure.solids {
+                bb = s.aabb().map_or(bb, |b| bb.union(&b));
+            }
+            bb
+        })
+        .collect();
+    for (i, a) in boxes.iter().enumerate() {
+        assert!(a.min.x > 0.0 && a.min.y > 0.0 && a.max.x < 218.0 && a.max.y < 200.0);
+        for b in &boxes[i + 1..] {
+            let gap = (b.min - a.max).max(a.min - b.max);
+            assert!(gap.x.max(gap.y) > ARRANGE_GAP_MM - 0.01, "{gap}");
+        }
+    }
+    // One undo step for all of them.
+    assert!(e.undo());
+    assert_eq!(e.scene().objects().len(), 1);
+
+    // Changing a copy leaves the original alone, and a copy of a copy counts on.
+    let copy = e.duplicate(id, 1, (218.0, 123.0)).unwrap()[0];
+    e.apply(Command::Mirror(copy, MirrorAxis::X)).unwrap();
+    assert_ne!(
+        e.scene().get(copy).unwrap().mesh(),
+        e.scene().get(id).unwrap().mesh()
+    );
+    let next = e.duplicate(copy, 1, (218.0, 123.0)).unwrap()[0];
+    assert_eq!(e.scene().get(next).unwrap().name(), "table 3");
+    // Too small a plate: nothing is added, and there is nothing to undo.
+    let n = e.scene().objects().len();
+    assert_eq!(e.duplicate(id, 3, (20.0, 20.0)), Ok(vec![]));
+    assert_eq!(e.scene().objects().len(), n);
+}
+
+/// A copy made while its original is still being worked on gets its own.
+#[test]
+fn a_copy_made_too_early_is_built_as_well() {
+    let mut e = builds_only();
+    let id = ball(&mut e);
+    e.apply(Command::GenerateSupports(id)).unwrap();
+    let work = e.take_work();
+    let copy = e.duplicate(id, 1, (218.0, 123.0)).unwrap()[0];
+    for w in work {
+        e.deliver(w.run());
+    }
+    assert!(e.scene().get(id).unwrap().supports().is_some());
+    build(&mut e);
+    assert!(e.scene().get(copy).unwrap().supports().is_some());
+}

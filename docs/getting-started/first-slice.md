@@ -25,6 +25,9 @@ Choose **Rotate** and set **X** to **-30°**.
 first mark the side you want to keep clean with **Mark the side**. **Reach** sets how far
 around that side it should stay away. In **Preferences** you can let it try more angles.
 
+> **From 0.4.0.** For a model that should stand on a flat side, choose **Place on face** in
+> **Orient** and click that side.
+
 ## 3. Hollow it
 
 Hollow, the Oni takes about 10 ml of resin instead of 16. More important is what a solid head does

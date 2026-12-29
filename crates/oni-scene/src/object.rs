@@ -4,7 +4,9 @@
 use crate::check::{IslandReport, PrintGrid, VoidReport};
 use glam::{Mat4, Vec3};
 use oni_geo::support::{ManualSupport, SupportConfig, SupportEdits, SupportStructure};
-use oni_geo::{DefectEdges, DrainHole, Infill, Mesh, MeshHealth, PositionedModel, ProtectedSide};
+use oni_geo::{
+    DefectEdges, DrainHole, Infill, Mesh, MeshHealth, PositionedModel, ProtectedSide, Triangle,
+};
 use oni_support::SupportSession;
 use std::sync::Arc;
 
@@ -160,6 +162,43 @@ impl MeshAsset {
             defects,
         }
     }
+}
+
+/// The direction a mirror image is taken in, on the plate as the user sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorAxis {
+    /// Left and right change places.
+    X,
+    /// Front and back change places.
+    Y,
+    /// Top and bottom change places.
+    Z,
+}
+
+impl MeshAsset {
+    /// The mirror image along `axis` of the mesh's own frame. Its health is the original's: no
+    /// edge opens or closes.
+    fn mirrored(&self, axis: usize) -> Self {
+        let mesh = self.mesh.mirrored(axis);
+        let flip = |edges: &[[Vec3; 2]]| -> Vec<[Vec3; 2]> {
+            edges.iter().map(|e| e.map(|p| negated(p, axis))).collect()
+        };
+        Self {
+            defects: DefectEdges {
+                boundary: flip(&self.defects.boundary),
+                non_manifold: flip(&self.defects.non_manifold),
+            },
+            health: self.health.clone(),
+            size_mm: self.size_mm,
+            center: negated(self.center, axis),
+            mesh: Arc::new(mesh),
+        }
+    }
+}
+
+fn negated(mut v: Vec3, axis: usize) -> Vec3 {
+    v[axis] = -v[axis];
+    v
 }
 
 /// How deep a drain channel is cut.
@@ -676,6 +715,106 @@ impl Object {
             drop,
             Vec3::new(p.pos_mm[0], p.pos_mm[1], p.pos_mm[2] + self.lift_mm),
         );
+    }
+
+    /// Turn the object into its mirror image, where it stands. Everything set on it goes along:
+    /// drain holes, the marked side, supports by hand, and the hollow shell.
+    ///
+    /// The mesh itself is mirrored, not the transform: nothing downstream has to know about a
+    /// negative scale, and a project opens in any version. Mirroring the plate along `axis` equals
+    /// mirroring the mesh along its own `axis` and turning the other two rotations the other way
+    /// (`M·Rx·Ry·Rz = (M·Rx·M)(M·Ry·M)(M·Rz·M)·M`, and `M` commutes with the scale).
+    pub(crate) fn mirror(&mut self, axis: MirrorAxis, counters: &mut Counters) {
+        let axis_index = axis as usize;
+        let flip = |p: &mut Vec3| *p = negated(*p, axis_index);
+        let hollow_key = self.hollow_key();
+        let before = self.transform;
+        let settled = self
+            .support
+            .as_ref()
+            .is_some_and(|b| b.placement == self.placement);
+
+        self.asset = Arc::new(self.asset.mirrored(axis_index));
+        self.mesh_stamp = counters.tick();
+        for (i, r) in self.placement.rot_deg.iter_mut().enumerate() {
+            if i != axis_index && *r != 0.0 {
+                *r = -*r;
+            }
+        }
+        self.refresh_transform();
+        for h in &mut self.drain_holes {
+            flip(&mut h.point);
+            flip(&mut h.dir);
+        }
+        self.drains_stamp = counters.tick();
+        if let Some(side) = &mut self.protected_side {
+            flip(&mut side.dir);
+        }
+        let edits = &mut self.support_edits;
+        edits.added.iter_mut().for_each(|m| flip(&mut m.pos));
+        edits.removed.iter_mut().for_each(flip);
+        edits.overrides.iter_mut().for_each(|(p, _)| flip(p));
+        edits.depth_overrides.iter_mut().for_each(|(p, _)| flip(p));
+
+        // The shell for the mirror image is the mirror image of the shell.
+        self.shell = self
+            .shell
+            .take()
+            .filter(|b| Some(b.key) == hollow_key)
+            .and_then(|b| {
+                Some(ShellBuild {
+                    key: self.hollow_key()?,
+                    shell: b.shell.map(|m| Arc::new(m.mirrored(axis_index))),
+                    ..b
+                })
+            });
+
+        self.session = None;
+        if self.support_wanted.is_some() {
+            self.support_wanted = Some(counters.tick());
+        }
+        // Sideways, the same overhangs are there and the supports are mirrored as they are.
+        // Upside down, every overhang is another one.
+        match self.support.take() {
+            Some(mut build) if settled && axis != MirrorAxis::Z => {
+                let mut across = Vec3::ONE;
+                across[axis_index] = -1.0;
+                let m = self.transform * Mat4::from_scale(across) * before.inverse();
+                let structure = Arc::make_mut(&mut build.structure);
+                transform_supports(structure, m);
+                for t in structure.solids.iter_mut().flat_map(|s| &mut s.triangles) {
+                    let [a, b, c] = t.vertices;
+                    *t = Triangle::new(a, c, b);
+                }
+                build.placement = self.placement;
+                build.transform = self.transform;
+                build.stamp = counters.tick();
+                self.support = Some(build);
+            }
+            Some(_) => self.support_wanted = Some(counters.tick()),
+            None => {}
+        }
+    }
+
+    /// A copy under another id and name, standing at `placement`. What was built for the original
+    /// is shared, not built again.
+    pub(crate) fn duplicate(
+        &self,
+        name: String,
+        placement: Placement,
+        counters: &mut Counters,
+    ) -> Self {
+        let mut o = self.clone();
+        o.id = counters.next_object();
+        o.name = name;
+        o.locked = false;
+        o.placement = placement;
+        o.refresh_transform();
+        // Work under way is for the original: ask for the copy's own.
+        if o.support_wanted.is_some() {
+            o.support_wanted = Some(counters.tick());
+        }
+        o
     }
 
     /// Bring built supports in line with the placement after it changed: carry them along if

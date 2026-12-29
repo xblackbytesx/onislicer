@@ -5,7 +5,7 @@
 
 use crate::app::{keys, Act, App, IssueKind, Stage};
 use crate::theme::{self, form, icon, section};
-use crate::tools::Tool;
+use crate::tools::{SidePick, Tool};
 use egui::RichText;
 use oni_geo::Primitive;
 use oni_scene::{Command, HollowState, ObjectId, Placement};
@@ -136,6 +136,18 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
                     .clicked()
                 {
                     app.acts.push(Act::Redo);
+                    ui.close();
+                }
+                let selected = app.editor.selection();
+                if ui
+                    .add_enabled(
+                        selected.is_some() && app.sim.is_none() && app.stage != Stage::Export,
+                        egui::Button::new("Duplicate")
+                            .shortcut_text(ui.ctx().format_shortcut(&keys::DUPLICATE)),
+                    )
+                    .clicked()
+                {
+                    app.acts.extend(selected.map(|id| Act::Duplicate(id, 1)));
                     ui.close();
                 }
                 ui.separator();
@@ -617,6 +629,28 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
         {
             app.acts.push(Act::Arrange);
         }
+        if let Some(id) = app.editor.selection() {
+            section(ui, "Copies");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut app.copies)
+                        .range(1..=100)
+                        .speed(0.1),
+                )
+                .on_hover_text("How many copies to add");
+                let keys = ui.ctx().format_shortcut(&keys::DUPLICATE);
+                if ui
+                    .button(format!("{} Duplicate", icon::DUPLICATE))
+                    .on_hover_text(format!(
+                        "Add copies of the selected model where there is room, with its hollow, \
+                         holes and supports. {keys} adds one."
+                    ))
+                    .clicked()
+                {
+                    app.acts.push(Act::Duplicate(id, app.copies));
+                }
+            });
+        }
         ui.add_space(6.0);
         ui.label(
             RichText::new("Drop model files on the window to add them.")
@@ -709,7 +743,7 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if tool == L::Orient
             && ui
                 .add_enabled(
@@ -720,6 +754,22 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
                 .clicked()
         {
             app.acts.push(Act::Orient(id));
+        }
+        if tool == L::Orient {
+            let on = app.side_pick == Some(SidePick::Down);
+            let label = if on {
+                "Click a face…"
+            } else {
+                "Place on face"
+            };
+            if ui
+                .add_enabled(!locked, egui::Button::selectable(on, label))
+                .on_hover_text("Then click the face that should lie flat on the plate")
+                .clicked()
+            {
+                app.acts
+                    .push(Act::PickSide((!on).then_some(SidePick::Down)));
+            }
         }
         if ui
             .add_enabled(!locked, egui::Button::new("Reset"))
@@ -734,6 +784,35 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
+    if tool == L::Rotate {
+        section(ui, "Mirror");
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                use oni_scene::MirrorAxis as M;
+                for (axis, label, hint) in [
+                    (
+                        M::X,
+                        "Left and right",
+                        "The mirror image, left to right. Supports are mirrored with it.",
+                    ),
+                    (
+                        M::Y,
+                        "Front and back",
+                        "The mirror image, front to back. Supports are mirrored with it.",
+                    ),
+                    (
+                        M::Z,
+                        "Top and bottom",
+                        "The mirror image, top to bottom. Supports are generated again.",
+                    ),
+                ] {
+                    if ui.button(label).on_hover_text(hint).clicked() {
+                        app.acts.push(Act::Mirror(id, axis));
+                    }
+                }
+            });
+        });
+    }
     if tool != L::Orient {
         return;
     }
@@ -787,17 +866,19 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     ui.horizontal(|ui| {
-        let label = match (app.protect_pick, protected.is_some()) {
+        let on = app.side_pick == Some(SidePick::KeepClean);
+        let label = match (on, protected.is_some()) {
             (true, _) => "Click the model…",
             (false, true) => "Mark another side",
             (false, false) => "Mark the side",
         };
         if ui
-            .selectable_label(app.protect_pick, label)
+            .selectable_label(on, label)
             .on_hover_text("Then click the model on the side that should come out clean")
             .clicked()
         {
-            app.acts.push(Act::PickProtectedSide(!app.protect_pick));
+            app.acts
+                .push(Act::PickSide((!on).then_some(SidePick::KeepClean)));
         }
         if protected.is_some() && ui.button("Clear").clicked() {
             app.acts.push(Act::Cmd(Command::SetProtectedSide(id, None)));
@@ -2453,6 +2534,20 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
                     row.context_menu(|ui| {
                         if ui.button("Rename").clicked() {
                             app.rename = Some((id, name.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("Duplicate")
+                                    .shortcut_text(ui.ctx().format_shortcut(&keys::DUPLICATE)),
+                            )
+                            .clicked()
+                        {
+                            app.acts.push(Act::Duplicate(id, 1));
+                            ui.close();
+                        }
+                        if ui.button("Duplicate to a new plate").clicked() {
+                            app.acts.push(Act::DuplicateToNewPlate(id));
                             ui.close();
                         }
                         if ui.button("Remove").clicked() {
