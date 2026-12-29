@@ -280,8 +280,23 @@ pub fn print_job(project: &Project, reg: &oni_profiles::ProfileRegistry) -> oni_
             .as_ref()
             .map_or(project.settings.layer_height_um, |(_, um)| *um),
         resin: row.map(|(id, _)| id),
-        format: Some(project.format).filter(|f| Some(*f) != printer_format),
+        format: Some(project.format)
+            .filter(|f| Some(*f) != printer_format)
+            .filter(|f| !is_former_elegoo_default(&project.printer_id, *f, printer_format)),
     }
+}
+
+/// Up to 0.3.0 the Elegoo printers that only read encrypted `.ctb` were listed with `.goo`, and a
+/// project saves the format in use. That was never a choice, and the printer cannot read it, so
+/// such a project follows the printer again.
+fn is_former_elegoo_default(
+    printer_id: &str,
+    saved: FormatId,
+    printer_format: Option<FormatId>,
+) -> bool {
+    saved == FormatId::Goo
+        && printer_format == Some(FormatId::CtbEncrypted)
+        && printer_id.starts_with("elegoo/")
 }
 
 /// Every plate's print job, in plate order. A project from before plates has one, from
@@ -1394,6 +1409,35 @@ mod tests {
             assert_eq!(e.job().layer_height_um, 30, "the nearest it has");
             assert!(e.resolved_job(&reg).is_ok());
         }
+    }
+
+    /// A project from 0.3.0 does not bring back the `.goo` that a Mars 3 cannot read, while a
+    /// format somebody chose stays.
+    #[test]
+    fn an_old_project_gets_the_corrected_elegoo_format() {
+        let reg = oni_profiles::ProfileRegistry::with_bundled();
+        let format_of = |printer: &str, format| {
+            let project = Project {
+                printer_id: printer.into(),
+                format,
+                ..sample_project()
+            };
+            print_job(&project, &reg).format
+        };
+        for id in [
+            "elegoo/mars-3",
+            "elegoo/mars-3-pro",
+            "elegoo/saturn-2",
+            "elegoo/jupiter",
+        ] {
+            assert!(reg.printer(id).is_some(), "{id}");
+            assert_eq!(format_of(id, FormatId::Goo), None, "{id}");
+            assert_eq!(format_of(id, FormatId::Ctb), Some(FormatId::Ctb), "{id}");
+        }
+        assert_eq!(
+            format_of("elegoo/saturn-4-ultra", FormatId::CtbEncrypted),
+            Some(FormatId::CtbEncrypted)
+        );
     }
 
     #[test]

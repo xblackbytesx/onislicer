@@ -1,13 +1,45 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
+
+Some Elegoo and Phrozen printers were set up wrong. If you have one of the printers below, please
+update and slice your models again.
+
+**What is fixed**
 
 - The Elegoo Mars 3, Mars 3 Pro, Saturn 2 and Jupiter now get an encrypted `.ctb` file. They cannot
-  read the `.goo` file they got before.
+  read the `.goo` file they got before. Projects you saved earlier are corrected when you open them.
 - Prints on the Phrozen Sonic Mighty 8K were 1.8% too large.
-- The Phrozen Sonic 8K printers now get the encrypted `.ctb` file they expect.
+- The Phrozen Sonic Mini 8K, Mighty 8K and Mega 8K now get the encrypted `.ctb` file they expect.
+  A project you saved earlier keeps the old format, so set **Format** to the one marked "this
+  printer's".
 - The Elegoo Saturn 3 Ultra can use its full height of 260 mm.
 - A `.ctb` file now says that its layers are mirrored, like other slicers do for these printers.
+
+We have not been able to try these `.ctb` files on a printer ourselves. Start with a small print that
+has raised text on it, and please
+[tell us](https://github.com/xblackbytesx/onislicer/issues) how it went.
+
+**Which file do I need?**
+
+| Your system | File |
+|---|---|
+| Windows 10 and 11 | `-setup.exe` |
+| Windows, nothing to install | `-windows-x86_64.zip` |
+| macOS 11 or newer, Apple Silicon or Intel | `.dmg` |
+| Any Linux, nothing to install | `.AppImage` |
+| Debian, Ubuntu, Mint | `.deb` |
+| Fedora, openSUSE | `.rpm` |
+| Arch, CachyOS, Manjaro | `.pkg.tar.zst` |
+| Any Linux, unpack it yourself | `.tar.gz` |
+
+**The first start on Windows and macOS**
+
+The downloads are not signed with a paid certificate, so both systems warn you once.
+
+- Windows: choose **More info**, then **Run anyway**.
+- macOS: start OniSlicer once and close the warning. Then open **System Settings > Privacy &
+  Security**, scroll down and choose **Open Anyway**.
 
 ## 0.3.0
 

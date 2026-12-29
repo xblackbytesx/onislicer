@@ -2129,6 +2129,8 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   `every_elegoo_gets_a_format_it_reads`. The encrypted container for those and for the Phrozen 8K
   machines comes from UVtools' profiles. The CTB mirror flag (`projector_type`) follows `file_mirror`:
   UVtools and DragonFruit both write 1 for mirrored printers. No CTB file is confirmed on a printer yet.
+  A project saves its format, so one from 0.3.0 would keep the wrong `.goo`: `print_job` drops it for
+  these Elegoos. A plain `.ctb` on a Phrozen can be a choice and stays.
   Check a vendor's pixel pitch against its build volume: the Mighty 8K's "28 µm" is 28.5.
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
