@@ -1848,8 +1848,17 @@ are not in the image, and MSVC is what the Windows graphics libraries are made f
   and Y, so tuned supports are not lost to a new detection; for Z they are generated again. The infill
   lattice is its own mirror image about the mesh's origin, which keeps supports inside standing on it.
 - **A copy shares the mesh, shell and supports** with the original (`Object::duplicate`). It goes to
-  the nearest free spot (`arrange.rs`, `free_spot`) and never moves what is there. Not in the
-  project file yet: each copy writes its own mesh.
+  the nearest free spot (`arrange.rs`, `free_spot`) and never moves what is there.
+- **The project file stores a shared mesh once** (2026-12-29): one `<object>`, an `<item>` per copy
+  (plain 3MF), and `MetaObject::mesh` says whose it is. Versions up to 0.3.1 pair meshes and objects by
+  position and silently drop the rest, so they must refuse such a file: `schema` is then the text
+  "needs OniSlicer 0.4.0 or newer" where they expect a number, which their error shows. Without shared
+  meshes the file is unchanged. An unknown `schema` is refused with its own text; use that for the next
+  layout change too. A missing mesh is an error, never a dropped object.
+- **Saving stops at the size loading accepts** (`MAX_PART_BYTES`): 9 copies of a 3 M triangle model
+  used to save and never open again.
+- Opening analyses a shared mesh once, and copies wait for one hollow shell together: a `HollowKey` is
+  everything a shell depends on, and copies have the same mesh stamp.
 - **Place on face** levels everything within 0.1 mm and 3 degrees of the clicked triangle by area
   (`tools::face_down`), because one triangle of a scanned base can be far off.
 

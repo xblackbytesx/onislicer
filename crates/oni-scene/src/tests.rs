@@ -1969,3 +1969,51 @@ fn a_copy_made_too_early_is_built_as_well() {
     build(&mut e);
     assert!(e.scene().get(copy).unwrap().supports().is_some());
 }
+
+/// Copies are analysed and hollowed once when a project opens, and share the result, while one
+/// that differs in scale or wall gets its own.
+#[test]
+fn copies_share_their_mesh_and_shell_after_loading() {
+    let mut e = builds_only();
+    let id = ball(&mut e);
+    e.apply(Command::SetHollow(id, Some(2.0))).unwrap();
+    let copies = e.duplicate(id, 3, (218.0, 123.0)).unwrap();
+    e.apply(moved(&e, copies[2], |p| p.scale_pct = [150.0; 3]))
+        .unwrap();
+    let records = e.scene().records();
+
+    let mut f = builds_only();
+    let ids = f.load(records);
+    let work = f.take_work();
+    assert_eq!(
+        work.len(),
+        2,
+        "one shell for three copies, one for the larger"
+    );
+    assert!(f.take_work().is_empty(), "nothing is handed out twice");
+    for w in work {
+        f.deliver(w.run());
+    }
+    let shell = |f: &Editor, i: usize| f.scene().get(ids[i]).unwrap().hollow_shell().cloned();
+    let first = shell(&f, 0).expect("hollow");
+    for i in [1, 2] {
+        assert!(std::sync::Arc::ptr_eq(&first, &shell(&f, i).unwrap()));
+        assert!(std::sync::Arc::ptr_eq(
+            f.scene().get(ids[0]).unwrap().asset(),
+            f.scene().get(ids[i]).unwrap().asset()
+        ));
+    }
+    assert!(!std::sync::Arc::ptr_eq(&first, &shell(&f, 3).unwrap()));
+    assert!(f.take_work().is_empty());
+
+    // The one that asked goes while its shell is being made: the others still get theirs.
+    let mut f = builds_only();
+    let ids = f.load(e.scene().records());
+    let work = f.take_work();
+    f.apply(Command::Remove(ids[0])).unwrap();
+    for w in work {
+        f.deliver(w.run());
+    }
+    build(&mut f);
+    assert!(f.scene().objects().iter().all(|o| o.is_built()));
+}

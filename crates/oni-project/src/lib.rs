@@ -405,6 +405,11 @@ pub enum ProjectError {
     Xml(String),
     #[error("json error: {0}")]
     Json(String),
+    /// Written by a version that stores something this one cannot read. The text is the file's own.
+    #[error("this project {0}")]
+    Newer(String),
+    #[error("the models are too large for one project: split it over several")]
+    TooLarge,
 }
 
 const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -423,9 +428,27 @@ const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 // ---- metadata JSON ----
 
+/// How the file is laid out.
+///
+/// A number is the layout every version reads: one mesh per object, in order. Versions up to 0.3.1
+/// pair meshes and objects by position and drop what is left over without a word, so a file that
+/// stores a shared mesh once must not open there. Those versions expect a number and show whatever
+/// else they find in their error, so the text is what their user gets to read.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Schema {
+    Number(u32),
+    Text(String),
+}
+
+/// One mesh per object.
+const SCHEMA: u32 = 2;
+/// Meshes stored once, objects naming theirs by [`MetaObject::mesh`].
+const SCHEMA_SHARED: &str = "needs OniSlicer 0.4.0 or newer";
+
 #[derive(Serialize, Deserialize)]
 struct Meta {
-    schema: u32,
+    schema: Schema,
     printer_id: String,
     settings: PrintSettings,
     format: FormatId,
@@ -445,6 +468,10 @@ struct MetaObject {
     /// Absent in files from before plates: the first plate.
     #[serde(default, skip_serializing_if = "is_zero")]
     plate: usize,
+    /// Which mesh of the model part it is, counted from 0. Only in a file whose objects share
+    /// meshes ([`SCHEMA_SHARED`]); absent, it is the one in the object's own position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh: Option<usize>,
     name: String,
     rotation_deg: [f32; 3],
     /// **Legacy uniform scale.** Superseded by `scale_pct_xyz` but still written (as the X factor)
@@ -489,8 +516,14 @@ fn is_zero(n: &usize) -> bool {
 
 impl Meta {
     fn from_project(p: &Project) -> Self {
+        let (meshes, of) = distinct_meshes(p);
+        let shared = meshes.len() < p.objects.len();
         Self {
-            schema: 2,
+            schema: if shared {
+                Schema::Text(SCHEMA_SHARED.into())
+            } else {
+                Schema::Number(SCHEMA)
+            },
             printer_id: p.printer_id.clone(),
             settings: p.settings,
             format: p.format,
@@ -501,8 +534,10 @@ impl Meta {
             objects: p
                 .objects
                 .iter()
-                .map(|o| MetaObject {
+                .zip(of)
+                .map(|(o, mesh)| MetaObject {
                     plate: o.plate,
+                    mesh: shared.then_some(mesh),
                     name: o.name.clone(),
                     rotation_deg: o.rotation_deg,
                     scale_pct: o.scale_pct[0],
@@ -544,9 +579,16 @@ pub fn save<W: Write + Seek>(project: &Project, writer: W) -> Result<(), Project
     zip.start_file("3D/3dmodel.model", opts.compression_level(Some(3)))
         .map_err(|e| ProjectError::Zip(e.to_string()))?;
     {
-        let mut w = std::io::BufWriter::new(&mut zip);
-        write_model_xml(project, &mut w).map_err(|e| ProjectError::Io(e.to_string()))?;
-        w.flush().map_err(|e| ProjectError::Io(e.to_string()))?;
+        let mut w = std::io::BufWriter::new(Capped {
+            to: &mut zip,
+            left: MAX_PART_BYTES,
+        });
+        write_model_xml(project, &mut w)
+            .and_then(|()| w.flush())
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::FileTooLarge => ProjectError::TooLarge,
+                _ => ProjectError::Io(e.to_string()),
+            })?;
     }
     let json = serde_json::to_string_pretty(&Meta::from_project(project))
         .map_err(|e| ProjectError::Json(e.to_string()))?;
@@ -594,6 +636,44 @@ fn write_part<W: Write + Seek>(
     Ok(())
 }
 
+/// A writer that fails past the size [`load`] reads: a project that saves has to open again.
+struct Capped<W> {
+    to: W,
+    left: u64,
+}
+
+impl<W: Write> Write for Capped<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.left {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        let n = self.to.write(buf)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
+/// The meshes of a project, each once, in order of first use, and which of them every object has.
+/// Copies of an object share theirs.
+fn distinct_meshes(project: &Project) -> (Vec<&Arc<Mesh>>, Vec<usize>) {
+    let mut meshes: Vec<&Arc<Mesh>> = Vec::new();
+    let of = project
+        .objects
+        .iter()
+        .map(|o| {
+            let known = meshes.iter().position(|m| Arc::ptr_eq(m, &o.mesh));
+            known.unwrap_or_else(|| {
+                meshes.push(&o.mesh);
+                meshes.len() - 1
+            })
+        })
+        .collect();
+    (meshes, of)
+}
+
 /// The first lines of the model part as [`write_model_xml`] writes it; [`parse_own_meshes`]
 /// expects exactly these.
 const MODEL_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -601,13 +681,14 @@ const MODEL_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
     <resources>\n";
 
 fn write_model_xml(project: &Project, s: &mut impl Write) -> std::io::Result<()> {
+    let (meshes, of) = distinct_meshes(project);
     s.write_all(MODEL_HEAD.as_bytes())?;
-    for (i, obj) in project.objects.iter().enumerate() {
+    for (i, mesh) in meshes.iter().enumerate() {
         writeln!(s, "  <object id=\"{}\" type=\"model\">", i + 1)?;
         writeln!(s, "   <mesh>\n    <vertices>")?;
         // Each distinct point once, the triangles indexing them: about a sixth of the vertices
         // a copy per corner took on a sculpt, and the same mesh, bit for bit, when read back.
-        let (points, corners) = obj.mesh.indexed();
+        let (points, corners) = mesh.indexed();
         for v in &points {
             writeln!(
                 s,
@@ -622,7 +703,7 @@ fn write_model_xml(project: &Project, s: &mut impl Write) -> std::io::Result<()>
         writeln!(s, "    </triangles>\n   </mesh>\n  </object>")?;
     }
     writeln!(s, " </resources>\n <build>")?;
-    for (i, obj) in project.objects.iter().enumerate() {
+    for (obj, mesh) in project.objects.iter().zip(of) {
         let m = placement_transform(
             &obj.mesh,
             Vec3::from(obj.scale_pct) / 100.0,
@@ -632,7 +713,7 @@ fn write_model_xml(project: &Project, s: &mut impl Write) -> std::io::Result<()>
         writeln!(
             s,
             "  <item objectid=\"{}\" transform=\"{}\"/>",
-            i + 1,
+            mesh + 1,
             transform_3mf(m)
         )?;
     }
@@ -664,19 +745,29 @@ fn transform_3mf(m: Mat4) -> String {
 /// Read a project from a `.oni` (3MF) package.
 pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
     let mut archive = ZipArchive::new(reader).map_err(|e| ProjectError::Zip(e.to_string()))?;
-    let model = read_part(&mut archive, "3D/3dmodel.model")?;
     let meta_json = read_part(&mut archive, "Metadata/onislicer.json")?;
+    check_schema(&meta_json)?;
     let meta: Meta =
         serde_json::from_str(&meta_json).map_err(|e| ProjectError::Json(e.to_string()))?;
-    let meshes = parse_meshes(&model)?;
+    let model = read_part(&mut archive, "3D/3dmodel.model")?;
+    let meshes: Vec<Arc<Mesh>> = parse_meshes(&model)?.into_iter().map(Arc::new).collect();
+    drop(model);
 
-    let objects = meshes
+    // Every object has a mesh, or the file is damaged. Leaving out the ones that have none would
+    // look like a project that opened fine.
+    let mesh_of = |(i, m): (usize, &MetaObject)| {
+        let mesh = meshes.get(m.mesh.unwrap_or(i)).cloned();
+        mesh.ok_or_else(|| ProjectError::Xml(format!("no mesh for \"{}\"", m.name)))
+    };
+    let found = meta.objects.iter().enumerate().map(mesh_of);
+    let found = found.collect::<Result<Vec<_>, _>>()?;
+    let objects = found
         .into_iter()
         .zip(meta.objects)
         .map(|(mesh, m)| ProjectObject {
             plate: m.plate,
             name: m.name,
-            mesh: Arc::new(mesh),
+            mesh,
             rotation_deg: m.rotation_deg,
             scale_pct: m.scale_pct_xyz.unwrap_or([m.scale_pct; 3]),
             scale_locked: m.scale_locked,
@@ -703,6 +794,22 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
         slice_name_prefix: meta.slice_name_prefix,
         plates: meta.plates,
     })
+}
+
+/// Refuse a layout this version does not know, before anything else in it can fail to parse.
+fn check_schema(meta_json: &str) -> Result<(), ProjectError> {
+    #[derive(Deserialize)]
+    struct Head {
+        schema: Schema,
+    }
+    let head: Head =
+        serde_json::from_str(meta_json).map_err(|e| ProjectError::Json(e.to_string()))?;
+    match head.schema {
+        Schema::Number(n) if n <= SCHEMA => Ok(()),
+        Schema::Text(t) if t == SCHEMA_SHARED => Ok(()),
+        Schema::Number(_) => Err(ProjectError::Newer("needs a newer OniSlicer".into())),
+        Schema::Text(t) => Err(ProjectError::Newer(t.chars().take(80).collect())),
+    }
 }
 
 /// Convenience: load from a filesystem path.
@@ -1524,6 +1631,125 @@ mod tests {
             Some("alien-skull-plate-1"),
             "the export filename prefix round-trips",
         );
+    }
+
+    fn saved(p: &Project) -> Vec<u8> {
+        let mut buf = Vec::new();
+        save(p, Cursor::new(&mut buf)).expect("save");
+        buf
+    }
+
+    /// `n` objects with one mesh between them, around one with a mesh of its own.
+    fn project_with_copies(n: usize) -> Project {
+        let mut p = awkward_project();
+        p.objects.reverse();
+        for i in 0..n {
+            let mut copy = p.objects[0].clone();
+            copy.name = format!("part {}", i + 2);
+            copy.position_mm[0] += 30.0 * (i + 1) as f32;
+            p.objects.push(copy);
+        }
+        p
+    }
+
+    /// Copies are stored once, come back as the same objects in the same order, and share their
+    /// mesh again. Another program sees every copy where it stands.
+    #[test]
+    fn a_shared_mesh_is_stored_once() {
+        let p = project_with_copies(20);
+        let xml = model_xml(&p);
+        assert_eq!(xml.matches("<mesh>").count(), 2);
+        assert_eq!(xml.matches("<item ").count(), 22);
+        assert_eq!(
+            mesh_bits(&parse_own_meshes(&xml).expect("read fast")),
+            mesh_bits(&parse_meshes_tree(&xml).unwrap())
+        );
+        let bytes = saved(&p);
+        let loaded = load(Cursor::new(&bytes)).unwrap();
+        assert_eq!(loaded.objects.len(), p.objects.len());
+        for (a, b) in p.objects.iter().zip(&loaded.objects) {
+            assert_eq!((&a.name, a.position_mm), (&b.name, b.position_mm));
+        }
+        assert_eq!(loaded.objects[0].mesh, p.objects[0].mesh);
+        assert_eq!(distinct_meshes(&loaded).1, distinct_meshes(&p).1);
+        // Written again, it is the same file.
+        assert_eq!(model_xml(&loaded).matches("<mesh>").count(), 2);
+
+        let imported = import_3mf(Cursor::new(&bytes)).unwrap();
+        assert_eq!(imported.len(), 22);
+        let left = |i: usize| imported[i].mesh.aabb().unwrap().min.x;
+        assert!((left(3) - left(2) - 30.0).abs() < 1e-3);
+    }
+
+    /// Without copies the file is what it always was, so older versions open it. With copies they
+    /// refuse it and say why; they would drop the copies otherwise.
+    #[test]
+    fn older_versions_open_or_refuse_but_never_drop_objects() {
+        #[derive(Deserialize)]
+        struct Old {
+            #[allow(dead_code)]
+            schema: u32,
+        }
+        let json = |p: &Project| {
+            let mut archive = ZipArchive::new(Cursor::new(saved(p))).unwrap();
+            read_part(&mut archive, "Metadata/onislicer.json").unwrap()
+        };
+        let plain = json(&awkward_project());
+        assert!(serde_json::from_str::<Old>(&plain).is_ok());
+        assert!(!plain.contains("\"mesh\""));
+        let refused = serde_json::from_str::<Old>(&json(&project_with_copies(1)));
+        let why = refused.err().expect("refused").to_string();
+        assert!(why.contains("needs OniSlicer 0.4.0 or newer"), "{why}");
+    }
+
+    /// The same for this version and what comes after it, and for a file with a mesh missing.
+    #[test]
+    fn unknown_layouts_and_missing_meshes_are_refused() {
+        let why = |schema: &str| check_schema(&format!("{{\"schema\": {schema}, \"new\": 1}}"));
+        assert!(why("1").is_ok() && why("2").is_ok());
+        assert!(matches!(why("3"), Err(ProjectError::Newer(_))));
+        assert_eq!(
+            why("\"needs OniSlicer 9.0.0 or newer\"")
+                .unwrap_err()
+                .to_string(),
+            "this project needs OniSlicer 9.0.0 or newer"
+        );
+
+        // A package whose model part has fewer meshes than there are objects.
+        let p = project_with_copies(1);
+        for objects in [&p.objects[..1], &p.objects[..0]] {
+            let mut less = p.clone();
+            less.objects = objects.to_vec();
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default();
+            write_part(
+                &mut zip,
+                "3D/3dmodel.model",
+                model_xml(&less).as_bytes(),
+                opts,
+            )
+            .unwrap();
+            let json = serde_json::to_string(&Meta::from_project(&p)).unwrap();
+            write_part(&mut zip, "Metadata/onislicer.json", json.as_bytes(), opts).unwrap();
+            assert!(matches!(
+                load(zip.finish().unwrap()),
+                Err(ProjectError::Xml(_))
+            ));
+        }
+    }
+
+    /// What is too large to be read is not written.
+    #[test]
+    fn a_part_that_could_not_be_read_back_is_not_written() {
+        let mut out = Vec::new();
+        let mut w = Capped {
+            to: &mut out,
+            left: 5,
+        };
+        w.write_all(b"12345").unwrap();
+        let e = w.write_all(b"6").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::FileTooLarge);
+        assert_eq!(out, b"12345");
     }
 
     /// Projects written before the filename prefix existed must still load, with

@@ -55,8 +55,15 @@ impl ObjectRecord {
     /// Do the slow half of loading this record (see [`PreparedRecord`]). Seconds for a model of
     /// millions of triangles. Loading prepared records gives exactly what
     /// [`Editor::load_plates`] gives for the records themselves.
-    pub fn prepare(mut self) -> PreparedRecord {
+    pub fn prepare(self) -> PreparedRecord {
         let asset = Arc::new(MeshAsset::new(self.mesh.clone()));
+        self.prepare_with(asset)
+    }
+
+    /// [`prepare`](Self::prepare) with the analysis of this record's mesh, for records that share
+    /// one.
+    pub fn prepare_with(mut self, asset: Arc<MeshAsset>) -> PreparedRecord {
+        debug_assert!(Arc::ptr_eq(&asset.mesh, &self.mesh));
         self.supports = self.supports.filter(|s| s.structure.is_sane()).map(|s| {
             let cfg = s.cfg.clamped();
             let mut structure = s.structure;
@@ -158,7 +165,18 @@ impl Editor {
 
     /// [`load`](Self::load), with at least `plates` plates.
     pub fn load_plates(&mut self, plates: usize, records: Vec<ObjectRecord>) -> Vec<ObjectId> {
-        let prepared = records.into_iter().map(ObjectRecord::prepare).collect();
+        let mut assets: Vec<Arc<MeshAsset>> = Vec::new();
+        let prepared = records
+            .into_iter()
+            .map(|r| {
+                let known = assets.iter().find(|a| Arc::ptr_eq(&a.mesh, &r.mesh));
+                let asset = known.cloned().unwrap_or_else(|| {
+                    assets.push(Arc::new(MeshAsset::new(r.mesh.clone())));
+                    assets[assets.len() - 1].clone()
+                });
+                r.prepare_with(asset)
+            })
+            .collect();
         self.load_prepared(plates, prepared)
     }
 
@@ -187,7 +205,12 @@ impl Editor {
             } else {
                 Placement::default()
             };
-            let mut o = Object::new(id, r.name, asset, placement, self.counters.tick());
+            // Copies have the same mesh and say so, so what is built from it can be shared.
+            let mut before = self.scene.objects.iter();
+            let twin = before.find(|o| Arc::ptr_eq(&o.asset, &asset));
+            let stamp = twin.map(|o| o.mesh_stamp);
+            let stamp = stamp.unwrap_or_else(|| self.counters.tick());
+            let mut o = Object::new(id, r.name, asset, placement, stamp);
             o.locked = r.locked;
             o.scale_locked = r.scale_locked;
             o.protected_side = r.protected_side.and_then(oni_geo::ProtectedSide::sanitized);

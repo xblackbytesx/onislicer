@@ -516,7 +516,11 @@ impl Editor {
                 continue;
             }
             if let (Some(key), Some(wall)) = (o.hollow_key(), o.hollow_wall_mm) {
-                if o.shell.as_ref().map(|b| b.key) != Some(key) {
+                // The key is all a shell depends on, so copies wait for one shell together.
+                let shared = live
+                    .iter()
+                    .any(|t| matches!(t, Ticket::Hollow(_, k) if *k == key));
+                if o.shell.as_ref().map(|b| b.key) != Some(key) && !shared {
                     let t = Ticket::Hollow(o.id, key);
                     live.push(t);
                     if !self.in_flight.contains(&t) {
@@ -951,7 +955,7 @@ impl Editor {
             }
             WorkResult::Hollow { id, key, outcome } => {
                 self.in_flight.retain(|t| *t != Ticket::Hollow(id, key));
-                let Some(o) = self.scene.get_mut(id) else {
+                let Some(o) = self.scene.get(id) else {
                     return Delivery::Stale;
                 };
                 if o.hollow_key() != Some(key) {
@@ -963,11 +967,16 @@ impl Editor {
                     Err(e) => (None, false, Some(e)),
                 };
                 let too_thin = shell.is_none();
-                o.shell = Some(ShellBuild {
-                    key,
-                    shell,
-                    under_resolved,
-                });
+                // Copies with the same mesh, scale and wall waited for this one.
+                for o in &mut self.scene.objects {
+                    if o.hollow_key() == Some(key) && !o.is_hollowed() {
+                        o.shell = Some(ShellBuild {
+                            key,
+                            shell: shell.clone(),
+                            under_resolved,
+                        });
+                    }
+                }
                 if let Some(error) = error {
                     Delivery::HollowFailed { id, error }
                 } else if too_thin {

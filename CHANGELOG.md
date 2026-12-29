@@ -8,6 +8,9 @@
 - **Mirror**, under **Rotate**, turns a model into its mirror image. Drain holes and supports by hand
   go along. From left to right or front to back, the supports are mirrored just as they are.
 - **Place on face**, under **Orient**, puts the face you click flat on the plate.
+- A project with copies stores their mesh once, so it stays small and opens faster. OniSlicer 0.3.1
+  and older can't open such a project and say so. Projects without copies still open there.
+- A project that would be too large to open again is no longer saved. You are told instead.
 
 ## 0.3.1
 

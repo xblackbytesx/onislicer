@@ -79,6 +79,20 @@ fn read_model(path: &Path) -> ModelRead {
         .collect())
 }
 
+/// `work` on every item, each on a thread of its own; the answers come back in order.
+fn each_on_a_thread<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = items
+            .into_iter()
+            .map(|item| scope.spawn(move || work(item)))
+            .collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 impl App {
     /// Start `work` on its own thread; `what` is shown in the status line until it is done.
     fn start_file_task(&mut self, what: String, work: impl FnOnce() -> FileDone + Send + 'static) {
@@ -141,14 +155,20 @@ impl App {
                     let objects = std::mem::take(&mut project.objects);
                     // Each object's mesh analysis and supports on a thread of its own; the
                     // records come back in order.
-                    let records = std::thread::scope(|scope| {
-                        let jobs: Vec<_> = oni_project::scene_records(objects)
-                            .into_iter()
-                            .map(|r| scope.spawn(move || r.prepare()))
-                            .collect();
-                        jobs.into_iter()
-                            .map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                            .collect()
+                    // Copies share a mesh, which is analysed once.
+                    let records = oni_project::scene_records(objects);
+                    let mut meshes: Vec<Arc<Mesh>> = Vec::new();
+                    for r in &records {
+                        if !meshes.iter().any(|m| Arc::ptr_eq(m, &r.mesh)) {
+                            meshes.push(r.mesh.clone());
+                        }
+                    }
+                    let assets =
+                        each_on_a_thread(meshes, |m| Arc::new(oni_scene::MeshAsset::new(m)));
+                    let records = each_on_a_thread(records, |r| {
+                        let asset = assets.iter().find(|a| Arc::ptr_eq(&a.mesh, &r.mesh));
+                        let asset = asset.expect("every mesh was analysed").clone();
+                        r.prepare_with(asset)
                     });
                     Opened { project, records }
                 })
