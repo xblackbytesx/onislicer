@@ -3,7 +3,8 @@
 //!
 //! Encoders implement the **streaming** [`FormatWriter`] trait: `begin` (header) → `write_layer`
 //! (one layer at a time) → `finish` (footer). This lets the slice driver pipe layers straight
-//! through with bounded memory.
+//! through with bounded memory. Turning a layer's pixels into the bytes of a format is a plain
+//! function ([`FormatWriter::encoder`]), so the driver can do that part on every core.
 //!
 //! `.goo` (Elegoo), plain and encrypted `.ctb` (ChiTu boards), NanoDLP, and `.svg` for looking at
 //! the layers. [`goo_read`] reads `.goo` files back, for inspecting and comparing them.
@@ -67,6 +68,27 @@ impl From<std::io::Error> for FormatError {
     }
 }
 
+/// A layer's pixels as the bytes of a format.
+pub type LayerEncoder = fn(&SlicedLayer) -> Result<Vec<u8>, FormatError>;
+
+/// A layer on its way into a file, its pixels already encoded.
+#[derive(Debug, Clone)]
+pub struct EncodedLayer {
+    pub index: u32,
+    pub z_um: u32,
+    pub data: Vec<u8>,
+}
+
+impl EncodedLayer {
+    pub fn new(layer: &SlicedLayer, encoder: LayerEncoder) -> Result<Self, FormatError> {
+        Ok(Self {
+            index: layer.index,
+            z_um: layer.z_um,
+            data: encoder(layer)?,
+        })
+    }
+}
+
 /// A streaming output-format encoder.
 pub trait FormatWriter {
     fn id(&self) -> FormatId;
@@ -74,8 +96,22 @@ pub trait FormatWriter {
     /// Write the file header (and any preview images) from `meta`.
     fn begin(&mut self, meta: &PrintArtifactMeta, out: &mut dyn Write) -> Result<(), FormatError>;
 
-    /// Encode and append one layer. Called in order, index 0..layer_count.
-    fn write_layer(&mut self, layer: &SlicedLayer, out: &mut dyn Write) -> Result<(), FormatError>;
+    /// How this format stores a layer's pixels. Only the layer decides the result, so this may run on
+    /// any thread and in any order.
+    fn encoder(&self) -> LayerEncoder;
+
+    /// Append one layer, encoded by [`encoder`](Self::encoder). Called in order, index 0..layer_count.
+    fn write_encoded(
+        &mut self,
+        layer: EncodedLayer,
+        out: &mut dyn Write,
+    ) -> Result<(), FormatError>;
+
+    /// Encode and append one layer.
+    fn write_layer(&mut self, layer: &SlicedLayer, out: &mut dyn Write) -> Result<(), FormatError> {
+        let encoded = EncodedLayer::new(layer, self.encoder())?;
+        self.write_encoded(encoded, out)
+    }
 
     /// Write the file footer / finalize.
     fn finish(&mut self, out: &mut dyn Write) -> Result<(), FormatError>;

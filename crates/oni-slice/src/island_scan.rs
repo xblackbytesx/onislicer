@@ -23,6 +23,7 @@
 
 use crate::bitmap::LayerBitmap;
 use crate::grip::{Base, Grip, Strip};
+use crate::rle::run_len;
 use crate::slicer::{SliceParams, SlicedLayer};
 use glam::Vec2;
 use oni_types::Mirror;
@@ -117,6 +118,38 @@ impl Runs2d {
     }
 }
 
+/// All the island search needs of one layer: its lit runs, and which of them are one piece. Making it
+/// is most of the work and needs nothing but the layer, so it can happen on any thread.
+pub struct LayerRuns {
+    index: u32,
+    z_um: u32,
+    runs: Runs2d,
+    /// Union-find over `runs`.
+    parts: Vec<u32>,
+}
+
+impl LayerRuns {
+    pub fn of(layer: &SlicedLayer) -> Self {
+        let mut runs = Runs2d::default();
+        extract_runs(&layer.bitmap, &mut runs);
+        // Union runs that overlap one another between adjacent rows.
+        let mut parts: Vec<u32> = (0..runs.runs.len() as u32).collect();
+        for y in 1..layer.bitmap.height as usize {
+            let (a0, a1) = runs.row(y - 1);
+            let (b0, b1) = runs.row(y);
+            overlaps(&runs.runs[a0..a1], &runs.runs[b0..b1], |i, j| {
+                union(&mut parts, (a0 + i) as u32, (b0 + j) as u32);
+            });
+        }
+        Self {
+            index: layer.index,
+            z_um: layer.z_um,
+            runs,
+            parts,
+        }
+    }
+}
+
 /// Streaming island detector. Push every layer in order; the layers themselves are never retained
 /// (only the previous layer's runs), so memory stays flat regardless of print height.
 pub struct IslandScanner {
@@ -127,7 +160,7 @@ pub struct IslandScanner {
     origin_mm: Vec2,
     mirror: Mirror,
     px_area_mm2: f32,
-    cur: Runs2d,
+    /// The runs of the layer below.
     prev: Runs2d,
     started: bool,
     scan: IslandScan,
@@ -145,7 +178,6 @@ impl IslandScanner {
             origin_mm: params.plate_origin_mm,
             mirror: params.mirror,
             px_area_mm2: pixel_mm.0 * pixel_mm.1,
-            cur: Runs2d::default(),
             prev: Runs2d::default(),
             started: false,
             scan: IslandScan::default(),
@@ -161,40 +193,40 @@ impl IslandScanner {
 
     /// Feed one sliced layer. Must be called in ascending layer order.
     pub fn push(&mut self, layer: &SlicedLayer) {
-        extract_runs(&layer.bitmap, &mut self.cur);
-        let n = self.cur.runs.len();
+        self.push_runs(LayerRuns::of(layer));
+    }
+
+    /// [`Self::push`] for a layer whose runs were taken from it before.
+    pub fn push_runs(&mut self, layer: LayerRuns) {
+        let LayerRuns {
+            index,
+            z_um,
+            runs: cur,
+            parts: mut uf,
+        } = layer;
+        let n = cur.runs.len();
         if n == 0 {
-            // A blank layer grounds nothing; swap it in so the next layer sees an empty base.
+            // A blank layer grounds nothing; keep it so the next layer sees an empty base.
             if let Some(grip) = &mut self.grip {
-                grip.layer(layer.index, false, &[], &[]);
+                grip.layer(index, false, &[], &[]);
             }
-            std::mem::swap(&mut self.cur, &mut self.prev);
+            self.prev = cur;
             self.started = true;
             return;
         }
 
-        // 1) Label the layer: union runs that overlap one another between adjacent rows.
-        let mut uf: Vec<u32> = (0..n as u32).collect();
-        for y in 1..self.height as usize {
-            let (a0, a1) = self.cur.row(y - 1);
-            let (b0, b1) = self.cur.row(y);
-            overlaps(&self.cur.runs[a0..a1], &self.cur.runs[b0..b1], |i, j| {
-                union(&mut uf, (a0 + i) as u32, (b0 + j) as u32);
-            });
-        }
-
-        // 2) Ground the runs that sit on lit material from the layer below (everything on layer 0
+        // 1) Ground the runs that sit on lit material from the layer below (everything on layer 0
         //    rests on the plate).
         let mut grounded = vec![false; n];
-        let on_plate = layer.index == 0 || !self.started;
+        let on_plate = index == 0 || !self.started;
         let mut touches: Vec<(u32, u32)> = Vec::new();
         if on_plate {
             grounded.fill(true);
         } else {
             for y in 0..self.height as usize {
-                let (a0, a1) = self.cur.row(y);
+                let (a0, a1) = cur.row(y);
                 let (b0, b1) = self.prev.row(y);
-                overlaps(&self.cur.runs[a0..a1], &self.prev.runs[b0..b1], |i, j| {
+                overlaps(&cur.runs[a0..a1], &self.prev.runs[b0..b1], |i, j| {
                     grounded[a0 + i] = true;
                     if self.grip.is_some() {
                         touches.push(((a0 + i) as u32, (b0 + j) as u32));
@@ -204,7 +236,7 @@ impl IslandScanner {
         }
 
         if let Some(mut grip) = self.grip.take() {
-            let runs = self.cur.runs.iter().enumerate();
+            let runs = cur.runs.iter().enumerate();
             let strips: Vec<Strip> = runs
                 .map(|(i, r)| {
                     let a = self.pixel_to_world(r.x0 as f32, r.y as f32).as_dvec2();
@@ -218,15 +250,15 @@ impl IslandScanner {
                     }
                 })
                 .collect();
-            grip.layer(layer.index, on_plate, &strips, &touches);
+            grip.layer(index, on_plate, &strips, &touches);
             self.grip = Some(grip);
         }
 
-        // 3) Fold each component together and report the ungrounded ones.
+        // 2) Fold each component together and report the ungrounded ones.
         let mut acc: Vec<Option<Component>> = vec![None; n];
         for (i, &is_grounded) in grounded.iter().enumerate() {
             let root = find(&mut uf, i as u32) as usize;
-            let run = self.cur.runs[i];
+            let run = cur.runs[i];
             let len = run.len() as f64;
             let slot = acc[root].get_or_insert(Component::default());
             slot.area_px += run.len() as u64;
@@ -248,8 +280,8 @@ impl IslandScanner {
                 let a = comp.area_px as f64;
                 let pos = self.pixel_to_world((comp.sum_x / a) as f32, (comp.sum_y / a) as f32);
                 self.scan.islands.push(PrintIsland {
-                    layer: layer.index,
-                    z_um: layer.z_um,
+                    layer: index,
+                    z_um,
                     pos_mm: pos,
                     area_mm2,
                 });
@@ -258,8 +290,8 @@ impl IslandScanner {
             }
         }
 
-        // 4) Every component grounds the next layer, so a floating stack is flagged once at its base.
-        std::mem::swap(&mut self.cur, &mut self.prev);
+        // 3) Every component grounds the next layer, so a floating stack is flagged once at its base.
+        self.prev = cur;
         self.started = true;
     }
 
@@ -298,8 +330,7 @@ struct Component {
 
 /// Reduce a layer to per-row runs of lit (nonzero) pixels.
 ///
-/// Background is skipped a word at a time — on a typical plate well over 95 % of every layer is
-/// empty, and this is the only part of the scan that touches all 59 M pixels.
+/// On a typical plate well over 95 % of every layer is empty, and skipping that is most of the scan.
 fn extract_runs(bm: &LayerBitmap, out: &mut Runs2d) {
     out.runs.clear();
     out.row_start.clear();
@@ -309,23 +340,13 @@ fn extract_runs(bm: &LayerBitmap, out: &mut Runs2d) {
         let row = &bm.pixels[y * w..(y + 1) * w];
         let mut x = 0usize;
         loop {
-            // Skip background: whole words first, then the odd bytes.
-            while x + 8 <= w {
-                let word = u64::from_ne_bytes(row[x..x + 8].try_into().unwrap());
-                if word != 0 {
-                    break;
-                }
-                x += 8;
-            }
-            while x < w && row[x] == 0 {
-                x += 1;
-            }
+            x += run_len(&row[x..], 0);
             if x >= w {
                 break;
             }
             let x0 = x;
             while x < w && row[x] != 0 {
-                x += 1;
+                x += run_len(&row[x..], row[x]);
             }
             out.runs.push(Run {
                 y: y as u32,

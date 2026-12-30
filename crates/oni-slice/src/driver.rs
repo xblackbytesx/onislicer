@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The slice driver: computes the layer count, runs layers (optionally in parallel), and
-//! streams each finished layer to a [`LayerSink`] so total memory stays bounded.
+//! The slice driver: computes the layer count, slices the layers (optionally on every core), and
+//! hands what is left of each to a [`LayerSink`], in order, so total memory stays bounded.
+//!
+//! A sliced layer is a picture of the whole panel, tens of megabytes. Whoever sliced it also
+//! *prepares* it: everything that has to look at the picture happens there and then, on that core,
+//! and only the small result is kept. So there is never more than one picture per core.
 
 use crate::slicer::{SliceError, SliceParams, SlicedLayer, Slicer};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "parallel")]
+use std::sync::{atomic::AtomicU32, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-/// A streaming consumer of sliced layers (typically a format encoder writing to disk/stream).
+/// A streaming consumer of prepared layers (typically a format encoder writing to disk/stream).
 ///
 /// `begin` is called once with the total layer count, then `push` is called for every layer in
-/// order (index 0, 1, 2, ...), then `finish` once. Implementors must never need to hold all
-/// layers at once.
-pub trait LayerSink {
+/// order (0, 1, 2, ...), then `finish` once. Implementors must never need to hold all layers at
+/// once. All of it happens on the thread that called [`SliceDriver::run`], one layer at a time, so
+/// work that could be done while preparing a layer does not belong in `push`.
+pub trait LayerSink<T> {
     fn begin(&mut self, total_layers: u32) -> Result<(), SliceError>;
-    fn push(&mut self, layer: SlicedLayer) -> Result<(), SliceError>;
+    fn push(&mut self, layer: T) -> Result<(), SliceError>;
     fn finish(&mut self) -> Result<(), SliceError>;
 }
 
@@ -36,21 +43,20 @@ impl CancelToken {
 
 /// Result of a completed slice run, including a per-phase timing breakdown (a measurement aid).
 ///
-/// `compute_ns`/`encode_ns` are wall-clock (summed over chunks). With the `parallel` feature the two
-/// **overlap** (the next chunk is sliced while the current one encodes), so they can add up to more
-/// than the total; the total is what the user waits for. `build_ns`/`total_ns` are filled by the
-/// orchestration layer; `tri_scan_ns`/`raster_ns` are CPU-time summed across worker threads (use as
-/// a ratio). All zero until set by their owner.
+/// `compute_ns` is summed over the threads that slice, so it can be more than the total; the total
+/// is what the user waits for. `build_ns`/`total_ns` are filled by the orchestration layer;
+/// `tri_scan_ns`/`raster_ns` are summed across threads too (use as a ratio). All zero until set by
+/// their owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SliceSummary {
     pub layer_count: u32,
     pub triangles: u64,
     pub total_ns: u64,
     pub build_ns: u64,
-    /// Slicing the layers (triangle scan + rasterize), wall-clock.
+    /// Slicing and preparing the layers, summed over the threads that do it.
     pub compute_ns: u64,
-    /// Encoding/writing the layers to the format, wall-clock.
-    pub encode_ns: u64,
+    /// Taking the prepared layers in order and writing them, wall-clock.
+    pub write_ns: u64,
     pub tri_scan_ns: u64,
     pub raster_ns: u64,
 }
@@ -61,7 +67,7 @@ impl SliceSummary {
         let (scan, raster) = (self.tri_scan_ns, self.raster_ns);
         let denom = (scan + raster).max(1);
         format!(
-            "Sliced {} layers ({} triangles) in {:.2}s\n  build     {:.2}s\n  compute   {:.2}s  (scan:raster \u{2248} {}:{})\n  encode    {:.2}s",
+            "Sliced {} layers ({} triangles) in {:.2}s\n  build     {:.2}s\n  compute   {:.2}s over all threads  (scan:raster \u{2248} {}:{})\n  write     {:.2}s",
             self.layer_count,
             human_count(self.triangles),
             secs(self.total_ns),
@@ -69,7 +75,7 @@ impl SliceSummary {
             secs(self.compute_ns),
             (scan * 100 / denom),
             (raster * 100 / denom),
-            secs(self.encode_ns),
+            secs(self.write_ns),
         )
     }
 }
@@ -92,29 +98,17 @@ fn human_count(n: u64) -> String {
 pub struct SliceDriver;
 
 impl SliceDriver {
-    /// Most layers sliced as one batch before they are handed to the sink.
-    const MAX_CHUNK: u32 = 64;
-    /// Memory allowed for finished-but-unencoded layers, across both batches in flight (the one
-    /// being encoded and the one being sliced). A fixed layer count alone was `64 × layer size`,
-    /// which is ~6 GB on a 16K panel; the budget keeps big panels bounded and small ones fast.
-    const CHUNK_BUDGET_BYTES: u64 = 1 << 30;
     /// See the check in [`Self::run`].
     const MAX_LAYERS: u32 = 1_000_000;
 
-    /// Layers per batch for these params: as many as the budget allows, but never fewer than there
-    /// are worker threads (a smaller batch would leave cores idle) and never more than
-    /// [`Self::MAX_CHUNK`].
-    fn chunk_len(params: &SliceParams) -> u32 {
-        let per_layer = params.resolution.pixel_count().max(1);
-        let budget = (Self::CHUNK_BUDGET_BYTES / 2 / per_layer) as u32;
-        budget.max(worker_threads()).clamp(1, Self::MAX_CHUNK)
-    }
-
-    /// Run the full slice. `progress(done, total)` is called after each chunk.
-    pub fn run(
+    /// Run the full slice. `prepare` turns a layer into what `sink` needs of it; it is called on any
+    /// thread and in any order, so it can only depend on the layer. `progress(done, total)` is
+    /// called after each layer.
+    pub fn run<T: Send>(
         slicer: &dyn Slicer,
         params: &SliceParams,
-        sink: &mut dyn LayerSink,
+        prepare: &(dyn Fn(SlicedLayer) -> Result<T, SliceError> + Sync),
+        sink: &mut dyn LayerSink<T>,
         cancel: &CancelToken,
         progress: &(dyn Fn(u32, u32) + Sync),
     ) -> Result<SliceSummary, SliceError> {
@@ -138,137 +132,151 @@ impl SliceDriver {
         }
 
         sink.begin(count)?;
-        let chunk = Self::chunk_len(params);
-        let mut done = 0u32;
-        let (mut compute_ns, mut encode_ns) = (0u64, 0u64);
-        // Prime the pipeline with the first batch, then keep one batch encoding while the next one
-        // slices: encoding is serial and is the larger phase, so overlapping the two hides most of
-        // the slicing time. Layers still reach the sink strictly in order.
-        let mut next_start = chunk.min(count);
-        let mut pending = if count > 0 {
-            let (layers, ns) = timed_slice(slicer, params, 0, next_start);
-            compute_ns += ns;
-            Some(layers?)
-        } else {
-            None
+        let compute_ns = AtomicU64::new(0);
+        let mut write_ns = 0u64;
+        let make = |i: u32| {
+            let t = Instant::now();
+            let made = slicer.slice_layer(i, params).and_then(prepare);
+            compute_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            made
         };
-        while let Some(layers) = pending.take() {
+        in_order(count, &make, |i, layer| {
             if cancel.is_cancelled() {
                 return Err(SliceError::Cancelled);
             }
-            let range = (next_start < count).then(|| {
-                let end = (next_start + chunk).min(count);
-                (next_start, end)
-            });
-            let encode = |layers: Vec<SlicedLayer>| -> Result<(u32, u64), SliceError> {
-                let t = Instant::now();
-                let n = layers.len() as u32;
-                for layer in layers {
-                    sink.push(layer)?;
-                }
-                Ok((n, t.elapsed().as_nanos() as u64))
-            };
-            let compute = move || range.map(|(a, b)| timed_slice(slicer, params, a, b));
-            let (encoded, sliced) = overlap(encode, layers, compute);
-            let (n, ns) = encoded?;
-            done += n;
-            encode_ns += ns;
-            progress(done, count);
-            if let Some((layers, ns)) = sliced {
-                compute_ns += ns;
-                pending = Some(layers?);
-                next_start = range.map_or(count, |(_, end)| end);
-            }
-        }
+            let t = Instant::now();
+            sink.push(layer)?;
+            write_ns += t.elapsed().as_nanos() as u64;
+            progress(i + 1, count);
+            Ok(())
+        })?;
         sink.finish()?;
         Ok(SliceSummary {
             layer_count: count,
-            compute_ns,
-            encode_ns,
+            compute_ns: compute_ns.into_inner(),
+            write_ns,
             ..Default::default()
         })
     }
 }
 
-/// Slice `[start, end)` and report how long it took (wall-clock ns).
-fn timed_slice(
-    slicer: &dyn Slicer,
-    params: &SliceParams,
-    start: u32,
-    end: u32,
-) -> (Result<Vec<SlicedLayer>, SliceError>, u64) {
-    let t = Instant::now();
-    let r = slice_range(slicer, params, start, end);
-    (r, t.elapsed().as_nanos() as u64)
-}
-
-/// Run `encode(batch)` on this thread while `compute` runs on another, returning both results.
+/// `make(i)` for every `i` below `count` on every core, and `take(i, made)` for each of them on this
+/// thread, in order. The first error, in that order, ends it.
 ///
-/// A scoped OS thread rather than `rayon::join`: the sink is not `Send` (it holds the format writer
-/// and output stream), so encoding has to stay on the calling thread, and the slicing side fans out
-/// over rayon's pool by itself. The scope joins before returning, so an early encode error still
-/// waits for the in-flight batch rather than leaking a thread.
+/// Threads of its own rather than rayon's: `take` needs the sink, which is not `Send`, and a batch
+/// of layers is only as quick as its slowest one, while here every core goes on with the next.
 #[cfg(feature = "parallel")]
-fn overlap<B, E, C>(
-    encode: impl FnOnce(B) -> E,
-    batch: B,
-    compute: impl FnOnce() -> C + Send,
-) -> (E, C)
-where
-    C: Send,
-{
+fn in_order<T: Send>(
+    count: u32,
+    make: &(dyn Fn(u32) -> Result<T, SliceError> + Sync),
+    mut take: impl FnMut(u32, T) -> Result<(), SliceError>,
+) -> Result<(), SliceError> {
+    use std::collections::BTreeMap;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    let threads = (rayon::current_num_threads() as u32).min(count);
+    let queue = Queue::new(threads * AHEAD_PER_THREAD);
+    let next = AtomicU32::new(0);
     std::thread::scope(|s| {
-        let handle = s.spawn(compute);
-        let encoded = encode(batch);
-        let computed = handle
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (encoded, computed)
+        let (send, made) = std::sync::mpsc::channel();
+        for _ in 0..threads {
+            let (send, next, queue) = (send.clone(), &next, &queue);
+            s.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= count || !queue.wait_for(i) {
+                    break;
+                }
+                // A panic is passed on like any result. Left alone, its layer would never come and
+                // everyone would wait for it.
+                let layer = catch_unwind(AssertUnwindSafe(|| make(i)));
+                if send.send((i, layer)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(send);
+        // However this ends, nobody is left waiting for their turn.
+        let _end = EndQueue(&queue);
+        let mut early = BTreeMap::new();
+        for i in 0..count {
+            let layer = loop {
+                if let Some(layer) = early.remove(&i) {
+                    break layer;
+                }
+                let (n, layer) = made
+                    .recv()
+                    .map_err(|_| SliceError::Sink("a slicing thread stopped".into()))?;
+                early.insert(n, layer);
+            };
+            take(i, layer.unwrap_or_else(|panic| resume_unwind(panic))?)?;
+            queue.done(i + 1);
+        }
+        Ok(())
     })
 }
 
-/// Without threads (the wasm build), encode then compute, one after the other.
+/// Without threads (the wasm build), one after the other.
 #[cfg(not(feature = "parallel"))]
-fn overlap<B, E, C>(encode: impl FnOnce(B) -> E, batch: B, compute: impl FnOnce() -> C) -> (E, C) {
-    let encoded = encode(batch);
-    (encoded, compute())
+fn in_order<T: Send>(
+    count: u32,
+    make: &(dyn Fn(u32) -> Result<T, SliceError> + Sync),
+    mut take: impl FnMut(u32, T) -> Result<(), SliceError>,
+) -> Result<(), SliceError> {
+    (0..count).try_for_each(|i| take(i, make(i)?))
 }
 
-/// Threads the slicing side can keep busy.
+/// How many layers, per thread, may be ahead of the one being written: enough that a slow layer does
+/// not hold up the others, and a limit on what is kept when writing is what takes long.
 #[cfg(feature = "parallel")]
-fn worker_threads() -> u32 {
-    rayon::current_num_threads() as u32
-}
+const AHEAD_PER_THREAD: u32 = 4;
 
-#[cfg(not(feature = "parallel"))]
-fn worker_threads() -> u32 {
-    1
+/// Keeps the threads from running too far ahead of the layer being written.
+#[cfg(feature = "parallel")]
+struct Queue {
+    ahead: u32,
+    /// Layers written so far; `None` once it is over.
+    written: Mutex<Option<u32>>,
+    moved: Condvar,
 }
 
 #[cfg(feature = "parallel")]
-fn slice_range(
-    slicer: &dyn Slicer,
-    params: &SliceParams,
-    start: u32,
-    end: u32,
-) -> Result<Vec<SlicedLayer>, SliceError> {
-    use rayon::prelude::*;
-    (start..end)
-        .into_par_iter()
-        .map(|i| slicer.slice_layer(i, params))
-        .collect()
+impl Queue {
+    fn new(ahead: u32) -> Self {
+        Self {
+            ahead,
+            written: Mutex::new(Some(0)),
+            moved: Condvar::new(),
+        }
+    }
+
+    /// Wait until layer `i` is close enough. False when it is over.
+    fn wait_for(&self, i: u32) -> bool {
+        let too_far = |written: &mut Option<u32>| written.is_some_and(|w| i >= w + self.ahead);
+        let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        self.moved
+            .wait_while(written, too_far)
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn done(&self, written: u32) {
+        self.set(Some(written));
+    }
+
+    fn set(&self, to: Option<u32>) {
+        *self.written.lock().unwrap_or_else(PoisonError::into_inner) = to;
+        self.moved.notify_all();
+    }
 }
 
-#[cfg(not(feature = "parallel"))]
-fn slice_range(
-    slicer: &dyn Slicer,
-    params: &SliceParams,
-    start: u32,
-    end: u32,
-) -> Result<Vec<SlicedLayer>, SliceError> {
-    (start..end)
-        .map(|i| slicer.slice_layer(i, params))
-        .collect()
+#[cfg(feature = "parallel")]
+struct EndQueue<'a>(&'a Queue);
+
+#[cfg(feature = "parallel")]
+impl Drop for EndQueue<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
 }
 
 #[cfg(test)]
@@ -278,6 +286,7 @@ mod tests {
     use glam::{Vec2, Vec3};
     use oni_geo::{Mesh, PositionedModel, Triangle};
     use oni_types::{AntiAlias, Mirror, Resolution};
+    use std::sync::atomic::AtomicU32;
 
     struct CountingSink {
         begun: u32,
@@ -286,7 +295,7 @@ mod tests {
         finished: bool,
     }
 
-    impl LayerSink for CountingSink {
+    impl LayerSink<SlicedLayer> for CountingSink {
         fn begin(&mut self, total: u32) -> Result<(), SliceError> {
             self.begun = total;
             Ok(())
@@ -337,31 +346,122 @@ mod tests {
             last_index: -1,
             finished: false,
         };
-        let summary =
-            SliceDriver::run(&slicer, &params, &mut sink, &CancelToken::new(), &|_, _| {}).unwrap();
+        let summary = SliceDriver::run(
+            &slicer,
+            &params,
+            &Ok,
+            &mut sink,
+            &CancelToken::new(),
+            &|_, _| {},
+        )
+        .unwrap();
         assert_eq!(summary.layer_count, 300);
         assert_eq!(sink.pushed, 300);
         assert!(sink.finished);
     }
 
-    #[test]
-    fn chunks_are_bounded_by_memory_not_just_count() {
-        let mut p = SliceParams {
-            resolution: Resolution::new(15120, 6230), // a 16K panel, ~94 MB per layer
-            pixel_size_um: (19.0, 24.0),
-            layer_height_um: 50,
+    /// Slices blank layers, the early ones slowest, so they are ready in anything but their order.
+    struct Uneven {
+        layers: u32,
+        started: AtomicU32,
+    }
+
+    impl Slicer for Uneven {
+        fn z_extent_mm(&self) -> (f32, f32) {
+            (0.0, self.layers as f32 * 0.1)
+        }
+        fn slice_layer(&self, i: u32, p: &SliceParams) -> Result<SlicedLayer, SliceError> {
+            self.started.fetch_max(i, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_micros(u64::from(7 - i % 8) * 200));
+            Ok(SlicedLayer {
+                index: i,
+                z_um: (i + 1) * 100,
+                bitmap: crate::bitmap::LayerBitmap::new(p.resolution.x, p.resolution.y),
+            })
+        }
+    }
+
+    fn uneven(layers: u32) -> (Uneven, SliceParams) {
+        let params = SliceParams {
+            resolution: Resolution::new(2, 2),
+            pixel_size_um: (100.0, 100.0),
+            layer_height_um: 100,
             plate_origin_mm: Vec2::ZERO,
             mirror: Mirror::None,
             antialias: AntiAlias::None,
             xy_compensation_mm: [0.0, 0.0],
         };
-        let big = SliceDriver::chunk_len(&p);
-        assert!(
-            big < SliceDriver::MAX_CHUNK,
-            "16K batches must be smaller, got {big}"
-        );
-        p.resolution = Resolution::new(64, 64);
-        assert_eq!(SliceDriver::chunk_len(&p), SliceDriver::MAX_CHUNK);
+        let started = AtomicU32::new(0);
+        (Uneven { layers, started }, params)
+    }
+
+    fn counting() -> CountingSink {
+        CountingSink {
+            begun: 0,
+            pushed: 0,
+            last_index: -1,
+            finished: false,
+        }
+    }
+
+    /// Whatever order the threads finish in, the sink gets every layer in its own, and nobody runs
+    /// far ahead of what is written.
+    #[test]
+    fn uneven_layers_arrive_in_order_and_close_together() {
+        let (slicer, params) = uneven(200);
+        let mut sink = counting();
+        let far = AtomicU32::new(0);
+        let progress = |done: u32, _| {
+            let ahead = slicer.started.load(Ordering::Relaxed).saturating_sub(done);
+            far.fetch_max(ahead, Ordering::Relaxed);
+        };
+        let cancel = CancelToken::new();
+        SliceDriver::run(&slicer, &params, &Ok, &mut sink, &cancel, &progress).unwrap();
+        assert_eq!((sink.pushed, sink.finished), (200, true));
+        #[cfg(feature = "parallel")]
+        assert!(far.into_inner() <= rayon::current_num_threads() as u32 * AHEAD_PER_THREAD);
+    }
+
+    /// An error, a cancel and a panic halfway all end the run. None of them hangs or reaches
+    /// `finish`, which would make a file that stops early look complete.
+    #[test]
+    fn stopping_halfway_never_hangs_or_finishes() {
+        let (slicer, params) = uneven(200);
+        let run = |prepare: &(dyn Fn(SlicedLayer) -> Result<SlicedLayer, SliceError> + Sync),
+                   cancel: &CancelToken,
+                   progress: &(dyn Fn(u32, u32) + Sync)| {
+            let mut sink = counting();
+            let r = SliceDriver::run(&slicer, &params, prepare, &mut sink, cancel, progress);
+            assert!(!sink.finished);
+            (r, sink.pushed)
+        };
+        // The error of the first layer that has one, however soon a later one is found.
+        let bad = |l: SlicedLayer| match l.index {
+            i if i >= 50 => Err(SliceError::Sink(format!("layer {i}"))),
+            _ => Ok(l),
+        };
+        let (r, pushed) = run(&bad, &CancelToken::new(), &|_, _| {});
+        assert!(matches!(r, Err(SliceError::Sink(e)) if e == "layer 50"));
+        assert_eq!(pushed, 50);
+
+        let cancel = CancelToken::new();
+        let stop = cancel.clone();
+        let (r, pushed) = run(&Ok, &cancel, &move |done, _| {
+            if done == 20 {
+                stop.cancel();
+            }
+        });
+        assert!(matches!(r, Err(SliceError::Cancelled)));
+        assert_eq!(pushed, 20);
+
+        let panics = |l: SlicedLayer| {
+            assert!(l.index != 30, "a broken layer");
+            Ok(l)
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&panics, &CancelToken::new(), &|_, _| {})
+        }));
+        assert!(caught.is_err(), "the caller hears about it");
     }
 
     #[test]
@@ -384,7 +484,8 @@ mod tests {
             finished: false,
         };
         let cancel = CancelToken::new();
-        let summary = SliceDriver::run(&slicer, &params, &mut sink, &cancel, &|_, _| {}).unwrap();
+        let summary =
+            SliceDriver::run(&slicer, &params, &Ok, &mut sink, &cancel, &|_, _| {}).unwrap();
         assert_eq!(summary.layer_count, 20);
         assert_eq!(sink.begun, 20);
         assert_eq!(sink.pushed, 20);

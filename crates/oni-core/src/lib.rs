@@ -5,12 +5,12 @@
 //! worker) calls. It is deliberately transport-agnostic and `wasm32`-clean.
 
 use glam::Vec2;
-use oni_formats::{writer_for, FormatError, FormatWriter, PrintArtifactMeta};
+use oni_formats::{writer_for, EncodedLayer, FormatError, FormatWriter, PrintArtifactMeta};
 use oni_geo::PositionedModel;
 use oni_profiles::{PrintSettings, PrinterProfile};
 use oni_slice::{
-    IslandParams, IslandScan, IslandScanner, LayerSink, MultiSlicer, SliceDriver, SliceError,
-    SliceParams, SlicedLayer,
+    IslandParams, IslandScan, IslandScanner, LayerRuns, LayerSink, MultiSlicer, SliceDriver,
+    SliceError, SliceParams, SlicedLayer,
 };
 use oni_types::FormatId;
 use std::io::Write;
@@ -154,7 +154,15 @@ pub fn slice_to_writer(
         meta,
         islands: IslandScanner::new(&params, IslandParams::default()).with_bases(),
     };
-    let mut summary = SliceDriver::run(&slicer, &params, &mut sink, cancel, progress)?;
+    // Both need every pixel of the layer, so both are done by the thread that sliced it.
+    let encoder = sink.writer.encoder();
+    let prepare = |layer: SlicedLayer| {
+        Ok(ReadyLayer {
+            runs: LayerRuns::of(&layer),
+            encoded: EncodedLayer::new(&layer, encoder).map_err(to_sink_err)?,
+        })
+    };
+    let mut summary = SliceDriver::run(&slicer, &params, &prepare, &mut sink, cancel, progress)?;
     let (tri_scan_ns, raster_ns) = slicer.timings().snapshot();
     summary.triangles = triangles;
     summary.build_ns = build_ns;
@@ -223,27 +231,32 @@ fn temp_sibling(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(format!(".{name}.partial"))
 }
 
+/// What is kept of a sliced layer: its bytes in the file, and what the island search needs.
+struct ReadyLayer {
+    encoded: EncodedLayer,
+    runs: LayerRuns,
+}
+
 /// Bridges the slice driver's [`LayerSink`] to a streaming [`FormatWriter`].
 struct FormatSink<'a> {
     writer: Box<dyn FormatWriter>,
     out: &'a mut dyn Write,
     meta: PrintArtifactMeta,
-    /// Watches the same layers on their way to the encoder — the one place they exist at print
-    /// resolution.
+    /// Watches the same layers, the one time they exist at print resolution.
     islands: IslandScanner,
 }
 
-impl LayerSink for FormatSink<'_> {
+impl LayerSink<ReadyLayer> for FormatSink<'_> {
     fn begin(&mut self, total_layers: u32) -> Result<(), SliceError> {
         self.meta.layer_count = total_layers;
         self.writer
             .begin(&self.meta, &mut *self.out)
             .map_err(to_sink_err)
     }
-    fn push(&mut self, layer: SlicedLayer) -> Result<(), SliceError> {
-        self.islands.push(&layer);
+    fn push(&mut self, layer: ReadyLayer) -> Result<(), SliceError> {
+        self.islands.push_runs(layer.runs);
         self.writer
-            .write_layer(&layer, &mut *self.out)
+            .write_encoded(layer.encoded, &mut *self.out)
             .map_err(to_sink_err)
     }
     fn finish(&mut self) -> Result<(), SliceError> {

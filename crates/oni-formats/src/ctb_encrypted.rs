@@ -31,8 +31,8 @@
 use crate::ctb_common::{
     check_size, encode_rle15_solid, f32, print_time_s, projector_type, u16, u32, u64,
 };
-use crate::{FormatError, FormatWriter, PrintArtifactMeta};
-use oni_slice::{runs, SlicedLayer};
+use crate::{EncodedLayer, FormatError, FormatWriter, LayerEncoder, PrintArtifactMeta};
+use oni_slice::runs;
 use oni_types::FormatId;
 use std::io::Write;
 
@@ -110,18 +110,24 @@ impl FormatWriter for CtbEncryptedWriter {
         Ok(())
     }
 
-    fn write_layer(
+    fn encoder(&self) -> LayerEncoder {
+        |layer| {
+            let mut rle = encode_grey7_rle(&layer.bitmap.pixels);
+            layer_rle_crypt(LAYER_XOR_KEY, layer.index, &mut rle);
+            Ok(rle)
+        }
+    }
+
+    fn write_encoded(
         &mut self,
-        layer: &SlicedLayer,
+        layer: EncodedLayer,
         _out: &mut dyn Write,
     ) -> Result<(), FormatError> {
         let meta = self
             .meta
             .as_ref()
-            .expect("CtbEncryptedWriter::begin must be called before write_layer");
+            .expect("CtbEncryptedWriter::begin must be called before a layer is written");
         let s = &meta.settings;
-        let mut rle = encode_grey7_rle(&layer.bitmap.pixels);
-        layer_rle_crypt(LAYER_XOR_KEY, layer.index, &mut rle);
         self.layers.push(EncLayer {
             z_mm: layer.z_um as f32 / 1000.0,
             // The board executes this table (`PerLayerSettings = 0x40`), so the transition ramp
@@ -129,7 +135,7 @@ impl FormatWriter for CtbEncryptedWriter {
             // firmware can never ramp a second time on top of it.
             exposure_s: s.layer_exposure_seconds(layer.index),
             waits: s.waits_for_layer(layer.index),
-            rle,
+            rle: layer.data,
         });
         Ok(())
     }
@@ -532,6 +538,7 @@ fn add_rep(out: &mut Vec<u8>, color: u8, mut stride: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oni_slice::SlicedLayer;
 
     /// Decode the grey-7 RLE back to 8bpp pixels (mirrors the printer's decoder), for round-trips.
     /// The per-pixel encoder the run-based one replaced, kept as the reference it must match.

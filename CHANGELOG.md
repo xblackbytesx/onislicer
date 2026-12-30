@@ -16,6 +16,9 @@
   [tell us](https://github.com/xblackbytesx/onislicer/issues) how it went.
 - On the command line, `oni slice` with a `.ctb` file name now writes the kind of `.ctb` the printer
   reads. Before, it always wrote the plain one, which the Mars 3 and other newer printers can't open.
+- Slicing is faster and needs about half the memory or less, because the island check and the writing
+  of the file now use all cores too. On our test laptop our Oni went from 20 to 7 seconds, and larger
+  models take from 15 to 45 percent less time. The files are exactly the same as before.
 
 ## 0.4.0
 

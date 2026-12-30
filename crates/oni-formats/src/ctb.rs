@@ -14,8 +14,8 @@
 use crate::ctb_common::{
     check_size, encode_rle15_solid, f32, print_time_s, projector_type, u16, u32, zeros,
 };
-use crate::{FormatError, FormatWriter, PrintArtifactMeta};
-use oni_slice::{runs, SlicedLayer};
+use crate::{EncodedLayer, FormatError, FormatWriter, LayerEncoder, PrintArtifactMeta};
+use oni_slice::runs;
 use oni_types::FormatId;
 use std::io::Write;
 
@@ -66,15 +66,19 @@ impl FormatWriter for CtbWriter {
         Ok(())
     }
 
-    fn write_layer(
+    fn encoder(&self) -> LayerEncoder {
+        |layer| Ok(encode_rle7(&layer.bitmap.pixels))
+    }
+
+    fn write_encoded(
         &mut self,
-        layer: &SlicedLayer,
+        layer: EncodedLayer,
         _out: &mut dyn Write,
     ) -> Result<(), FormatError> {
         let meta = self
             .meta
             .as_ref()
-            .expect("CtbWriter::begin must be called before write_layer");
+            .expect("CtbWriter::begin must be called before a layer is written");
         let s = &meta.settings;
         self.layers.push(CtbLayer {
             z_mm: layer.z_um as f32 / 1000.0,
@@ -84,7 +88,7 @@ impl FormatWriter for CtbWriter {
             // cliff right above the bottom layers. Confirm in UVtools before relying on it.
             exposure_s: s.layer_exposure_seconds(layer.index),
             light_off_s: s.waits_for_layer(layer.index).light_off_delay_s,
-            rle: encode_rle7(&layer.bitmap.pixels),
+            rle: layer.data,
         });
         Ok(())
     }
@@ -317,6 +321,7 @@ fn decode_rle7(data: &[u8], cap: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oni_slice::SlicedLayer;
 
     fn roundtrip(pixels: &[u8]) {
         let enc = encode_rle7(pixels);

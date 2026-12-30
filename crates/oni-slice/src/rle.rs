@@ -35,14 +35,24 @@ impl<'a> Iterator for Runs<'a> {
     }
 }
 
-/// Length of the leading run of `value` in `buf`, scanned 8 bytes at a time. Equivalent to
+/// Length of the leading run of `value` in `buf`. Equivalent to
 /// `buf.iter().take_while(|&&b| b == value).count()` but it skips long equal stretches (the empty
-/// plate background dominates slice layers) without touching each byte individually.
+/// plate background dominates slice layers) without touching each byte individually: 8 at a time,
+/// and 64 once a run turns out to be long, which the compiler makes into vector instructions.
 #[inline]
-fn run_len(buf: &[u8], value: u8) -> usize {
+pub(crate) fn run_len(buf: &[u8], value: u8) -> usize {
     let splat = (value as u64) * 0x0101_0101_0101_0101;
     let mut i = 0;
     while i + 8 <= buf.len() {
+        if i == 8 {
+            let (blocks, _) = buf[i..].as_chunks::<64>();
+            let differs = |b: &[u8; 64]| b.iter().fold(0, |d, &p| d | (p ^ value)) != 0;
+            let same = blocks.iter().position(differs).unwrap_or(blocks.len());
+            i += same * 64;
+            if i + 8 > buf.len() {
+                break;
+            }
+        }
         // `from_le_bytes` so byte k of the chunk sits at bit 8·k regardless of host endianness,
         // making `trailing_zeros()/8` the index of the first differing byte in memory order.
         let chunk = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
@@ -86,6 +96,20 @@ mod tests {
         let row = [1u8, 1, 2, 2, 2, 0, 0, 7];
         let total: u32 = runs(&row).map(|r| r.len).sum();
         assert_eq!(total as usize, row.len());
+    }
+
+    /// A long run ends exactly where it ends, wherever that is within a word or a block.
+    #[test]
+    fn a_long_run_stops_at_the_first_other_pixel() {
+        for len in 0..300 {
+            let mut row = vec![7u8; len];
+            assert_eq!(run_len(&row, 7), len);
+            for end in 0..len {
+                row[end] = 6;
+                assert_eq!(run_len(&row, 7), end, "of {len}");
+                row[end] = 7;
+            }
+        }
     }
 
     /// The word-at-a-time scan must yield exactly the byte-by-byte runs for any data, at every

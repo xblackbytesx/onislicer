@@ -25,7 +25,7 @@ pub use collide::{find_collision, Body, Collision};
 pub use cpu::CpuSlicer;
 pub use driver::{CancelToken, LayerSink, SliceDriver, SliceSummary};
 pub use grip::Base;
-pub use island_scan::{IslandParams, IslandScan, IslandScanner, PrintIsland};
+pub use island_scan::{IslandParams, IslandScan, IslandScanner, LayerRuns, PrintIsland};
 pub use multi::MultiSlicer;
 pub use rle::{runs, Run, Runs};
 pub use slicer::{whole_um_cell, SliceError, SliceParams, SlicedLayer, Slicer};

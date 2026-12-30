@@ -24,8 +24,8 @@
 //! it peels by tilting the vat — which is why motion now comes from the printer's [`PeelMode`] rather than the resin's lift
 //! settings. Anti-aliasing is off in the vendor file (`aa`/`gray`/`blur` all 0).
 
-use crate::{FormatError, FormatWriter, PrintArtifactMeta};
-use oni_slice::{runs, SlicedLayer};
+use crate::{EncodedLayer, FormatError, FormatWriter, LayerEncoder, PrintArtifactMeta};
+use oni_slice::runs;
 use oni_types::FormatId;
 use std::io::Write;
 
@@ -69,12 +69,20 @@ impl FormatWriter for GooWriter {
         Ok(())
     }
 
-    fn write_layer(&mut self, layer: &SlicedLayer, out: &mut dyn Write) -> Result<(), FormatError> {
+    fn encoder(&self) -> LayerEncoder {
+        |layer| Ok(encode_layer(&layer.bitmap.pixels))
+    }
+
+    fn write_encoded(
+        &mut self,
+        layer: EncodedLayer,
+        out: &mut dyn Write,
+    ) -> Result<(), FormatError> {
         let meta = self
             .meta
             .as_ref()
-            .expect("GooWriter::begin must be called before write_layer");
-        write_layer_content(meta, layer, out)
+            .expect("GooWriter::begin must be called before a layer is written");
+        write_layer_content(meta, &layer, out)
     }
 
     fn finish(&mut self, out: &mut dyn Write) -> Result<(), FormatError> {
@@ -258,7 +266,7 @@ fn peel_motion(
 
 fn write_layer_content(
     meta: &PrintArtifactMeta,
-    layer: &SlicedLayer,
+    layer: &EncodedLayer,
     out: &mut dyn Write,
 ) -> Result<(), FormatError> {
     let s = &meta.settings;
@@ -295,13 +303,13 @@ fn write_layer_content(
     out.write_all(DELIMITER)?;
 
     // Image content: [data_len u32][0x55][rle...][checksum u8][DELIMITER]
-    let data = encode_layer(&layer.bitmap.pixels);
-    let checksum = layer_checksum(&data);
+    let data = &layer.data;
+    let checksum = layer_checksum(data);
     // data_len counts the 0x55 marker + rle data + checksum byte.
     let data_len = (data.len() + 2) as u32;
     u32be(out, data_len)?;
     out.write_all(&[LAYER_START_MARKER])?;
-    out.write_all(&data)?;
+    out.write_all(data)?;
     out.write_all(&[checksum])?;
     out.write_all(DELIMITER)?;
     Ok(())
@@ -447,6 +455,7 @@ mod tests {
     use super::*;
     use oni_profiles::{ExposureSettings, LiftSettings, PrintSettings};
     use oni_slice::LayerBitmap;
+    use oni_slice::SlicedLayer;
     use oni_types::AntiAlias;
 
     fn sample_meta(layer_count: u32) -> PrintArtifactMeta {
@@ -484,6 +493,15 @@ mod tests {
             printer,
             settings,
         }
+    }
+
+    fn write_sliced(
+        meta: &PrintArtifactMeta,
+        layer: &SlicedLayer,
+        out: &mut dyn Write,
+    ) -> Result<(), FormatError> {
+        let encoded = EncodedLayer::new(layer, GooWriter::new().encoder())?;
+        write_layer_content(meta, &encoded, out)
     }
 
     #[test]
@@ -591,7 +609,7 @@ mod tests {
         let bitmap = LayerBitmap::new(8, 8);
         let exposure_at = |index: u32| {
             let mut buf = Vec::new();
-            write_layer_content(
+            write_sliced(
                 &meta,
                 &SlicedLayer {
                     index,
@@ -704,7 +722,7 @@ mod tests {
                 z_um: (index + 1) * 50,
                 bitmap: LayerBitmap::new(8, 8),
             };
-            write_layer_content(&meta, &layer, &mut buf).unwrap();
+            write_sliced(&meta, &layer, &mut buf).unwrap();
             // u16 pause, f32 pause_z, z, exposure, off_time, then before/after lift, after retract.
             let g = |at: usize| f32::from_be_bytes(buf[at..at + 4].try_into().unwrap());
             [g(18), g(22), g(26)]
@@ -799,7 +817,7 @@ mod tests {
             z_um: 50,
             bitmap,
         };
-        write_layer_content(&meta, &layer, &mut buf).unwrap();
+        write_sliced(&meta, &layer, &mut buf).unwrap();
         buf.extend_from_slice(ENDING_STRING);
         assert!(buf.len() > HEADER_SIZE);
         assert!(buf.ends_with(ENDING_STRING));

@@ -18,8 +18,7 @@
 //! (already deflate-compressed). Like CTB, layers are buffered and the archive is built in `finish`.
 
 use crate::zipstream::ZipStream;
-use crate::{FormatError, FormatWriter, PrintArtifactMeta};
-use oni_slice::SlicedLayer;
+use crate::{EncodedLayer, FormatError, FormatWriter, LayerEncoder, PrintArtifactMeta};
 use oni_types::FormatId;
 use std::io::Write;
 
@@ -62,18 +61,24 @@ impl FormatWriter for NanoDlpWriter {
         Ok(())
     }
 
-    fn write_layer(&mut self, layer: &SlicedLayer, out: &mut dyn Write) -> Result<(), FormatError> {
+    fn encoder(&self) -> LayerEncoder {
+        |layer| {
+            let b = &layer.bitmap;
+            encode_gray_png(b.width, b.height, &b.pixels)
+        }
+    }
+
+    fn write_encoded(
+        &mut self,
+        layer: EncodedLayer,
+        out: &mut dyn Write,
+    ) -> Result<(), FormatError> {
         let zip = self
             .zip
             .as_mut()
-            .expect("NanoDlpWriter::begin must be called before write_layer");
-        let png = encode_gray_png(
-            layer.bitmap.width,
-            layer.bitmap.height,
-            &layer.bitmap.pixels,
-        )?;
+            .expect("NanoDlpWriter::begin must be called before a layer is written");
         // NanoDLP numbers layers from 1.
-        zip.add(out, &format!("{}.png", layer.index + 1), &png)?;
+        zip.add(out, &format!("{}.png", layer.index + 1), &layer.data)?;
         Ok(())
     }
 
@@ -155,6 +160,7 @@ mod tests {
     use super::*;
     use oni_profiles::{ExposureSettings, LiftSettings, PrintSettings};
     use oni_slice::LayerBitmap;
+    use oni_slice::SlicedLayer;
     use oni_types::AntiAlias;
     use std::io::Cursor;
     use zip::ZipArchive;

@@ -5,7 +5,7 @@
 //! the cross-sections. Lit pixels are emitted as horizontal run rectangles (run-length, so a solid
 //! layer is a handful of rects, not millions). Intended for small/medium models during development.
 
-use crate::{FormatError, FormatWriter, PrintArtifactMeta};
+use crate::{EncodedLayer, FormatError, FormatWriter, LayerEncoder, PrintArtifactMeta};
 use oni_slice::{runs, SlicedLayer};
 use oni_types::FormatId;
 use std::io::Write;
@@ -56,35 +56,16 @@ impl FormatWriter for SvgWriter {
         Ok(())
     }
 
-    fn write_layer(&mut self, layer: &SlicedLayer, out: &mut dyn Write) -> Result<(), FormatError> {
-        let w = self.width as usize;
-        let y_off = layer.index * (self.height + GAP);
-        writeln!(
-            out,
-            "<g id=\"layer-{idx}\" data-z-um=\"{z}\">",
-            idx = layer.index,
-            z = layer.z_um
-        )?;
-        for y in 0..self.height {
-            let row = &layer.bitmap.pixels[y as usize * w..(y as usize + 1) * w];
-            let mut x = 0u32;
-            for run in runs(row) {
-                if run.value != 0 {
-                    let v = run.value;
-                    write!(
-                        out,
-                        "<rect x=\"{x}\" y=\"{y}\" width=\"{wd}\" height=\"1\" \
-                         fill=\"#{v:02x}{v:02x}{v:02x}\"/>",
-                        x = x,
-                        y = y_off + y,
-                        wd = run.len,
-                        v = v
-                    )?;
-                }
-                x += run.len;
-            }
-        }
-        out.write_all(b"\n</g>\n")?;
+    fn encoder(&self) -> LayerEncoder {
+        encode_group
+    }
+
+    fn write_encoded(
+        &mut self,
+        layer: EncodedLayer,
+        out: &mut dyn Write,
+    ) -> Result<(), FormatError> {
+        out.write_all(&layer.data)?;
         Ok(())
     }
 
@@ -92,4 +73,39 @@ impl FormatWriter for SvgWriter {
         out.write_all(b"</svg>\n")?;
         Ok(())
     }
+}
+
+/// One layer as a group of rectangles, below the layers before it.
+fn encode_group(layer: &SlicedLayer) -> Result<Vec<u8>, FormatError> {
+    let mut out = Vec::new();
+    let height = layer.bitmap.height;
+    let w = layer.bitmap.width as usize;
+    let y_off = layer.index * (height + GAP);
+    writeln!(
+        out,
+        "<g id=\"layer-{idx}\" data-z-um=\"{z}\">",
+        idx = layer.index,
+        z = layer.z_um
+    )?;
+    for y in 0..height {
+        let row = &layer.bitmap.pixels[y as usize * w..(y as usize + 1) * w];
+        let mut x = 0u32;
+        for run in runs(row) {
+            if run.value != 0 {
+                let v = run.value;
+                write!(
+                    out,
+                    "<rect x=\"{x}\" y=\"{y}\" width=\"{wd}\" height=\"1\" \
+                     fill=\"#{v:02x}{v:02x}{v:02x}\"/>",
+                    x = x,
+                    y = y_off + y,
+                    wd = run.len,
+                    v = v
+                )?;
+            }
+            x += run.len;
+        }
+    }
+    out.write_all(b"\n</g>\n")?;
+    Ok(out)
 }
