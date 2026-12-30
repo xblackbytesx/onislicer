@@ -173,7 +173,7 @@ docs-pictures:
 	$(RUN) sh -c 'icd=$$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json 2>/dev/null | head -n1); \
 		[ -n "$$icd" ] || { echo "No lavapipe in the builder image: run make image first."; exit 1; }; \
 		VK_ICD_FILENAMES=$$icd ONI_SHOTS_OUT=/src/site/build/docs-shots \
-			cargo test --release -p oni-gui docs_pictures -- --ignored --nocapture && \
+			cargo test --release -p oni-gui docs_pictures -- --ignored --nocapture --test-threads=1 && \
 		chown -R $$HOST_UID:$$HOST_GID site/build Cargo.lock'
 	$(PYTHON) sh -c 'pip install -q --root-user-action=ignore -r site/tools/requirements.txt && \
 		python3 site/tools/pictures.py --docs site/build/docs-shots docs/img && \

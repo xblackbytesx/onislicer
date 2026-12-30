@@ -2103,6 +2103,9 @@ has the layout and the domain setup. Decided with the owner:
 - **The example in the documentation is the built-in oni**, so anyone can follow along, and the
   ignored `docs_pictures` test does the same steps for its pictures. Change them together: angle, wall
   and holes were picked so that nothing is left under Issues.
+- **The guides under "In depth"** (2026-12-30) have their own ignored test, `docs_pictures_in_depth`.
+  Its picture for "Checking your print" leaves the drain holes out on purpose: it is the one that
+  shows an issue.
 - **The documentation is about the slicer, not about resin printing** (2026-12-28, user), for people who
   know the terms. Newcomers get a short explanation where a term first comes up.
 

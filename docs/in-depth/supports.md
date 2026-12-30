@@ -82,3 +82,5 @@ moves, turns and scales with the model, and copies and mirror images get it too.
 
 **Edge height** and **Bevel** shape the sloped edge that a scraper gets under, and **Margin** is
 how far the raft reaches past the outer supports.
+
+Next: [copies and plates](plates.md).

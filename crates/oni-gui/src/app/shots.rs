@@ -585,3 +585,96 @@ fn docs_pictures() {
     s.shoot("docs-sliced");
     let _ = std::fs::remove_file(file);
 }
+
+/// The pictures of the "In depth" guides (`make docs-pictures`), written next to those above.
+#[test]
+#[ignore = "renders the documentation's pictures; run through `make docs-pictures`"]
+fn docs_pictures_in_depth() {
+    let mut s = start();
+    s.job("elegoo/standard-grey", 50);
+
+    // Orienting: the face marked, and what Auto-orient makes of it.
+    let id = s.add(crate::oni::NAME, None);
+    s.act(Act::LayoutTool(LayoutTool::Orient));
+    let side = oni_scene::ProtectedSide {
+        dir: Vec3::NEG_Y,
+        reach_deg: oni_scene::ProtectedSide::DEFAULT_REACH_DEG,
+    };
+    s.act(Act::Cmd(Command::SetProtectedSide(id, Some(side))));
+    s.act(Act::Orient(id));
+    println!("auto-orient: {:?}", s.object(id).placement().rot_deg);
+    s.view(-40.0, 12.0, 1.05);
+    if s.shoot("docs-orient") {
+        return;
+    }
+    s.act(Act::Cmd(Command::Remove(id)));
+
+    // Checking: hollow, but its holes were forgotten. The one picture that shows a mistake.
+    let id = s.add(crate::oni::NAME, None);
+    s.turn(id, ONI_LEAN);
+    s.act(Act::Cmd(Command::SetHollow(id, Some(ONI_WALL_MM))));
+    s.app().stage = Stage::Prepare;
+    s.act(Act::PrepareTool(PrepareTool::Drain));
+    s.support(id, Some(RaftStyle::Solid));
+    let trap = s
+        .app()
+        .issues()
+        .iter()
+        .position(|i| matches!(i.kind, IssueKind::Trap { .. }))
+        .expect("a sealed hollow is a resin trap");
+    s.act(Act::FocusIssue(trap));
+    s.view(-112.0, 8.0, 0.98);
+    if s.shoot("docs-issues") {
+        return;
+    }
+    s.act(Act::Cmd(Command::Remove(id)));
+
+    // Infill, cut open.
+    let id = s.oni();
+    s.act(Act::Cmd(Command::SetInfill(id, Some(Default::default()))));
+    s.app().wall_mm = ONI_WALL_MM;
+    s.act(Act::PrepareTool(PrepareTool::Hollow));
+    s.app().clip_mm = Some(s.app().plate_height_mm * 0.62);
+    s.view(-112.0, 40.0, 0.95);
+    if s.shoot("docs-infill") {
+        return;
+    }
+    s.app().clip_mm = None;
+    s.act(Act::Cmd(Command::SetInfill(id, None)));
+
+    // The simulator, most of the way, the model hanging from the plate.
+    s.support(id, Some(RaftStyle::Solid));
+    s.nothing_found();
+    s.app().stage = Stage::Export;
+    s.act(Act::Simulate);
+    if let Some(sim) = s.app().sim.as_mut() {
+        sim.playing = false;
+        sim.t = sim.total() * 0.8;
+    }
+    let (plate, height) = (s.app().plate(), s.app().plate_height_mm);
+    let middle = Vec3::new(plate.x * 0.5, plate.y * 0.5, height * 0.38);
+    s.camera(middle, 112.0, -6.0, height * 2.2);
+    if s.shoot("docs-simulator") {
+        return;
+    }
+    s.act(Act::StopSimulation);
+
+    // Plates: copies with everything on them, and a second plate.
+    s.app().stage = Stage::Layout;
+    s.act(Act::LayoutTool(LayoutTool::Plate));
+    s.act(Act::Duplicate(id, 2));
+    s.act(Act::Arrange);
+    let first = s.app().editor.plate();
+    s.act(Act::DuplicateToNewPlate(id));
+    s.nothing_found();
+    s.act(Act::SetPlate(first));
+    s.act(Act::Select(Some(id)));
+    s.nothing_found();
+    s.view(-100.0, 35.0, 2.6);
+    if s.shoot("docs-plates") {
+        return;
+    }
+
+    s.app().library.open = true;
+    s.shoot("docs-library");
+}

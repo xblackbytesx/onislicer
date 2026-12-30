@@ -17,9 +17,15 @@ because the terms are explained where they first come up.
 
 ## In depth
 
+- [Orienting a model](in-depth/orienting.md): pick an angle, and keep the side that matters
+  clean.
+- [Hollowing and drain holes](in-depth/hollowing.md): walls, infill, and getting the resin out.
+- [Supports and rafts](in-depth/supports.md): tips, bracing, placement and raft styles.
+- [Copies and plates](in-depth/plates.md): fill a plate, and spread a job over several.
+- [Checking your print](in-depth/checking.md): issues, layers and the simulator.
 - [Print settings](in-depth/print-settings.md): exposure, waits, lift, anti-aliasing and
   size correction.
-- [Supports and rafts](in-depth/supports.md): tips, bracing, placement and raft styles.
+- [Your printers and resins](in-depth/library.md): add your own, and share a profile.
 
 ## Good to know
 

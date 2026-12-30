@@ -48,6 +48,7 @@ original stays, and **Back to the original** brings it back.
 
 Choose **Printers and resins** in the menu with the gear. You can add printers and bottles
 there, set a price and density for the cost and weight, and import a profile file.
+[Your printers and resins](../in-depth/library.md) goes through it.
 
 A resin has settings for one layer height and you want another? Use **Another layer height**
 at the bottom of the print settings. It copies the numbers, so adjust the exposure and run a

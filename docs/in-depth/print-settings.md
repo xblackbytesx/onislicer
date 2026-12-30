@@ -58,3 +58,5 @@ first, because it changes the size as well.
 
 Tick this once an exposure test confirms your numbers. The profile then says **measured by
 you**, and the warning goes away.
+
+Next: [your printers and resins](library.md).

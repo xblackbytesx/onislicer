@@ -23,7 +23,8 @@ Choose **Rotate** and set **X** to **-30°**.
 
 **Orient** can look for an angle by itself. It goes for the smallest area to support, so
 first mark the side you want to keep clean with **Mark the side**. **Reach** sets how far
-around that side it should stay away. In **Preferences** you can let it try more angles.
+around that side it should stay away. [Orienting a model](../in-depth/orienting.md) has more on
+choosing an angle.
 
 For a model that should stand on a flat side, choose **Place on face** in **Orient** and
 click that side.
@@ -58,7 +59,8 @@ resin to run out and one for air to come in.
 
 ![A drain hole under the skirt, seen from below](../img/drain.webp)
 
-Both spots are easy to hide or fill later. Click a hole to remove it again.
+Both spots are easy to hide or fill later. Click a hole to remove it again. More about walls,
+infill and holes is in [Hollowing and drain holes](../in-depth/hollowing.md).
 
 ## 5. Raft and supports
 
@@ -88,7 +90,8 @@ If your holes or angle are a little different, you may see some of these:
 | **Point left without a support** | An overhang that no support could reach | **Fix** adds one, or change the angle |
 | **Support likely too weak** | The peel may pull harder than the tip can hold | Add one beside it, or use a denser spacing |
 
-Click an issue to see the spot.
+Click an issue to see the spot. [Checking your print](../in-depth/checking.md) says how
+serious each one is.
 
 ## 7. Slice
 

@@ -1048,7 +1048,7 @@ impl App {
                     self.say(format!("Added {name}."));
                 } else {
                     self.say(format!(
-                        "Added {name}. The mesh has defects; Repair is in the Layout panel."
+                        "Added {name}. The mesh has defects; Repair is under Objects."
                     ));
                 }
             }
@@ -1478,7 +1478,7 @@ impl App {
             .count();
         if broken > 0 {
             out.push(format!(
-                "{} with holes or bad edges; it may slice wrong. Repair is in Layout.",
+                "{} with holes or bad edges; it may slice wrong. Repair is under Objects.",
                 plural(broken, "model", "models")
             ));
         }
