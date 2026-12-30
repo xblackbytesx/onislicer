@@ -25,8 +25,8 @@ Choose **Rotate** and set **X** to **-30°**.
 first mark the side you want to keep clean with **Mark the side**. **Reach** sets how far
 around that side it should stay away. In **Preferences** you can let it try more angles.
 
-> **From 0.4.0.** For a model that should stand on a flat side, choose **Place on face** in
-> **Orient** and click that side.
+For a model that should stand on a flat side, choose **Place on face** in **Orient** and
+click that side.
 
 ## 3. Hollow it
 
@@ -84,7 +84,7 @@ If your holes or angle are a little different, you may see some of these:
 | **Resin trap** | Liquid resin can't get out | **Fix** drills a hole. Check where it goes |
 | **Suction cup** | A hollow is sealed while it prints and pulls a vacuum | **Fix** drills a vent on the plate side |
 | **Collision** | Two models run into each other | Move one of them |
-| **Weak hold** (from 0.4.0) | The model stands on very little for its size and may come loose from the plate | **Fix** puts a raft under its supports. Without supports, turn it onto a larger flat side |
+| **Weak hold** | The model stands on very little for its size and may come loose from the plate | **Fix** puts a raft under its supports. Without supports, turn it onto a larger flat side |
 | **Point left without a support** | An overhang that no support could reach | **Fix** adds one, or change the angle |
 | **Support likely too weak** | The peel may pull harder than the tip can hold | Add one beside it, or use a denser spacing |
 

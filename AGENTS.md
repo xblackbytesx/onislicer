@@ -1931,6 +1931,9 @@ and prefer a bump over `--ignore`. One is ignored: RUSTSEC-2026-0724 in zbus 5 (
 only `egui_kittest`'s `eframe` feature brings in, through accesskit, for the tests. Even egui 0.38
 and the latest accesskit need zbus 5. CI checks that zbus stays out of the program itself; remove
 the exception when accesskit moves to zbus 6.9 or newer.
+Two later ones (2026-12-30) had fixes within zbus 5 and were updated. `cargo update -p` also moved
+Windows crates back to older `windows-sys` versions then: look at the `Cargo.lock` diff and keep only
+what was meant, checked with `cargo metadata --locked`.
 
 **Current GUI stack (2026-10):** egui/eframe/egui-wgpu **0.36**, wgpu **30**, egui-phosphor **0.14**,
 glam **0.34**. The step from 0.35 / wgpu 29 was small: wgpu 30 made `VertexState::buffers` a slice of

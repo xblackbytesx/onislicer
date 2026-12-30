@@ -42,7 +42,7 @@ arrow keys go one layer at a time, `Page Up` and `Page Down` ten.
 |---|---|
 | `M`, `R`, `S` | Move, Rotate or Scale, in **Layout** |
 | `Del` | Remove the selected model, or the selected support while you edit supports |
-| `Ctrl+D` | Add a copy of the selected model (from 0.4.0) |
+| `Ctrl+D` | Add a copy of the selected model |
 | `Ctrl+Z`, `Ctrl+Y` | Undo and redo |
 | `Ctrl+S`, `Ctrl+Shift+S` | Save the project, or save it as a new file |
 | `Ctrl+O`, `Ctrl+N` | Open a project, or start a new one |

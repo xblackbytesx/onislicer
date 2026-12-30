@@ -59,8 +59,6 @@ you took away.
 
 ## Areas without supports
 
-> **From 0.4.0.**
-
 To keep automatic supports off a face or fine detail, open **Edit supports** and choose
 **Block areas**. Set a **Diameter** and click the model. Let areas overlap to cover another
 shape, and click the dot in the middle of an area to remove it.

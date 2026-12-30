@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
+
+You can now copy and mirror a model with everything on it, choose where automatic supports stay away,
+and get a warning when a model may come loose from the plate.
+
+**What is new**
 
 - **Duplicate** adds copies of a model where there is room, with its hollow, drain holes and supports.
   Press `Ctrl+D` for one, or set a number under **Plate**. Right-click an object to put a copy on a
@@ -14,9 +19,33 @@
 - **Weak hold** is a new warning for a model that stands on very little for its size and may come
   loose from the plate. **Fix** puts a raft under its supports. It is an estimate, and you can slice
   anyway.
+
+**What is better**
+
 - A project with copies stores their mesh once, so it stays small and opens faster. OniSlicer 0.3.1
   and older can't open such a project and say so. Projects without copies still open there.
 - A project that would be too large to open again is no longer saved. You are told instead.
+
+**Which file do I need?**
+
+| Your system | File |
+|---|---|
+| Windows 10 and 11 | `-setup.exe` |
+| Windows, nothing to install | `-windows-x86_64.zip` |
+| macOS 11 or newer, Apple Silicon or Intel | `.dmg` |
+| Any Linux, nothing to install | `.AppImage` |
+| Debian, Ubuntu, Mint | `.deb` |
+| Fedora, openSUSE | `.rpm` |
+| Arch, CachyOS, Manjaro | `.pkg.tar.zst` |
+| Any Linux, unpack it yourself | `.tar.gz` |
+
+**The first start on Windows and macOS**
+
+The downloads are not signed with a paid certificate, so both systems warn you once.
+
+- Windows: choose **More info**, then **Run anyway**.
+- macOS: start OniSlicer once and close the warning. Then open **System Settings > Privacy &
+  Security**, scroll down and choose **Open Anyway**.
 
 ## 0.3.1
 
