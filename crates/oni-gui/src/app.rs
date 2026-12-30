@@ -422,6 +422,8 @@ pub struct App {
     pub stage: Stage,
     pub status: String,
     pub project_path: Option<PathBuf>,
+    /// What to know about a scene just opened from Lychee, until the user closes it.
+    pub lychee_notes: Option<Vec<String>>,
     pub acts: Vec<Act>,
     pub show_supports: bool,
     pub focused_issue: Option<usize>,
@@ -630,9 +632,9 @@ impl App {
     /// or the command line), dropped on the window, or opened from Finder. The first project,
     /// then every model onto its plate. Models wait for the project.
     fn open_given(&mut self, files: Vec<PathBuf>, now: f64) {
-        let (projects, models): (Vec<_>, Vec<_>) = files
-            .into_iter()
-            .partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("oni")));
+        let (projects, models): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| {
+            files::is_lychee(p) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("oni"))
+        });
         if let Some(project) = projects.into_iter().next() {
             self.run(Act::OpenPath(project), now);
             if self.pending.is_some() {
@@ -666,6 +668,7 @@ impl App {
             stage: Stage::Layout,
             status: "Add a model to begin.".to_string(),
             project_path: None,
+            lychee_notes: None,
             acts: Vec::new(),
             show_supports: true,
             focused_issue: None,
@@ -2166,7 +2169,7 @@ impl App {
                 self.agreed_to_lose = Some(self.editor.save_point());
                 self.ask(Asked::OpenProject, || {
                     rfd::FileDialog::new()
-                        .add_filter("OniSlicer project", &["oni"])
+                        .add_filter("Projects and Lychee scenes", &["oni", "lys"])
                         .pick_file()
                         .into_iter()
                         .collect()
@@ -3154,6 +3157,7 @@ impl App {
         crate::panels::about_window(self, &ctx);
         crate::panels::slice_prompt(self, &ctx);
         crate::panels::unsaved_prompt(self, &ctx, now);
+        crate::panels::lychee_notice(self, &ctx);
 
         crate::panels::top_bar(self, ui);
         crate::panels::status_bar(self, ui);
@@ -4240,6 +4244,60 @@ mod tests {
         app.save_project(path.clone());
         land_files(&mut app);
         assert_eq!(app.project_path.as_ref(), Some(&path));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A scene from Lychee opens as a new project: its supports are built where they were, its
+    /// printer comes along, and saving never offers to write over the scene.
+    #[test]
+    fn a_lychee_scene_opens_as_a_new_project() {
+        let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oni-project/testdata/cube.lys");
+        let mut app = with_job();
+        app.project_path = Some("/somewhere/else.oni".into());
+        app.open_given(vec![scene], 0.0);
+        // Choosing a printer was a change: it asks first, as for any project.
+        app.resolve_pending(false, 0.0);
+        land_files(&mut app);
+        settle(&mut app);
+        assert_eq!(app.project_path, None);
+        assert_eq!(app.name_prefix, "cube");
+        assert!(app.recent.is_empty());
+        assert!(app.editor.has_unsaved_changes());
+        let job = app.editor.job();
+        let printer = job.printer.as_ref().map(|p| p.0.as_str());
+        assert_eq!(printer, Some("elegoo/saturn-4-ultra-16k"));
+        assert!(job.resin.is_some(), "the resin chosen here stays");
+        let notes = app.lychee_notes.clone().unwrap();
+        assert!(notes.iter().any(|n| n.contains("locked")), "{notes:?}");
+
+        let supports = |app: &App| {
+            let o = &app.editor.scene().objects()[0];
+            let at = o.transform().transform_point3(Vec3::splat(-0.0));
+            // From the middle of the plate there, from its corner here.
+            let middle = Vec3::new(app.plate().x, app.plate().y, 0.0) / 2.0;
+            assert!(
+                (at - middle - Vec3::new(10.0, 5.0, 11.0)).length() < 1e-3,
+                "{at}"
+            );
+            let s = &o.supports().unwrap().structure;
+            assert!(s.unsupported.is_empty());
+            let mut wide: Vec<_> = s.tips.iter().map(|t| t.radius_mm).collect();
+            wide.sort_by(f32::total_cmp);
+            assert!(s.tips.iter().all(|t| (t.contact.z - 6.0).abs() < 1e-3));
+            wide
+        };
+        assert_eq!(supports(&app), [0.2, 0.2, 0.2, 0.2, 0.3]);
+
+        // Saved as a project of ours, it comes back the same.
+        let path = project_file("from-lychee");
+        app.save_project(path.clone());
+        land_files(&mut app);
+        app.open_project(path.clone());
+        land_files(&mut app);
+        settle(&mut app);
+        assert_eq!(supports(&app), [0.2, 0.2, 0.2, 0.2, 0.3]);
+        let added = &app.editor.scene().objects()[0].support_edits().added;
+        assert_eq!(added[4].contact_radius_mm, Some(0.3));
         std::fs::remove_file(&path).unwrap();
     }
 

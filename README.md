@@ -95,7 +95,8 @@ our own Oni, which you can add to the plate with **Add shape**.</sub>
 
 ## Printers and formats
 
-OniSlicer opens **STL** and **3MF** files and saves projects as `.oni`.
+OniSlicer opens **STL** and **3MF** files and saves projects as `.oni`. From 0.5.0 it also opens
+scenes from **LycheeSlicer** (`.lys`), with their supports, hollowing and drain holes.
 
 | Output | Used by | State |
 |---|---|---|

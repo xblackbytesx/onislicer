@@ -1885,6 +1885,29 @@ are not in the image, and MSVC is what the Windows graphics libraries are made f
 - **Place on face** levels everything within 0.1 mm and 3 degrees of the clicked triangle by area
   (`tools::face_down`), because one triangle of a scanned base can be far off.
 
+### Scenes from Lychee (`oni-project::lychee`, 2026-12-30)
+
+**File > Open** and a drop read `.lys`; nothing writes it. It becomes a new, unsaved project
+(`App::install_lychee`), never listed under Open recent.
+
+- **Our own reader**, after the published work of DragonFruit (mesh specification and import plugin,
+  MIT) and Breadslicer (`sc-lys`, Apache-2.0). No code copied; both are thanked in the changelog.
+- **A maker's lock is kept**: a model with `no3dExportable` or `proSlicingOnly` is left out and named.
+  Do not add a way around it.
+- **Poses were checked, not believed**: turns are about the plate's X, Y, Z in that order (glam's
+  `XYZ` is the other way round), `position.z` is the *lowest* point, `x, y` are from the *middle* of
+  the plate. In a public Lychee 7.6 scene the trunk's tip then ends exactly where its branches meet
+  it; every other order misses. Pinned by `a_turned_and_stretched_model_stands_where_it_did`.
+- **Contacts come along, columns are ours.** Each contact becomes a `ManualSupport` with its own
+  `contact_radius_mm`, which the pull estimate never changes: rounding a 0.6 mm tip to our nearest
+  class would weaken it unseen. Weak ones still show under Issues. Lift, pillar, foot and tip length
+  are the most common ones in the scene.
+- Resin settings are not taken over. Not brought along: solid blocks in a hollow model, cutting
+  models, their raft's shape (ours is used if theirs was on).
+- Tried on two public scenes only (a bare model; one part with seven supports). Drain hole direction,
+  infill, rafts, mirrored models and several plates follow the descriptions and are untested on a
+  real file. `real_scenes` in its tests reads a whole folder of them.
+
 ### Releases (2026-12-25)
 
 - **Linux first**, x86_64: AppImage, `.deb`, `.rpm`, Arch package and `.tar.gz`, all from one build

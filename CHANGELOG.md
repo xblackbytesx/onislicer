@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Open** now also opens scenes saved by LycheeSlicer (`.lys`), with their plates, supports,
+  hollowing and drain holes. Supports touch the model where they did, just as thick, and the columns
+  below are built again here. Resin settings don't come along, and a model its maker locked stays
+  in Lychee. This is new and tried on few scenes, so look the supports over, and please
+  [tell us](https://github.com/xblackbytesx/onislicer/issues) about a scene that opens wrong. Our
+  thanks go to the DragonFruit and Breadslicer projects, who worked out and published how these files
+  are laid out.
 - 13 more printers: the Elegoo Mars 4, Mars 4 DLP, Saturn S, Saturn 8K and Jupiter SE, the Phrozen
   Sonic Mighty Revo 14K, and the EPAX X1-4KS, X10-5K, E10-5K, E10-8K, DX10 Pro 5K, DX10 Pro 8K and
   X133-6K. Their sizes and formats come from the makers and from other slicers. We have not been able

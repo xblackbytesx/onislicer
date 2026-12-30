@@ -55,4 +55,21 @@ A project is an `.oni` file with your models, supports and settings, and all of 
 Each plate has its own resin and layer height. Your printer can't read a project: for that
 you slice it in **Export**.
 
+### Scenes from Lychee
+
+*From 0.5.0.* **File > Open** also opens a scene saved by LycheeSlicer (`.lys`), or drop it on the
+window. It becomes a new project, and the scene itself is never changed.
+
+| Comes along | Stays behind |
+|---|---|
+| Models, where they stood, on their plates | Resin settings |
+| The printer, if it is in our list, and the layer height | Blocks that keep a hollow model solid in places |
+| Where each support touches the model, and how thick it is there | The columns, branches, braces and raft: they are built again here |
+| Hollowing and drain holes | Models that only cut another model |
+
+Look the supports over before you print. A support that can't be built is listed under **Issues**.
+
+Some makers lock a model so that it can't leave Lychee. We respect that: such a model is left out,
+and you are told which one.
+
 Next: [slice the Oni](first-slice.md).

@@ -9,6 +9,7 @@
 //! models asked for meanwhile wait their turn.
 
 use super::*;
+use oni_project::lychee::{self, LycheeScene};
 use oni_scene::{MeshAsset, PreparedRecord};
 
 /// File work on its own thread (see the module docs).
@@ -32,9 +33,33 @@ enum FileDone {
 
 /// A project read and prepared, ready to replace the scene.
 struct Opened {
-    /// Without its objects: they are in `records`.
-    project: oni_project::Project,
+    from: Source,
     records: Vec<PreparedRecord>,
+}
+
+/// What was opened, without its objects: they are in [`Opened::records`].
+enum Source {
+    Project(Box<oni_project::Project>),
+    /// Another slicer's scene. It becomes a new project; its file is never written.
+    Lychee(LycheeScene),
+}
+
+/// Whether this is a scene from Lychee, by its name.
+pub(super) fn is_lychee(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lys"))
+}
+
+/// Read a project or a scene from Lychee, and its objects.
+fn read_project(path: &Path) -> Result<(Source, Vec<oni_project::ProjectObject>), String> {
+    if is_lychee(path) {
+        let mut scene = lychee::load_path(path).map_err(|e| e.to_string())?;
+        let objects = std::mem::take(&mut scene.objects);
+        return Ok((Source::Lychee(scene), objects));
+    }
+    let mut project = oni_project::load_path(path).map_err(|e| e.to_string())?;
+    let objects = std::mem::take(&mut project.objects);
+    Ok((Source::Project(Box::new(project)), objects))
 }
 
 fn file_name(path: &Path) -> String {
@@ -150,29 +175,25 @@ impl App {
         self.agreed_to_lose = Some(self.editor.save_point());
         let p = path.clone();
         self.start_file_task(format!("Opening {}", file_name(&path)), move || {
-            let opened = oni_project::load_path(&p)
-                .map(|mut project| {
-                    let objects = std::mem::take(&mut project.objects);
-                    // Each object's mesh analysis and supports on a thread of its own; the
-                    // records come back in order.
-                    // Copies share a mesh, which is analysed once.
-                    let records = oni_project::scene_records(objects);
-                    let mut meshes: Vec<Arc<Mesh>> = Vec::new();
-                    for r in &records {
-                        if !meshes.iter().any(|m| Arc::ptr_eq(m, &r.mesh)) {
-                            meshes.push(r.mesh.clone());
-                        }
+            let opened = read_project(&p).map(|(from, objects)| {
+                // Each object's mesh analysis and supports on a thread of its own; the
+                // records come back in order.
+                // Copies share a mesh, which is analysed once.
+                let records = oni_project::scene_records(objects);
+                let mut meshes: Vec<Arc<Mesh>> = Vec::new();
+                for r in &records {
+                    if !meshes.iter().any(|m| Arc::ptr_eq(m, &r.mesh)) {
+                        meshes.push(r.mesh.clone());
                     }
-                    let assets =
-                        each_on_a_thread(meshes, |m| Arc::new(oni_scene::MeshAsset::new(m)));
-                    let records = each_on_a_thread(records, |r| {
-                        let asset = assets.iter().find(|a| Arc::ptr_eq(&a.mesh, &r.mesh));
-                        let asset = asset.expect("every mesh was analysed").clone();
-                        r.prepare_with(asset)
-                    });
-                    Opened { project, records }
-                })
-                .map_err(|e| e.to_string());
+                }
+                let assets = each_on_a_thread(meshes, |m| Arc::new(oni_scene::MeshAsset::new(m)));
+                let records = each_on_a_thread(records, |r| {
+                    let asset = assets.iter().find(|a| Arc::ptr_eq(&a.mesh, &r.mesh));
+                    let asset = asset.expect("every mesh was analysed").clone();
+                    r.prepare_with(asset)
+                });
+                Opened { from, records }
+            });
             FileDone::Opened(p, opened)
         });
     }
@@ -204,6 +225,71 @@ impl App {
             let saved = oni_project::save_path(&project, &p).map_err(|e| e.to_string());
             FileDone::Saved(p, document, point, saved)
         });
+    }
+
+    /// Put a scene from Lychee in place, as a new project that has not been saved.
+    fn install_lychee(&mut self, path: &Path, scene: LycheeScene, records: Vec<PreparedRecord>) {
+        self.name_prefix = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.project_path = None;
+        self.focused_issue = None;
+
+        // The printer comes along if we have it. The resin stays the one chosen here: exposure
+        // set up for another slicer is not ours to pass on as a profile.
+        let mut job = self.editor.job().clone();
+        let mut notes = Vec::new();
+        match (scene.printer_in(&self.reg), &scene.printer) {
+            (Some(p), _) => {
+                if job.printer.as_ref() != Some(&p.meta.id) {
+                    job.printer = Some(p.meta.id.clone());
+                    job.format = None;
+                }
+            }
+            (None, Some(name)) => notes.push(format!(
+                "It was made for the {name}, which is not in our list. Check the printer."
+            )),
+            (None, None) => {}
+        }
+        if let Some(um) = scene.layer_height_um {
+            job.layer_height_um = um;
+        }
+        notes.push("Resin settings stay in Lychee. Check which resin is chosen here.".into());
+
+        // Lychee measures from the middle of the plate, we from its corner.
+        let plate = job.printer.as_ref().and_then(|id| self.reg.printer(&id.0));
+        let size = plate.map_or(self.plate(), |p| Vec3::from(p.build_size()));
+        let records = records
+            .into_iter()
+            .map(|r| r.shifted(size.x / 2.0, size.y / 2.0))
+            .collect();
+        let ids = self.editor.load_prepared(scene.plates, records);
+        self.editor
+            .load_jobs(&self.reg, vec![job; self.editor.scene().plates().len()]);
+        let supported: Vec<_> = self
+            .editor
+            .scene()
+            .objects()
+            .iter()
+            .filter(|o| !o.support_edits().added.is_empty())
+            .map(|o| o.id())
+            .collect();
+        self.editor.begin();
+        for id in &supported {
+            self.apply(Command::GenerateSupports(*id));
+        }
+        self.editor.commit();
+        if !supported.is_empty() {
+            let kept = "Supports touch the models where they did in Lychee, just as thick. \
+                        What is below that is built again here, so look it over before you print.";
+            notes.insert(0, kept.into());
+        }
+        notes.extend(scene.notes.iter().map(|n| format!("Left out: {n}.")));
+        self.lychee_notes = Some(notes);
+        self.editor.select(ids.first().copied());
+        self.frame_plate();
+        self.say(format!("Opened {} as a new project.", path.display()));
     }
 
     /// Once per frame: install what a finished file task brought back. Returns true when the
@@ -244,8 +330,17 @@ impl App {
             FileDone::Opened(path, Ok(_)) if self.changed_since_agreed() => {
                 self.pending = Some(Pending::OpenPath(path));
             }
-            FileDone::Opened(path, Ok(Opened { project, records })) => {
+            FileDone::Opened(path, Ok(opened)) => {
                 self.document += 1;
+                let records = opened.records;
+                let project = match opened.from {
+                    Source::Project(project) => project,
+                    Source::Lychee(scene) => {
+                        self.install_lychee(&path, scene, records);
+                        self.start_waiting_models();
+                        return true;
+                    }
+                };
                 self.name_prefix = project
                     .slice_name_prefix
                     .clone()

@@ -22,6 +22,8 @@
 
 use glam::{Mat4, Vec3};
 use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
+pub mod lychee;
+
 use oni_geo::BlockedArea;
 use oni_geo::{placement_transform, Mesh, Triangle};
 use oni_profiles::PrintSettings;
@@ -1301,6 +1303,7 @@ mod tests {
                         pos: Vec3::new(0.3, 0.4, 2.5),
                         strength: Some(oni_geo::support::SupportStrength::Heavy),
                         depth_mm: Some(0.35),
+                        ..Default::default()
                     }],
                     removed: vec![Vec3::new(0.8, 0.8, 3.0)],
                     overrides: vec![(

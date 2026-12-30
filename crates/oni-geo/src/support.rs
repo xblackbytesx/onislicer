@@ -136,6 +136,10 @@ pub struct SupportPoint {
     /// class is set, else [`SupportConfig::contact_depth_mm`]. An explicit depth wins over both.
     #[serde(default)]
     pub depth_mm: Option<f32>,
+    /// Radius of this contact alone (mm), whatever its class or the config says. It was chosen for
+    /// this spot (in the slicer the support came from), so the pull estimate leaves it as it is.
+    #[serde(default)]
+    pub contact_radius_mm: Option<f32>,
     /// Unit **inward** surface normal at the contact — the direction that goes *into* the material.
     /// `Vec3::ZERO` = unknown, and the tip then buries along its own axis (see [`SupportTip::normal`]).
     ///
@@ -158,6 +162,7 @@ impl SupportPoint {
             kind,
             strength: None,
             depth_mm: None,
+            contact_radius_mm: None,
             normal: Vec3::ZERO,
             internal: false,
         }
@@ -174,7 +179,7 @@ impl SupportPoint {
 
 /// A user-placed support contact, in the object's **local** frame (so it follows
 /// move/rotate/scale and re-applies on every regeneration).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManualSupport {
     pub pos: Vec3,
     /// `None` = inherit the global preset at build time.
@@ -184,6 +189,9 @@ pub struct ManualSupport {
     /// [`SupportPoint::depth_mm`]).
     #[serde(default)]
     pub depth_mm: Option<f32>,
+    /// A contact size of its own (see [`SupportPoint::contact_radius_mm`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_radius_mm: Option<f32>,
 }
 
 /// Manual edits layered over auto-generation, stored in the object's **local** frame and
@@ -749,6 +757,7 @@ impl SupportEdits {
         self.added.retain(|m| sane_point(m.pos));
         for m in &mut self.added {
             m.depth_mm = m.depth_mm.map(depth);
+            m.contact_radius_mm = m.contact_radius_mm.map(|r| fin(r, 0.01, 5.0, 0.15));
         }
         self.removed.retain(|p| sane_point(*p));
         self.overrides.retain(|(p, _)| sane_point(*p));

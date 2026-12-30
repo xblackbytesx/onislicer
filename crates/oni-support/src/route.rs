@@ -206,6 +206,9 @@ fn fit_to_pull(
             let (Some(load), None) = (loads[i], points[i].strength) else {
                 continue;
             };
+            if points[i].contact_radius_mm.is_some() {
+                continue;
+            }
             let good_for = load::safe_pull(radii_for(&points[i], cfg, 1.0).contact);
             let pull = (load / good_for).max(LEAST_PULL);
             // Below that a straight support stays as it is.
@@ -539,7 +542,7 @@ fn near_landing(
     clean_landing(solid, p.pos, cfg, slimmer).map(|l| (l, slimmer))
 }
 
-/// The radii for a point: its own strength class, else the config's global values with a contact
+/// The radii for a point: its own contact size if it has one, its strength class, else the config's global values with a contact
 /// that is good for `pull` times as much, up to that of a Heavy support.
 fn radii_for(p: &SupportPoint, cfg: &SupportConfig, pull: f32) -> Radii {
     let (pillar, contact, foot) = match p.strength {
@@ -550,6 +553,7 @@ fn radii_for(p: &SupportPoint, cfg: &SupportConfig, pull: f32) -> Radii {
             cfg.base_radius_mm,
         ),
     };
+    let contact = p.contact_radius_mm.unwrap_or(contact);
     let most = SupportStrength::Heavy.radii().1.max(contact);
     Radii {
         pillar: pillar.max(0.05),
@@ -1226,6 +1230,12 @@ mod tests {
         let much = tip(12.0, &cfg, None);
         assert_eq!(much.radius_mm, SupportStrength::Heavy.radii().1);
         assert!(much.overloaded);
+        // A size of its own stays what it is, on any load.
+        let plate = box_mesh(Vec3::new(0.0, 0.0, 8.0), Vec3::new(12.0, 12.0, 2.0));
+        let mut own = pt(6.0, 6.0, 8.0);
+        own.contact_radius_mm = Some(0.3);
+        let solid = FineSolid::build(&PositionedModel::new(plate));
+        assert_eq!(route(&solid, &[own], &cfg).tips[0].radius_mm, 0.3);
         // Sizes the user chose stay, but are looked at too.
         let light = tip(6.0, &cfg, Some(SupportStrength::Light));
         assert_eq!(light.radius_mm, SupportStrength::Light.radii().1);

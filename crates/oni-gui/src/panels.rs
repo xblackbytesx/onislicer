@@ -1188,15 +1188,16 @@ fn selected_support(app: &mut App, ui: &mut egui::Ui) {
         let name =
             |s: Option<SupportStrength>| s.map_or(default.clone(), |s| s.label().to_string());
         egui::ComboBox::from_id_salt("support-strength")
-            .selected_text(name(info.strength))
+            .selected_text(if info.own_size {
+                "Its own size".to_string()
+            } else {
+                name(info.strength)
+            })
             .show_ui(ui, |ui| {
                 let choices = std::iter::once(None).chain(SupportStrength::ALL.map(Some));
                 for choice in choices {
-                    if ui
-                        .selectable_label(info.strength == choice, name(choice))
-                        .clicked()
-                        && info.strength != choice
-                    {
+                    let is = info.strength == choice && !info.own_size;
+                    if ui.selectable_label(is, name(choice)).clicked() && !is {
                         tune.strength = Some(choice);
                     }
                 }
@@ -1784,6 +1785,39 @@ fn preset_prompt(
                 app.preset_deleting = None;
             }
         });
+    }
+}
+
+/// What came along from a Lychee scene and what did not. The status line is no place for it: the
+/// supports that are built next write over it.
+pub fn lychee_notice(app: &mut App, ctx: &egui::Context) {
+    let Some(notes) = app.lychee_notes.clone() else {
+        return;
+    };
+    let mut done = false;
+    let close = theme::dialog(
+        ctx,
+        &mut done,
+        theme::Dialog {
+            id: "lychee",
+            title: "Opened from Lychee",
+            width: 460.0,
+            body: theme::DialogBody::Scroll,
+        },
+        |_, ui| {
+            for note in &notes {
+                ui.label(note);
+                ui.add_space(4.0);
+            }
+        },
+        |done, ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                *done = theme::accent_button(ui, "OK").clicked();
+            });
+        },
+    );
+    if close || done {
+        app.lychee_notes = None;
     }
 }
 

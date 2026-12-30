@@ -252,6 +252,8 @@ pub struct SupportInfo {
     pub strength: Option<SupportStrength>,
     /// The tip depth set on this support; `None` follows its strength, then the settings.
     pub depth_mm: Option<f32>,
+    /// It came with a contact size of its own, from the slicer it was made in.
+    pub own_size: bool,
 }
 
 /// The built support whose contact is at world `at`, with what has been set on it.
@@ -276,6 +278,7 @@ pub fn support_info(o: &Object, at: Vec3) -> Option<SupportInfo> {
             manual,
             strength: edits.added[i].strength,
             depth_mm: edits.added[i].depth_mm,
+            own_size: edits.added[i].contact_radius_mm.is_some(),
         },
         None => SupportInfo {
             tip,
@@ -286,6 +289,7 @@ pub fn support_info(o: &Object, at: Vec3) -> Option<SupportInfo> {
                 .iter()
                 .find(|(p, _)| near(*p))
                 .map(|x| x.1),
+            own_size: false,
         },
     })
 }
@@ -347,8 +351,7 @@ pub fn support_click(o: &Object, point: Vec3) -> SupportClick {
     }
     edits.added.push(ManualSupport {
         pos: inv.transform_point3(point),
-        strength: None,
-        depth_mm: None,
+        ..Default::default()
     });
     SupportClick::Add(Command::SetSupportEdits(o.id(), edits))
 }
@@ -401,6 +404,9 @@ pub fn tune_support(o: &Object, at: Vec3, tune: Tune) -> Option<Command> {
     match info.manual {
         Some(i) => {
             edits.added[i].strength = strength;
+            if tune.strength.is_some() {
+                edits.added[i].contact_radius_mm = None;
+            }
             edits.added[i].depth_mm = depth;
         }
         None => {

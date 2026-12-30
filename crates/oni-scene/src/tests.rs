@@ -593,6 +593,7 @@ fn a_manual_edit_reuses_the_detection_session() {
             pos: Vec3::new(0.866, 0.0, -0.5) * 10.0,
             strength: None,
             depth_mm: None,
+            ..Default::default()
         }],
         ..SupportEdits::default()
     };
@@ -1847,6 +1848,7 @@ fn dressed(e: &mut Editor) -> ObjectId {
                 pos: Vec3::new(6.0, 3.0, 10.0),
                 strength: None,
                 depth_mm: None,
+                ..Default::default()
             }],
             ..SupportEdits::default()
         },

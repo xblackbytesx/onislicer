@@ -52,6 +52,17 @@ pub struct PreparedRecord {
     asset: Arc<MeshAsset>,
 }
 
+impl PreparedRecord {
+    /// Moved over its plate, for a scene whose plate has its origin elsewhere. Supports in place
+    /// are world positions, so this is for records that have none yet.
+    pub fn shifted(mut self, x: f32, y: f32) -> Self {
+        debug_assert!(self.record.supports.is_none());
+        self.record.placement.pos_mm[0] += x;
+        self.record.placement.pos_mm[1] += y;
+        self
+    }
+}
+
 impl ObjectRecord {
     /// Do the slow half of loading this record (see [`PreparedRecord`]). Seconds for a model of
     /// millions of triangles. Loading prepared records gives exactly what

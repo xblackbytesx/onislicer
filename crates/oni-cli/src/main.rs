@@ -170,6 +170,12 @@ fn run_slice(a: SliceArgs) -> Result<()> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
+    if ext == "lys" {
+        return Err(anyhow!(
+            "the command line can't read Lychee scenes; open it in the app and slice it there"
+        ));
+    }
+
     let models: Vec<PositionedModel> = if ext == "3mf" || ext == "oni" {
         let imported = oni_project::import_3mf_path(&a.input)
             .with_context(|| format!("importing 3MF `{}`", a.input.display()))?;

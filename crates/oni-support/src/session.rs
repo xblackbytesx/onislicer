@@ -165,6 +165,7 @@ impl SupportSession {
                 kind: SupportPointKind::Manual,
                 strength: a.strength,
                 depth_mm: a.depth_mm,
+                contact_radius_mm: a.contact_radius_mm,
                 // A hand-placed point carries no surface normal yet (the click knows it, but it
                 // would have to persist through `ManualSupport` in the object frame) — so these
                 // keep the axis-aligned bury. Same behavior as before this change, never worse.
@@ -328,6 +329,7 @@ mod tests {
                 pos: Vec3::new(1.7, 1.7, 5.0),
                 strength: Some(SupportStrength::Heavy),
                 depth_mm: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -368,6 +370,7 @@ mod tests {
                 pos: Vec3::new(10.0, 5.0, 12.0),
                 strength: None,
                 depth_mm: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -431,6 +434,7 @@ mod tests {
                 pos: spot,
                 strength: None,
                 depth_mm: None,
+                ..Default::default()
             }],
             removed: vec![spot],
             ..Default::default()
@@ -552,6 +556,7 @@ mod tests {
                 pos: built.unsupported[0].pos,
                 strength: None,
                 depth_mm: None,
+                ..Default::default()
             }],
             ..none.clone()
         };
@@ -620,6 +625,7 @@ mod tests {
                 pos: below.unsupported[0].pos,
                 strength: None,
                 depth_mm: None,
+                ..Default::default()
             }],
             ..none
         };
