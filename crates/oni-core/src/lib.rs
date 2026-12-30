@@ -20,7 +20,7 @@ pub mod inspect;
 pub mod report;
 
 // Re-export the bits shells need so they can depend on `oni-core` alone.
-pub use oni_slice::{CancelToken, PrintIsland, SliceSummary};
+pub use oni_slice::{Base, CancelToken, PrintIsland, SliceSummary};
 
 /// Everything a finished slice reports back.
 ///
@@ -152,7 +152,7 @@ pub fn slice_to_writer(
         writer,
         out,
         meta,
-        islands: IslandScanner::new(&params, IslandParams::default()),
+        islands: IslandScanner::new(&params, IslandParams::default()).with_bases(),
     };
     let mut summary = SliceDriver::run(&slicer, &params, &mut sink, cancel, progress)?;
     let (tri_scan_ns, raster_ns) = slicer.timings().snapshot();

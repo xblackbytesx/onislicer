@@ -721,6 +721,18 @@ longer discards hollowing and supports.
     tells checks apart by both objects; by the first alone, one pair would cancel another for good.
   - A warning, never a block: in the slice prompt when known by then, in Issues, and on the card
     after a slice.
+- **Weak hold on the plate** (`oni-slice/grip.rs`, `IssueKind::WeakBase`, 2026-12-30, user). Rides
+  along in `IslandScanner::with_bases`, supports and raft included, so it costs no extra slicing.
+  Per connected piece it takes the pull at the worst edge of its first layer, leaning counted in, as a
+  multiple of the pull on a layer. Over 20 (`WEAK`) warns, never blocks.
+  - No adhesion figure is published, so the limit sits between measurements, listed at `WEAK`. **No
+    print that came loose has been measured.** If one turns up, measure it before moving the limit.
+  - Layers under 25 mm² of a piece are not looked at (`MIN_LAYER_MM2`): a lone support with a small
+    part leaning off it came out as bad as a figure on its toes.
+  - Left out: swaying, thin necks higher up, suction, exposure of the first layers.
+  - glam's `DMat2::default()` is the identity, not zero. It made small bases look up to five times
+    better until a test with a known answer caught it.
+  - Fix adds a raft when there are supports; without them it only gives advice.
 - **Voids are drawn as their own shape, not a bounding box** (2026-07, user — "seeing a wireframed
   fluid mesh inside the model is the best way to convey something residing inside"). Both `ResinTrap`
   and `SuctionCup` carry a `VoxelBlob`: the component's cells cropped to their own extent with one

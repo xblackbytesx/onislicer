@@ -11,6 +11,9 @@
 - **Block areas**, under **Edit supports**, keeps automatic supports off the spots you click, such as
   a face or fine detail. Supports go right beside a small area. What can't be held from there is
   listed under **Issues**.
+- **Weak hold** is a new warning for a model that stands on very little for its size and may come
+  loose from the plate. **Fix** puts a raft under its supports. It is an estimate, and you can slice
+  anyway.
 - A project with copies stores their mesh once, so it stays small and opens faster. OniSlicer 0.3.1
   and older can't open such a project and say so. Projects without copies still open there.
 - A project that would be too large to open again is no longer saved. You are told instead.

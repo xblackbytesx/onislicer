@@ -22,6 +22,7 @@
 //! where a support tip belongs, rather than on every layer it spans.
 
 use crate::bitmap::LayerBitmap;
+use crate::grip::{Base, Grip, Strip};
 use crate::slicer::{SliceParams, SlicedLayer};
 use glam::Vec2;
 use oni_types::Mirror;
@@ -71,6 +72,9 @@ pub struct IslandScan {
     /// Ungrounded components below the area threshold — reported as a count so the number can be
     /// reconciled against tools like UVtools, which list every one.
     pub specks: u32,
+    /// What each piece of the print stands on, the hardest pulled first. Only from a scanner
+    /// [`with_bases`](IslandScanner::with_bases).
+    pub bases: Vec<Base>,
 }
 
 impl IslandScan {
@@ -127,6 +131,7 @@ pub struct IslandScanner {
     prev: Runs2d,
     started: bool,
     scan: IslandScan,
+    grip: Option<Grip>,
 }
 
 impl IslandScanner {
@@ -144,7 +149,14 @@ impl IslandScanner {
             prev: Runs2d::default(),
             started: false,
             scan: IslandScan::default(),
+            grip: None,
         }
+    }
+
+    /// Also follow how hard the print pulls on what it stands on.
+    pub fn with_bases(mut self) -> Self {
+        self.grip = Some(Grip::default());
+        self
     }
 
     /// Feed one sliced layer. Must be called in ascending layer order.
@@ -153,6 +165,9 @@ impl IslandScanner {
         let n = self.cur.runs.len();
         if n == 0 {
             // A blank layer grounds nothing; swap it in so the next layer sees an empty base.
+            if let Some(grip) = &mut self.grip {
+                grip.layer(layer.index, false, &[], &[]);
+            }
             std::mem::swap(&mut self.cur, &mut self.prev);
             self.started = true;
             return;
@@ -171,16 +186,40 @@ impl IslandScanner {
         // 2) Ground the runs that sit on lit material from the layer below (everything on layer 0
         //    rests on the plate).
         let mut grounded = vec![false; n];
-        if layer.index == 0 || !self.started {
+        let on_plate = layer.index == 0 || !self.started;
+        let mut touches: Vec<(u32, u32)> = Vec::new();
+        if on_plate {
             grounded.fill(true);
         } else {
             for y in 0..self.height as usize {
                 let (a0, a1) = self.cur.row(y);
                 let (b0, b1) = self.prev.row(y);
-                overlaps(&self.cur.runs[a0..a1], &self.prev.runs[b0..b1], |i, _| {
+                overlaps(&self.cur.runs[a0..a1], &self.prev.runs[b0..b1], |i, j| {
                     grounded[a0 + i] = true;
+                    if self.grip.is_some() {
+                        touches.push(((a0 + i) as u32, (b0 + j) as u32));
+                    }
                 });
             }
+        }
+
+        if let Some(mut grip) = self.grip.take() {
+            let runs = self.cur.runs.iter().enumerate();
+            let strips: Vec<Strip> = runs
+                .map(|(i, r)| {
+                    let a = self.pixel_to_world(r.x0 as f32, r.y as f32).as_dvec2();
+                    let b = self
+                        .pixel_to_world(r.x1 as f32, (r.y + 1) as f32)
+                        .as_dvec2();
+                    Strip {
+                        part: find(&mut uf, i as u32) as usize,
+                        lo: a.min(b),
+                        hi: a.max(b),
+                    }
+                })
+                .collect();
+            grip.layer(layer.index, on_plate, &strips, &touches);
+            self.grip = Some(grip);
         }
 
         // 3) Fold each component together and report the ungrounded ones.
@@ -224,7 +263,8 @@ impl IslandScanner {
         self.started = true;
     }
 
-    pub fn finish(self) -> IslandScan {
+    pub fn finish(mut self) -> IslandScan {
+        self.scan.bases = self.grip.map(Grip::finish).unwrap_or_default();
         self.scan
     }
 

@@ -336,6 +336,12 @@ pub enum IssueKind {
     Cup {
         area_mm2: f32,
     },
+    /// It stands on this little (mm²) for what `layer` pulls with (mm²), and may come loose.
+    WeakBase {
+        area_mm2: f32,
+        layer: u32,
+        layer_area_mm2: f32,
+    },
 }
 
 /// Something to know before slicing.
@@ -388,6 +394,15 @@ fn names(of: &[String]) -> String {
         [a, b, c] => format!("{a}, {b} and {c}"),
         [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
     }
+}
+
+/// That these models may come loose, as one line.
+pub fn weak_line(models: &[String]) -> String {
+    let stand = if models.len() == 1 { "stands" } else { "stand" };
+    format!(
+        "{} {stand} on very little and may come loose from the plate",
+        names(models)
+    )
 }
 
 /// Seconds between the layers shown while following. Slicing makes far more layers than anyone can
@@ -761,6 +776,21 @@ impl App {
                     bounds: None,
                 });
             }
+            let bases = report.iter().flat_map(|r| &r.bases);
+            for b in bases.filter(|b| b.is_weak()) {
+                // Its edge, a little above the grid of the plate.
+                let edge = |p: glam::Vec2| p.extend(0.05);
+                out.push(Issue {
+                    object: o.id(),
+                    kind: IssueKind::WeakBase {
+                        area_mm2: b.area_mm2,
+                        layer: b.layer,
+                        layer_area_mm2: b.layer_area_mm2,
+                    },
+                    pos: b.middle_mm.extend(0.0),
+                    bounds: Some((edge(b.min_mm).with_z(0.0), edge(b.max_mm))),
+                });
+            }
         }
         for (a, b, c) in self.editor.collisions(plate) {
             out.push(Issue {
@@ -833,6 +863,16 @@ impl App {
                 format!("{} and {} collide from layer {layer}", name(a), name(b))
             })
             .collect()
+    }
+
+    /// The models on a plate that stand on too little for what they hold up.
+    pub fn weakly_held_on(&self, plate: PlateId) -> Vec<String> {
+        let weak = |o: &&oni_scene::Object| {
+            let report = self.editor.islands(o.id());
+            report.is_some_and(|r| r.bases.iter().any(|b| b.is_weak()))
+        };
+        let on = self.editor.scene().on_plate(plate);
+        on.filter(weak).map(|o| o.name().to_string()).collect()
     }
 
     /// Suction cups on the current plate too small to be listed unasked.
@@ -1445,6 +1485,10 @@ impl App {
                 "{} that would print detached and fall into the vat.",
                 plural(n, "island", "islands")
             ));
+        }
+        let weak = self.weakly_held_on(plate);
+        if !weak.is_empty() {
+            out.push(format!("{}.", weak_line(&weak)));
         }
         let n = count(|k| matches!(k, IssueKind::Unreached));
         if n > 0 {
@@ -2195,6 +2239,8 @@ impl App {
                     // Islands hang underneath: look up at them a little.
                     goal.pitch = match issue.kind {
                         IssueKind::Island { .. } => -0.25,
+                        // Along the plate, under the model.
+                        IssueKind::WeakBase { .. } => 0.1,
                         _ => 0.45,
                     };
                     goal.distance = goal.distance.clamp(25.0, 70.0);
@@ -2358,7 +2404,29 @@ impl App {
                     return;
                 };
                 use crate::tools::SupportClick;
+                // A raft joins the feet of all supports, which is the most grip there is.
+                if let IssueKind::WeakBase { .. } = issue.kind {
+                    let mut cfg = *o.support_cfg();
+                    if !o.supports_on() {
+                        return self.say(
+                            "Turn it onto a larger flat side, or give it supports with a raft.",
+                        );
+                    }
+                    if cfg.raft.is_some() {
+                        return self.say("Give it more supports, or a wider raft.");
+                    }
+                    cfg.raft = Some(oni_geo::support::Raft::default());
+                    let id = issue.object;
+                    self.editor.select(Some(id));
+                    self.editor.begin();
+                    self.apply(Command::SetSupportConfig(id, cfg));
+                    self.apply(Command::GenerateSupports(id));
+                    self.editor.commit();
+                    self.focused_issue = None;
+                    return self.say("Adding a raft under the supports.");
+                }
                 let (cmd, done, failed) = match issue.kind {
+                    IssueKind::WeakBase { .. } => return,
                     IssueKind::Island { .. } | IssueKind::Unreached => (
                         // The finding is a point in or near the model: the support goes on the
                         // surface nearest to it.
@@ -4001,6 +4069,61 @@ mod tests {
         assert!((app.clip_mm.unwrap() - 201.0 * 0.05).abs() < 1e-3);
         app.run(Act::FixIssue(app.focused_issue.unwrap()), 0.0);
         assert_eq!(app.status, "Move one of the two away.");
+    }
+
+    /// A ball touches the plate in one spot. It is said before a slice, supports with too little under
+    /// them get a raft from Fix, and that is enough.
+    #[test]
+    fn a_model_that_stands_on_too_little_is_named_and_gets_a_raft() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::SetLayerHeight(50), 0.0);
+        app.add_mesh("Ball", Primitive::Sphere.build(20.0));
+        let id = app.editor.selection().unwrap();
+        settle(&mut app);
+        let plate = app.editor.plate();
+        let weak = |app: &App| {
+            let issues = app.issues();
+            let of = |i: &Issue| matches!(i.kind, IssueKind::WeakBase { .. });
+            issues.iter().position(of)
+        };
+        let said = "Ball stands on very little and may come loose from the plate.";
+        assert!(app.warnings_on(plate).iter().any(|w| w == said));
+        assert!(app.concerns_on(plate).iter().all(|c| !c.blocks));
+        app.run(Act::FixIssue(weak(&app).unwrap()), 0.0);
+        assert!(app.status.starts_with("Turn it"), "{}", app.status);
+
+        // Held by one support, in the middle.
+        let o = app.editor.scene().get(id).unwrap();
+        let low = o.pivot() - Vec3::Z * 10.0;
+        app.run(Act::PrepareTool(crate::tools::PrepareTool::Edit), 0.0);
+        let click = Act::ToolClick {
+            object: id,
+            point: low,
+            normal: Vec3::NEG_Z,
+        };
+        app.run(click, 0.0);
+        settle(&mut app);
+        app.run(Act::FixIssue(weak(&app).unwrap()), 0.0);
+        settle(&mut app);
+        let o = app.editor.scene().get(id).unwrap();
+        assert!(o.support_cfg().raft.is_some() && o.supports().is_some());
+        assert_eq!(o.supports().unwrap().structure.tips.len(), 1);
+        app.run(Act::Undo, 0.0);
+        assert!(app
+            .editor
+            .scene()
+            .get(id)
+            .unwrap()
+            .support_cfg()
+            .raft
+            .is_none());
+
+        app.run(Act::Generate(id), 0.0);
+        settle(&mut app);
+        assert_eq!(weak(&app), None, "a full set of supports is enough");
+        assert!(app.warnings_on(plate).iter().all(|w| w != said));
     }
 
     /// A tube on the plate is a suction cup, and Fix vents it where it starts. One that pulls too

@@ -34,8 +34,8 @@ understands. No account, no subscription, no cloud.
 - **Auto-orient**, which can keep a side you mark free of supports, or click the face
   that goes on the plate.
 - **Copies and mirror images** of a model, with its supports and drain holes.
-- **Problem checks** for islands, resin traps, suction cups and colliding models. Each one is
-  listed and shown on the model, and most can be fixed from the list.
+- **Problem checks** for islands, resin traps, suction cups, colliding models and a weak hold on
+  the plate. Each one is listed and shown on the model, and most can be fixed from the list.
 - **Mesh repair** for holes, flipped faces and loose debris.
 - **Layer view and print simulator**, sliced by the same code as the export. The layer view
   follows along while you slice.

@@ -92,7 +92,7 @@ pub fn inspect_goo(bytes: &[u8], opts: &InspectOptions) -> Result<InspectReport,
     };
     let mut scanner = opts
         .islands
-        .then(|| IslandScanner::new(&params, IslandParams::default()));
+        .then(|| IslandScanner::new(&params, IslandParams::default()).with_bases());
 
     let mut layers = Vec::with_capacity(file.layers.len());
     let mut volume = 0.0f64;

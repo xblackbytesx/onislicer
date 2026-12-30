@@ -263,6 +263,9 @@ fn run_slice(a: SliceArgs) -> Result<()> {
             );
         }
     }
+    for b in islands.bases.iter().filter(|b| b.is_weak()) {
+        eprintln!("warning: may come loose from the plate: {}", base_line(b));
+    }
     if format == FormatId::Goo {
         eprintln!(
             "note: .goo is a spec-faithful encoder but not yet hardware-validated — open it in UVtools before printing."
@@ -509,6 +512,10 @@ fn print_report(name: &str, r: &oni_core::inspect::InspectReport, all_layers: bo
         }
         None => println!("  Islands      not scanned"),
     }
+    let bases = r.islands.iter().flat_map(|s| &s.bases);
+    for b in bases.filter(|b| b.is_weak()).take(5) {
+        println!("  Weak hold    {}", base_line(b));
+    }
     if r.problems.is_empty() {
         println!(
             "  Integrity    all {} layers decode, checksums match, every layer fills the panel",
@@ -703,4 +710,11 @@ fn list_profiles() -> Result<()> {
         println!("  {:<34} {} + {}", pr.meta.id, pr.printer, pr.resin);
     }
     Ok(())
+}
+/// What stands on too little, in words.
+fn base_line(b: &oni_core::Base) -> String {
+    format!(
+        "{:.1} mm² on the plate at ({:.1}, {:.1}) mm, holding {:.0} mm² at layer {}",
+        b.area_mm2, b.middle_mm.x, b.middle_mm.y, b.layer_area_mm2, b.layer
+    )
 }

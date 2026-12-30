@@ -136,6 +136,14 @@ pub fn card(app: &mut App, ui: &mut egui::Ui, view: egui::Rect) {
                     trap_line(app, ui, p, *t, many, &mut acts);
                     if *t != Traps::Changed {
                         collision_line(app, ui, p, &mut acts);
+                        let weak = app.weakly_held_on(p.plate);
+                        if !weak.is_empty() {
+                            let text = crate::app::weak_line(&weak);
+                            ui.label(
+                                RichText::new(format!("{} {text}", icon::WARN)).color(theme::WARN),
+                            )
+                            .on_hover_text("See Issues for where");
+                        }
                     }
                 }
                 if traps.contains(&Traps::Changed) {

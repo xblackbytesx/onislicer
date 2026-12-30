@@ -2681,70 +2681,101 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     // One row per finding: what it is, where and how big, and what to do about it.
-    let row =
-        |app: &mut App, ui: &mut egui::Ui, i: usize, issue: &crate::app::Issue, name: String| {
-            let (color, detail, fix) = match issue.kind {
-                IssueKind::Unreached => (
-                    theme::WARN,
-                    format!("at {:.1} mm", issue.pos.z),
-                    "Add a support on the surface at this spot",
-                ),
-                IssueKind::Overloaded => (theme::WARN, format!("at {:.1} mm", issue.pos.z), ""),
-                IssueKind::Island { layer, area_mm2 } => (
-                    theme::DANGER,
-                    match (layer, area_mm2) {
-                        (Some(l), Some(a)) => format!("layer {} · {a:.2} mm²", l + 1),
-                        _ => format!("at {:.1} mm", issue.pos.z),
-                    },
-                    "Add a support on the surface at this spot",
-                ),
-                IssueKind::Trap { volume_mm3 } => (
-                    theme::DANGER,
-                    format!("{:.1} ml", volume_mm3 / 1000.0),
-                    "Drill a drain hole into it by the shortest way from outside, \
+    let row = |app: &mut App,
+               ui: &mut egui::Ui,
+               i: usize,
+               issue: &crate::app::Issue,
+               name: String| {
+        let (color, detail, fix) = match issue.kind {
+            IssueKind::Unreached => (
+                theme::WARN,
+                format!("at {:.1} mm", issue.pos.z),
+                "Add a support on the surface at this spot",
+            ),
+            IssueKind::Overloaded => (theme::WARN, format!("at {:.1} mm", issue.pos.z), ""),
+            IssueKind::Island { layer, area_mm2 } => (
+                theme::DANGER,
+                match (layer, area_mm2) {
+                    (Some(l), Some(a)) => format!("layer {} · {a:.2} mm²", l + 1),
+                    _ => format!("at {:.1} mm", issue.pos.z),
+                },
+                "Add a support on the surface at this spot",
+            ),
+            IssueKind::Trap { volume_mm3 } => (
+                theme::DANGER,
+                format!("{:.1} ml", volume_mm3 / 1000.0),
+                "Drill a drain hole into it by the shortest way from outside, \
                  with the diameter set under Drain holes",
-                ),
-                IssueKind::Collision { .. } => (
-                    theme::WARN,
-                    format!("layer {}", app.layer_at(app.editor.plate(), issue.pos.z)),
-                    "",
-                ),
-                IssueKind::Cup { area_mm2 } => (
-                    theme::WARN,
-                    format!("{area_mm2:.0} mm²"),
-                    "Sealed while it prints, so every peel pulls a vacuum in it. Drill a vent hole \
-                 on the plate side, with the diameter set under Drain holes",
-                ),
-            };
-            ui.horizontal(|ui| {
-                let on = app.focused_issue == Some(i);
-                if ui
-                    .selectable_label(on, RichText::new(name).color(color))
-                    .on_hover_text("Show in the view")
-                    .clicked()
-                {
-                    app.acts.push(Act::FocusIssue(i));
-                }
-                ui.label(RichText::new(detail).color(theme::MUTED).small());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !fix.is_empty() && ui.small_button("Fix").on_hover_text(fix).clicked() {
-                        app.acts.push(Act::FixIssue(i));
+            ),
+            IssueKind::Collision { .. } => (
+                theme::WARN,
+                format!("layer {}", app.layer_at(app.editor.plate(), issue.pos.z)),
+                "",
+            ),
+            IssueKind::WeakBase { area_mm2, .. } => (
+                theme::WARN,
+                format!("{area_mm2:.1} mm²"),
+                // Without supports there is nothing to put a raft under.
+                match app.editor.scene().get(issue.object) {
+                    Some(o) if o.supports_on() && o.support_cfg().raft.is_none() => {
+                        "Put a raft under its supports"
                     }
-                });
+                    _ => "",
+                },
+            ),
+            IssueKind::Cup { area_mm2 } => (
+                theme::WARN,
+                format!("{area_mm2:.0} mm²"),
+                "Sealed while it prints, so every peel pulls a vacuum in it. Drill a vent hole \
+                 on the plate side, with the diameter set under Drain holes",
+            ),
+        };
+        ui.horizontal(|ui| {
+            let on = app.focused_issue == Some(i);
+            if ui
+                .selectable_label(on, RichText::new(name).color(color))
+                .on_hover_text("Show in the view")
+                .clicked()
+            {
+                app.acts.push(Act::FocusIssue(i));
+            }
+            ui.label(RichText::new(detail).color(theme::MUTED).small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !fix.is_empty() && ui.small_button("Fix").on_hover_text(fix).clicked() {
+                    app.acts.push(Act::FixIssue(i));
+                }
             });
-            // Which two, on a line of its own: the names are the user's and can be long.
-            if let IssueKind::Collision { with } = issue.kind {
-                let name = |id| app.editor.scene().get(id).map_or("", |o| o.name());
-                let both = format!("{} and {}", name(issue.object), name(with));
-                ui.add(
-                    egui::Label::new(RichText::new(&both).color(theme::MUTED).small()).truncate(),
-                )
+        });
+        if let IssueKind::WeakBase {
+            layer,
+            layer_area_mm2,
+            ..
+        } = issue.kind
+        {
+            let why = format!(
+                "On the plate, for {layer_area_mm2:.0} mm² at layer {}",
+                layer + 1
+            );
+            ui.label(RichText::new(why).color(theme::MUTED).small())
+                    .on_hover_text(
+                        "Every layer is pulled off the film, and what stands on the plate has to \
+                         hold against that. This is little for a layer of that size, more so when \
+                         the layer is off to one side. Give it supports with a raft, or turn it onto \
+                         a larger flat side. It is an estimate: a well leveled, rough plate holds \
+                         more.",
+                    );
+        }
+        // Which two, on a line of its own: the names are the user's and can be long.
+        if let IssueKind::Collision { with } = issue.kind {
+            let name = |id| app.editor.scene().get(id).map_or("", |o| o.name());
+            let both = format!("{} and {}", name(issue.object), name(with));
+            ui.add(egui::Label::new(RichText::new(&both).color(theme::MUTED).small()).truncate())
                 .on_hover_text(format!(
                     "{both} share the same space here. Supports and rafts are left out, as far as \
                      they can be told from the model: a very thick one may still count."
                 ));
-            }
-        };
+        }
+    };
     egui::ScrollArea::vertical()
         .id_salt("issues")
         .auto_shrink([false, false])
@@ -2757,6 +2788,7 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     IssueKind::Trap { .. } => format!("{} Resin trap", icon::WARN),
                     IssueKind::Cup { .. } => format!("{} Suction cup", icon::WARN),
                     IssueKind::Collision { .. } => format!("{} Collision", icon::WARN),
+                    IssueKind::WeakBase { .. } => format!("{} Weak hold", icon::WARN),
                 };
                 row(app, ui, i, issue, name);
             }

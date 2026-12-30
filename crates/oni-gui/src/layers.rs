@@ -576,7 +576,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     painter.circle_stroke(at, 7.0, egui::Stroke::new(width, theme::WARN));
                 }
                 (
-                    IssueKind::Trap { .. } | IssueKind::Cup { .. } | IssueKind::Collision { .. },
+                    IssueKind::Trap { .. }
+                    | IssueKind::Cup { .. }
+                    | IssueKind::Collision { .. }
+                    | IssueKind::WeakBase { .. },
                     Some((lo, hi)),
                 ) if z >= lo.z && z <= hi.z => {
                     let color = match issue.kind {

@@ -15,8 +15,8 @@
 use glam::{Vec2, Vec3};
 use oni_geo::PositionedModel;
 use oni_slice::{
-    detect_preflight_unless, Body, Collision, IslandParams, IslandScanner, MultiSlicer, ResinTrap,
-    SliceParams, Slicer, SuctionCup, TrapParams,
+    detect_preflight_unless, Base, Body, Collision, IslandParams, IslandScanner, MultiSlicer,
+    ResinTrap, SliceParams, Slicer, SuctionCup, TrapParams,
 };
 use oni_types::{AntiAlias, Mirror, Resolution};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +79,8 @@ pub struct IslandReport {
     /// Detached specks too small to list one by one (the leading pixel of an overhang, which fuses
     /// to its neighbors). Counted so the total can be compared with other tools.
     pub specks: u32,
+    /// What each piece of the object stands on, the hardest pulled first. Empty from the coarse pass.
+    pub bases: Vec<Base>,
     /// Measured on the printer's pixel grid, as opposed to estimated from the coarse pass.
     pub print_resolution: bool,
 }
@@ -120,6 +122,7 @@ impl VoidReport {
                 })
                 .collect(),
             specks: 0,
+            bases: Vec::new(),
             print_resolution: false,
         }
     }
@@ -180,7 +183,7 @@ fn scan(
     if !layers.is_finite() || layers > MAX_LAYERS as f32 {
         return Err("the object's height is not usable".into());
     }
-    let mut scanner = IslandScanner::new(&params, IslandParams::default());
+    let mut scanner = IslandScanner::new(&params, IslandParams::default()).with_bases();
     for z in 0..layers as u32 {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(report);
@@ -190,6 +193,7 @@ fn scan(
     }
     let scan = scanner.finish();
     report.specks = scan.specks;
+    report.bases = scan.bases;
     report.islands = scan
         .islands
         .iter()
