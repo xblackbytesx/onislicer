@@ -26,6 +26,7 @@ understands. No account, no subscription, no cloud.
   the print pulls on them.
 - **Supports by hand**: click to add one, select one to change or remove it.
   Your edits survive when the rest is generated again.
+- **Blocked areas**: click the spots that automatic supports should stay away from.
 - **Rafts** in four styles (solid, grid, lip and web), with a sloped edge that
   a scraper can get under.
 - **Hollowing** with a wall thickness you choose, lattice infill, and drain

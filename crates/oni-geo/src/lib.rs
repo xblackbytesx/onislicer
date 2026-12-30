@@ -5,6 +5,7 @@
 //!
 //! Pure math + parsing, no I/O beyond an optional filesystem STL helper. `wasm32`-clean.
 
+pub mod blocked;
 pub mod bvh;
 pub mod extent;
 pub mod infill_cut;
@@ -17,6 +18,7 @@ pub mod slice_plane;
 pub mod stl;
 pub mod support;
 
+pub use blocked::{BlockedArea, BlockedAreas};
 pub use bvh::{ray_triangle, Bvh};
 pub use extent::{top_z, ExtentIndex};
 pub use glam::{Mat4, Quat, Vec2, Vec3};

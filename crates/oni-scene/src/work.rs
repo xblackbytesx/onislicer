@@ -16,7 +16,7 @@ use crate::object::{
 use crate::PlateId;
 use glam::Mat4;
 use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
-use oni_geo::{Mesh, PositionedModel};
+use oni_geo::{BlockedAreas, Mesh, PositionedModel};
 use oni_geo::{OrientQuality, OrientResult, RepairReport};
 use oni_slice::{Body, Collision};
 use oni_support::SupportSession;
@@ -102,6 +102,8 @@ pub struct SupportWork {
     cfg: SupportConfig,
     /// The side the user supports by hand, in world space.
     by_hand: Option<oni_geo::ProtectedSide>,
+    /// The areas supports keep off.
+    blocked: BlockedAreas,
     placement: Placement,
     lift_mm: f32,
     seen: SupportInputs,
@@ -142,7 +144,8 @@ impl Work {
     /// host may run it inline instead of on a thread: that is what keeps a click in the support
     /// editor feeling instant.
     pub fn is_quick(&self) -> bool {
-        matches!(self, Work::Supports(w) if w.session.is_some())
+        matches!(self, Work::Supports(w)
+            if w.session.as_ref().is_some_and(|s| *s.blocked() == w.blocked))
     }
 
     /// Do the computation. Pure: reads only what the work carries. Never panics: a panic inside
@@ -309,6 +312,12 @@ impl Work {
                         .map_err(|e| e.to_string()),
                 };
                 let built = session.map(|s| {
+                    // The slices do not depend on what is blocked, only the contacts do.
+                    let s = if *s.blocked() == w.blocked {
+                        s
+                    } else {
+                        Arc::new(s.blocking(&w.model, w.blocked))
+                    };
                     let structure = s.build_beside(&w.edits, &w.model.drain_holes, w.by_hand);
                     (s, structure)
                 });
@@ -567,6 +576,7 @@ impl Editor {
                         model,
                         cfg,
                         by_hand: o.side_by_hand(),
+                        blocked: BlockedAreas::new(o.blocked_areas.clone(), o.transform),
                         placement: o.placement,
                         lift_mm: o.lift_mm,
                         seen,

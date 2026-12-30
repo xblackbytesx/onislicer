@@ -213,12 +213,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         (rect.height() * ppp).round() as u32,
     );
     app.refresh_cap();
+    app.refresh_blocked_edges();
+    // The area a click would block, as a ring under the pointer.
+    app.block_at = pointer
+        .filter(|_| app.tool == Tool::Block && response.hovered() && app.sim.is_none())
+        .and_then(|p| under(app, p).0)
+        .filter(|h| app.editor.selection() == Some(h.object))
+        .map(|h| (h.point, h.normal));
     let mut draw = crate::draw::frame(app, aspect);
+    let from = draw.overlay_lines.len();
+    crate::draw::blocked(app, &mut draw.overlay_lines);
     if let Some((_, _, _, g)) = &gizmo {
+        g.lines(hot, &mut draw.overlay_lines);
+    }
+    if draw.overlay_lines.len() > from {
         // The handles are what you grab: draw each line three pixels wide, as the line itself
         // and a copy a pixel to either side along both screen axes.
-        let from = draw.overlay_lines.len();
-        g.lines(hot, &mut draw.overlay_lines);
         let (right, up) = app.cam.basis();
         let px = app.cam.mm_per_pixel(rect.height() * ppp);
         let thin: Vec<_> = draw.overlay_lines[from..].to_vec();

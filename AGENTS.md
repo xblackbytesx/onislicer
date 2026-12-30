@@ -345,6 +345,17 @@ longer discards hollowing and supports.
     print). `SupportConfig::skip_marked_side`, off by default, leaves that side to the user: automatic
     contacts there, islands included, are reported instead. A hand-placed support takes the spots
     within 0.6 × spacing off that list.
+  - **Blocked areas** (`oni-geo/src/blocked.rs`, `Command::SetBlockedAreas`, 2026-12-30): balls around
+    clicked spots, stored in the mesh's frame, so they follow every move, scale, copy and mirror. No
+    automatic contact and no foot on the model in one; contacts beside it are preferred, and what only
+    a blocked spot could hold is reported, islands included. Hand-placed supports go anywhere.
+    - Faces turned more than 120° away from the middle are not in it (the back of a thin wall), nor is
+      a cavity wall.
+    - They are not part of `SupportEdits`: clearing supports keeps them, they are about the model.
+    - Changing them reuses the slices of a session (`SupportSession::blocking`) and chooses the contacts
+      again; which spots can be reached is remembered (`place::Reached`). On 3 M triangles about 3 s
+      instead of 36 s. With none blocked the result is exactly what it was before.
+    - 0.3.1 and older ignore them in a project (the supports saved with it stay as they are).
   - **Sizes follow the pull** (`load.rs`, `route.rs` `fit_to_pull`, `SupportConfig::size_by_pull`, on by
     default, 2026-12-24). Each layer pulls with 0.044 N/mm² of cured area on the piece it belongs to; the
     supports that piece has at that height share it like a bolt group, so what hangs out past them loads

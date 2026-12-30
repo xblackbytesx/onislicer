@@ -22,6 +22,7 @@
 
 use glam::{Mat4, Vec3};
 use oni_geo::support::{SupportConfig, SupportEdits, SupportStructure};
+use oni_geo::BlockedArea;
 use oni_geo::{placement_transform, Mesh, Triangle};
 use oni_profiles::PrintSettings;
 use oni_types::FormatId;
@@ -90,6 +91,8 @@ pub struct ProjectObject {
     /// Manual support edits (local frame): user-placed points, removals, per-support strength
     /// overrides. Stored verbatim so they re-apply on every regeneration after load.
     pub support_edits: SupportEdits,
+    /// Where automatic supports may not touch the model (mesh frame).
+    pub blocked_areas: Vec<BlockedArea>,
     /// Locked against transforms (move/rotate/scale) so it can't be nudged by accident. Persisted so
     /// a locked object stays locked across save/load.
     pub locked: bool,
@@ -144,6 +147,7 @@ impl ProjectObject {
         });
         self.support_cfg = self.support_cfg.map(SupportConfig::clamped);
         self.support_edits = self.support_edits.sanitized();
+        self.blocked_areas = BlockedArea::sanitized(self.blocked_areas);
         self
     }
 }
@@ -188,6 +192,7 @@ pub fn scene_records(objects: Vec<ProjectObject>) -> Vec<oni_scene::ObjectRecord
                 .or(o.support.as_ref().map(|s| s.config))
                 .unwrap_or_default(),
             support_edits: o.support_edits,
+            blocked_areas: o.blocked_areas,
             supports: o.support.map(|s| StoredSupports {
                 cfg: s.config,
                 structure: s.structure,
@@ -233,6 +238,7 @@ pub fn project_objects(scene: &oni_scene::Scene) -> Vec<ProjectObject> {
             }),
             support_cfg: Some(r.support_cfg),
             support_edits: r.support_edits,
+            blocked_areas: r.blocked_areas,
             locked: r.locked,
             protected_side: r.protected_side,
         })
@@ -500,6 +506,8 @@ struct MetaObject {
     support_cfg: Option<SupportConfig>,
     #[serde(default)]
     support_edits: SupportEdits,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked_areas: Vec<BlockedArea>,
     #[serde(default)]
     locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +558,7 @@ impl Meta {
                     support: o.support.clone(),
                     support_cfg: o.support_cfg,
                     support_edits: o.support_edits.clone(),
+                    blocked_areas: o.blocked_areas.clone(),
                     locked: o.locked,
                     protected_side: o.protected_side,
                 })
@@ -778,6 +787,7 @@ pub fn load<R: Read + Seek>(reader: R) -> Result<Project, ProjectError> {
             support: m.support,
             support_cfg: m.support_cfg,
             support_edits: m.support_edits,
+            blocked_areas: m.blocked_areas,
             locked: m.locked,
             protected_side: m.protected_side,
         })
@@ -1300,6 +1310,11 @@ mod tests {
                     depth_overrides: vec![(Vec3::new(1.0, 1.0, 3.0), 0.1)],
                     manual_only: true,
                 },
+                blocked_areas: vec![BlockedArea {
+                    pos: Vec3::new(0.5, 0.5, 3.0),
+                    out: Vec3::NEG_Z,
+                    radius_mm: 2.5,
+                }],
                 locked: true,
                 protected_side: Some(oni_geo::ProtectedSide {
                     dir: Vec3::new(0.0, -1.0, 0.0),
@@ -1561,6 +1576,7 @@ mod tests {
         assert_eq!(loaded.objects.len(), 1);
         let o = &loaded.objects[0];
         assert_eq!(o.name, "part");
+        assert_eq!(o.blocked_areas, sample_project().objects[0].blocked_areas);
         let side = o.protected_side.expect("the protected side round-trips");
         assert_eq!(
             (side.dir, side.reach_deg),

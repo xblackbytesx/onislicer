@@ -35,6 +35,7 @@ use crate::load;
 use crate::tessellate::{bury_dir, FOOT_HEIGHT_MM};
 use glam::Vec3;
 use oni_geo::support::{Bridge, Pillar, SupportConfig, SupportPoint, SupportStrength, SupportTip};
+use oni_geo::BlockedAreas;
 
 /// Max lateral run per unit of drop for an angled tip (tan of the tilt from vertical; 1.0 = 45°).
 const TIP_MAX_RUN_PER_DROP: f32 = 1.0;
@@ -104,10 +105,18 @@ struct Column {
     shared: bool,
 }
 
-pub fn route(solid: &FineSolid, points: &[SupportPoint], cfg: &SupportConfig) -> Routed {
+/// Nothing stands on the model in a `blocked` area. Contacts there are the caller's to leave out.
+pub fn route(
+    solid: &FineSolid,
+    points: &[SupportPoint],
+    cfg: &SupportConfig,
+    blocked: &BlockedAreas,
+) -> Routed {
     // Each point's search stands alone, and the ones that end in an arm or nowhere are long.
-    let mut landings = for_each_index(points.len(), |i| landing_for(solid, &points[i], cfg, 1.0));
-    let (pulls, loads) = fit_to_pull(solid, points, cfg, &mut landings);
+    let mut landings = for_each_index(points.len(), |i| {
+        landing_for(solid, &points[i], cfg, 1.0, blocked)
+    });
+    let (pulls, loads) = fit_to_pull(solid, points, cfg, blocked, &mut landings);
     let mut placed: Vec<Option<SupportTip>> = points.iter().map(|_| None).collect();
     let mut columns: Vec<Column> = Vec::new();
     let is_arm = |i: &usize| landings[*i].is_some_and(|(l, _)| l.cone > 0.0);
@@ -174,6 +183,7 @@ fn fit_to_pull(
     solid: &FineSolid,
     points: &[SupportPoint],
     cfg: &SupportConfig,
+    blocked: &BlockedAreas,
     landings: &mut [Option<(Landing, Radii)>],
 ) -> (Vec<f32>, Vec<Option<f32>>) {
     let mut pulls = vec![1.0_f32; points.len()];
@@ -214,7 +224,7 @@ fn fit_to_pull(
             break;
         }
         let new = for_each_index(again.len(), |n| {
-            landing_for(solid, &points[again[n]], cfg, pulls[again[n]])
+            landing_for(solid, &points[again[n]], cfg, pulls[again[n]], blocked)
         });
         for (&i, l) in again.iter().zip(new) {
             // No room at that size: better held by the smaller one than not at all.
@@ -442,13 +452,34 @@ pub(crate) fn reachable(
     solid: &FineSolid,
     p: &SupportPoint,
     cfg: &SupportConfig,
+    blocked: &BlockedAreas,
     arms: bool,
 ) -> bool {
     if arms {
-        landing_for(solid, p, cfg, 1.0).is_some()
+        landing_for(solid, p, cfg, 1.0, blocked).is_some()
     } else {
-        near_landing(solid, p, &config_for(p, cfg), 1.0).is_some()
+        let near = |cfg: &SupportConfig| near_landing(solid, p, cfg, 1.0);
+        off_blocked(p, &config_for(p, cfg), blocked, near).is_some()
     }
+}
+
+/// What `find` comes up with, or, when that stands on the model in a blocked area, what it finds
+/// with only the plate to stand on. The floor of a cavity is never blocked.
+fn off_blocked(
+    p: &SupportPoint,
+    cfg: &SupportConfig,
+    blocked: &BlockedAreas,
+    find: impl Fn(&SupportConfig) -> Option<(Landing, Radii)>,
+) -> Option<(Landing, Radii)> {
+    let found = find(cfg)?;
+    let l = &found.0;
+    if l.on_plate || p.internal || !blocked.stood_on_at(Vec3::new(l.x, l.y, l.z)) {
+        return Some(found);
+    }
+    find(&SupportConfig {
+        allow_on_model: false,
+        ..*cfg
+    })
 }
 
 /// A support in a hollow has only the cavity floor to stand on, whatever the setting says.
@@ -465,18 +496,20 @@ fn landing_for(
     p: &SupportPoint,
     cfg: &SupportConfig,
     pull: f32,
+    blocked: &BlockedAreas,
 ) -> Option<(Landing, Radii)> {
-    let cfg = &config_for(p, cfg);
-    let radii = radii_for(p, cfg, pull);
-    near_landing(solid, p, cfg, pull)
-        .or_else(|| arm_landing(solid, p.pos, cfg, radii))
-        .or_else(|| {
-            let grazing = p
-                .kind
-                .is_mandatory()
-                .then(|| grazing_landing(solid, p.pos, cfg, radii));
-            grazing.flatten().map(|l| (l, radii))
-        })
+    off_blocked(p, &config_for(p, cfg), blocked, |cfg| {
+        let radii = radii_for(p, cfg, pull);
+        near_landing(solid, p, cfg, pull)
+            .or_else(|| arm_landing(solid, p.pos, cfg, radii))
+            .or_else(|| {
+                let grazing = p
+                    .kind
+                    .is_mandatory()
+                    .then(|| grazing_landing(solid, p.pos, cfg, radii));
+                grazing.flatten().map(|l| (l, radii))
+            })
+    })
 }
 
 /// A clean landing at or right beside the contact.
@@ -894,6 +927,10 @@ mod tests {
     use oni_geo::{Mesh, PositionedModel, Triangle};
 
     /// Axis-aligned box `[min, min+size]` (12 triangles, outward normals).
+    fn route(solid: &FineSolid, points: &[SupportPoint], cfg: &SupportConfig) -> Routed {
+        super::route(solid, points, cfg, &BlockedAreas::default())
+    }
+
     fn box_mesh(min: Vec3, size: Vec3) -> Mesh {
         let v = |dx: f32, dy: f32, dz: f32| Vec3::new(min.x + dx, min.y + dy, min.z + dz);
         let (sx, sy, sz) = (size.x, size.y, size.z);
@@ -1101,7 +1138,13 @@ mod tests {
     fn an_arm_reaches_past_the_model_to_the_plate() {
         let (solid, p) = over_a_table();
         let cfg = SupportConfig::default();
-        assert!(!reachable(&solid, &p, &cfg, false));
+        assert!(!reachable(
+            &solid,
+            &p,
+            &cfg,
+            &BlockedAreas::default(),
+            false
+        ));
         let routed = route(&solid, &[p], &cfg);
         assert!(routed.unsupported.is_empty());
         let (tip, pillar) = (&routed.tips[0], &routed.pillars[0]);

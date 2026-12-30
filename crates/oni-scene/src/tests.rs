@@ -2,7 +2,7 @@
 use crate::*;
 use glam::Vec3;
 use oni_geo::support::{ManualSupport, SupportConfig, SupportEdits};
-use oni_geo::Primitive;
+use oni_geo::{BlockedArea, Primitive};
 
 /// An editor with automatic checks off, for tests about edits and builds: `take_work` then
 /// returns exactly the hollowing and support work.
@@ -1017,6 +1017,71 @@ fn the_marked_side_is_skipped_only_when_asked() {
     assert_eq!(count(&e).0, tips);
 }
 
+/// Areas are about the model: they move, scale and copy with it, stay when supports are cleared,
+/// and marking one makes the supports that are there again, without slicing the model again.
+#[test]
+fn supports_keep_off_blocked_areas_wherever_the_model_goes() {
+    let mut e = builds_only();
+    let a = ball(&mut e);
+    let area = BlockedArea {
+        pos: e.scene().get(a).unwrap().asset().center - Vec3::Z * 10.0,
+        out: Vec3::NEG_Z,
+        radius_mm: 4.0,
+    };
+    let inside = |e: &Editor, id| {
+        let o = e.scene().get(id).unwrap();
+        let (t, tips) = (o.transform(), &o.supports().unwrap().structure.tips);
+        let near = |p: &Vec3| t.inverse().transform_point3(*p).distance(area.pos) < 4.0;
+        let n = tips.iter().filter(|t| near(&t.contact)).count();
+        (n, tips.len())
+    };
+    // With no supports wanted, it is only remembered.
+    e.apply(Command::SetBlockedAreas(a, vec![area])).unwrap();
+    assert!(e.is_settled());
+    assert!(e.undo());
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    assert!(inside(&e, a).0 > 0);
+
+    e.apply(Command::SetBlockedAreas(a, vec![area])).unwrap();
+    let work = e.take_work().pop().unwrap();
+    assert!(!work.is_quick(), "contacts are chosen again");
+    e.deliver(work.run());
+    let (n, all) = inside(&e, a);
+    assert!(n == 0 && all > 0, "{n} of {all}");
+    // Editing supports beside it stays instant.
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    let work = e.take_work().pop().unwrap();
+    assert!(work.is_quick());
+    e.deliver(work.run());
+
+    let larger = moved(&e, a, |p| {
+        p.scale_pct = [150.0; 3];
+        p.rot_deg = [20.0, 0.0, 0.0];
+        p.pos_mm[0] = 80.0;
+    });
+    e.apply(larger).unwrap();
+    e.run_to_completion();
+    assert_eq!(inside(&e, a).0, 0);
+    let copy = e.duplicate(a, 1, (218.0, 200.0)).unwrap()[0];
+    e.apply(Command::GenerateSupports(copy)).unwrap();
+    e.run_to_completion();
+    assert_eq!(inside(&e, copy).0, 0);
+
+    let records = e.scene().records();
+    let ids = builds_only().load(records.clone());
+    assert_eq!(ids.len(), 2);
+    assert_eq!(records[1].blocked_areas, [area]);
+
+    e.apply(Command::ClearSupports(a)).unwrap();
+    assert_eq!(e.scene().get(a).unwrap().blocked_areas(), [area]);
+    let bad = BlockedArea {
+        radius_mm: f32::NAN,
+        ..area
+    };
+    assert!(e.apply(Command::SetBlockedAreas(a, vec![bad])).is_err());
+}
+
 /// A print in other layers has other loose pieces, so detection is not reused for it.
 #[test]
 fn another_layer_height_looks_for_loose_pieces_again() {
@@ -1766,6 +1831,15 @@ fn dressed(e: &mut Editor) -> ObjectId {
         }),
     ))
     .unwrap();
+    e.apply(Command::SetBlockedAreas(
+        id,
+        vec![BlockedArea {
+            pos: Vec3::new(9.0, 2.0, 11.0),
+            out: Vec3::new(1.0, 2.0, 2.0) / 3.0,
+            radius_mm: 1.0,
+        }],
+    ))
+    .unwrap();
     e.apply(Command::SetSupportEdits(
         id,
         SupportEdits {
@@ -1828,6 +1902,12 @@ fn a_mirror_image_takes_everything_along() {
         let mut dir = before.protected_side().unwrap().dir;
         dir[i] = -dir[i];
         assert_eq!(after.protected_side().unwrap().dir, dir);
+        let (was, now) = (before.blocked_areas()[0], after.blocked_areas()[0]);
+        near(
+            flip(s.transform_point3(was.pos)),
+            t.transform_point3(now.pos),
+        );
+        assert_eq!(now.out[i], -was.out[i]);
         // The shell needs no carving, and is what carving would give.
         let shell = after.hollow_shell().expect("mirrored along");
         assert!(

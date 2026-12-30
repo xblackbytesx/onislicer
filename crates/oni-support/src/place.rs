@@ -23,9 +23,10 @@ use crate::flakes::Flake;
 use crate::route::{reachable, surface_below, MIN_GAP_MM};
 use glam::{Vec2, Vec3};
 use oni_geo::support::{SupportConfig, SupportPoint, SupportPointKind};
-use oni_geo::PositionedModel;
+use oni_geo::{BlockedAreas, PositionedModel};
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::Mutex;
 
 /// Anything starting at or below this Z rests on the plate.
 const PLATE_EPS_MM: f32 = 0.2;
@@ -69,12 +70,42 @@ impl Limits {
     }
 }
 
+/// Everything `reachable` looks at in a point no one has changed: where it is (as bits), whether it
+/// is mandatory and internal, and whether arms may be used.
+type Asked = ([u32; 3], [bool; 3]);
+
+/// Which contacts a support can reach, as far as it was asked: most of the work of choosing them.
+/// Good for as long as the slices and the settings are the same.
+#[derive(Default)]
+pub(crate) struct Reached(Mutex<HashMap<Asked, bool>>);
+
+impl Reached {
+    fn get(&self, p: &SupportPoint, arms: bool, find: impl FnOnce() -> bool) -> bool {
+        let key: Asked = (
+            p.pos.to_array().map(f32::to_bits),
+            [p.kind.is_mandatory(), p.internal, arms],
+        );
+        let known = |m: &Self| m.0.lock().ok().and_then(|m| m.get(&key).copied());
+        known(self).unwrap_or_else(|| {
+            let found = find();
+            if let Ok(mut m) = self.0.lock() {
+                m.insert(key, found);
+            }
+            found
+        })
+    }
+}
+
 /// The contacts `model` needs. In order from the plate up, and the same on every run and machine.
+/// One that belongs in a `blocked` area is right beside it where that holds the spot too, and in it
+/// where not: those are for the caller to report.
 pub(crate) fn contacts(
     model: &PositionedModel,
     solid: &FineSolid,
     flakes: &[Flake],
     cfg: &SupportConfig,
+    blocked: &BlockedAreas,
+    reached: &Reached,
 ) -> Vec<SupportPoint> {
     let (nx, ny, nz) = solid.dims();
     if nx == 0 || ny == 0 {
@@ -83,6 +114,8 @@ pub(crate) fn contacts(
     let mut walk = Walk {
         solid,
         cfg,
+        blocked,
+        reached,
         faces: Faces::new(model),
         limits: Limits::new(cfg, solid.layer_height()),
         nx,
@@ -127,6 +160,8 @@ impl PartialOrd for Reach {
 struct Walk<'a> {
     solid: &'a FineSolid,
     cfg: &'a SupportConfig,
+    blocked: &'a BlockedAreas,
+    reached: &'a Reached,
     faces: Faces,
     limits: Limits,
     nx: usize,
@@ -380,10 +415,22 @@ impl Walk<'_> {
         i
     }
 
-    /// The first of these a support can reach. A plain one anywhere here beats an arm.
+    /// The first of these a support can reach and may touch. A plain one anywhere here beats an
+    /// arm.
     fn pick(&self, tries: &[(usize, SupportPoint)]) -> Option<(usize, SupportPoint)> {
         [false, true].into_iter().find_map(|arms| {
-            let reach = |t: &&(usize, SupportPoint)| reachable(self.solid, &t.1, self.cfg, arms);
+            let reach = |t: &&(usize, SupportPoint)| {
+                let p = &t.1;
+                let find = || reachable(self.solid, p, self.cfg, self.blocked, arms);
+                // What is blocked only matters to one that may stand on the model.
+                let by_area = self.cfg.allow_on_model && !p.internal;
+                !self.blocked.touched_by(p)
+                    && if by_area {
+                        find()
+                    } else {
+                        self.reached.get(p, arms, find)
+                    }
+            };
             tries.iter().find(reach).copied()
         })
     }
@@ -688,7 +735,14 @@ mod tests {
     }
 
     fn found(model: &PositionedModel, cfg: &SupportConfig) -> Vec<SupportPoint> {
-        contacts(model, &FineSolid::build(model), &[], cfg)
+        contacts(
+            model,
+            &FineSolid::build(model),
+            &[],
+            cfg,
+            &BlockedAreas::default(),
+            &Reached::default(),
+        )
     }
 
     fn auto(model: &PositionedModel) -> Vec<SupportPoint> {

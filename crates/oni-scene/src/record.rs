@@ -30,6 +30,7 @@ pub struct ObjectRecord {
     pub drain_holes: Vec<DrainHoleLocal>,
     pub support_cfg: SupportConfig,
     pub support_edits: SupportEdits,
+    pub blocked_areas: Vec<oni_geo::BlockedArea>,
     /// Generated supports as saved, with the settings they were built with.
     pub supports: Option<StoredSupports>,
 }
@@ -92,6 +93,7 @@ impl ObjectRecord {
             drain_holes: Vec::new(),
             support_cfg: SupportConfig::default(),
             support_edits: SupportEdits::default(),
+            blocked_areas: Vec::new(),
             supports: None,
         }
     }
@@ -118,6 +120,7 @@ impl Object {
             drain_holes: self.drain_holes.clone(),
             support_cfg: self.support_cfg,
             support_edits: self.support_edits.clone(),
+            blocked_areas: self.blocked_areas.clone(),
             supports: self
                 .support
                 .as_ref()
@@ -229,6 +232,7 @@ impl Editor {
             o.drains_stamp = self.counters.tick();
             o.support_cfg = r.support_cfg.clamped();
             o.support_edits = r.support_edits.sanitized();
+            o.blocked_areas = oni_geo::BlockedArea::sanitized(r.blocked_areas);
             // Checked, put into range and realized by `prepare`.
             if let Some(StoredSupports { cfg, structure }) = r.supports {
                 // The stored primitives are world positions at the saved placement plus the

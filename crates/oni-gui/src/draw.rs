@@ -257,6 +257,22 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
                 view::DRAIN,
             );
         }
+        // Areas kept free of supports: the spot that removes each. Their edge is in `blocked`.
+        if selected && !simulating && app.tool == Tool::Block {
+            for (area, _) in app.blocked_edges() {
+                let center = o.transform().transform_point3(area.pos);
+                if center.z <= cut {
+                    f.draws.push(Draw {
+                        owner: 0,
+                        geometry: Geometry::Mesh(app.marker.clone()),
+                        transform: Mat4::from_translation(center)
+                            * Mat4::from_scale(Vec3::splat(0.8)),
+                        color: view::BLOCKED,
+                        shading: Shading::Marker,
+                    });
+                }
+            }
+        }
         // While editing supports, every tip is a clickable marker.
         if selected && app.tool == Tool::Supports && !simulating {
             let chosen = app.selected_support().map(|(_, info)| info.tip.contact);
@@ -379,6 +395,36 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         }
     }
     f
+}
+
+/// The edges of the areas kept free of supports on the selected object, and of the one a click
+/// would add. Seen through the model, like a drain hole.
+pub fn blocked(app: &App, out: &mut Vec<LineVertex>) {
+    let selected = app.editor.selection();
+    let object = selected.and_then(|id| app.editor.scene().get(id));
+    let Some(o) = object.filter(|_| app.sim.is_none()) else {
+        return;
+    };
+    let cut = app.clip_mm.unwrap_or(f32::MAX);
+    let t = o.transform();
+    for s in app.blocked_edges().iter().flat_map(|(_, edge)| edge) {
+        let [a, b] = s.map(|p| t.transform_point3(p));
+        if a.z.max(b.z) <= cut {
+            line(out, a, b, view::BLOCKED);
+        }
+    }
+    if let Some((center, normal)) = app.block_at {
+        let side = normal.any_orthonormal_vector() * app.block_diameter_mm * 0.5;
+        let up = normal.cross(side);
+        let n = 48;
+        let at = |k: usize| {
+            let a = k as f32 / n as f32 * std::f32::consts::TAU;
+            center + side * a.cos() + up * a.sin()
+        };
+        for i in 0..n {
+            line(out, at(i), at(i + 1), view::BLOCKED);
+        }
+    }
 }
 
 /// A [`Draw::owner`] for one of an object's parts: 0 the model, 1 its hollow shell, 2 its supports.

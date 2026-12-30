@@ -5,6 +5,7 @@
 
 use glam::{DQuat, DVec3, EulerRot, Vec3};
 use oni_geo::support::{ManualSupport, SupportEdits, SupportStrength, SupportTip};
+use oni_geo::BlockedArea;
 use oni_scene::{Command, DrainDepth, DrainHoleLocal, Object, Placement};
 
 /// A click within this distance (mm) of an existing hole or support acts on it instead of
@@ -162,6 +163,8 @@ pub enum Tool {
     Drain,
     /// Click the surface to add a support; click a support to select it.
     Supports,
+    /// Click the surface to keep supports off a round area; click the middle of one to remove it.
+    Block,
 }
 
 /// A click at world `point` on `o`'s surface (outward unit `normal`) with the drain tool.
@@ -188,6 +191,30 @@ pub fn drain_click(o: &Object, point: Vec3, normal: Vec3, diameter_mm: f32) -> C
             depth: DrainDepth::ThroughWall,
         },
     )
+}
+
+/// A click at world `point` on `o`'s surface (outward unit `normal`) with the blocking tool: a new
+/// area `diameter_mm` wide, or one less when it is on the middle of one that is there.
+pub fn block_click(o: &Object, point: Vec3, normal: Vec3, diameter_mm: f32) -> Command {
+    let t = o.transform();
+    let size = t.determinant().abs().cbrt().max(1e-6);
+    let mut areas = o.blocked_areas().to_vec();
+    // Only the middle: areas overlap to cover a shape that is not round.
+    let there = areas.iter().position(|a| {
+        let near = (0.25 * a.radius_mm * size).max(0.6 * NEAR_MM);
+        t.transform_point3(a.pos).distance(point) <= near
+    });
+    match there {
+        Some(i) => {
+            areas.remove(i);
+        }
+        None => areas.push(BlockedArea {
+            pos: t.inverse().transform_point3(point),
+            out: t.transpose().transform_vector3(normal).normalize_or_zero(),
+            radius_mm: 0.5 * diameter_mm / size,
+        }),
+    }
+    Command::SetBlockedAreas(o.id(), areas)
 }
 
 /// A hole from the open air into the void around world `target`: a drain for a resin trap, or,
@@ -441,6 +468,37 @@ mod tests {
         ))
         .unwrap();
         assert!(e.scene().get(id).unwrap().drain_holes().is_empty());
+    }
+
+    #[test]
+    fn the_blocking_tool_adds_overlapping_areas_and_removes_by_the_middle() {
+        let (mut e, id) = ball();
+        let mut p = e.scene().get(id).unwrap().placement();
+        p.scale_pct = [200.0; 3];
+        e.apply(Command::SetPlacement(id, p)).unwrap();
+        let bb = |e: &Editor| {
+            let o = e.scene().get(id).unwrap();
+            o.positioned().world_aabb().unwrap()
+        };
+        let at = |e: &Editor, x: f32| {
+            let n = Vec3::new(x, 0.0, -1.0).normalize();
+            (bb(e).center() + n * 20.0, n)
+        };
+        let mut click = |x: f32| {
+            let (p, n) = at(&e, x);
+            let cmd = block_click(e.scene().get(id).unwrap(), p, n, 6.0);
+            e.apply(cmd).unwrap();
+            e.scene().get(id).unwrap().blocked_areas().to_vec()
+        };
+        let one = click(0.0);
+        assert_eq!(one.len(), 1);
+        // Six millimeters as it prints, whatever the scale.
+        assert!((one[0].radius_mm - 1.5).abs() < 1e-3);
+        assert!(one[0].out.distance(Vec3::NEG_Z) < 1e-3);
+        assert_eq!(click(0.1).len(), 2, "2 mm on is still in the first");
+        let left = click(0.0);
+        assert_eq!(left.len(), 1);
+        assert_ne!(left[0], one[0]);
     }
 
     fn add(e: &mut Editor, id: ObjectId, p: Vec3) {

@@ -21,8 +21,9 @@ use oni_geo::support::{
     SupportConfig, SupportEdits, SupportError, SupportPoint, SupportPointKind, SupportStructure,
     SupportTip,
 };
-use oni_geo::{DrainHole, PositionedModel, ProtectedSide};
+use oni_geo::{BlockedAreas, DrainHole, PositionedModel, ProtectedSide};
 use oni_slice::CpuSlicer;
+use std::sync::Arc;
 
 /// How close to a generated point a removal or override marker must be to mean it: enough for a
 /// contact that shifted a little on regenerating, too little to reach another support.
@@ -33,8 +34,13 @@ const HELD_BY_HAND: f32 = 0.6;
 
 /// Cached detection state for one placed model + config; see the module docs.
 pub struct SupportSession {
-    solid: FineSolid,
+    solid: Arc<FineSolid>,
+    /// Pieces only loose at the print's own layer height.
+    loose: Arc<Vec<flakes::Flake>>,
+    reached: Arc<place::Reached>,
     cfg: SupportConfig,
+    /// Where no automatic support may touch the model.
+    blocked: BlockedAreas,
     /// The generated contact points, **before** drain-hole avoidance (which depends on
     /// the model's editable drain holes and therefore runs per `build`).
     auto_points: Vec<SupportPoint>,
@@ -62,12 +68,41 @@ impl SupportSession {
         let solid = FineSolid::from_slicer(model, &slicer);
         let loose = layer_um.map_or_else(Vec::new, |um| flakes::find(&slicer, &solid, um));
         drop(slicer);
-        let auto_points = place::contacts(model, &solid, &loose, cfg);
+        let blocked = BlockedAreas::default();
+        let reached = place::Reached::default();
+        let auto_points = place::contacts(model, &solid, &loose, cfg, &blocked, &reached);
         Ok(Self {
-            solid,
+            solid: Arc::new(solid),
+            loose: Arc::new(loose),
+            reached: Arc::new(reached),
             cfg: *cfg,
+            blocked,
             auto_points,
         })
+    }
+
+    /// The same session with these areas blocked instead: contacts are chosen again, on the slices
+    /// it already has. `model` is the one it was made for.
+    pub fn blocking(&self, model: &PositionedModel, blocked: BlockedAreas) -> Self {
+        Self {
+            auto_points: place::contacts(
+                model,
+                &self.solid,
+                &self.loose,
+                &self.cfg,
+                &blocked,
+                &self.reached,
+            ),
+            solid: self.solid.clone(),
+            loose: self.loose.clone(),
+            reached: self.reached.clone(),
+            cfg: self.cfg,
+            blocked,
+        }
+    }
+
+    pub fn blocked(&self) -> &BlockedAreas {
+        &self.blocked
     }
 
     /// The peak pull on each tip of a structure built here (N). `None` for one the pull does not go
@@ -109,7 +144,8 @@ impl SupportSession {
     }
 
     /// [`Self::build`], leaving `by_hand` (world frame) to the user: contacts chosen on that side
-    /// are reported instead of supported. Hand-placed ones stand anywhere.
+    /// are reported instead of supported, like those in a blocked area. Hand-placed ones touch the
+    /// model anywhere.
     pub fn build_beside(
         &self,
         edits: &SupportEdits,
@@ -156,22 +192,17 @@ impl SupportSession {
         }
 
         // After the edits, so one removed there by the user is not reported as missing.
-        let left: Vec<SupportPoint> = match by_hand.and_then(ProtectedSide::sanitized) {
-            Some(side) => {
-                let theirs = |p: &SupportPoint| {
-                    p.kind != SupportPointKind::Manual
-                        && !p.internal
-                        && p.normal.length_squared() > 0.5
-                        && side.includes(-p.normal)
-                };
-                let left = pts.iter().filter(|p| theirs(p)).copied().collect();
-                pts.retain(|p| !theirs(p));
-                left
-            }
-            None => Vec::new(),
+        let side = by_hand.and_then(ProtectedSide::sanitized);
+        let theirs = |p: &SupportPoint| {
+            let on_side = |s: ProtectedSide| {
+                !p.internal && p.normal.length_squared() > 0.5 && s.includes(-p.normal)
+            };
+            p.kind != SupportPointKind::Manual
+                && (side.is_some_and(on_side) || self.blocked.touched_by(p))
         };
+        let (left, pts): (Vec<_>, Vec<_>) = pts.into_iter().partition(theirs);
 
-        let mut routed = route::route(&self.solid, &pts, &self.cfg);
+        let mut routed = route::route(&self.solid, &pts, &self.cfg, &self.blocked);
         // Bracing is always-live: this seam is the one funnel for Generate, transform regen,
         // project load AND every manual-edit click, so braces re-knit with each change and are
         // never stale (deliberately no separate "create bracings" action).
@@ -483,6 +514,80 @@ mod tests {
         };
         let (ba, bb) = (bbox(&modern), bbox(&old));
         assert!((ba.min - bb.min).length() < 1e-4 && (ba.max - bb.max).length() < 1e-4);
+    }
+
+    fn blocked(pos: Vec3, out: Vec3, radius_mm: f32) -> BlockedAreas {
+        let area = oni_geo::BlockedArea {
+            pos,
+            out,
+            radius_mm,
+        };
+        BlockedAreas::new(vec![area], oni_geo::Mat4::IDENTITY)
+    }
+
+    /// Around a small area the supports stand right beside it; in the middle of a large one
+    /// nothing does, and that is reported until the user puts one there.
+    #[test]
+    fn supports_keep_out_of_a_blocked_area() {
+        let slab = box_mesh(Vec3::new(0.0, 0.0, 10.0), Vec3::new(20.0, 20.0, 2.0));
+        let model = PositionedModel::new(slab);
+        let open = SupportSession::new(&model, &SupportConfig::default()).unwrap();
+        let none = SupportEdits::default();
+        let all = open.build(&none, &[]);
+        let spot = all.tips[all.tips.len() / 2].contact;
+
+        let small = open.blocking(&model, blocked(spot, -Vec3::Z, 1.0));
+        let built = small.build(&none, &[]);
+        assert!(built.unsupported.is_empty(), "{:?}", built.unsupported);
+        assert!(built.tips.iter().all(|t| t.contact.distance(spot) >= 1.0));
+        assert!(built.tips.iter().any(|t| t.contact.distance(spot) < 2.5));
+
+        let large = open.blocking(&model, blocked(spot, -Vec3::Z, 5.0));
+        let built = large.build(&none, &[]);
+        assert!(built.tips.iter().all(|t| t.contact.distance(spot) >= 5.0));
+        assert!(!built.unsupported.is_empty());
+        assert!(built.unsupported.iter().all(|p| p.pos.distance(spot) < 5.0));
+        let by_hand = SupportEdits {
+            added: vec![ManualSupport {
+                pos: built.unsupported[0].pos,
+                strength: None,
+                depth_mm: None,
+            }],
+            ..none.clone()
+        };
+        let held = large.build(&by_hand, &[]);
+        assert_eq!(held.tips.len(), built.tips.len() + 1);
+        assert!(held.unsupported.len() < built.unsupported.len());
+
+        // On the top of the slab it changes nothing, and neither does taking it away again.
+        let above = blocked(Vec3::new(spot.x, spot.y, 12.0), Vec3::Z, 5.0);
+        for s in [
+            open.blocking(&model, above),
+            large.blocking(&model, BlockedAreas::default()),
+        ] {
+            assert_eq!(s.build(&none, &[]).tips, all.tips);
+        }
+    }
+
+    /// With supports allowed on the model, none stands in a blocked area either.
+    #[test]
+    fn no_support_stands_in_a_blocked_area() {
+        // A roof over a wide table: straight down is the table.
+        let mut mesh = box_mesh(Vec3::ZERO, Vec3::new(40.0, 40.0, 5.0));
+        mesh.triangles
+            .extend(box_mesh(Vec3::new(15.0, 15.0, 20.0), Vec3::new(8.0, 8.0, 2.0)).triangles);
+        let model = PositionedModel::new(mesh);
+        let cfg = SupportConfig {
+            allow_on_model: true,
+            ..SupportConfig::default()
+        };
+        let open = SupportSession::new(&model, &cfg).unwrap();
+        let none = SupportEdits::default();
+        let on_model = |s: &SupportStructure| s.pillars.iter().filter(|p| !p.on_plate).count();
+        assert!(on_model(&open.build(&none, &[])) > 0);
+        let table = blocked(Vec3::new(19.0, 19.0, 5.0), Vec3::Z, 12.0);
+        let built = open.blocking(&model, table).build(&none, &[]);
+        assert_eq!(on_model(&built), 0);
     }
 
     /// With a side left to the user nothing automatic touches it, what hangs there is reported,

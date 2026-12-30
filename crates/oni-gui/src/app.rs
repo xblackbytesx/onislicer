@@ -436,6 +436,12 @@ pub struct App {
     /// The Prepare tool that owns clicks on the model.
     pub tool: Tool,
     pub drain_diameter_mm: f32,
+    /// How wide the next area kept free of supports is.
+    pub block_diameter_mm: f32,
+    /// The spot and its normal under the pointer while blocking areas.
+    pub block_at: Option<(Vec3, Vec3)>,
+    /// The areas of the selected object with their edge on its mesh, while they are shown.
+    blocked_edges: Option<(Arc<oni_geo::Mesh>, Vec<BlockedEdge>)>,
     /// The user's support presets (app settings, kept between sessions).
     pub presets: crate::presets::SupportPresets,
     /// The preset each object's supports were last set from, this session. Lets the panel say
@@ -532,6 +538,9 @@ pub struct App {
     /// Set while an answered prompt carries its action out, so it is not asked again.
     discarding: bool,
 }
+
+/// An area kept free of supports, with its edge on the mesh as line segments.
+pub type BlockedEdge = (oni_geo::BlockedArea, Vec<[Vec3; 2]>);
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
@@ -660,6 +669,9 @@ impl App {
             tool: Tool::Select,
             support_sel: None,
             drain_diameter_mm: 3.0,
+            block_diameter_mm: 6.0,
+            block_at: None,
+            blocked_edges: None,
             presets: Default::default(),
             support_origin: Default::default(),
             preset_naming: None,
@@ -1133,6 +1145,43 @@ impl App {
         let mut layers = std::mem::take(&mut self.layers);
         self.cap = layers.cap(&self.editor, &params, clip);
         self.layers = layers;
+    }
+
+    /// The click tool that goes with the open panel, and none outside Prepare. Editing supports
+    /// has two; the one chosen stays.
+    fn sync_tool(&mut self) {
+        let own = self.prepare_tool.tool();
+        self.tool = match self.stage {
+            Stage::Prepare if own == Tool::Supports && self.tool == Tool::Block => Tool::Block,
+            Stage::Prepare => own,
+            _ => Tool::Select,
+        };
+    }
+
+    /// Find the edge of each blocked area on the selected model, for those not found yet. A new
+    /// one costs a walk over the mesh, so only while the support tools are open.
+    pub fn refresh_blocked_edges(&mut self) {
+        use crate::tools::PrepareTool as P;
+        let shown = self.stage == Stage::Prepare
+            && matches!(self.prepare_tool, P::Supports | P::Edit)
+            && self.sim.is_none();
+        let old = self.blocked_edges.take();
+        let Some(o) = self.selected().filter(|_| shown) else {
+            return;
+        };
+        let known = old.filter(|(m, _)| Arc::ptr_eq(m, o.mesh()));
+        let known = known.map(|(_, e)| e).unwrap_or_default();
+        let edge = |a: &oni_geo::BlockedArea| {
+            let found = known.iter().find(|(k, _)| k == a);
+            found.cloned().unwrap_or_else(|| (*a, a.outline(o.mesh())))
+        };
+        let edges = o.blocked_areas().iter().map(edge).collect();
+        self.blocked_edges = Some((o.mesh().clone(), edges));
+    }
+
+    /// The blocked areas to show on the selected object, with their edge in its own frame.
+    pub fn blocked_edges(&self) -> &[BlockedEdge] {
+        self.blocked_edges.as_ref().map_or(&[], |(_, e)| e)
     }
 
     /// Choosing a tool on the rail opens the panel if it was folded away.
@@ -2732,7 +2781,7 @@ impl App {
                 // (Esc) goes back to the panel beside it.
                 self.prepare_tool = match (tool, self.prepare_tool) {
                     (Tool::Drain, _) => P::Drain,
-                    (Tool::Supports, _) => P::Edit,
+                    (Tool::Supports | Tool::Block, _) => P::Edit,
                     (Tool::Select, P::Drain) => P::Hollow,
                     (Tool::Select, P::Edit) => P::Supports,
                     (Tool::Select, other) => other,
@@ -2753,6 +2802,9 @@ impl App {
                     Tool::Select => return,
                     Tool::Drain => {
                         crate::tools::drain_click(o, point, normal, self.drain_diameter_mm)
+                    }
+                    Tool::Block => {
+                        crate::tools::block_click(o, point, normal, self.block_diameter_mm)
                     }
                     Tool::Supports => match crate::tools::support_click(o, point) {
                         SupportClick::Select(at) => {
@@ -2851,7 +2903,7 @@ impl App {
                 if tool == Tool::Supports {
                     // While editing supports, Delete is about supports, never the model.
                     acts.push(Act::RemoveSupport);
-                } else if let Some(id) = selection {
+                } else if let Some(id) = selection.filter(|_| tool != Tool::Block) {
                     acts.push(Act::Cmd(Command::Remove(id)));
                 }
             }
@@ -3027,11 +3079,7 @@ impl App {
             self.side_pick = None;
         }
         // A click tool belongs to the Prepare stage; leaving the stage puts it down.
-        self.tool = if self.stage == Stage::Prepare {
-            self.prepare_tool.tool()
-        } else {
-            Tool::Select
-        };
+        self.sync_tool();
         crate::settings::window(self, &ctx);
         crate::library::window(self, &ctx);
         crate::panels::prefs_window(self, &ctx);
@@ -3886,6 +3934,40 @@ mod tests {
         let o = app.editor.scene().get(ball).unwrap();
         assert_eq!(o.support_edits().added.len(), 1);
         assert_eq!(o.supports().unwrap().structure.tips.len(), 1);
+    }
+
+    /// Blocking an area by clicks: shown with its edge, one undo step, and kept apart from
+    /// placing supports.
+    #[test]
+    fn areas_are_blocked_by_clicking_and_shown_on_the_model() {
+        let mut app = app();
+        app.add_mesh("Ball", oni_geo::Primitive::Sphere.build(20.0));
+        let id = app.editor.selection().unwrap();
+        app.stage = Stage::Prepare;
+        app.run(Act::PrepareTool(crate::tools::PrepareTool::Edit), 0.0);
+        assert_eq!(app.tool, Tool::Supports);
+        app.run(Act::SetTool(Tool::Block), 0.0);
+        app.sync_tool();
+        assert_eq!(app.tool, Tool::Block, "the next frame keeps it");
+        assert_eq!(app.prepare_tool, crate::tools::PrepareTool::Edit);
+        let click = Act::ToolClick {
+            object: id,
+            point: app.editor.scene().get(id).unwrap().pivot() + Vec3::X * 10.0,
+            normal: Vec3::X,
+        };
+        app.run(click, 0.0);
+        let areas = |app: &App| app.editor.scene().get(id).unwrap().blocked_areas().len();
+        assert_eq!(areas(&app), 1);
+        assert!(app.selected_support().is_none());
+        assert!(!app.editor.scene().get(id).unwrap().supports_on());
+        app.refresh_blocked_edges();
+        assert!(app.blocked_edges()[0].1.len() > 20);
+        app.run(Act::Undo, 0.0);
+        app.refresh_blocked_edges();
+        assert!(areas(&app) == 0 && app.blocked_edges().is_empty());
+        // Putting the tool down goes to the settings beside it.
+        app.run(Act::SetTool(Tool::Select), 0.0);
+        assert_eq!(app.prepare_tool, crate::tools::PrepareTool::Supports);
     }
 
     /// Two models in the same place: said before a slice, listed, and a click goes to where they

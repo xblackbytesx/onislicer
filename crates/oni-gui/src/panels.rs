@@ -912,6 +912,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
     let holes = o.drain_holes().len();
     let manual = o.support_edits().added.len();
     let suppressed = o.support_edits().removed.len();
+    let blocked = o.blocked_areas().len();
 
     use crate::tools::PrepareTool as P;
     let tool = app.prepare_tool;
@@ -1047,13 +1048,49 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     if tool == P::Edit {
-        ui.label(
-            RichText::new(
-                "Click the model to add a support. Click a support to select it; Del removes it.",
-            )
-            .color(theme::MUTED)
-            .small(),
-        );
+        let blocking = app.tool == Tool::Block;
+        let hints = [
+            "Place and change supports by hand".to_string(),
+            "Mark where automatic supports may not touch the model".to_string(),
+        ];
+        let labels = ["Supports", "Block areas"];
+        let now = Some(usize::from(blocking));
+        if let Some(i) = theme::segmented(ui, "edit-mode", &labels, &hints, now) {
+            app.acts
+                .push(Act::SetTool([Tool::Supports, Tool::Block][i]));
+        }
+        let what = if blocking {
+            "Click the model to keep automatic supports off that spot. Click the dot in the \
+             middle of an area to remove it."
+        } else {
+            "Click the model to add a support. Click a support to select it; Del removes it."
+        };
+        ui.label(RichText::new(what).color(theme::MUTED).small());
+        if blocking {
+            form(ui, "block", |ui| {
+                ui.label("Diameter").on_hover_text(
+                    "How wide the next area is. Let areas overlap to cover another shape.",
+                );
+                ui.add(
+                    egui::DragValue::new(&mut app.block_diameter_mm)
+                        .speed(0.1)
+                        .range(1.0..=60.0)
+                        .suffix(" mm"),
+                );
+                ui.end_row();
+            });
+        }
+    }
+    if matches!(tool, P::Supports | P::Edit) && blocked > 0 {
+        ui.horizontal(|ui| {
+            let areas = if blocked == 1 { "area" } else { "areas" };
+            ui.label(RichText::new(format!("{blocked} blocked {areas}")).weak())
+                .on_hover_text("No automatic support touches the model there");
+            if ui.small_button("Remove all").clicked() {
+                app.acts
+                    .push(Act::Cmd(Command::SetBlockedAreas(id, Vec::new())));
+            }
+        });
     }
     if c != cfg {
         push_edit(app, ui, Command::SetSupportConfig(id, c));
@@ -2731,8 +2768,8 @@ fn issues(app: &mut App, ui: &mut egui::Ui) {
                     ("point", "points"),
                     "left without a support",
                     "Overhangs the generator wanted to hold but found no clear way to, or that \
-                     are on the side you do yourself. They may sag; islands above are what will \
-                     detach.",
+                     are in an area you blocked or on the side you do yourself. They may sag; \
+                     islands above are what will detach.",
                 ),
                 (
                     IssueKind::Overloaded,

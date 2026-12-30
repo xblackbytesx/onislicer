@@ -57,6 +57,21 @@ You can give a selected support its own **Strength** and **Tip depth**, or remov
 `Del`. Your edits stay when you generate again, and **Restore removed** brings back the ones
 you took away.
 
+## Areas without supports
+
+> **From 0.4.0.**
+
+To keep automatic supports off a face or fine detail, open **Edit supports** and choose
+**Block areas**. Set a **Diameter** and click the model. Let areas overlap to cover another
+shape, and click the dot in the middle of an area to remove it.
+
+Supports go right beside a small area when that holds the spot too. In the middle of a large
+one some spots can stay without a support. They are listed under **Issues**, and you can still
+place a support there by hand.
+
+An area belongs to the surface you click, so the far side of a thin wall stays free to use. It
+moves, turns and scales with the model, and copies and mirror images get it too.
+
 ## Rafts
 
 | Type | What you get |

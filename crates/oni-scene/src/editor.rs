@@ -8,6 +8,7 @@ use crate::object::{
 };
 use crate::work::{CheckedPair, Ticket};
 use oni_geo::support::{SupportConfig, SupportEdits};
+use oni_geo::BlockedArea;
 use oni_geo::{Infill, Mesh};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -129,7 +130,11 @@ pub enum Command {
     GenerateSupports(ObjectId),
     /// Replace the manual support edits and regenerate. Turns supports on if they were off.
     SetSupportEdits(ObjectId, SupportEdits),
-    /// Remove supports, manual edits included, and seat the object back on the plate.
+    /// Keep automatic supports off these areas, instead of the ones set before. Supports that are
+    /// there are generated again.
+    SetBlockedAreas(ObjectId, Vec<BlockedArea>),
+    /// Remove supports, manual edits included, and seat the object back on the plate. Blocked
+    /// areas stay: they are about the model.
     ClearSupports(ObjectId),
     /// Add an empty build plate after the others. [`Editor::add_plate`] also makes it the
     /// current plate and returns it.
@@ -651,6 +656,19 @@ impl Editor {
                     want_supports(o, counters);
                     true
                 }
+            }
+            SetBlockedAreas(id, areas) => {
+                let count = areas.len();
+                let areas = BlockedArea::sanitized(areas);
+                if areas.len() < count {
+                    return Err(CommandError::Invalid("a blocked area is not well formed"));
+                }
+                let o = object(scene, id)?;
+                let changed = replace(&mut o.blocked_areas, areas);
+                if changed {
+                    refresh_supports(o, counters);
+                }
+                changed
             }
             ClearSupports(id) => {
                 let o = object(scene, id)?;

@@ -64,6 +64,9 @@ pub mod view {
     pub const DRAIN: [f32; 3] = [1.0, 0.60, 0.15];
     /// The arrow on the side auto-orient protects.
     pub const PROTECTED: [f32; 3] = [0.45, 0.95, 0.55];
+    /// The edge of an area kept free of supports: clean, like the side above.
+    /// Darker, to stand out on the pale selected model.
+    pub const BLOCKED: [f32; 3] = [0.05, 0.68, 0.32];
     pub const TIP: [f32; 3] = [0.30, 0.90, 0.85];
     pub const TIP_SELECTED: [f32; 3] = [1.0, 0.75, 0.25];
 }

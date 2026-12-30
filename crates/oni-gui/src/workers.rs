@@ -79,6 +79,13 @@ impl Workers {
             }
         }
         self.queue.retain(|w| !rechecked.contains(&about(w)));
+        // Supports are only asked for again when the ones still waiting are out of date.
+        let supports: Vec<About> = work
+            .iter()
+            .filter(|w| matches!(w, Work::Supports(_)))
+            .map(about)
+            .collect();
+        self.queue.retain(|w| !supports.contains(&about(w)));
         for w in work {
             if w.is_check() {
                 self.queue.push_back(w);

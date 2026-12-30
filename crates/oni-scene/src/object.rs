@@ -5,7 +5,8 @@ use crate::check::{IslandReport, PrintGrid, VoidReport};
 use glam::{Mat4, Vec3};
 use oni_geo::support::{ManualSupport, SupportConfig, SupportEdits, SupportStructure};
 use oni_geo::{
-    DefectEdges, DrainHole, Infill, Mesh, MeshHealth, PositionedModel, ProtectedSide, Triangle,
+    BlockedArea, DefectEdges, DrainHole, Infill, Mesh, MeshHealth, PositionedModel, ProtectedSide,
+    Triangle,
 };
 use oni_support::SupportSession;
 use std::sync::Arc;
@@ -342,6 +343,8 @@ pub struct Object {
 
     pub(crate) support_cfg: SupportConfig,
     pub(crate) support_edits: SupportEdits,
+    /// Where automatic supports may not touch the model.
+    pub(crate) blocked_areas: Vec<BlockedArea>,
     /// The user asked for supports on this object (Generate, or a manual support edit).
     pub(crate) supports_on: bool,
     /// Extra height the object floats at while supported, so pillars and a raft fit underneath.
@@ -398,6 +401,7 @@ impl Object {
             drains_stamp: Stamp::default(),
             support_cfg: SupportConfig::default(),
             support_edits: SupportEdits::default(),
+            blocked_areas: Vec::new(),
             supports_on: false,
             lift_mm: 0.0,
             support_wanted: None,
@@ -468,6 +472,10 @@ impl Object {
     }
     pub fn support_edits(&self) -> &SupportEdits {
         &self.support_edits
+    }
+    /// Where automatic supports may not touch the model, in the mesh's own frame.
+    pub fn blocked_areas(&self) -> &[BlockedArea] {
+        &self.blocked_areas
     }
     /// Whether supports are wanted on this object (they may still be generating).
     pub fn supports_on(&self) -> bool {
@@ -749,6 +757,10 @@ impl Object {
         self.drains_stamp = counters.tick();
         if let Some(side) = &mut self.protected_side {
             flip(&mut side.dir);
+        }
+        for a in &mut self.blocked_areas {
+            flip(&mut a.pos);
+            flip(&mut a.out);
         }
         let edits = &mut self.support_edits;
         edits.added.iter_mut().for_each(|m| flip(&mut m.pos));
