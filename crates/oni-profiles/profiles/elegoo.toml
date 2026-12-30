@@ -18,7 +18,10 @@
 #  * **Formats** (2026-12-29) are Elegoo's own list of what each machine reads (wiki.elegoo.com,
 #    "USB Drive Not Inserted"): the Mars 3, Mars 3 Pro, Saturn 2 and Jupiter read only CTB, the
 #    others read GOO. CHITUBOX's list agrees, and also covers the Saturn 3, which Elegoo leaves out.
-#    That these four want the encrypted container is what UVtools' printer profiles say.
+#    That these four want the encrypted container is what UVtools' printer profiles say. The Saturn S
+#    and Saturn 8K are not in Elegoo's list; theirs comes from UVtools too.
+#  * **Not here on purpose**: the Jupiter 2. It reads GOO, but Elegoo says only SatelLite works with
+#    it so far, and UVtools writes it a newer GOO version than ours (2026-12-30).
 #  * **`peel = "tilt"`** on the Saturn 4 Ultras: that machine tilts the vat instead of lifting the
 #    plate. The same reference file writes one layer height in the lift and retract distance and
 #    speed fields; those describe nothing, so the resin's lift settings are never executed. Other
@@ -49,6 +52,26 @@ pixel_size_um = [35.0, 35.0]
 mirror = "none"
 file_mirror = "y"
 default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "elegoo/mars-4", schema_version = 1, name = "Elegoo Mars 4", short_name = "mars4", source = "bundled", license = "CC0-1.0" }
+# 7" 9K mono, as in the Mars 4 Ultra.
+build_volume_mm = [153.36, 77.76, 175.0]
+resolution = { x = 8520, y = 4320 }
+pixel_size_um = [18.0, 18.0]
+mirror = "none"
+file_mirror = "y"
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/mars-4-dlp", schema_version = 1, name = "Elegoo Mars 4 DLP", short_name = "mars4dlp", source = "bundled", license = "CC0-1.0" }
+# A projector. Elegoo's 132.8 x 74.7 is 51.875 µm both ways; UVtools rounds it to 52.
+build_volume_mm = [132.8, 74.7, 150.0]
+resolution = { x = 2560, y = 1440 }
+pixel_size_um = [51.875, 51.875]
+mirror = "none"
+file_mirror = "y"
+default_format = "goo"
 
 [[printers]]
 meta = { id = "elegoo/mars-4-ultra", schema_version = 1, name = "Elegoo Mars 4 Ultra", short_name = "mars4ultra", source = "bundled", license = "CC0-1.0" }
@@ -88,6 +111,26 @@ pixel_size_um = [18.0, 18.0]
 mirror = "none"
 file_mirror = "y"
 default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/saturn-s", schema_version = 1, name = "Elegoo Saturn S", short_name = "saturns", source = "bundled", license = "CC0-1.0" }
+# 9.1" 4K mono.
+build_volume_mm = [196.704, 122.88, 210.0]
+resolution = { x = 4098, y = 2560 }
+pixel_size_um = [48.0, 48.0]
+mirror = "none"
+file_mirror = "y"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "elegoo/saturn-8k", schema_version = 1, name = "Elegoo Saturn 8K", short_name = "saturn8k", source = "bundled", license = "CC0-1.0" }
+# 10" 8K mono, the Saturn 2 with less height.
+build_volume_mm = [218.88, 123.12, 210.0]
+resolution = { x = 7680, y = 4320 }
+pixel_size_um = [28.5, 28.5]
+mirror = "none"
+file_mirror = "y"
+default_format = "ctb_encrypted"
 
 [[printers]]
 meta = { id = "elegoo/saturn-2", schema_version = 1, name = "Elegoo Saturn 2", short_name = "saturn2", source = "bundled", license = "CC0-1.0" }
@@ -156,6 +199,16 @@ file_mirror = "y"
 peel = "tilt"
 peel_cycle_s = 2.72
 supports_anti_aliasing = false
+default_format = "goo"
+
+[[printers]]
+meta = { id = "elegoo/jupiter-se", schema_version = 1, name = "Elegoo Jupiter SE", short_name = "jupiterse", source = "bundled", license = "CC0-1.0" }
+# 12.8" 6K mono. Reads GOO, unlike the first Jupiter with the same screen.
+build_volume_mm = [277.848, 156.264, 300.0]
+resolution = { x = 5448, y = 3064 }
+pixel_size_um = [51.0, 51.0]
+mirror = "none"
+file_mirror = "y"
 default_format = "goo"
 
 [[printers]]

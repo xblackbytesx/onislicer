@@ -1535,13 +1535,20 @@ mod tests {
         assert!(!out.contains("short_name"), "None must not serialize");
     }
 
-    /// A printer does not even list a file it cannot read. Elegoo's own table: these four take only
-    /// CTB, every other Elegoo we bundle takes GOO.
+    /// A printer does not even list a file it cannot read. Elegoo's own table: the Mars 3s, Saturn 2 and
+    /// Jupiter take only CTB, and the others in it take GOO. The Saturn S and 8K are older than GOO.
     #[test]
     fn every_elegoo_gets_a_format_it_reads() {
         use oni_types::FormatId;
-        let ctb_only =
-            ["mars-3", "mars-3-pro", "saturn-2", "jupiter"].map(|m| format!("elegoo/{m}"));
+        let ctb_only = [
+            "mars-3",
+            "mars-3-pro",
+            "saturn-s",
+            "saturn-8k",
+            "saturn-2",
+            "jupiter",
+        ]
+        .map(|m| format!("elegoo/{m}"));
         let reg = ProfileRegistry::with_bundled();
         let elegoo = reg
             .printers()
@@ -1585,6 +1592,12 @@ mod tests {
                 p.build_volume_mm
             );
             assert!(p.build_volume_mm[2] > 0.0, "{id}: zero Z build height");
+        }
+        // Two printers under one name could not be told apart in the list or in file names.
+        let mut names = std::collections::HashSet::new();
+        for p in reg.printers() {
+            assert!(names.insert(p.meta.name.clone()), "{}", p.meta.name);
+            assert!(names.insert(p.meta.short_name()), "{}", p.meta.id);
         }
     }
 

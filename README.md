@@ -101,15 +101,16 @@ OniSlicer opens **STL** and **3MF** files and saves projects as `.oni`.
 |---|---|---|
 | `.goo` | Newer Elegoo printers | Compared layer by layer with LycheeSlicer's output for the Saturn 4 Ultra |
 | `.ctb` | Older ChiTu based printers | Written and tested in code, not yet confirmed on a printer |
-| `.ctb` (encrypted) | Newer ChiTu based printers, such as the Elegoo Mars 3, Saturn 2 and Jupiter | Same |
+| `.ctb` (encrypted) | Newer ChiTu based printers, such as the Elegoo Mars 3 and Saturn 2, Phrozen and EPAX | Same |
 | NanoDLP | NanoDLP machines | Same |
 | `.svg` | Looking at layers | For checking, not for printing |
 
 Printers that come with the app:
 
-- **Elegoo**: Mars 3, 3 Pro, 4 Ultra, 4 Max, 5 and 5 Ultra. Saturn 2, 3 12K,
-  3 Ultra, 4 12K, 4 Ultra 12K and 4 Ultra 16K. Jupiter.
-- **Phrozen**: Sonic Mini 8K, Mighty 8K and Mega 8K.
+- **Elegoo**: Mars 3, 3 Pro, 4, 4 DLP, 4 Ultra, 4 Max, 5 and 5 Ultra. Saturn S, 8K,
+  2, 3 12K, 3 Ultra, 4 12K, 4 Ultra 12K and 4 Ultra 16K. Jupiter and Jupiter SE.
+- **Phrozen**: Sonic Mini 8K, Mighty 8K, Mighty Revo 14K and Mega 8K.
+- **EPAX**: X1-4KS, X10-5K, E10-5K, E10-8K, DX10 Pro 5K and 8K, and X133-6K.
 
 You can add your own in the library. Resin settings are included for bottles
 from Elegoo, Anycubic, SUNLU and Siraya Tech. Many of them are estimates, and

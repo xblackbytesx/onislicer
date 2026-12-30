@@ -1,0 +1,70 @@
+# Bundled EPAX printer profiles for OniSlicer.
+#
+# ACCURACY NOTES (2026-12-30):
+#  * Sizes and heights are the ones UVtools and CHITUBOX agree on. The DX1 Pro is left out because its
+#    height differs between them (155 and 120 mm).
+#  * `default_format = "ctb_encrypted"` and the mirror follow UVtools, like `phrozen.toml`. Not confirmed
+#    on a printer. Older EPAX machines want the plain CTB and are not included yet.
+
+[[printers]]
+meta = { id = "epax/x1-4ks", schema_version = 1, name = "EPAX X1-4KS", short_name = "epaxx14ks", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [143.43, 89.6, 155.0]
+resolution = { x = 4098, y = 2560 }
+pixel_size_um = [35.0, 35.0]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "epax/x10-5k", schema_version = 1, name = "EPAX X10-5K", short_name = "epaxx105k", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [221.4, 129.6, 250.0]
+resolution = { x = 4920, y = 2880 }
+pixel_size_um = [45.0, 45.0]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "epax/e10-5k", schema_version = 1, name = "EPAX E10-5K", short_name = "epaxe105k", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [221.4, 129.6, 250.0]
+resolution = { x = 4920, y = 2880 }
+pixel_size_um = [45.0, 45.0]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "epax/e10-8k", schema_version = 1, name = "EPAX E10-8K", short_name = "epaxe108k", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [218.88, 123.12, 250.0]
+resolution = { x = 7680, y = 4320 }
+pixel_size_um = [28.5, 28.5]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "epax/dx10-pro-5k", schema_version = 1, name = "EPAX DX10 Pro 5K", short_name = "epaxdx10pro5k", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [221.4, 129.6, 120.0]
+resolution = { x = 4920, y = 2880 }
+pixel_size_um = [45.0, 45.0]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "epax/dx10-pro-8k", schema_version = 1, name = "EPAX DX10 Pro 8K", short_name = "epaxdx10pro8k", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [218.88, 123.12, 120.0]
+resolution = { x = 7680, y = 4320 }
+pixel_size_um = [28.5, 28.5]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "epax/x133-6k", schema_version = 1, name = "EPAX X133-6K", short_name = "epaxx1336k", source = "bundled", license = "CC0-1.0" }
+build_volume_mm = [288.0, 162.0, 400.0]
+resolution = { x = 5760, y = 3240 }
+pixel_size_um = [50.0, 50.0]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"

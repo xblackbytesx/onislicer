@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- 13 more printers: the Elegoo Mars 4, Mars 4 DLP, Saturn S, Saturn 8K and Jupiter SE, the Phrozen
+  Sonic Mighty Revo 14K, and the EPAX X1-4KS, X10-5K, E10-5K, E10-8K, DX10 Pro 5K, DX10 Pro 8K and
+  X133-6K. Their sizes and formats come from the makers and from other slicers. We have not been able
+  to try them, so start with a small print that has raised text on it, and please
+  [tell us](https://github.com/xblackbytesx/onislicer/issues) how it went.
+- On the command line, `oni slice` with a `.ctb` file name now writes the kind of `.ctb` the printer
+  reads. Before, it always wrote the plain one, which the Mars 3 and other newer printers can't open.
+
 ## 0.4.0
 
 You can now copy and mirror a model with everything on it, choose where automatic supports stay away,

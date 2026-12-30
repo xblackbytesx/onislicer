@@ -12,6 +12,12 @@
 #    whose pixels are proven by a print (see `elegoo.toml`), and declares it in the header. Not
 #    confirmed on a printer: check the first print, and set the mirror in the printer editor if it
 #    comes out as its mirror image.
+#    **The Mega 8K is in doubt**: Phrozen's own table ("Printer sizes and resolutions") says LCD_mirror
+#    for the Mini, the Mightys and the Mega 8K S, but Normal for the Mega 8K. UVtools mirrors it like
+#    the others. Ask for a print before changing it (2026-12-30).
+#  * **Not here on purpose** (2026-12-30): the Mighty 12K, whose sizes in Phrozen's table do not make
+#    24 µm pixels; the Mega 8K S, because nothing says which CTB it reads; the 4K machines, which
+#    need the plain CTB that has not been checked in another program yet.
 
 [[printers]]
 meta = { id = "phrozen/sonic-mini-8k", schema_version = 1, name = "Phrozen Sonic Mini 8K", short_name = "sonicmini8k", source = "bundled", license = "CC0-1.0" }
@@ -40,6 +46,16 @@ meta = { id = "phrozen/sonic-mega-8k", schema_version = 1, name = "Phrozen Sonic
 build_volume_mm = [330.24, 185.76, 400.0]
 resolution = { x = 7680, y = 4320 }
 pixel_size_um = [43.0, 43.0]
+mirror = "none"
+file_mirror = "x"
+default_format = "ctb_encrypted"
+
+[[printers]]
+meta = { id = "phrozen/sonic-mighty-revo", schema_version = 1, name = "Phrozen Sonic Mighty Revo 14K", short_name = "sonicmightyrevo", source = "bundled", license = "CC0-1.0" }
+# 10.1" 14K. Reads CTB as well as PRZ (Phrozen).
+build_volume_mm = [223.776, 126.976, 235.0]
+resolution = { x = 13320, y = 5120 }
+pixel_size_um = [16.8, 24.8]
 mirror = "none"
 file_mirror = "x"
 default_format = "ctb_encrypted"

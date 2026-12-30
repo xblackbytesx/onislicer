@@ -1228,7 +1228,7 @@ still carries the `(vendor, material, color)` facets for display/library groupin
 but is **not** on the app's active path.
 
 **Bundled catalog (expanded 2026-07).** Data is TOML embedded via `include_str!`, **one file per brand**
-under `crates/oni-profiles/profiles/` (`elegoo.toml`, `phrozen.toml`, `anycubic.toml`, `sunlu.toml`,
+under `crates/oni-profiles/profiles/` (`elegoo.toml`, `phrozen.toml`, `epax.toml`, `anycubic.toml`, `sunlu.toml`,
 `sirayatech.toml`); `bundled.rs` parses + concatenates them into one `ProfileFile`. Adding a brand = drop
 a `.toml` + one `include_str!`. **Printers are limited to formats we write:** Elegoo `.goo` (Mars/Saturn/
 Jupiter incl. Mars 5 / 5 Ultra / 4 Max, Saturn 3 / 4 / 4 Ultra 16K) and Phrozen ChiTu `.ctb` (Sonic Mini/
@@ -2182,6 +2182,14 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   A project saves its format, so one from 0.3.0 would keep the wrong `.goo`: `print_job` drops it for
   these Elegoos. A plain `.ctb` on a Phrozen can be a choice and stays.
   Check a vendor's pixel pitch against its build volume: the Mighty 8K's "28 µm" is 28.5.
+- **When a printer is added** (2026-12-30): its size must agree in two sources, and its format must come
+  from the maker, with UVtools for which kind of CTB. Good sources: Elegoo's wiki, Phrozen's help
+  center ("Printer sizes and resolutions", "Exporting file formats"), UVtools' `PrusaSlicer/printer`,
+  and mslicer's `printers.toml`, which was read out of CHITUBOX. Printers left out are named with the
+  reason in the brand's `.toml`. Printers that need the **plain CTB** (Mars 2, first Saturn, Phrozen
+  4K, Creality LD, older EPAX) wait until such a file of ours has been opened in another program: we
+  write version 2 and UVtools writes 3 or 4 for them. `site/index.html` says "the next version adds"
+  until the release; merge that line into its list then.
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
 - **`.ctb`**: `oni-formats/src/ctb.rs` writes **unencrypted** CTB (magic `0x12FD0086` v2,

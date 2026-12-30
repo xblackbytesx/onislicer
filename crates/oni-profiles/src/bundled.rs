@@ -10,6 +10,8 @@ use crate::ProfileFile;
 const ELEGOO_TOML: &str = include_str!("../profiles/elegoo.toml");
 /// Phrozen Sonic 8K printers (ChiTu/Chitubox `.ctb`).
 const PHROZEN_TOML: &str = include_str!("../profiles/phrozen.toml");
+/// EPAX printers that read the encrypted Chitubox `.ctb`.
+const EPAX_TOML: &str = include_str!("../profiles/epax.toml");
 /// Anycubic resins (generic — Anycubic printers use the unsupported Photon Workshop format).
 const ANYCUBIC_TOML: &str = include_str!("../profiles/anycubic.toml");
 /// SUNLU resins (generic).
@@ -20,6 +22,7 @@ const SIRAYATECH_TOML: &str = include_str!("../profiles/sirayatech.toml");
 const BUNDLED: &[(&str, &str)] = &[
     ("elegoo.toml", ELEGOO_TOML),
     ("phrozen.toml", PHROZEN_TOML),
+    ("epax.toml", EPAX_TOML),
     ("anycubic.toml", ANYCUBIC_TOML),
     ("sunlu.toml", SUNLU_TOML),
     ("sirayatech.toml", SIRAYATECH_TOML),

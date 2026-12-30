@@ -50,7 +50,7 @@ struct InspectArgs {
 struct SliceArgs {
     /// Input model: STL (binary or ASCII) or 3MF (`.3mf` / `.oni`; all objects imported).
     input: PathBuf,
-    /// Output file. The format is inferred from its extension unless --format is given.
+    /// Output file. The format follows from its extension and the printer unless --format is given.
     #[arg(short, long)]
     output: PathBuf,
     /// Printer profile id, e.g. `elegoo/saturn-3-ultra`.
@@ -161,11 +161,7 @@ fn run_slice(a: SliceArgs) -> Result<()> {
                 anyhow!("unknown format '{s}' (try goo, ctb, ctb-encrypted, nanodlp or svg)")
             })?,
         },
-        None => a
-            .output
-            .extension()
-            .and_then(|e| FormatId::from_extension(&e.to_string_lossy()))
-            .unwrap_or(printer.default_format),
+        None => format_for(&a.output, printer.default_format),
     };
 
     let ext = a
@@ -711,10 +707,35 @@ fn list_profiles() -> Result<()> {
     }
     Ok(())
 }
+/// The format of a file with this name. The printer's own when its extension fits: two formats are
+/// called `.ctb`, and a printer reads only one of them.
+fn format_for(output: &std::path::Path, own: FormatId) -> FormatId {
+    let ext = output.extension().map(|e| e.to_string_lossy());
+    match ext.and_then(|e| FormatId::from_extension(&e)) {
+        Some(f) if f.extension() != own.extension() => f,
+        _ => own,
+    }
+}
+
 /// What stands on too little, in words.
 fn base_line(b: &oni_core::Base) -> String {
     format!(
         "{:.1} mm² on the plate at ({:.1}, {:.1}) mm, holding {:.0} mm² at layer {}",
         b.area_mm2, b.middle_mm.x, b.middle_mm.y, b.layer_area_mm2, b.layer
     )
+}
+
+#[cfg(test)]
+mod tests {
+    /// Both kinds of CTB have the same extension, so the printer decides which one is written.
+    #[test]
+    fn a_ctb_is_the_kind_the_printer_reads() {
+        let format = |name: &str, own| super::format_for(std::path::Path::new(name), own);
+        use super::FormatId::{Ctb, CtbEncrypted, Goo};
+        assert_eq!(format("a.ctb", CtbEncrypted), CtbEncrypted);
+        assert_eq!(format("a.CTB", Ctb), Ctb);
+        assert_eq!(format("a.ctb", Goo), Ctb);
+        assert_eq!(format("a.goo", CtbEncrypted), Goo);
+        assert_eq!(format("a", CtbEncrypted), CtbEncrypted);
+    }
 }
