@@ -40,6 +40,8 @@ pub struct ObjectRecord {
 #[derive(Clone)]
 pub struct StoredSupports {
     pub cfg: SupportConfig,
+    /// See [`SupportBuild::layer_um`].
+    pub layer_um: Option<u32>,
     pub structure: SupportStructure,
 }
 
@@ -81,7 +83,11 @@ impl ObjectRecord {
             let mut structure = s.structure;
             structure.raft = structure.raft.map(|raft| raft.clamped());
             structure.solids = oni_support::realize(&structure, &cfg);
-            StoredSupports { cfg, structure }
+            StoredSupports {
+                cfg,
+                structure,
+                ..s
+            }
         });
         PreparedRecord {
             record: self,
@@ -138,6 +144,7 @@ impl Object {
                 .filter(|b| b.placement == self.placement && self.support_wanted.is_none())
                 .map(|b| StoredSupports {
                     cfg: b.cfg,
+                    layer_um: b.layer_um,
                     structure: SupportStructure::clone(&b.structure),
                 }),
         }
@@ -245,7 +252,12 @@ impl Editor {
             o.support_edits = r.support_edits.sanitized();
             o.blocked_areas = oni_geo::BlockedArea::sanitized(r.blocked_areas);
             // Checked, put into range and realized by `prepare`.
-            if let Some(StoredSupports { cfg, structure }) = r.supports {
+            if let Some(StoredSupports {
+                cfg,
+                layer_um,
+                structure,
+            }) = r.supports
+            {
                 // The stored primitives are world positions at the saved placement plus the
                 // lift the supports were generated with; restoring that lift reproduces it.
                 o.supports_on = true;
@@ -254,6 +266,7 @@ impl Editor {
                 o.support = Some(SupportBuild {
                     structure: Arc::new(structure),
                     cfg,
+                    layer_um,
                     placement: o.placement,
                     transform: o.transform,
                     stamp: self.counters.tick(),

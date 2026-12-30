@@ -1103,6 +1103,55 @@ fn another_layer_height_looks_for_loose_pieces_again() {
     assert!(!e.take_work().pop().unwrap().is_quick());
 }
 
+/// Supports made for another layer height than the plate's say so, also after saving and opening,
+/// until they are made again. Where the height they were made for is unknown, nothing is claimed.
+#[test]
+fn supports_know_the_layer_height_they_were_made_for() {
+    let at = |um| {
+        Some(PrintGrid {
+            layer_height_um: um,
+            ..grid()
+        })
+    };
+    let mut e = builds_only();
+    e.set_print_grid(at(50));
+    let a = ball(&mut e);
+    e.apply(Command::GenerateSupports(a)).unwrap();
+    e.run_to_completion();
+    assert_eq!(e.supports_for_other_layers(a), None);
+    e.set_print_grid(at(30));
+    assert_eq!(e.supports_for_other_layers(a), Some((50, 30)));
+    e.set_print_grid(at(50));
+    assert_eq!(e.supports_for_other_layers(a), None, "back to what it was");
+    e.set_print_grid(None);
+    assert_eq!(e.supports_for_other_layers(a), None, "no height to compare");
+
+    let mut f = builds_only();
+    let mut records = e.scene().records();
+    let ids = f.load(records.clone());
+    f.set_print_grid(at(100));
+    assert_eq!(f.supports_for_other_layers(ids[0]), Some((50, 100)));
+    f.apply(Command::GenerateSupports(ids[0])).unwrap();
+    assert_eq!(f.supports_for_other_layers(ids[0]), None, "on its way");
+    f.run_to_completion();
+    assert_eq!(f.supports_for_other_layers(ids[0]), None);
+    f.undo();
+    assert_eq!(f.supports_for_other_layers(ids[0]), Some((50, 100)));
+
+    let mut by_hand = records.clone();
+    by_hand[0].support_edits.manual_only = true;
+    let mut h = builds_only();
+    let ids = h.load(by_hand);
+    h.set_print_grid(at(100));
+    assert_eq!(h.supports_for_other_layers(ids[0]), None, "all by hand");
+
+    records[0].supports.as_mut().unwrap().layer_um = None;
+    let mut old = builds_only();
+    let ids = old.load(records);
+    old.set_print_grid(at(100));
+    assert_eq!(old.supports_for_other_layers(ids[0]), None);
+}
+
 /// Saving and reopening gives back the same scene: same supports where they stood, the hollow
 /// shell rebuilt from its wall, everything authored intact.
 #[test]

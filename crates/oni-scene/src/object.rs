@@ -262,6 +262,9 @@ pub struct SupportBuild {
     /// The settings this structure was actually built with. The object's live settings may have
     /// been edited since without regenerating.
     pub cfg: SupportConfig,
+    /// The layer height it was made for. `None` when that is not known: without a printer and resin,
+    /// or from a project saved before this was kept.
+    pub layer_um: Option<u32>,
     pub(crate) placement: Placement,
     pub(crate) transform: Mat4,
     /// Identifies this generation, so checks made on it can tell when it has been replaced.

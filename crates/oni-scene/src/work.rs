@@ -815,6 +815,20 @@ impl Editor {
         }
     }
 
+    /// The layer heights an object's supports were made for and its plate prints at now, when those
+    /// differ. Thinner layers can have loose pieces that thicker ones don't, so supports are made
+    /// for one height. Those placed by hand alone are not. They are not made again by themselves: that would change a print the user
+    /// may already have checked.
+    pub fn supports_for_other_layers(&self, id: ObjectId) -> Option<(u32, u32)> {
+        let o = self.scene.get(id)?;
+        if o.supports_pending() || o.support_edits().manual_only {
+            return None;
+        }
+        let made_for = o.supports()?.layer_um?;
+        let now = self.grid_of(o.plate)?.layer_height_um;
+        (made_for != now).then_some((made_for, now))
+    }
+
     /// True when nothing is owed: every hollow shell and support structure matches its object.
     /// Slice only when this holds, or the export silently misses what is still computing.
     pub fn is_settled(&self) -> bool {
@@ -1050,6 +1064,7 @@ impl Editor {
                 o.support = Some(SupportBuild {
                     structure: Arc::new(structure),
                     cfg: r.cfg,
+                    layer_um: r.seen.layer_um,
                     placement: r.placement,
                     transform: r.transform,
                     stamp: counters.tick(),

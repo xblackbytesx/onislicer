@@ -138,6 +138,9 @@ longer discards hollowing and supports.
   hollow shell comes back as ordinary work. `load` forces values into range. Project files gained
   `DrainHoleData::through_wall` (absent = a literal length, as before).
 
+- **Supports remember their layer height** (`SupportBuild::layer_um`, `SupportData::layer_height_um`
+  in the file, absent = unknown and nothing is claimed). `Editor::supports_for_other_layers` compares
+  it with the plate's. They are never remade by themselves: the user may have checked them already.
 - **Repair and auto-orient are requested work** (`Editor::repair_work`, `orient_work`): computed
   off the UI thread, mesh analysis included, and delivered as one undo step each. A result for an
   object edited in the meantime is dropped. Both were synchronous in the old app.

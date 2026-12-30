@@ -1144,7 +1144,17 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
                 .color(theme::WARN),
             );
         }
-        if outdated && !pending {
+        if let Some((made_for, now)) = app.editor.supports_for_other_layers(id) {
+            ui.label(
+                RichText::new(format!(
+                    "{} Made for {made_for} µm layers, and this plate prints at {now} µm. \
+                     Regenerate to fit them.",
+                    icon::WARN
+                ))
+                .color(theme::WARN),
+            )
+            .on_hover_text(OTHER_LAYERS);
+        } else if outdated && !pending {
             ui.label(
                 RichText::new("Settings changed since these were generated. Regenerate to apply.")
                     .weak(),
@@ -1152,6 +1162,11 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 }
+
+/// Why supports made for one layer height may not do for another.
+const OTHER_LAYERS: &str =
+    "Thinner layers can have small loose pieces that thicker ones don't, so supports are made for \
+     one layer height. What you placed or removed by hand stays.";
 
 /// The support being edited with the support tool: its own strength and tip depth.
 fn selected_support(app: &mut App, ui: &mut egui::Ui) {
@@ -2684,6 +2699,27 @@ fn objects(app: &mut App, ui: &mut egui::Ui) {
 
 /// Every finding as a row: what, where, how big. Clicking one flies the camera to it.
 fn issues(app: &mut App, ui: &mut egui::Ui) {
+    if let [(_, (made_for, now)), rest @ ..] = &app.for_other_layers()[..] {
+        // Copies and objects from other plates can each have a height of their own.
+        let made_for = if rest.iter().all(|(_, (um, _))| um == made_for) {
+            format!("{made_for} µm")
+        } else {
+            "other".to_string()
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} Supports here were made for {made_for} layers, and this plate prints at \
+                 {now} µm.",
+                icon::WARN
+            ))
+            .color(theme::WARN),
+        )
+        .on_hover_text(OTHER_LAYERS);
+        if ui.button("Regenerate them").clicked() {
+            app.acts.push(Act::RegenerateForLayers);
+        }
+        ui.separator();
+    }
     let issues = app.issues();
     if issues.is_empty() {
         let text = if app.editor.plate_is_empty() {

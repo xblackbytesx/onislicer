@@ -44,6 +44,9 @@ Supports are made for one layer height, because thinner layers can have small lo
 thicker ones don't. If you change the layer height afterwards, choose **Regenerate** under
 **Supports**, and look under **Issues** again. What you did by hand stays.
 
+*From 0.5.0.* **Issues** and **Supports** tell you when supports were made for another layer height.
+**Regenerate them** under **Issues** makes all of those on the plate again.
+
 ## Slicing them all
 
 In **Export**, **Slice** writes the plate you are looking at. **Slice all plates** asks for a folder

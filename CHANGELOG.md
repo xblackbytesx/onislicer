@@ -19,6 +19,9 @@
 - Slicing is faster and needs about half the memory or less, because the island check and the writing
   of the file now use all cores too. On our test laptop our Oni went from 20 to 7 seconds, and larger
   models take from 15 to 45 percent less time. The files are exactly the same as before.
+- When you change the layer height after making supports, OniSlicer now says so under **Issues** and
+  **Supports**, and **Regenerate them** makes them again for the new height. Projects saved before
+  this version don't say which height their supports were made for, so nothing is shown for those.
 
 ## 0.4.0
 

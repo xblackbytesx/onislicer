@@ -56,6 +56,9 @@ pub struct DrainHoleData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SupportData {
     pub config: SupportConfig,
+    /// The layer height they were made for. Absent when unknown, as in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_height_um: Option<u32>,
     pub structure: SupportStructure,
 }
 
@@ -197,6 +200,7 @@ pub fn scene_records(objects: Vec<ProjectObject>) -> Vec<oni_scene::ObjectRecord
             blocked_areas: o.blocked_areas,
             supports: o.support.map(|s| StoredSupports {
                 cfg: s.config,
+                layer_um: s.layer_height_um,
                 structure: s.structure,
             }),
         })
@@ -236,6 +240,7 @@ pub fn project_objects(scene: &oni_scene::Scene) -> Vec<ProjectObject> {
             infill: r.infill,
             support: r.supports.map(|s| SupportData {
                 config: s.cfg,
+                layer_height_um: s.layer_um,
                 structure: s.structure,
             }),
             support_cfg: Some(r.support_cfg),
@@ -1260,6 +1265,7 @@ mod tests {
                         lift_mm: 5.0,
                         ..SupportConfig::default()
                     },
+                    layer_height_um: None,
                     structure: SupportStructure {
                         tips: vec![oni_geo::support::SupportTip {
                             contact: Vec3::new(1.0, 1.0, 3.0),
@@ -1405,6 +1411,11 @@ mod tests {
             };
             e.apply(Command::AddDrainHole(id, hole)).unwrap();
         }
+        e.set_print_grid(Some(oni_scene::PrintGrid {
+            pixel_um: (100.0, 100.0),
+            layer_height_um: 50,
+            plate_origin_mm: glam::Vec2::ZERO,
+        }));
         e.run_to_completion();
         let tips = e
             .scene()
@@ -1440,6 +1451,7 @@ mod tests {
         assert_eq!(back.tips.len(), tips.len());
         assert!((back.tips[0].contact - tips[0].contact).length() < 1e-3);
         assert!(!back.solids.is_empty(), "realized on load");
+        assert_eq!(o.supports().unwrap().layer_um, Some(50));
         f.run_to_completion();
         assert!(f.is_settled() && f.scene().get(ids[0]).unwrap().hollow_shell().is_some());
     }

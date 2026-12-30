@@ -181,6 +181,8 @@ pub enum Act {
     OpenPath(PathBuf),
     /// Generate supports for an object, automatic ones included.
     Generate(ObjectId),
+    /// Make the supports on this plate again that were made for another layer height.
+    RegenerateForLayers,
     Quit,
 }
 
@@ -755,6 +757,26 @@ impl App {
 
     pub fn job(&self) -> Result<ResolvedJob, oni_scene::JobProblem> {
         self.editor.resolved_job(&self.reg)
+    }
+
+    /// The objects on this plate whose supports were made for another layer height than it prints
+    /// at, with both heights.
+    pub fn for_other_layers(&self) -> Vec<(ObjectId, (u32, u32))> {
+        let on_plate = self.editor.scene().on_plate(self.editor.plate());
+        on_plate
+            .into_iter()
+            .filter_map(|o| Some((o.id(), self.editor.supports_for_other_layers(o.id())?)))
+            .collect()
+    }
+
+    /// What there is to say after the printer, resin or layer height changed.
+    fn say_job_change(&mut self, notice: Option<String>) {
+        let supports = (!self.for_other_layers().is_empty())
+            .then(|| "The supports were made for another layer height. See Issues.".to_string());
+        let said: Vec<_> = notice.into_iter().chain(supports).collect();
+        if !said.is_empty() {
+            self.say(said.join(" "));
+        }
     }
 
     /// Everything the checks have found on the plate, worst kind first. Rebuilt on demand: it is
@@ -2196,19 +2218,23 @@ impl App {
             Act::SetPrinter(id) => {
                 let change = self.editor.set_printer(&self.reg, id);
                 self.frame_plate();
-                if let Some(n) = change.notice {
-                    self.say(n);
-                }
+                self.say_job_change(change.notice);
             }
             Act::SetResin(id) => {
-                if let Some(n) = self.editor.set_resin(&self.reg, id).notice {
-                    self.say(n);
-                }
+                let change = self.editor.set_resin(&self.reg, id);
+                self.say_job_change(change.notice);
             }
             Act::SetLayerHeight(um) => {
-                if let Some(n) = self.editor.set_layer_height(&self.reg, um).notice {
-                    self.say(n);
+                let change = self.editor.set_layer_height(&self.reg, um);
+                self.say_job_change(change.notice);
+            }
+            Act::RegenerateForLayers => {
+                let ids: Vec<_> = self.for_other_layers().iter().map(|(id, _)| *id).collect();
+                self.editor.begin();
+                for id in ids {
+                    self.apply(Command::GenerateSupports(id));
                 }
+                self.editor.commit();
             }
             Act::FocusIssue(i) => {
                 if let Some(issue) = self.issues().get(i).cloned() {
@@ -3954,6 +3980,77 @@ mod tests {
         let job = app.job().unwrap();
         assert_eq!(job.row, original.row);
         assert_eq!(app.reg.user_profiles().resins.len(), 1);
+    }
+
+    /// Another layer height says that the supports were made for the old one; one click makes them
+    /// again, and one undo takes that back.
+    #[test]
+    fn another_layer_height_asks_for_new_supports() {
+        let mut app = app();
+        app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+        app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+        app.run(Act::SetLayerHeight(50), 0.0);
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        let ball = app.editor.scene().objects()[0].id();
+        app.run(Act::SetLayerHeight(30), 0.0);
+        assert!(!app.status.contains("supports"), "it has none yet");
+        app.run(Act::SetLayerHeight(50), 0.0);
+        app.run(Act::Cmd(Command::GenerateSupports(ball)), 0.0);
+        settle(&mut app);
+        assert!(app.for_other_layers().is_empty());
+
+        app.run(Act::SetLayerHeight(30), 0.0);
+        assert_eq!(app.for_other_layers(), [(ball, (50, 30))]);
+        assert!(
+            app.status.contains("another layer height"),
+            "{}",
+            app.status
+        );
+        app.run(Act::RegenerateForLayers, 0.0);
+        settle(&mut app);
+        assert!(app.for_other_layers().is_empty());
+        app.run(Act::Undo, 0.0);
+        assert_eq!(app.for_other_layers(), [(ball, (50, 30))]);
+    }
+
+    /// The same under Issues, clicked for real.
+    #[test]
+    fn supports_for_another_layer_height_are_made_again_from_issues() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1400.0, 900.0])
+            .with_max_steps(u64::MAX)
+            .build_eframe(|cc| {
+                let mut app = App::new(cc, Vec::new());
+                app.run(Act::SetPrinter(Some("elegoo/saturn-4-ultra".into())), 0.0);
+                app.run(Act::SetResin(Some("elegoo/standard-grey".into())), 0.0);
+                app.run(Act::SetLayerHeight(50), 0.0);
+                app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+                let ball = app.editor.scene().objects()[0].id();
+                app.run(Act::Cmd(Command::GenerateSupports(ball)), 0.0);
+                settle(&mut app);
+                app.run(Act::SetLayerHeight(30), 0.0);
+                app
+            });
+        for _ in 0..4 {
+            h.step();
+        }
+        if h.query_by_label("Regenerate them").is_none() {
+            h.get_by_label_contains("Issues").click();
+            for _ in 0..4 {
+                h.step();
+            }
+        }
+        if let Ok(to) = std::env::var("ONI_HINT_PICTURE") {
+            h.render().unwrap().save(to).unwrap();
+        }
+        h.get_by_label("Regenerate them").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        settle(h.state_mut());
+        h.step();
+        assert!(h.query_by_label("Regenerate them").is_none());
     }
 
     /// Fix on a resin trap drills a hole that really opens it: the trap is gone at the next check.
