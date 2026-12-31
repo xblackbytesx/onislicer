@@ -3,7 +3,8 @@
 ## Unreleased
 
 - **Open** now also opens scenes saved by LycheeSlicer (`.lys`), with their plates, supports,
-  hollowing and drain holes. Supports touch the model where they did, just as thick, and the columns
+  hollowing and drain holes. A scene that Lychee saved before its models were loaded opens too, but
+  without supports, which are not in such a file. Supports touch the model where they did, just as thick, and the columns
   below are built again here. Resin settings don't come along, and a model its maker locked stays
   in Lychee. This is new and tried on few scenes, so look the supports over, and please
   [tell us](https://github.com/xblackbytesx/onislicer/issues) about a scene that opens wrong. Our

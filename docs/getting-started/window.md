@@ -67,9 +67,13 @@ window. It becomes a new project, and the scene itself is never changed.
 | Where each support touches the model, and how thick it is there | The columns, branches, braces and raft: they are built again here |
 | Hollowing and drain holes | Models that only cut another model |
 
-Look the supports over before you print. A support that can't be built is listed under **Issues**.
+The supports show up once they are built. For a large model with hundreds of them that can take a
+minute or more. Look them over before you print. A support that can't be built is listed under **Issues**.
 
 Some makers lock a model so that it can't leave Lychee. We respect that: such a model is left out,
 and you are told which one.
+
+If Lychee saved a scene before its models were loaded, the supports are missing from the file. You
+get the models, and make new supports here.
 
 Next: [slice the Oni](first-slice.md).

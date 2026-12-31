@@ -1820,6 +1820,21 @@ pub fn lychee_notice(app: &mut App, ctx: &egui::Context) {
             body: theme::DialogBody::Scroll,
         },
         |_, ui| {
+            let objects = app.editor.scene().objects().iter();
+            let building: usize = objects
+                .filter(|o| o.supports_pending())
+                .map(|o| o.support_edits().added.len())
+                .sum();
+            if building > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0));
+                    ui.label(format!(
+                        "Building {building} supports. They show up when they are done, which \
+                         can take a minute or more for a large model."
+                    ));
+                });
+                ui.add_space(4.0);
+            }
             for note in &notes {
                 ui.label(note);
                 ui.add_space(4.0);

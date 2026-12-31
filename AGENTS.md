@@ -1908,9 +1908,17 @@ are not in the image, and MSVC is what the Windows graphics libraries are made f
   are the most common ones in the scene.
 - Resin settings are not taken over. Not brought along: solid blocks in a hollow model, cutting
   models, their raft's shape (ours is used if theirs was on).
-- Tried on two public scenes only (a bare model; one part with seven supports). Drain hole direction,
-  infill, rafts, mirrored models and several plates follow the descriptions and are untested on a
-  real file. `real_scenes` in its tests reads a whole folder of them.
+- **Saved before it was loaded** (`LycheeScene::saved_unloaded`): every model has `isOnScene: false`
+  and `loaded: false`, the meshes are in the file and the supports are not. The owner's 19-model
+  Sukuna scene is like that. Those models are opened, on the plate. In any other scene a model that
+  is off the scene stays out.
+- Tried on four scenes: two public ones (a bare model; one part with seven supports), that Sukuna
+  scene (two plates, 22 s and 1.5 GB to open) and a pre-supported 122 mm base with 723 supports, 7
+  drain holes and a cavity. Of those 723, 687 were built on the same spot and 18 a little
+  beside it; 18 were not built, of which 5 are reported. That took 44 s on five laptop cores, so the
+  message says it is still going on. 12 loose pieces under 0.5 mm² remain; 11 had no support in
+  Lychee either. Whether its drain holes point the right way could not be told from our checks.
+  Infill and mirrored models follow the descriptions and are untested on a real file. `real_scenes` in its tests reads a whole folder of them.
 
 ### Releases (2026-12-25)
 

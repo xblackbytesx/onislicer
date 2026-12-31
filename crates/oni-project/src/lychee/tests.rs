@@ -254,6 +254,23 @@ fn models_that_cut_others_are_not_printed() {
     assert_eq!(read.notes.len(), 1);
 }
 
+/// Lychee can save a scene before its models are loaded: none of them is on it then, and the
+/// supports are gone. The models are still there to open, back on the plate.
+#[test]
+fn a_scene_saved_before_it_was_loaded_still_gives_its_models() {
+    let early = |name| {
+        let gone = json!({ "isOnScene": false, "position": xyz(10.0, 5.0, 4.0) });
+        with(cube(name), gone)
+    };
+    let read = load(&file(&scene(json!({ "a": early("a"), "b": early("b") })))).unwrap();
+    assert!(read.saved_unloaded);
+    assert_eq!(read.objects.len(), 2);
+    assert_eq!(read.objects[0].position_mm, [10.0, 5.0, 0.0]);
+    let read = load(&file(&scene(json!({ "a": early("a"), "b": cube("b") })))).unwrap();
+    assert!(!read.saved_unloaded);
+    assert_eq!(read.objects.len(), 1);
+}
+
 /// A mirrored model, and one made in meters: what an object's scale can't hold is in the mesh.
 #[test]
 fn mirrored_and_very_small_models_keep_their_size_and_side() {

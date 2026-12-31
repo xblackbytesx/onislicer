@@ -46,6 +46,9 @@ pub struct LycheeScene {
     pub layer_height_um: Option<u32>,
     /// What was left out or comes back differently, each a short phrase for the user.
     pub notes: Vec<String>,
+    /// Lychee saved it before its models were loaded. They are in the file, but what stood on them
+    /// is usually lost.
+    pub saved_unloaded: bool,
 }
 
 impl LycheeScene {
@@ -113,8 +116,13 @@ pub fn load(bytes: &[u8]) -> Result<LycheeScene, LycheeError> {
     let mut parts = Parts::of(&scene);
     let mut meshes = HashMap::new();
     let (mut locked, mut cutters, mut broken) = (Vec::new(), Vec::new(), Vec::new());
-    for (id, o) in rows(objects) {
-        if o.get("isOnScene").is(false) {
+    let rows = rows(objects);
+    // One that is not on the scene is not meant to print. When none of them is, the scene was saved
+    // too early instead, and they are what there is to open.
+    let absent = |o: &Value| o.get("isOnScene").is(false);
+    out.saved_unloaded = !rows.is_empty() && rows.iter().all(|(_, o)| absent(o));
+    for (id, o) in rows {
+        if absent(o) && !out.saved_unloaded {
             continue;
         }
         let name = o.text("name").unwrap_or_else(|| "model".into());
@@ -163,8 +171,12 @@ pub fn load(bytes: &[u8]) -> Result<LycheeScene, LycheeError> {
             baked,
             scale,
         };
-        out.objects
-            .push(object(name, mesh, o, place, parts.take(id)).sanitized());
+        let mut object = object(name, mesh, o, place, parts.take(id)).sanitized();
+        // It was raised for supports that are gone; new ones raise it by themselves.
+        if out.saved_unloaded && object.support_edits.added.is_empty() {
+            object.position_mm[2] = 0.0;
+        }
+        out.objects.push(object);
     }
 
     out.notes

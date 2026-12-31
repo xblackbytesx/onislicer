@@ -285,6 +285,16 @@ impl App {
                         What is below that is built again here, so look it over before you print.";
             notes.insert(0, kept.into());
         }
+        if scene.saved_unloaded {
+            let mut early =
+                "Lychee saved this scene before its models were loaded. The models are \
+                             in the file and opened here."
+                    .to_string();
+            if supported.is_empty() {
+                early += " Their supports are not in it, so make new ones in Prepare.";
+            }
+            notes.insert(0, early);
+        }
         notes.extend(scene.notes.iter().map(|n| format!("Left out: {n}.")));
         self.lychee_notes = Some(notes);
         self.editor.select(ids.first().copied());
