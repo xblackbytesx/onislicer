@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**What is better**
+
+- Drain holes only keep supports away from their own opening, no longer from everything above and
+  below it. Scenes from Lychee keep more of their supports this way.
+- Supports you place right beside a drain hole stay where you put them.
+- A support you placed that can't be built is always reported, even with another one close by.
+
 ## 0.5.0
 
 You can now open scenes from LycheeSlicer, slicing is faster and takes less memory, and 13 more

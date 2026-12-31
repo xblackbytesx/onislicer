@@ -173,7 +173,7 @@ impl SupportSession {
                 internal: false,
             });
         }
-        let (mut pts, hole_blocked) = avoid_holes(pts, drain_holes, &self.cfg);
+        let (mut pts, hole_blocked) = avoid_holes(pts, drain_holes, &self.cfg, &self.solid);
 
         let r_match = MATCH_RADIUS_MM;
         for m in &edits.removed {
@@ -210,15 +210,15 @@ impl SupportSession {
         routed.bridges = brace::brace(&self.solid, &routed.pillars, &self.cfg);
         routed.unsupported.extend(hole_blocked);
         routed.unsupported.extend(left);
-        // Held by hand is held.
+        // Held by hand is held. One the user placed that can't be built is always reported.
         let by_hand: Vec<Vec3> = edits.added.iter().map(|a| a.pos).collect();
         let near = HELD_BY_HAND * self.cfg.point_spacing_mm;
         let holds = |t: &SupportTip, p: &SupportPoint| {
             t.contact.distance(p.pos) < near && by_hand.contains(&t.contact)
         };
-        routed
-            .unsupported
-            .retain(|p| !routed.tips.iter().any(|t| holds(t, p)));
+        routed.unsupported.retain(|p| {
+            p.kind == SupportPointKind::Manual || !routed.tips.iter().any(|t| holds(t, p))
+        });
         let mut structure = SupportStructure {
             points: pts,
             tips: routed.tips,
@@ -379,6 +379,31 @@ mod tests {
         assert_eq!(built.pillars.len(), 1);
         let p = &built.pillars[0];
         assert!(p.on_plate && p.base.x - p.radius_mm > 10.0, "{p:?}");
+    }
+
+    /// Right beside one that stands, a spot that found no support is held. A support asked for there
+    /// that can't be built is still missing, and the user hears about it.
+    #[test]
+    fn a_support_by_hand_that_fails_is_reported_even_beside_another() {
+        // Under the right half of the slab, a block leaves a gap too narrow for a support.
+        let mut mesh = box_mesh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 0.4));
+        let block = box_mesh(Vec3::new(5.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 4.8));
+        mesh.triangles.extend(block.triangles);
+        let model = PositionedModel::new(Mesh::new(mesh.triangles));
+        let cfg = SupportConfig::default();
+        let s = SupportSession::new(&model, &cfg).unwrap();
+        let hand = |x: f32| ManualSupport {
+            pos: Vec3::new(x, 5.0, 5.0),
+            ..Default::default()
+        };
+        let edits = SupportEdits {
+            manual_only: true,
+            added: vec![hand(4.0), hand(5.5)],
+            ..Default::default()
+        };
+        let built = s.build(&edits, &[]);
+        let left: Vec<f32> = built.unsupported.iter().map(|p| p.pos.x).collect();
+        assert_eq!((built.tips.len(), left), (1, vec![5.5]));
     }
 
     #[test]

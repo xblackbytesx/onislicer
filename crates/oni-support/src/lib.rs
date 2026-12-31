@@ -25,7 +25,7 @@ pub use session::SupportSession;
 
 use glam::Vec3;
 use oni_geo::support::{
-    SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportStructure,
+    SupportConfig, SupportError, SupportGenerator, SupportPoint, SupportPointKind, SupportStructure,
 };
 use oni_geo::{DrainHole, Mesh, PositionedModel};
 
@@ -69,13 +69,14 @@ pub fn realize(structure: &SupportStructure, config: &SupportConfig) -> Vec<Mesh
     solids
 }
 
-/// Move support contacts off drain-hole mouths so no tip prints inside a hole. Returns the kept
-/// contacts (nudged to the rim where needed) and any that couldn't be relocated onto surrounding
-/// material (the caller folds those into `unsupported`). `holes` are world-space capsules `a→b`.
+/// Move support contacts off drain holes so no tip prints inside one. Returns the kept contacts
+/// (moved to the rim where needed) and any that found no surface there (the caller folds those into
+/// `unsupported`). `holes` are world-space capsules `a→b`.
 pub(crate) fn avoid_holes(
     points: Vec<SupportPoint>,
     holes: &[DrainHole],
     cfg: &SupportConfig,
+    solid: &FineSolid,
 ) -> (Vec<SupportPoint>, Vec<SupportPoint>) {
     if holes.is_empty() {
         return (points, Vec::new());
@@ -83,7 +84,13 @@ pub(crate) fn avoid_holes(
     let mut kept = Vec::with_capacity(points.len());
     let mut blocked = Vec::new();
     for p in points {
-        match nudge_off_holes(p.pos, holes, cfg) {
+        let contact_r = p.contact_radius_mm.unwrap_or(cfg.contact_radius_mm);
+        // One placed by hand beside a hole is meant to be there. It only has to miss the opening.
+        let clearance = match p.kind {
+            SupportPointKind::Manual => contact_r,
+            _ => contact_r + cfg.hole_avoid_margin_mm.max(0.0),
+        };
+        match off_holes(p.pos, holes, clearance, solid) {
             Some(pos) => kept.push(SupportPoint { pos, ..p }),
             None => blocked.push(p),
         }
@@ -91,41 +98,28 @@ pub(crate) fn avoid_holes(
     (kept, blocked)
 }
 
-/// Push a contact radially (in XY, along the locally-flat surface) out of any drain-hole mouth it
-/// lands in, to just past the hole radius + clearance, keeping its Z. `None` if it's still inside a
-/// hole after a few passes (overlapping holes leaving no clear rim).
-fn nudge_off_holes(pos: Vec3, holes: &[DrainHole], cfg: &SupportConfig) -> Option<Vec3> {
-    let clearance = cfg.contact_radius_mm + cfg.hole_avoid_margin_mm.max(0.0);
-    // If `cur` sits inside hole `h`'s mouth, the XY position pushed out to the rim; else `None`.
-    let rim = |cur: Vec3, h: &DrainHole| -> Option<(f32, f32)> {
-        let axis = closest_point_on_segment(cur, h.a, h.b);
-        let (dx, dy) = (cur.x - axis.x, cur.y - axis.y);
-        let dxy = (dx * dx + dy * dy).sqrt();
-        let need = h.radius_mm + clearance;
-        if dxy >= need {
-            return None;
-        }
-        let (ux, uy) = if dxy > 1e-4 {
-            (dx / dxy, dy / dxy)
-        } else {
-            (1.0, 0.0)
-        };
-        Some((axis.x + ux * need, axis.y + uy * need))
+/// Move a contact that is less than `clearance` from a hole sideways to that distance, and up or
+/// down to the surface there. `None` when there is none, or when it is still in a hole after a few
+/// passes (overlapping holes leaving no clear rim).
+fn off_holes(pos: Vec3, holes: &[DrainHole], clearance: f32, solid: &FineSolid) -> Option<Vec3> {
+    // In space, not from above: a hole far over or under the contact is not in its way.
+    let nearest = |p: Vec3| {
+        holes.iter().find_map(|h| {
+            let axis = closest_point_on_segment(p, h.a, h.b);
+            let need = h.radius_mm + clearance;
+            (p.distance(axis) < need - 1e-3).then_some((axis, need))
+        })
     };
     let mut cur = pos;
-    for _ in 0..4 {
-        let mut moved = false;
-        for h in holes {
-            if let Some((nx, ny)) = rim(cur, h) {
-                cur = Vec3::new(nx, ny, cur.z);
-                moved = true;
-            }
-        }
-        if !moved {
+    for _ in 0..8 {
+        let Some((axis, need)) = nearest(cur) else {
             return Some(cur);
-        }
+        };
+        let away = (cur - axis).truncate().try_normalize();
+        let to = axis.truncate() + away.unwrap_or(glam::Vec2::X) * need;
+        cur = solid.underside_near(to.extend(cur.z), need)?;
     }
-    holes.iter().all(|h| rim(cur, h).is_none()).then_some(cur)
+    nearest(cur).is_none().then_some(cur)
 }
 
 /// Closest point on segment `a..b` to `p` (the slicer's equivalent is private to `oni-slice`).
@@ -352,6 +346,53 @@ mod tests {
             .map(|b| b.min.z)
             .fold(f32::INFINITY, f32::min);
         assert!(min_z < 0.05);
+    }
+
+    /// A hole only keeps supports off its own rim, not off everything above and below it, and one
+    /// that is moved stays on the surface. By hand, right beside the opening is fine.
+    #[test]
+    fn only_contacts_at_a_hole_move_and_they_stay_on_the_surface() {
+        use oni_geo::support::SupportPointKind::{Manual, Overhang};
+        // A slab at 10 mm, and one at 30 mm with a step in its underside at x = 8.
+        let mut mesh = box_mesh(Vec3::new(0.0, 0.0, 10.0), Vec3::new(20.0, 10.0, 2.0));
+        for (x, z) in [(0.0, 30.0), (8.0, 31.0)] {
+            let part = box_mesh(Vec3::new(x, 0.0, z), Vec3::new(8.0, 10.0, 5.0));
+            mesh.triangles.extend(part.triangles);
+        }
+        let solid = FineSolid::build(&PositionedModel::new(Mesh::new(mesh.triangles)));
+        let cfg = SupportConfig::default();
+        let hole = DrainHole {
+            a: Vec3::new(7.0, 5.0, 29.0),
+            b: Vec3::new(7.0, 5.0, 33.0),
+            radius_mm: 1.0,
+        };
+        let at = |pos: Vec3, kind| {
+            let p = SupportPoint {
+                pos,
+                kind,
+                strength: None,
+                depth_mm: None,
+                contact_radius_mm: None,
+                normal: Vec3::ZERO,
+                internal: false,
+            };
+            let (kept, blocked) = avoid_holes(vec![p], &[hole], &cfg, &solid);
+            assert_eq!(kept.len() + blocked.len(), 1);
+            kept.first().map(|p| p.pos)
+        };
+        // Under the hole, but 19 mm lower.
+        let below = Vec3::new(7.0, 5.0, 10.0);
+        assert_eq!(at(below, Overhang), Some(below));
+        // On its rim: up onto the step it is moved to.
+        let moved = at(Vec3::new(7.9, 5.0, 30.0), Overhang).unwrap();
+        assert!((moved.z - 31.0).abs() < 0.11 && moved.x > 8.5, "{moved}");
+        // Beside the opening: moved by itself, left alone by hand.
+        let beside = Vec3::new(5.6, 5.0, 30.0);
+        assert!(at(beside, Overhang).unwrap().x < 5.5);
+        assert_eq!(at(beside, Manual), Some(beside));
+        // In the opening nothing can stand, by hand or not.
+        let inside = at(Vec3::new(6.5, 5.0, 30.0), Manual).unwrap();
+        assert!(inside.x < 6.0 - 0.5 * cfg.contact_radius_mm, "{inside}");
     }
 
     #[test]

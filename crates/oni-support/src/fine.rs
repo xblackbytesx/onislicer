@@ -272,6 +272,18 @@ impl FineSolid {
         None
     }
 
+    /// The spot straight above or below `p`, at most `reach` away, where material starts with
+    /// nothing right under it. `p` itself when it is one.
+    pub(crate) fn underside_near(&self, p: Vec3, reach: f32) -> Option<Vec3> {
+        let solid = |z: f32| self.solid_at(Vec3::new(p.x, p.y, z));
+        let steps = (reach / self.dz).ceil() as i32;
+        (0..=steps)
+            .flat_map(|s| [s, -s])
+            .map(|s| p.z + s as f32 * self.dz)
+            .find(|z| z - p.z <= reach && solid(z + 0.5 * self.dz) && !solid(z - 0.5 * self.dz))
+            .map(|z| p.with_z(z))
+    }
+
     /// How much material lies ahead of surface point `p` along `dir`, up to `max` mm. Zero when
     /// there is none within the raster's own error.
     pub fn thickness(&self, p: Vec3, dir: Vec3, max: f32) -> f32 {
