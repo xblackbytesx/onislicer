@@ -57,7 +57,7 @@ you slice it in **Export**.
 
 ### Scenes from Lychee
 
-*From 0.5.0.* **File > Open** also opens a scene saved by LycheeSlicer (`.lys`), or drop it on the
+**File > Open** also opens a scene saved by LycheeSlicer (`.lys`), or drop it on the
 window. It becomes a new project, and the scene itself is never changed.
 
 | Comes along | Stays behind |

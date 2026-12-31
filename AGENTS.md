@@ -2209,8 +2209,9 @@ It reads files only; nothing is executed, nothing reverse-engineered.
   and mslicer's `printers.toml`, which was read out of CHITUBOX. Printers left out are named with the
   reason in the brand's `.toml`. Printers that need the **plain CTB** (Mars 2, first Saturn, Phrozen
   4K, Creality LD, older EPAX) wait until such a file of ours has been opened in another program: we
-  write version 2 and UVtools writes 3 or 4 for them. `site/index.html` says "the next version adds"
-  until the release; merge that line into its list then.
+  write version 2 and UVtools writes 3 or 4 for them. Until the
+  release, name new ones on a "The next version adds" line in `site/index.html`, then merge it into
+  the list there.
 - **RLE traps** (from mslicer's writeup): runs longer than the per-token max must be split;
   never leave undefined trailing pixels — zero-pad each row to full width.
 - **`.ctb`**: `oni-formats/src/ctb.rs` writes **unencrypted** CTB (magic `0x12FD0086` v2,

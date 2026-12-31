@@ -1,32 +1,63 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- **Open** now also opens scenes saved by LycheeSlicer (`.lys`), with their plates, supports,
-  hollowing and drain holes. A scene that Lychee saved before its models were loaded opens too, but
-  without supports, which are not in such a file. Supports touch the model where they did, just as thick, and the columns
-  below are built again here. Resin settings don't come along, and a model its maker locked stays
-  in Lychee. This is new and tried on few scenes, so look the supports over, and please
-  [tell us](https://github.com/xblackbytesx/onislicer/issues) about a scene that opens wrong. Our
-  thanks go to the DragonFruit and Breadslicer projects, who worked out and published how these files
-  are laid out.
+You can now open scenes from LycheeSlicer, slicing is faster and takes less memory, and 13 more
+printers are included.
+
+**What is new**
+
+- **Open** also reads scenes saved by LycheeSlicer (`.lys`), with their plates, supports, hollowing
+  and drain holes. Supports touch the model where they did, just as thick, and the columns below are
+  built again here. Resin settings don't come along, and a model its maker locked stays in Lychee.
+  This is new and tried on few scenes, and now and then a support can't be built, so look them over
+  before you print. Please [tell us](https://github.com/xblackbytesx/onislicer/issues) about a scene
+  that opens wrong.
 - 13 more printers: the Elegoo Mars 4, Mars 4 DLP, Saturn S, Saturn 8K and Jupiter SE, the Phrozen
   Sonic Mighty Revo 14K, and the EPAX X1-4KS, X10-5K, E10-5K, E10-8K, DX10 Pro 5K, DX10 Pro 8K and
   X133-6K. Their sizes and formats come from the makers and from other slicers. We have not been able
   to try them, so start with a small print that has raised text on it, and please
   [tell us](https://github.com/xblackbytesx/onislicer/issues) how it went.
-- On the command line, `oni slice` with a `.ctb` file name now writes the kind of `.ctb` the printer
+- When you change the layer height after making supports, **Issues** and **Supports** tell you, and
+  **Regenerate them** makes them again for the new height. Projects saved by an older version don't
+  say which height their supports were made for, so nothing is shown for those.
+- A new daruma under **Add shape**, sculpted like a real one, with a stern face in a hood and the sign
+  for good fortune on its belly. It is made to print without supports. Its eyes are blank: fill in
+  one when you set yourself a goal, and the other when you reach it.
+
+**What is better**
+
+- Slicing uses all processor cores from start to end and needs about half the memory or less. On our
+  test laptop our Oni went from 20 to 7 seconds, and larger models take 15 to 45 percent less time.
+  The files are exactly the same as before.
+- On the command line, `oni slice` with a `.ctb` file name writes the kind of `.ctb` the printer
   reads. Before, it always wrote the plain one, which the Mars 3 and other newer printers can't open.
-- Slicing is faster and needs about half the memory or less, because the island check and the writing
-  of the file now use all cores too. On our test laptop our Oni went from 20 to 7 seconds, and larger
-  models take from 15 to 45 percent less time. The files are exactly the same as before.
-- When you change the layer height after making supports, OniSlicer now says so under **Issues** and
-  **Supports**, and **Regenerate them** makes them again for the new height. Projects saved before
-  this version don't say which height their supports were made for, so nothing is shown for those.
-- A new daruma under **Add shape**, sculpted like a real one: a stern face in a hood, with eyebrows
-  like a crane, a moustache like a turtle and the sign for good fortune on its belly. It prints
-  without supports. Its eyes are blank, so you can fill in one when you set yourself a goal and the
-  other when you reach it.
+- The [documentation](https://onislicer.app/docs/) has new guides about orienting, hollowing, plates,
+  checking your print, and your own printers and resins.
+
+Our thanks go to the DragonFruit and Breadslicer projects, who worked out and published how Lychee's
+files are laid out.
+
+**Which file do I need?**
+
+| Your system | File |
+|---|---|
+| Windows 10 and 11 | `-setup.exe` |
+| Windows, nothing to install | `-windows-x86_64.zip` |
+| macOS 11 or newer, Apple Silicon or Intel | `.dmg` |
+| Any Linux, nothing to install | `.AppImage` |
+| Debian, Ubuntu, Mint | `.deb` |
+| Fedora, openSUSE | `.rpm` |
+| Arch, CachyOS, Manjaro | `.pkg.tar.zst` |
+| Any Linux, unpack it yourself | `.tar.gz` |
+
+**The first start on Windows and macOS**
+
+The downloads are not signed with a paid certificate, so both systems warn you once.
+
+- Windows: choose **More info**, then **Run anyway**.
+- macOS: start OniSlicer once and close the warning. Then open **System Settings > Privacy &
+  Security**, scroll down and choose **Open Anyway**.
 
 ## 0.4.0
 
