@@ -53,7 +53,7 @@ registrar. `SITE_URL` in `index.html` is filled in from the Pages settings.
 
 `make site-pictures` makes them all again: the app slices the built-in oni and takes the screenshots,
 and `tools/pictures.py` crops them. Run it when the look of the app changes. `make oni` sculpts the
-model itself with `tools/oni.py`, for when you change its shape.
+model itself with `tools/oni.py`, for when you change its shape, and the daruma with `tools/daruma.py`.
 
 `img/social.png` (1200 x 630) and `img/touch-icon.png` (180 x 180) are browser screenshots of
 `tools/social.html` and `tools/touch-icon.html`.

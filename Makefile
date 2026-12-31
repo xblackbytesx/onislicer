@@ -148,11 +148,12 @@ site: docs
 	@$(DOCKER) run --rm $(TTY) --init -v "$(PWD_DIR)/site":/site:ro -p 127.0.0.1:$(SITE_PORT):8000 \
 		$(PYTHON_IMAGE) python3 -m http.server --directory /site
 
-# The built-in oni, sculpted again. Only needed after a change to site/tools/oni.py.
+# The built-in models, sculpted again. Only needed after a change to site/tools/oni.py or daruma.py.
 oni:
 	$(PYTHON) sh -c 'pip install -q --root-user-action=ignore -r site/tools/requirements.txt && \
 		python3 site/tools/oni.py crates/oni-gui/assets/oni.3mf && \
-		chown $(shell id -u):$(shell id -g) crates/oni-gui/assets/oni.3mf'
+		python3 site/tools/daruma.py crates/oni-gui/assets/daruma.3mf && \
+		chown $(shell id -u):$(shell id -g) crates/oni-gui/assets/oni.3mf crates/oni-gui/assets/daruma.3mf'
 
 # Its pictures: the real app slices and photographs the oni (as `screenshots` does), then they are
 # cropped and compressed.

@@ -23,6 +23,10 @@
 - When you change the layer height after making supports, OniSlicer now says so under **Issues** and
   **Supports**, and **Regenerate them** makes them again for the new height. Projects saved before
   this version don't say which height their supports were made for, so nothing is shown for those.
+- A new daruma under **Add shape**, sculpted like a real one: a stern face in a hood, with eyebrows
+  like a crane, a moustache like a turtle and the sign for good fortune on its belly. It prints
+  without supports. Its eyes are blank, so you can fill in one when you set yourself a goal and the
+  other when you reach it.
 
 ## 0.4.0
 

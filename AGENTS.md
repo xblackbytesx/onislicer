@@ -1102,11 +1102,11 @@ longer discards hollowing and supports.
   `sunlu.toml`, to be replaced by a reading if a Lychee export of that profile turns up). Pinned by `bottom_layers_carry_their_own_waits` (goo) and
   `bottom_waits_apply_to_the_bottom_layers_only` (profiles).
 - **Built-in primitives** (`oni-geo/src/primitive.rs`, 2026-07, user — "should we ship something
-  like Lychee's chicken / Blender's Suzanne?"). Seven shapes (six primitives plus the mascot) generated **procedurally, not shipped as
+  like Lychee's chicken / Blender's Suzanne?"). Six shapes generated **procedurally, not shipped as
   STLs**: a generated mesh is watertight and outward-wound *by construction*, costs no repository
   bytes, and re-tessellates to any smoothness later — and a bundled model that tripped our own
   mesh-health check would be a poor first impression. `Primitive::{Cube, Sphere, Cylinder, Cone,
-  Tube, Dome, Daruma}` with `build(size_mm)`, inserted at 20 mm from an **Add shape** menu (Objects header +
+  Tube, Dome}` with `build(size_mm)`, inserted at 20 mm from an **Add shape** menu (Objects header +
   the File menu), landing exactly like an STL import (plate centre → auto-arrange).
   **The set is chosen for resin, not for geometry class.** Each shape past the baselines is the
   simplest thing that produces one of the failures the pre-flight looks for, so "show me what a
@@ -1132,40 +1132,14 @@ longer discards hollowing and supports.
   **The oni is the exception** (2026-12-28, user): our mascot since the rename, at the top of the same
   menu, and a file (`crates/oni-gui/assets/oni.3mf`, sculpted by `site/tools/oni.py`, `make oni`),
   because it is too detailed to make on the spot. It has thin, hanging and large solid parts on
-  purpose, so people have something real to try. `the_oni_is_a_clean_model` keeps it free of defects.
-  **The first mascot was a daruma** (`Primitive::Daruma`, user's pick, still in the menu), and it is **a lathe with relief, not
-  an SDF** — which retired the plan recorded here a day earlier. That plan was an SDF extracted
-  through `VoxelGrid → dt → surface_nets → weld → smooth`, generated offline and committed as an
-  asset because that pipeline sits in `oni-hollow`, *above* `oni-geo` in the DAG. Then the
-  observation that dissolved it: **a daruma is a body of revolution with a face on the front**, so
-  displacing the lathe radius by a function of (angle, height) gets the whole thing. One closed
-  surface, grid topology, no booleans, no voxel grid, no crate-DAG problem, no binary asset, and
-  runtime-cheap — `revolve_with` is a dozen lines on top of `revolve`. Features are *molded into* the
-  surface, which is how the real papier-mâché article is made anyway, and it satisfies the
-  one-mesh/no-self-overlap constraint for free (a body with stuck-on eyeballs would XOR-cancel).
-  **It is also the honest end-to-end test model**: the silhouette tucks to a flat base so it stands
-  without supports at the default 45°, and its real-world form is a hollow shell, so it is a natural
-  subject for Hollow → drain hole → trap check.
-  **That no-supports property cost two attempts and is now a test.** A downward face is an overhang
-  once `dr/dz > 1`; with `r_max = 0.46 h` that bounds the profile's control slope at
-  `Δr_frac/Δt < 2.17`. The first silhouette tucked to a pretty 0.42 base over 0.06 of the height —
-  slope 4.0, a **61° skirt** around the foot. The second obeyed the bound at 1.75 and *still* failed
-  at **49°**, because the profile does not get the whole budget: face relief adds its own gradient,
-  and a Gaussian ridge is steeper than intuition says (peak slope `0.86 · height/width`, twice the
-  `0.43` a first guess gives). The shipped points peak at 1.0, leaving about half the budget for
-  relief. `the_daruma_stands_on_its_own_without_supports` caught both.
-  **`the_daruma_has_a_face` exists because every other assertion passes on a plain egg** — watertight,
-  outward, right size are all true of the undisplaced lathe, so a displacement function that silently
-  returned zero would look perfectly healthy. It compares front and back radii at eye height: the back
-  must be smooth (it is a pure revolution) while the front must show relief in *both* directions,
-  raised rims and dished centres.
-  **Feature spacing was tuned by ASCII-rendering the relief field**, since the mesh can't be eyeballed
-  from here. The first pass merged brows into eyes into moustache — one raised blob covering the whole
-  face — because a Gaussian's real footprint is ~±2σ, not σ. Halving the widths and sharing the brow
-  arcs' centre with the eyes (so a brow can never drift off its eye) separated them into a readable
-  face.
-  Traditional daruma form is centuries-old folk art and free to model; the specific character design
-  from *As the Gods Will* is not, and is deliberately not what this is.
+  purpose, so people have something real to try. `the_sculpts_are_clean_models` keeps it free of defects.
+  **So is the daruma** (2026-12-31, user: the old one was ugly): our first mascot, sculpted by
+  `site/tools/daruma.py` into `daruma.3mf`. It replaced a generated lathe with a blurry face
+  (`Primitive::Daruma`). Brush strokes are drawn once on a flat sheet (`Drawing`) and wrapped around
+  the body, by angle at the sides and straight from the front near the top, where angles pinch. The
+  general folk form, centuries old and free to model; the character from *As the Gods Will* is not.
+  It stands without supports, and `the_daruma_prints_without_supports` checks that on the real
+  model. Both live in `oni-gui/src/sculpts.rs`.
 - **Mesh health + repair** (`oni-geo/src/repair.rs`). STL is triangle soup with no shared vertices, so
   both steps first **weld** coincident vertices, then build an **edge→face adjacency** map. Welding uses a
   spatial hash with a **3×3×3 neighbour search** (`tol = max_dim·1e-5`) so copies of a point that straddle a

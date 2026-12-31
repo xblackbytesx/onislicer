@@ -18,11 +18,11 @@ mod layers;
 mod library;
 #[cfg(target_os = "macos")]
 mod macos;
-mod oni;
 mod panels;
 mod pick;
 mod presets;
 mod render;
+mod sculpts;
 mod settings;
 mod sim;
 mod sliced;

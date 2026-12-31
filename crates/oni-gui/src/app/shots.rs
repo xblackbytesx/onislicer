@@ -20,6 +20,7 @@
 //! `cargo test --release -p oni-gui readme_screenshots -- --ignored --nocapture`.
 
 use super::*;
+use crate::sculpts::Sculpt;
 use crate::tools::{LayoutTool, PrepareTool};
 use egui_kittest::Harness;
 use oni_geo::support::{Raft, RaftStyle, SupportConfig};
@@ -117,7 +118,7 @@ impl Shots<'_> {
     fn add(&mut self, name: &str, mesh: Option<Mesh>) -> ObjectId {
         match mesh {
             Some(mesh) => self.app().add_mesh(name, mesh),
-            None => self.app().acts.push(Act::AddOni),
+            None => self.app().acts.push(Act::AddSculpt(Sculpt::Oni)),
         }
         self.settle();
         self.app()
@@ -158,7 +159,7 @@ impl Shots<'_> {
     /// hollow, with a drain hole at the lowest point under the skirt and a vent between the curls
     /// at the back of its head. Nothing is left under Issues once it stands on its supports.
     fn oni(&mut self) -> ObjectId {
-        let id = self.add(crate::oni::NAME, None);
+        let id = self.add(Sculpt::Oni.name(), None);
         self.turn(id, ONI_LEAN);
         self.act(Act::Cmd(Command::SetHollow(id, Some(ONI_WALL_MM))));
         for (at, out) in ONI_HOLES {
@@ -394,7 +395,7 @@ fn readme_screenshots_oni() {
     s.nothing_found();
     let first = s.app().editor.plate();
     s.act(Act::AddPlate);
-    s.act(Act::AddPrimitive(Primitive::Daruma));
+    s.act(Act::AddSculpt(Sculpt::Daruma));
     s.act(Act::SetPlate(first));
     s.app().stage = Stage::Layout;
     s.act(Act::LayoutTool(LayoutTool::Plate));
@@ -418,7 +419,7 @@ fn site_pictures() {
     const STEPS: usize = 24;
     let mut s = start();
     s.job("elegoo/standard-grey", 50);
-    let id = s.add(crate::oni::NAME, None);
+    let id = s.add(Sculpt::Oni.name(), None);
 
     // Orient, with the face marked as the side to keep clean.
     s.act(Act::LayoutTool(LayoutTool::Orient));
@@ -511,7 +512,7 @@ fn docs_pictures() {
     s.job("elegoo/standard-grey", 50);
 
     // As it lands on the plate.
-    let id = s.add(crate::oni::NAME, None);
+    let id = s.add(Sculpt::Oni.name(), None);
     s.view(-68.0, 14.0, 1.05);
     if s.shoot("docs-window") {
         return;
@@ -594,7 +595,7 @@ fn docs_pictures_in_depth() {
     s.job("elegoo/standard-grey", 50);
 
     // Orienting: the face marked, and what Auto-orient makes of it.
-    let id = s.add(crate::oni::NAME, None);
+    let id = s.add(Sculpt::Oni.name(), None);
     s.act(Act::LayoutTool(LayoutTool::Orient));
     let side = oni_scene::ProtectedSide {
         dir: Vec3::NEG_Y,
@@ -610,7 +611,7 @@ fn docs_pictures_in_depth() {
     s.act(Act::Cmd(Command::Remove(id)));
 
     // Checking: hollow, but its holes were forgotten. The one picture that shows a mistake.
-    let id = s.add(crate::oni::NAME, None);
+    let id = s.add(Sculpt::Oni.name(), None);
     s.turn(id, ONI_LEAN);
     s.act(Act::Cmd(Command::SetHollow(id, Some(ONI_WALL_MM))));
     s.app().stage = Stage::Prepare;

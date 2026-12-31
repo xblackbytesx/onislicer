@@ -4,6 +4,7 @@
 //! Panels read the app and push [`Act`]s. None of them changes the document directly.
 
 use crate::app::{keys, Act, App, IssueKind, Stage};
+use crate::sculpts::Sculpt;
 use crate::theme::{self, form, icon, section};
 use crate::tools::{SidePick, Tool};
 use egui::RichText;
@@ -605,13 +606,11 @@ fn layout_tools(app: &mut App, ui: &mut egui::Ui) {
                 app.acts.push(Act::AddModelDialog);
             }
             ui.menu_button(format!("{} Add shape", icon::SHAPE), |ui| {
-                if ui
-                    .button(crate::oni::NAME)
-                    .on_hover_text("Our mascot, a model to try things with")
-                    .clicked()
-                {
-                    app.acts.push(Act::AddOni);
-                    ui.close();
+                for s in Sculpt::ALL {
+                    if ui.button(s.name()).on_hover_text(s.hint()).clicked() {
+                        app.acts.push(Act::AddSculpt(s));
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 for p in Primitive::ALL {

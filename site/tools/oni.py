@@ -46,8 +46,8 @@ def bump(t):
 
 
 class Grid:
-    def __init__(self, step):
-        axes = [np.arange(LO[i], HI[i], step, dtype=np.float32) for i in range(3)]
+    def __init__(self, step, lo=LO, hi=HI):
+        axes = [np.arange(lo[i], hi[i], step, dtype=np.float32) for i in range(3)]
         self.x, self.y, self.z = np.meshgrid(*axes, indexing="ij", sparse=True)
 
     def ball(self, c, r):
@@ -211,9 +211,9 @@ def oni(g):
     return np.maximum(s, -g.z)
 
 
-def build(step=0.2):
-    g = Grid(step)
-    field = oni(g).astype(np.float32)
+def build(shape=oni, lo=LO, hi=HI, step=0.15):
+    """The surface of a shape as points and triangles."""
+    field = shape(Grid(step, lo, hi)).astype(np.float32)
     # Fill what is closed off inside: resin would stay in it.
     air = label(field > 0, connectivity=1)
     field[(air > 0) & (air != air[0, 0, -1])] = -step
@@ -222,7 +222,7 @@ def build(step=0.2):
     off = step * 0.05
     field = np.where(np.abs(field) < off, np.copysign(off, field), field)
     verts, faces, _, _ = marching_cubes(field, 0.0, spacing=(step,) * 3)
-    return field, verts + LO, faces[:, ::-1]
+    return verts + lo, faces[:, ::-1]
 
 
 def thin_out(verts, faces, count):
@@ -255,28 +255,34 @@ def write_stl(path, verts, faces):
         f.write(out.tobytes())
 
 
-def write_3mf(path, verts, faces):
+def write_3mf(path, verts, faces, name="Oni"):
     core = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
     points = "".join(f'<vertex x="{x:.3f}" y="{y:.3f}" z="{z:.3f}"/>' for x, y, z in verts)
     triangles = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in faces)
     parts = {
         "[Content_Types].xml": '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>',
         "_rels/.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>',
-        "3D/3dmodel.model": f'<model unit="millimeter" xmlns="{core}"><resources><object id="1" type="model" name="Oni"><mesh><vertices>{points}</vertices><triangles>{triangles}</triangles></mesh></object></resources><build><item objectid="1"/></build></model>',
+        "3D/3dmodel.model": f'<model unit="millimeter" xmlns="{core}"><resources><object id="1" type="model" name="{name}"><mesh><vertices>{points}</vertices><triangles>{triangles}</triangles></mesh></object></resources><build><item objectid="1"/></build></model>',
     }
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for name, text in parts.items():
+        for file, text in parts.items():
             # A fixed date, so the same model is the same file.
-            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info = zipfile.ZipInfo(file, (2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(info, '<?xml version="1.0" encoding="UTF-8"?>' + text)
+
+
+def save(path, name, verts, faces, triangles):
+    v, f = thin_out(verts, faces, triangles)
+    f = outward(v, f)
+    if path.endswith(".3mf"):
+        write_3mf(path, v, f, name)
+    else:
+        write_stl(path, v, f)
+    print(f"{path}: {len(f)} triangles, {np.ptp(v, axis=0).round(1)} mm")
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    _, v, f = build(float(sys.argv[2]) if len(sys.argv) > 2 else 0.15)
-    v, f = thin_out(v, f, TRIANGLES)
-    f = outward(v, f)
-    (write_3mf if sys.argv[1].endswith(".3mf") else write_stl)(sys.argv[1], v, f)
-    print(f"{sys.argv[1]}: {len(f)} triangles, {np.ptp(v, axis=0).round(1)} mm")
+    save(sys.argv[1], "Oni", *build(step=float(sys.argv[2]) if len(sys.argv) > 2 else 0.15), TRIANGLES)

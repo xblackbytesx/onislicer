@@ -59,7 +59,7 @@ pub enum Act {
     AddModelDialog,
     AddPrimitive(Primitive),
     /// Our mascot, to try things with.
-    AddOni,
+    AddSculpt(crate::sculpts::Sculpt),
     Arrange,
     Orient(ObjectId),
     Repair(ObjectId),
@@ -2138,7 +2138,7 @@ impl App {
                 }
             }
             Act::AddPrimitive(p) => self.add_mesh(p.label(), p.build(20.0)),
-            Act::AddOni => self.add_mesh(crate::oni::NAME, crate::oni::mesh()),
+            Act::AddSculpt(s) => self.add_mesh(s.name(), s.mesh()),
             Act::Arrange => {
                 let plate = self.plate();
                 let out = self.editor.arrange((plate.x, plate.y));
