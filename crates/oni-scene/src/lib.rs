@@ -26,6 +26,7 @@
 
 mod arrange;
 mod check;
+mod drains;
 mod editor;
 mod job;
 mod object;

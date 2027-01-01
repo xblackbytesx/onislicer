@@ -41,6 +41,13 @@ and leave it out when the wall is strong enough alone.
 Every hollow needs at least two holes: one for the resin to run out, one for air to come in. With
 one hole the resin stays behind, however long you wait.
 
+*From 0.6.0.* **Suggest holes** under **Drain holes** drills them for you: one as close to the
+plate as it can, one at the far end, and more where a second leg or arm needs its own. It counts the
+holes you made, and a side you marked under **Orient** is only used when there is no other way. Look where
+they went. Click one to remove it, and click elsewhere to put it there instead.
+
+By hand:
+
 1. Choose **Drain holes** and set **Diameter**. For most resins 2 to 4 mm is right. Thick resin
    needs more.
 2. Click the model where the hollow is closest to the plate. During the print that hole also lets

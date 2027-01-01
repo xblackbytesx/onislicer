@@ -96,6 +96,19 @@ impl VoxelBlob {
     }
 }
 
+impl VoxelBlob {
+    /// Is world point `p` in one of its cells?
+    pub fn holds(&self, p: Vec3) -> bool {
+        let c = ((p - self.origin) / self.cell).floor();
+        let size = [self.nx, self.ny, self.nz];
+        if c.min_element() < 0.0 || (0..3).any(|a| c[a] >= size[a] as f32) {
+            return false;
+        }
+        let (i, j, k) = (c.x as usize, c.y as usize, c.z as usize);
+        self.occ[(k * self.ny + j) * self.nx + i]
+    }
+}
+
 /// One detected enclosed void (resin trap), in world coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResinTrap {
@@ -321,15 +334,22 @@ fn build_occupancy(
     };
 
     let model_slicer = MultiSlicer::new(&model_only);
-    let full_slicer = MultiSlicer::new(&full);
+    // Without supports the two masks are the same, and one pass makes both.
+    let bare = models.iter().all(|m| m.supports.is_none());
+    let full_slicer = (!bare).then(|| MultiSlicer::new(&full));
     let mut occ_model = vec![false; nx * ny * nz];
-    let mut occ_full = vec![false; nx * ny * nz];
+    let mut occ_full = vec![false; if bare { 0 } else { nx * ny * nz }];
     for k in 0..nz {
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
         fill(&model_slicer, k, &mut occ_model);
-        fill(&full_slicer, k, &mut occ_full);
+        if let Some(s) = &full_slicer {
+            fill(s, k, &mut occ_full);
+        }
+    }
+    if bare {
+        occ_full = occ_model.clone();
     }
     Some(Occupancy {
         occ_model,

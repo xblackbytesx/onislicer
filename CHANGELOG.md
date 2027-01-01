@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**What is new**
+
+- **Suggest holes** finds where to drill a hollow model so that the resin runs out: low for the resin,
+  high for the air, and in every leg that would seal while printing. Mark the front under **Orient**
+  first and it keeps off that side where it can.
+
 **What is better**
 
 - Drain holes only keep supports away from their own opening, no longer from everything above and

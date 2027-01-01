@@ -8,10 +8,11 @@
 //! out again for the current inputs.
 
 use crate::check::{self, IslandReport, PrintGrid, VoidReport};
+use crate::drains::{self, Drill, Suggestion};
 use crate::editor::{Command, CommandError, Editor};
 use crate::object::{
-    HollowKey, MeshAsset, Object, ObjectId, Placement, PrintKey, SessionCache, ShellBuild, Stamp,
-    SupportBuild, SupportInputs,
+    DrainHoleLocal, HollowKey, MeshAsset, Object, ObjectId, Placement, PrintKey, SessionCache,
+    ShellBuild, Stamp, SupportBuild, SupportInputs,
 };
 use crate::PlateId;
 use glam::Mat4;
@@ -56,6 +57,8 @@ pub enum Work {
     Repair(RequestedWork),
     /// Find the rotation needing the least support. Asked for with [`Editor::orient_work`].
     Orient(RequestedWork, OrientQuality),
+    /// Find where to drill so that its hollows drain. Asked for with [`Editor::drain_work`].
+    Drain(Box<DrainWork>),
 }
 
 /// Work the user asked for on one object, with the state it was asked in: its result is an edit,
@@ -74,6 +77,13 @@ pub struct CheckWork {
     id: ObjectId,
     key: PrintKey,
     model: PositionedModel,
+}
+
+/// An object to find drain holes for, and the key that says what state it was in.
+pub struct DrainWork {
+    id: ObjectId,
+    key: PrintKey,
+    drill: Drill,
 }
 
 /// Two objects to hold against each other. The bodies are shared by all pairs an object is in.
@@ -120,6 +130,7 @@ impl Work {
             Work::Voids(w) | Work::Islands(w, _) => w.id,
             Work::Collision(w) => w.key[0].0,
             Work::Repair(w) | Work::Orient(w, _) => w.id,
+            Work::Drain(w) => w.id,
         }
     }
 
@@ -232,6 +243,14 @@ impl Work {
                     error,
                 })
             }
+            Work::Drain(w) => {
+                let id = w.id;
+                Box::new(move |error| WorkResult::RequestFailed {
+                    id,
+                    what: "Suggesting drain holes",
+                    error,
+                })
+            }
         }
     }
 
@@ -276,6 +295,12 @@ impl Work {
                     ),
                 }
             }
+            Work::Drain(w) => WorkResult::Drains {
+                id: w.id,
+                key: w.key,
+                radius_mm: w.drill.radius_mm,
+                found: drains::suggest(&w.drill, cancelled)?,
+            },
             Work::Voids(w) => WorkResult::Voids {
                 id: w.id,
                 key: w.key,
@@ -392,6 +417,12 @@ pub enum WorkResult {
         placement: Placement,
         result: Option<OrientResult>,
     },
+    Drains {
+        id: ObjectId,
+        key: PrintKey,
+        radius_mm: f32,
+        found: Suggestion,
+    },
     /// Requested work (`what`) that could not be finished.
     RequestFailed {
         id: ObjectId,
@@ -496,6 +527,16 @@ pub enum Delivery {
     /// No orientation could be found (a degenerate mesh), or the object is locked.
     NotOriented {
         id: ObjectId,
+    },
+    /// Drain holes were looked for, and drilled as one undo step.
+    Drained {
+        id: ObjectId,
+        /// Holes added.
+        added: usize,
+        /// Hollows in the model, open or not.
+        hollows: usize,
+        /// Of those, the ones that still trap resin or pull a serious vacuum.
+        unsolved: usize,
     },
     /// Work the user asked for (`what`: "Repair", "Auto-orient") failed; nothing changed.
     RequestFailed {
@@ -657,6 +698,37 @@ impl Editor {
             return Err(CommandError::Locked(id));
         }
         Ok(Work::Orient(w, quality))
+    }
+
+    /// Work that finds where to drill holes of `diameter_mm` so that every hollow in this object
+    /// drains. Delivering the result drills them as one undo step. Refused while the hollow or the
+    /// supports are still being built: the holes depend on both.
+    pub fn drain_work(&self, id: ObjectId, diameter_mm: f32) -> Result<Work, CommandError> {
+        let o = self.scene.get(id).ok_or(CommandError::NoSuchObject(id))?;
+        if o.mesh().is_empty() {
+            return Err(CommandError::Invalid("the object has no geometry"));
+        }
+        if !(diameter_mm.is_finite() && diameter_mm > 0.0) {
+            return Err(CommandError::Invalid("the diameter must be positive"));
+        }
+        if !o.is_built() {
+            return Err(CommandError::Invalid("the model is still being built"));
+        }
+        // A direction faces look in goes through a transform by its inverse transpose.
+        let facing = o.transform().inverse().transpose();
+        Ok(Work::Drain(Box::new(DrainWork {
+            id,
+            key: o.print_key(),
+            drill: Drill {
+                model: o.positioned_for_slice(),
+                radius_mm: 0.5 * diameter_mm,
+                through_wall_mm: o.hollow_shell().map(|_| o.through_wall_depth_mm()),
+                marked: o.protected_side().and_then(|s| {
+                    let dir = facing.transform_vector3(s.dir);
+                    oni_geo::ProtectedSide { dir, ..s }.sanitized()
+                }),
+            },
+        })))
     }
 
     fn requested(&self, id: ObjectId) -> Result<RequestedWork, CommandError> {
@@ -894,6 +966,38 @@ impl Editor {
                         }
                     }
                     Err(_) => Delivery::NotOriented { id },
+                }
+            }
+            WorkResult::Drains {
+                id,
+                key,
+                radius_mm,
+                found,
+            } => {
+                let now = self.scene.get(id).filter(|o| o.print_key() == key);
+                let Some(o) = now.filter(|_| !self.in_transaction()) else {
+                    return Delivery::Stale;
+                };
+                let inverse = o.transform().inverse();
+                self.begin();
+                for h in &found.holes {
+                    let hole = DrainHoleLocal {
+                        point: inverse.transform_point3(h.point),
+                        dir: inverse.transform_vector3(h.dir).normalize_or_zero(),
+                        radius_mm,
+                        depth: h.depth,
+                    };
+                    if self.apply(Command::AddDrainHole(id, hole)).is_err() {
+                        self.cancel();
+                        return Delivery::Stale;
+                    }
+                }
+                self.commit();
+                Delivery::Drained {
+                    id,
+                    added: found.holes.len(),
+                    hollows: found.hollows,
+                    unsolved: found.unsolved,
                 }
             }
             WorkResult::RequestFailed { id, what, error } => {

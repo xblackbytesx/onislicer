@@ -909,6 +909,7 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
     );
 
     let holes = o.drain_holes().len();
+    let ready = o.is_built();
     let manual = o.support_edits().added.len();
     let suppressed = o.support_edits().removed.len();
     let blocked = o.blocked_areas().len();
@@ -1024,6 +1025,17 @@ fn prepare_tools(app: &mut App, ui: &mut egui::Ui) {
             );
             ui.end_row();
         });
+        if ui
+            .add_enabled(ready, egui::Button::new("Suggest holes"))
+            .on_hover_text(
+                "Drills each hollow at its lowest point and at the far end, and keeps off the \
+                 side marked under Orient where it can. Holes you made count.",
+            )
+            .on_disabled_hover_text("The model is still being built.")
+            .clicked()
+        {
+            app.acts.push(Act::SuggestDrains(id));
+        }
         ui.horizontal(|ui| {
             ui.label(format!("{holes} hole(s)"));
             if holes > 0 && ui.button("Remove all").clicked() {

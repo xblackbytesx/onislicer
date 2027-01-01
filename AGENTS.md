@@ -581,8 +581,8 @@ longer discards hollowing and supports.
   hole to remove; **depth auto-derives** from the hollow wall so a hole always reaches the cavity (one
   knob: diameter). Stored **local** on `SceneObject.drain_holes` (follow move/rotate/scale/lift; no
   invalidation), drawn as orange ring markers, and **persisted verbatim** in the project
-  (`ProjectObject.drain_holes`). UI: a Drain holes section in the Prepare tab. (Auto lowest-point
-  placement + conical holes are noted follow-ups.)
+  (`ProjectObject.drain_holes`). UI: a Drain holes section in the Prepare tab. (Found
+  automatically: see "Suggested drain holes". Conical holes are a noted follow-up.)
 - **Pre-flight checks** (`oni-slice/src/trap.rs`) — **resin traps** + **islands**, the mirror-image
   failures, from **one voxelization** of the final printable geometry. A **resin trap** is empty
   space fully enclosed by cured material (a hollow with no drain → suction/blowout); an **island** is
@@ -1863,6 +1863,26 @@ are not in the image, and MSVC is what the Windows graphics libraries are made f
 - **Place on face** levels everything within 0.1 mm and 3 degrees of the clicked triangle by area
   (`tools::face_down`), because one triangle of a scanned base can be far off.
 
+### Suggested drain holes (`oni-scene::drains`, 2026-12-31)
+
+- **Requested work** like auto-orient (`Editor::drain_work`, `Work::Drain`): dropped when the object
+  changed meanwhile, drilled as one undo step otherwise.
+- **The hollows are the traps of the model with nothing drilled and no infill**, so it works for a
+  hollow made here and for one that is part of the mesh.
+- **One low, one at the far end.** One hole that is there counts as one of the two; two or more count
+  as both. A hollow with no room for two gets one.
+- **Then the real check runs with the holes in place** (`detect_preflight`, up to three rounds): each serious
+  suction cup within a hollow gets a hole of its own (two hollow legs), and a hollow that is still
+  sealed is tried elsewhere. What stays unsolved is said, never hidden.
+- **A spot is out** when the plate would close it, when it meets the surface at more than 45°, when
+  the hole would come out of the side of the model, or when its round end would eat into the
+  wall across. The marked side and drilling through another part first cost 25 mm of drilling each.
+- `ThroughWall` reaches `DRAIN_PENETRATION_MM` (5 mm) past the wall. In a hollow narrower than that a
+  suggestion is `Fixed` instead, so it can't pierce the far wall. **A hole placed by hand still
+  can.**
+- Tried: Oni (two hollows, 4 holes, 1 s), daruma (2 holes, 5 s), the pre-supported base of the
+  Lychee notes (three hollows, 6 holes, 5 s).
+
 ### Scenes from Lychee (`oni-project::lychee`, 2026-12-30)
 
 **File > Open** and a drop read `.lys`; nothing writes it. It becomes a new, unsaved project
@@ -1892,7 +1912,7 @@ are not in the image, and MSVC is what the Windows graphics libraries are made f
   off a drain hole. The other 4 stand in gaps under 0.3 mm (`MIN_GAP_MM`), where a support would only
   fuse the two sides, and are reported. A hand-placed support that fails always is. That took 44 s on five laptop cores, so the
   message says it is still going on. 12 loose pieces under 0.5 mm² remain; 11 had no support in
-  Lychee either. Whether its drain holes point the right way could not be told from our checks.
+  Lychee either. Its drain holes point the right way: they reach the main hollow and open it.
   Infill and mirrored models follow the descriptions and are untested on a real file. `real_scenes` in its tests reads a whole folder of them.
 
 ### Releases (2026-12-25)
@@ -2532,54 +2552,32 @@ It reads files only; nothing is executed, nothing reverse-engineered.
 
 ## Competitive gaps vs Lychee / Chitubox / UVtools (prioritized backlog)
 
-Gap analysis against the incumbent slicers, ordered by how hard a migrating user hits each. This is
-the standing "what's missing" list — pull from Tier 1 first.
+What is still missing against the incumbent slicers. This is the standing list. Tidied 2026-12-31:
+what is done is described with its own feature above and no longer repeated here.
 
-**Tier 1 — can-I-print-at-all / will-it-fail blockers**
-- **Encrypted CTB — DONE** (`ctb_encrypted.rs`, 2026-07). Follow-ups: the **v5** ResinParameters
-  variant and **standard CTB v4 (`0x12FD0106`) + XOR layers** for the in-between printer generation;
-  other vendors (**Anycubic `.pwmx/.pwma`**, **Phrozen `.prz`**, legacy `.photon/.cbddlp`).
-- **Printer library breadth.** Bundled profiles are Elegoo-only; "my printer isn't listed" is a
-  first-run dealbreaker. Mostly data entry + `default_format` per machine. Pairs with the Phase 2
-  "expanded profiles" note above and the Phase 3 community library.
-- **Pre-flight failure detection.** **Traps + islands are DONE** (`trap.rs`, 2026-07 — one
-  voxelization flags enclosed voids (magenta) and ungrounded solid (cyan); runs on demand and on
-  Slice behind an acknowledgment gate; covers pre-supported/supportless models since it checks the
-  final geometry, not the generator's output — see the Prepare contract note). **Suction cups —
-  DONE** (`trap.rs`, see the bullet above). Islands
-  are additionally checked at **print resolution** during export (`island_scan.rs`). Remaining: a
-  per-layer **failure browser** in the simulator.
-- **Auto-orient — DONE** (`orient.rs`, 2026-07; Layout ▸ Transform button + `Settings.orient_quality`
-  Fast/Balanced/Thorough — see the key-contracts note). Follow-up: background the Thorough tier on
-  huge meshes (~2 s today); optional secondary objectives (minimize footprint/cross-section, keep
-  a chosen cosmetic face support-free).
-- **Resin volume + cost + print-time estimate — DONE** (`App::print_estimate`, Export ▸ Estimate;
-  geometry-based volume + reused time model + resin `density_g_ml`/`price_per_liter` — see the
-  key-contracts note). Follow-up: show the *exact* sliced volume in the post-slice `SliceSummary`.
+**Next, in this order (owner, 2026-12-31)**
+1. **Wall thickness view:** color the model by how thin its walls are.
+2. **Cut tool:** split a model that is too large into parts with closed, flat cut faces. Pegs later.
+3. **Exposure test print:** first find out which formats allow different times within one layer.
 
-**Tier 2 — daily-workflow conveniences**
-- Object **duplicate / clone ×N** (auto-arrange already exists), object **mirror** (negative-axis
-  scale + winding flip; distinct from the LCD `PrinterProfile.mirror`). Mirror got materially closer
-  with per-axis scaling — the transform is already a `Vec3`, so it's a matter of admitting negative
-  factors (the `SCALE_MIN` clamp currently forbids them) and flipping winding to match.
-- ~~Non-uniform (per-axis) scaling~~ — **DONE** (2026-07; Size mm + Scale % rows with a link toggle,
-  see the key-contracts bullet).
-- **Tree/trunk-merged supports** (Phase 6 "tree-merge mode"), **auto drain-hole placement**
-  (lowest-point detection — noted follow-up).
-- ~~Hollow infill lattice~~ — **Phase 1 DONE** (2026-07; implicit `Infill` field sampled per pixel,
-  Cubic pattern, see the key-contracts bullet). Phase 2: more patterns (gyroid/schwarz — implicit
-  one-liners, but note the drainage caveat there), adaptive density. Phase 3: grayscale "dimming" of
-  infill pixels to soften the shell/lattice junction, off by default.
-- **Plane-cut tool** to split oversized models into printable parts with capped cut faces (we only
-  have the render-only clip today).
-- ~~X/Y size compensation~~ — **DONE** (2026-07, see the slicing-contract note above).
-- **Wall-thickness / overhang heatmap** view modes (the analysis machinery — FineSolid, health —
-  exists; only the visualization is missing).
-- **Calibration-print generator** (exposure test matrices) — cheap, high community goodwill.
+**Formats and printers**
+- A `.ctb` of ours, plain and encrypted, still has to be opened in UVtools, and tried on a printer. Only the
+  owner can. It opens the way to more printers (Mars 2, first Saturn, Phrozen 4K, Creality LD, older
+  EPAX).
+- The v5 encrypted CTB variant, standard CTB v4 with XOR layers, and other vendors' formats
+  (Anycubic `.pwmx`/`.pwma`, Phrozen `.prz`, `.photon`/`.cbddlp`).
 
-**Tier 3 — ecosystem (mostly already phased)**
-- Community profile library (Phase 3), multi-plate scenes,
-  text embossing / part tagging, RERF plates, per-support tip dragging (Phase 6 remaining).
+**Daily work**
+- More infill patterns (mind the drainage caveat at the infill notes), adaptive density, and grayscale
+  dimming of infill pixels.
+- Auto-orient: optional second goals, such as a smaller footprint.
+- Moving a drain hole or a support tip by dragging it.
+- An overhang view, next to the wall thickness one.
+- The exact resin volume after slicing, from the layers themselves. The estimate comes from the geometry.
+- Raised or sunk text, part tagging, RERF plates.
+
+**Ecosystem**
+- A community profile library (Phase 3).
 
 **Where we already lead:** mesh analyze+repair with a defect-location overlay (beyond
 Chitubox/Lychee), deterministic re-hollow/re-realize on load (interop-clean 3MF), the upside-down

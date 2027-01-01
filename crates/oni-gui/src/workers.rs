@@ -44,6 +44,7 @@ fn label(work: &Work) -> &'static str {
         Work::Collision(_) => "Checking for collisions",
         Work::Repair(_) => "Repairing",
         Work::Orient(..) => "Finding the best orientation",
+        Work::Drain(_) => "Finding where to drill",
     }
 }
 

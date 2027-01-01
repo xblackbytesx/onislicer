@@ -62,6 +62,8 @@ pub enum Act {
     AddSculpt(crate::sculpts::Sculpt),
     Arrange,
     Orient(ObjectId),
+    /// Drill holes where its hollows need them.
+    SuggestDrains(ObjectId),
     Repair(ObjectId),
     Undo,
     Redo,
@@ -2054,6 +2056,21 @@ impl App {
                 };
                 format!("Oriented: {side}, {cost}.")
             }
+            Delivery::Drained { hollows: 0, .. } => {
+                "There is no closed hollow to drain.".to_string()
+            }
+            Delivery::Drained {
+                added, unsolved: 0, ..
+            } => match added {
+                0 => "The holes it has are enough.".to_string(),
+                1 => "Drilled 1 hole. Check that you like the spot.".to_string(),
+                n => format!("Drilled {n} holes. Check that you like the spots."),
+            },
+            Delivery::Drained {
+                added, unsolved, ..
+            } => format!(
+                "Drilled {added} hole(s), but {unsolved} hollow(s) still can't drain. See Issues."
+            ),
             Delivery::NotOriented { .. } => "Could not find a better orientation.".to_string(),
         };
         self.say(msg);
@@ -2154,6 +2171,10 @@ impl App {
                 });
             }
             Act::Orient(id) => match self.editor.orient_work(id, self.prefs.orient_quality) {
+                Ok(w) => self.workers.request(w),
+                Err(e) => self.say(format!("{e}.")),
+            },
+            Act::SuggestDrains(id) => match self.editor.drain_work(id, self.drain_diameter_mm) {
                 Ok(w) => self.workers.request(w),
                 Err(e) => self.say(format!("{e}.")),
             },
@@ -4103,6 +4124,27 @@ mod tests {
         let o = app.editor.scene().get(ball).unwrap();
         assert_eq!(o.support_edits().added.len(), 1);
         assert_eq!(o.supports().unwrap().structure.tips.len(), 1);
+    }
+
+    /// Suggest holes drains a hollow model, says how many it drilled, and leaves no trap behind.
+    #[test]
+    fn suggested_holes_drain_the_hollow() {
+        let mut app = app();
+        app.run(Act::AddPrimitive(Primitive::Sphere), 0.0);
+        let ball = app.editor.scene().objects()[0].id();
+        app.run(Act::Cmd(Command::SetHollow(ball, Some(2.0))), 0.0);
+        settle(&mut app);
+        app.run(Act::SuggestDrains(ball), 0.0);
+        settle(&mut app);
+        let o = app.editor.scene().get(ball).unwrap();
+        assert_eq!(o.drain_holes().len(), 2, "{}", app.status);
+        assert!(!app
+            .issues()
+            .iter()
+            .any(|i| matches!(i.kind, IssueKind::Trap { .. } | IssueKind::Cup { .. })));
+        app.run(Act::Undo, 0.0);
+        let o = app.editor.scene().get(ball).unwrap();
+        assert!(o.drain_holes().is_empty(), "one undo step");
     }
 
     /// Blocking an area by clicks: shown with its edge, one undo step, and kept apart from

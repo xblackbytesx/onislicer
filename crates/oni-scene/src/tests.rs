@@ -2148,3 +2148,153 @@ fn copies_share_their_mesh_and_shell_after_loading() {
     build(&mut f);
     assert!(f.scene().objects().iter().all(|o| o.is_built()));
 }
+
+/// A box of `size` standing at `at`, for building shapes out of.
+fn block(at: Vec3, size: Vec3) -> Vec<oni_geo::Triangle> {
+    let m = glam::Mat4::from_translation(at) * glam::Mat4::from_scale(size);
+    let unit = Primitive::Cube.build(1.0);
+    let low = unit.aabb().unwrap().min;
+    let onto = m * glam::Mat4::from_translation(-low);
+    unit.transformed(&onto).triangles.clone()
+}
+
+/// Ask for drain holes and drill them; what came back.
+fn drill(e: &mut Editor, id: ObjectId) -> (usize, usize, usize) {
+    e.run_to_completion();
+    let w = e.drain_work(id, 3.0).unwrap();
+    match e.deliver(w.run()) {
+        Delivery::Drained {
+            added,
+            hollows,
+            unsolved,
+            ..
+        } => (added, hollows, unsolved),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Resin runs out at the bottom and air comes in at the top, in one undo step. The check the user
+/// sees agrees. Asked again, there is nothing to add.
+#[test]
+fn a_hollow_gets_a_low_hole_and_a_high_one() {
+    let mut e = Editor::new();
+    let id = e
+        .add_mesh("ball", Primitive::Sphere.build(30.0), Placement::default())
+        .unwrap();
+    assert_eq!(drill(&mut e, id), (0, 0, 0), "a solid ball needs none");
+    e.apply(Command::SetHollow(id, Some(2.0))).unwrap();
+    assert_eq!(drill(&mut e, id), (2, 1, 0));
+    let mut z: Vec<f32> = e
+        .scene()
+        .get(id)
+        .unwrap()
+        .world_drain_holes()
+        .iter()
+        .map(|h| h.a.z)
+        .collect();
+    z.sort_by(f32::total_cmp);
+    assert!(z[0] > 1.5 && z[0] < 8.0 && z[1] > 22.0, "{z:?}");
+    e.run_to_completion();
+    let v = e.scene().get(id).unwrap().voids().unwrap();
+    assert!(v.traps.is_empty() && !v.cups.iter().any(|c| c.is_serious()));
+    assert_eq!(drill(&mut e, id), (0, 1, 0));
+
+    assert!(e.undo());
+    assert!(e.scene().get(id).unwrap().drain_holes().is_empty());
+}
+
+/// One hole is half the work: the other end gets one, and the hole that is there stays.
+#[test]
+fn a_hole_that_is_there_counts() {
+    let mut e = builds_only();
+    let id = e
+        .add_mesh("ball", Primitive::Sphere.build(30.0), Placement::default())
+        .unwrap();
+    e.apply(Command::SetHollow(id, Some(2.0))).unwrap();
+    let top = DrainHoleLocal {
+        point: e
+            .scene()
+            .get(id)
+            .unwrap()
+            .transform()
+            .inverse()
+            .transform_point3(e.scene().get(id).unwrap().pivot() + Vec3::Z * 15.0),
+        dir: -Vec3::Z,
+        radius_mm: 1.5,
+        depth: DrainDepth::ThroughWall,
+    };
+    e.apply(Command::AddDrainHole(id, top)).unwrap();
+    assert_eq!(drill(&mut e, id), (1, 1, 0));
+    let o = e.scene().get(id).unwrap();
+    assert_eq!(o.drain_holes()[0], top);
+    assert!(o.world_drain_holes()[1].a.z < 8.0);
+}
+
+/// Two hollow legs under one body: each is sealed on its own while it prints, so each is opened.
+#[test]
+fn every_hollow_leg_gets_its_own_hole() {
+    let mut t = block(Vec3::new(0.0, 0.0, 20.0), Vec3::new(60.0, 18.0, 18.0));
+    // One closed surface: the legs go a little into the body.
+    t.extend(block(Vec3::ZERO, Vec3::new(18.0, 18.0, 25.0)));
+    t.extend(block(
+        Vec3::new(42.0, 0.0, 0.0),
+        Vec3::new(18.0, 18.0, 25.0),
+    ));
+    let mut e = Editor::new();
+    let id = e
+        .add_mesh("bridge", oni_geo::Mesh::new(t), Placement::default())
+        .unwrap();
+    e.apply(Command::SetHollow(id, Some(2.0))).unwrap();
+    let (added, hollows, unsolved) = drill(&mut e, id);
+    assert_eq!((hollows, unsolved), (1, 0));
+    assert!(added >= 3, "{added}");
+    let o = e.scene().get(id).unwrap();
+    let middle = o.pivot().x;
+    let low: Vec<bool> = o
+        .world_drain_holes()
+        .iter()
+        .filter(|h| h.a.z < 8.0)
+        .map(|h| h.a.x < middle)
+        .collect();
+    assert!(low.contains(&true) && low.contains(&false), "{low:?}");
+}
+
+/// The side the user marked stays whole when there is another way.
+#[test]
+fn suggested_holes_keep_off_the_marked_side() {
+    let mut e = builds_only();
+    let id = e
+        .add_mesh("cube", Primitive::Cube.build(30.0), Placement::default())
+        .unwrap();
+    e.apply(Command::SetHollow(id, Some(2.0))).unwrap();
+    for dir in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y] {
+        let side = ProtectedSide {
+            dir,
+            reach_deg: 60.0,
+        };
+        e.apply(Command::SetProtectedSide(id, Some(side))).unwrap();
+        assert_eq!(drill(&mut e, id), (2, 1, 0));
+        for h in e.scene().get(id).unwrap().drain_holes() {
+            assert!(-h.dir.dot(dir) < 0.5, "{dir}: {h:?}");
+        }
+        assert!(e.undo());
+    }
+}
+
+/// A hole never comes out on the other side of a narrow hollow.
+#[test]
+fn a_suggested_hole_goes_through_one_wall_only() {
+    let mut e = builds_only();
+    // 5 mm of hollow between two walls of 2 mm: a hole that reaches 5 mm in would pierce both.
+    let slab = oni_geo::Mesh::new(block(Vec3::ZERO, Vec3::new(40.0, 9.0, 40.0)));
+    let id = e.add_mesh("slab", slab, Placement::default()).unwrap();
+    e.apply(Command::SetHollow(id, Some(2.0))).unwrap();
+    assert_eq!(drill(&mut e, id), (2, 1, 0));
+    let o = e.scene().get(id).unwrap();
+    let c = o.pivot();
+    for h in o.world_drain_holes() {
+        let end = h.b + (h.b - h.a).normalize() * h.radius_mm;
+        let out = (end - c).abs();
+        assert!(out.x < 19.5 && out.y < 4.0 && out.z < 19.5, "{h:?}");
+    }
+}
