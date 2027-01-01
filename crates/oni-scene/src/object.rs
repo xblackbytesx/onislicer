@@ -223,6 +223,49 @@ pub struct DrainHoleLocal {
     pub depth: DrainDepth,
 }
 
+/// How long a hole from world `from` along the unit `dir` is when it goes through the wall there and
+/// not through the one across: `most`, or less where the hollow (or the model) is narrower than that.
+///
+/// A hole ends round, so it reaches its radius farther than its length.
+pub(crate) fn through_one_wall(
+    mesh: &Mesh,
+    shell: Option<&Mesh>,
+    inverse: &Mat4,
+    (from, dir): (Vec3, Vec3),
+    radius_mm: f32,
+    most: f32,
+) -> f32 {
+    // Clear of the surface the hole starts on.
+    const SKIN: f32 = 0.05;
+    let along = inverse.transform_vector3(dir);
+    let next = |m: &Mesh, after: f32| {
+        let at = after + SKIN;
+        let hit = m.ray_nearest(inverse.transform_point3(from + dir * at), along);
+        hit.map(|(t, _)| at + t)
+    };
+    // A hollow made here has a surface of its own. One that came with the model is part of its mesh,
+    // and there a single surface ahead is the far side of something solid.
+    let hollow = [shell, Some(mesh)].into_iter().flatten().find_map(|m| {
+        let near = next(m, 0.0)?;
+        Some((near, next(m, near)?))
+    });
+    let length = match hollow {
+        Some((near, far)) => {
+            let to_far_wall = far - radius_mm;
+            // With hardly any room, a little of the far wall may go, or the hole opens less wide.
+            let least = (near + 0.3)
+                .min(far + 0.4 * near - radius_mm)
+                .max(near - 0.5 * radius_mm);
+            to_far_wall.max(least)
+        }
+        None => match next(mesh, 0.0) {
+            Some(far) => (0.6 * far - radius_mm).max(0.3 * far),
+            None => most,
+        },
+    };
+    length.min(most)
+}
+
 /// What a hollow shell was built from. The shell is carved in the mesh's own frame, so it
 /// survives moves and rotations; a different mesh, scale or wall makes it stale.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -612,16 +655,25 @@ impl Object {
             + DRAIN_PENETRATION_MM
     }
 
-    /// The drain holes as world-space capsules.
+    /// The drain holes as world-space capsules. One that follows the wall stops in the hollow right
+    /// behind it: see [`through_one_wall`].
     pub fn world_drain_holes(&self) -> Vec<DrainHole> {
         let t = self.transform;
+        let inverse = t.inverse();
         self.drain_holes
             .iter()
             .map(|h| {
                 let surf = t.transform_point3(h.point);
                 let dir = t.transform_vector3(h.dir).normalize_or_zero();
                 let length = match h.depth {
-                    DrainDepth::ThroughWall => self.through_wall_depth_mm(),
+                    DrainDepth::ThroughWall => through_one_wall(
+                        self.mesh(),
+                        self.hollow_shell().map(|s| &**s),
+                        &inverse,
+                        (surf, dir),
+                        h.radius_mm,
+                        self.through_wall_depth_mm(),
+                    ),
                     DrainDepth::Fixed(mm) => mm,
                 };
                 DrainHole {

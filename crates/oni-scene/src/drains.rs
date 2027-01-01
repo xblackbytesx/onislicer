@@ -6,7 +6,7 @@
 //! checked with the new holes in it, by the check the user sees: whatever still seals (a second
 //! hollow leg, say) gets a hole of its own.
 
-use crate::object::{DrainDepth, DRAIN_PENETRATION_MM};
+use crate::object::{through_one_wall, DrainDepth, DRAIN_PENETRATION_MM};
 use glam::{Mat4, Vec3};
 use oni_geo::{DrainHole, PositionedModel, ProtectedSide};
 use oni_slice::{detect_preflight_unless, SuctionCup, TrapParams, VoxelBlob};
@@ -178,7 +178,14 @@ pub(crate) fn suggest(d: &Drill, cancelled: &AtomicBool) -> Option<Suggestion> {
 impl Hole {
     fn capsule(&self, d: &Drill) -> DrainHole {
         let length = match self.depth {
-            DrainDepth::ThroughWall => d.through_wall_mm.unwrap_or(0.0),
+            DrainDepth::ThroughWall => through_one_wall(
+                &d.model.mesh,
+                d.model.hollow_shell.as_deref(),
+                &d.model.transform.inverse(),
+                (self.point, self.dir),
+                d.radius_mm,
+                d.through_wall_mm.unwrap_or(0.0),
+            ),
             DrainDepth::Fixed(mm) => mm,
         };
         DrainHole {
@@ -249,14 +256,15 @@ fn best(d: &Drill, hollow: &VoxelBlob, end: End, tried: &[Vec3]) -> Option<Way> 
 /// the round end of the hole would eat too far into the wall across.
 fn depth(d: &Drill, wall: f32, room: f32) -> Option<DrainDepth> {
     let r = d.radius_mm;
-    // Following the wall reaches farther in, so only with the room for it.
-    if let Some(deep) = d.through_wall_mm {
-        if deep >= wall + 0.5 && deep + r <= wall + room {
-            return Some(DrainDepth::ThroughWall);
-        }
-    }
     let past = (room - r).clamp(0.3, 0.3 * DRAIN_PENETRATION_MM);
-    (past + r - room <= 0.4 * wall).then_some(DrainDepth::Fixed(wall + past))
+    let fits = past + r - room <= 0.4 * wall;
+    // Better one that follows the wall when the user changes it.
+    let follows = d.through_wall_mm.is_some_and(|deep| deep >= wall + 0.5);
+    fits.then_some(if follows {
+        DrainDepth::ThroughWall
+    } else {
+        DrainDepth::Fixed(wall + past)
+    })
 }
 
 /// Rays against the mesh, asked in world space.

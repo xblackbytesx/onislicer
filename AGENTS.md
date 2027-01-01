@@ -1863,6 +1863,19 @@ are not in the image, and MSVC is what the Windows graphics libraries are made f
 - **Place on face** levels everything within 0.1 mm and 3 degrees of the clicked triangle by area
   (`tools::face_down`), because one triangle of a scanned base can be far off.
 
+### Wall thickness view (`oni-geo::thickness`, `oni-gui::thin`, 2027-01-01)
+
+- **Straight in from the surface to the end of the material**, in millimeters as scaled. Surfaces are
+  counted on the way, so parts that run into each other are one piece; the shell of a hollow ends
+  the wall. A mesh without a consistent winding stops at the first surface.
+- **Large triangles are cut into pieces of at most 0.8 mm** (larger when that makes over 1.5 million), one value
+  each. A value per corner can't show a flat wall that is two triangles.
+- **Only a view.** It is no work of the scene and no issue: points and sharp edges are always
+  thin, so a list would mostly be false alarms. Measured on threads when the view is on, kept per object
+  by mesh, scale and shell; a move or turn changes nothing. The limit is a uniform in the shader.
+- The limit is a hard edge, and the selected model is gray meanwhile: its ivory is too close to the
+  yellow, and its amber rim would read as a thin edge.
+
 ### Suggested drain holes (`oni-scene::drains`, 2026-12-31)
 
 - **Requested work** like auto-orient (`Editor::drain_work`, `Work::Drain`): dropped when the object
@@ -1877,9 +1890,10 @@ are not in the image, and MSVC is what the Windows graphics libraries are made f
 - **A spot is out** when the plate would close it, when it meets the surface at more than 45°, when
   the hole would come out of the side of the model, or when its round end would eat into the
   wall across. The marked side and drilling through another part first cost 25 mm of drilling each.
-- `ThroughWall` reaches `DRAIN_PENETRATION_MM` (5 mm) past the wall. In a hollow narrower than that a
-  suggestion is `Fixed` instead, so it can't pierce the far wall. **A hole placed by hand still
-  can.**
+- **A hole goes through one wall** (`through_one_wall`, 2027-01-01), placed by hand or suggested.
+  `ThroughWall` reaches up to `DRAIN_PENETRATION_MM` (5 mm) past the wall, and used to come out the
+  other side of a hollow narrower than that. Its length now follows from the surfaces ahead, asked
+  each time it is used, so it still follows the wall. In a solid part it stops inside.
 - Tried: Oni (two hollows, 4 holes, 1 s), daruma (2 holes, 5 s), the pre-supported base of the
   Lychee notes (three hollows, 6 holes, 5 s).
 
@@ -2555,10 +2569,9 @@ It reads files only; nothing is executed, nothing reverse-engineered.
 What is still missing against the incumbent slicers. This is the standing list. Tidied 2026-12-31:
 what is done is described with its own feature above and no longer repeated here.
 
-**Next, in this order (owner, 2026-12-31)**
-1. **Wall thickness view:** color the model by how thin its walls are.
-2. **Cut tool:** split a model that is too large into parts with closed, flat cut faces. Pegs later.
-3. **Exposure test print:** first find out which formats allow different times within one layer.
+**Next, in this order (owner, 2026-12-31; suggested drain holes and the wall thickness view are done)**
+1. **Cut tool:** split a model that is too large into parts with closed, flat cut faces. Pegs later.
+2. **Exposure test print:** first find out which formats allow different times within one layer.
 
 **Formats and printers**
 - A `.ctb` of ours, plain and encrypted, still has to be opened in UVtools, and tried on a printer. Only the

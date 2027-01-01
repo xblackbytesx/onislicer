@@ -64,6 +64,7 @@ impl Shots<'_> {
                 && app.editor.is_settled()
                 && app.editor.is_checked()
                 && app.workers.activity().is_none()
+                && !app.thin.busy()
                 && app.slice.is_none()
             {
                 break;
@@ -608,6 +609,17 @@ fn docs_pictures_in_depth() {
     if s.shoot("docs-orient") {
         return;
     }
+    s.act(Act::Cmd(Command::Remove(id)));
+
+    // Thin walls: the curls, horn tips and fingers, and the club.
+    let id = s.add(Sculpt::Oni.name(), None);
+    s.app().thin.on = true;
+    s.app().thin.limit_mm = 2.0;
+    s.view(-68.0, 14.0, 1.05);
+    if s.shoot("docs-thickness") {
+        return;
+    }
+    s.app().thin.on = false;
     s.act(Act::Cmd(Command::Remove(id)));
 
     // Checking: hollow, but its holes were forgotten. The one picture that shows a mistake.

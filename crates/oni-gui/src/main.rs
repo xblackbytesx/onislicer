@@ -27,6 +27,7 @@ mod settings;
 mod sim;
 mod sliced;
 mod theme;
+mod thin;
 mod tools;
 mod view3d;
 mod viewcube;

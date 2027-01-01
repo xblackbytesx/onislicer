@@ -41,6 +41,7 @@ DOCS = {
     # Of `docs_pictures_in_depth`.
     "orient": ("docs-orient", 0, 0, 1660, 1038),
     "issues": ("docs-issues", 340, 0, 1660, 1038),
+    "thickness": ("docs-thickness", 0, 0, 1660, 1038),
     "infill": ("docs-infill", 0, 0, 1660, 1038),
     "simulator": ("docs-simulator", 0, 0, 2000, 1250),
     "plates": ("docs-plates", 0, 0, 2000, 1250),

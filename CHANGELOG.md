@@ -7,11 +7,15 @@
 - **Suggest holes** finds where to drill a hollow model so that the resin runs out: low for the resin,
   high for the air, and in every leg that would seal while printing. Mark the front under **Orient**
   first and it keeps off that side where it can.
+- **Wall thickness** colors every wall that is thinner than a limit you choose, so you see what may
+  break before you print it.
 
 **What is better**
 
 - Drain holes only keep supports away from their own opening, no longer from everything above and
   below it. Scenes from Lychee keep more of their supports this way.
+- A drain hole goes through one wall only. In a narrow hollow, such as an arm, it could come out on
+  the other side.
 - Supports you place right beside a drain hole stay where you put them.
 - A support you placed that can't be built is always reported, even with another one close by.
 

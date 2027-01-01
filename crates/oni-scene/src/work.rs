@@ -322,6 +322,10 @@ impl Work {
             },
             Work::Hollow(w) => {
                 let out = oni_hollow::hollow(&w.mesh, w.local_wall_mm);
+                // Drain holes look for it with rays, on the UI thread.
+                if let Some(s) = &out.shell {
+                    s.build_ray_index();
+                }
                 WorkResult::Hollow {
                     id: w.id,
                     key: w.key,

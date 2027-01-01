@@ -2298,3 +2298,47 @@ fn a_suggested_hole_goes_through_one_wall_only() {
         assert!(out.x < 19.5 && out.y < 4.0 && out.z < 19.5, "{h:?}");
     }
 }
+
+/// A hole placed by hand opens the hollow and leaves the far wall whole, in a hollow made here, in
+/// one that came with the model, and in a solid part.
+#[test]
+fn a_hole_by_hand_goes_through_one_wall_only() {
+    let plate = |x: f32, y: f32| Vec3::new(40.0, y, 40.0) * Vec3::new(x, 1.0, x);
+    let outer = block(Vec3::ZERO, plate(1.0, 9.0));
+    let mut with_hollow = outer.clone();
+    with_hollow.extend(
+        block(Vec3::splat(2.0), Vec3::new(36.0, 5.0, 36.0))
+            .into_iter()
+            .map(|t| oni_geo::Triangle::new(t.vertices[0], t.vertices[2], t.vertices[1])),
+    );
+    for (mesh, wall, opens) in [
+        (outer.clone(), Some(2.0), true),
+        (with_hollow, None, true),
+        (block(Vec3::ZERO, plate(1.0, 5.0)), None, false),
+    ] {
+        let mut e = Editor::new();
+        let id = e
+            .add_mesh("slab", oni_geo::Mesh::new(mesh), Placement::default())
+            .unwrap();
+        e.apply(Command::SetHollow(id, wall)).unwrap();
+        e.run_to_completion();
+        let o = e.scene().get(id).unwrap();
+        let half = 0.5 * o.asset().size_mm.y;
+        let c = o.pivot();
+        // On the front, low enough to be no suction cup.
+        let front = Vec3::new(c.x, c.y - half, 4.0);
+        let hole = DrainHoleLocal {
+            point: o.transform().inverse().transform_point3(front),
+            dir: Vec3::Y,
+            radius_mm: 1.5,
+            depth: DrainDepth::ThroughWall,
+        };
+        e.apply(Command::AddDrainHole(id, hole)).unwrap();
+        e.run_to_completion();
+        let o = e.scene().get(id).unwrap();
+        let h = o.world_drain_holes()[0];
+        assert!(h.b.y + h.radius_mm < c.y + half - 0.9, "{wall:?}: {h:?}");
+        assert_eq!(h.b.y > c.y - half + 2.0, opens, "{wall:?}: {h:?}");
+        assert!(o.voids().unwrap().traps.is_empty(), "{wall:?}");
+    }
+}

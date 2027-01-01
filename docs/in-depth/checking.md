@@ -27,6 +27,22 @@ them.
 Would you rather check when it suits you? Turn the checks off in **Edit > Preferences**, and use
 **Check now**.
 
+## Thin walls
+
+*From 0.6.0.* The ruler button above the 3D view, or **View > Wall thickness**, colors every wall that
+is thinner than the limit you set: yellow near the limit, red the thinner it gets. What keeps its own color
+is thick enough.
+
+![The Oni with its thin parts in yellow and red](../img/thickness.webp)
+
+It starts at 1 mm. What is safe depends on your resin and on how the part is used, so move the limit
+and watch what lights up first. A long part breaks sooner than a short one that is just as thin.
+
+- Thickness is measured straight in from the surface, to the other side or to the hollow.
+- Points and sharp edges always light up. That is fine, they are thin by nature.
+- Look at the model at the size you will print it: scaling down makes every wall thinner.
+- Infill and drain holes are not counted.
+
 ## Before and after the slice
 
 You can slice while the checks are still running. If something serious is already known, you are asked

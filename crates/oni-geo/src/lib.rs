@@ -17,6 +17,7 @@ pub mod repair;
 pub mod slice_plane;
 pub mod stl;
 pub mod support;
+pub mod thickness;
 
 pub use blocked::{BlockedArea, BlockedAreas};
 pub use bvh::{ray_triangle, Bvh};

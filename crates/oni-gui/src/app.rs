@@ -430,6 +430,8 @@ pub struct App {
     pub lychee_notes: Option<Vec<String>>,
     pub acts: Vec<Act>,
     pub show_supports: bool,
+    /// Coloring thin walls.
+    pub thin: crate::thin::ThinView,
     pub focused_issue: Option<usize>,
     /// Suction cups too small to matter are listed too.
     pub small_cups: bool,
@@ -675,6 +677,7 @@ impl App {
             lychee_notes: None,
             acts: Vec::new(),
             show_supports: true,
+            thin: Default::default(),
             focused_issue: None,
             small_cups: false,
             rename: None,
@@ -1249,6 +1252,11 @@ impl App {
     /// The blocked areas to show on the selected object, with their edge in its own frame.
     pub fn blocked_edges(&self) -> &[BlockedEdge] {
         self.blocked_edges.as_ref().map_or(&[], |(_, e)| e)
+    }
+
+    /// Bring the wall thickness view up to date. Called before the 3D view is drawn.
+    pub fn refresh_thin(&mut self) {
+        self.thin.refresh(&self.editor, &self.wake);
     }
 
     /// Choosing a tool on the rail opens the panel if it was folded away.
@@ -4124,6 +4132,65 @@ mod tests {
         let o = app.editor.scene().get(ball).unwrap();
         assert_eq!(o.support_edits().added.len(), 1);
         assert_eq!(o.supports().unwrap().structure.tips.len(), 1);
+    }
+
+    /// Thin walls are measured when asked for, again after hollowing, and not after a move. Turned
+    /// off, the model is drawn as before and nothing is kept.
+    #[test]
+    fn the_wall_thickness_view_follows_the_model() {
+        let measure = |app: &mut App| {
+            for _ in 0..4000 {
+                app.refresh_thin();
+                if !app.thin.busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("still measuring");
+        };
+        let thin_drawn = |app: &App| {
+            let f = crate::draw::frame(app, 1.0);
+            let thin =
+                |d: &&crate::render::Draw| matches!(d.geometry, crate::render::Geometry::Thin(_));
+            f.draws.iter().filter(thin).count()
+        };
+        let mut app = app();
+        app.run(Act::AddPrimitive(Primitive::Cube), 0.0);
+        let id = app.editor.scene().objects()[0].id();
+        measure(&mut app);
+        assert_eq!(thin_drawn(&app), 0);
+
+        app.thin.on = true;
+        measure(&mut app);
+        assert_eq!(thin_drawn(&app), 1);
+        let least = |app: &App| {
+            let o = app.editor.scene().get(id).unwrap();
+            let p = app.thin.of(o).expect("measured as it is now").clone();
+            let t = p.iter().map(|p| p.thickness_mm);
+            (t.fold(f32::MAX, f32::min), p)
+        };
+        let (solid, before) = least(&app);
+        assert!((solid - 20.0).abs() < 0.01, "{solid}");
+
+        let mut p = app.editor.scene().get(id).unwrap().placement();
+        p.pos_mm[0] += 15.0;
+        p.rot_deg = [0.0, 0.0, 30.0];
+        app.run(Act::Cmd(Command::SetPlacement(id, p)), 0.0);
+        measure(&mut app);
+        assert!(
+            Arc::ptr_eq(&before, &least(&app).1),
+            "a move changes no wall"
+        );
+
+        app.run(Act::Cmd(Command::SetHollow(id, Some(2.0))), 0.0);
+        settle(&mut app);
+        measure(&mut app);
+        let (hollow, _) = least(&app);
+        assert!((1.5..2.5).contains(&hollow), "{hollow}");
+
+        app.thin.on = false;
+        measure(&mut app);
+        assert_eq!(thin_drawn(&app), 0);
     }
 
     /// Suggest holes drains a hollow model, says how many it drilled, and leaves no trap behind.

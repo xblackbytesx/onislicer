@@ -174,6 +174,16 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
                 ui.separator();
+                let on = app.thin.on;
+                if ui
+                    .add(egui::Button::new("Wall thickness").selected(on))
+                    .on_hover_text("Color what is thin and may break")
+                    .clicked()
+                {
+                    app.thin.on = !on;
+                    app.view2d = false;
+                    ui.close();
+                }
                 if ui
                     .button("Simulate the print")
                     .on_hover_text("Play the print back layer by layer")

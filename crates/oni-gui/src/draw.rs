@@ -120,6 +120,7 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
             (app.cam.eye_dir() + up * 0.7 - right * 0.45).normalize()
         },
         soft: app.prefs.soft_shading,
+        thin_mm: app.thin.limit_mm,
         clip_z: (-1.0e6, app.clip_mm.unwrap_or(1.0e6)),
         background: view::BACKGROUND,
         ..Frame::default()
@@ -159,17 +160,25 @@ pub fn frame(app: &App, aspect: f32) -> Frame {
         }
         let selected = selection == Some(o.id());
         let clean = o.asset().health.is_clean();
+        // Until it is measured, and in the simulator, the model as always.
+        let thin = app.thin.of(o).filter(|p| !simulating && !p.is_empty());
         f.draws.push(Draw {
-            owner: owner(o.id(), 0),
-            geometry: Geometry::Mesh(o.mesh().clone()),
+            owner: owner(o.id(), if thin.is_some() { 3 } else { 0 }),
+            geometry: match thin {
+                Some(pieces) => Geometry::Thin(pieces.clone()),
+                None => Geometry::Mesh(o.mesh().clone()),
+            },
             transform: o.transform(),
             color: match (clean, selected) {
+                // Ivory is too close to the yellow of a wall near the limit.
+                _ if thin.is_some() => view::MODEL,
                 (true, false) => view::MODEL,
                 (true, true) => view::MODEL_SELECTED,
                 (false, false) => view::MODEL_BROKEN,
                 (false, true) => view::MODEL_BROKEN_SELECTED,
             },
-            shading: if selected {
+            // The rim around the selected object would read as a thin edge.
+            shading: if selected && thin.is_none() {
                 Shading::Selected
             } else {
                 Shading::Lit

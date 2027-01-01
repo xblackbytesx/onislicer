@@ -69,6 +69,11 @@ pub mod view {
     pub const BLOCKED: [f32; 3] = [0.05, 0.68, 0.32];
     pub const TIP: [f32; 3] = [0.30, 0.90, 0.85];
     pub const TIP_SELECTED: [f32; 3] = [1.0, 0.75, 0.25];
+    /// The thinnest wall, and one at the limit, as they look on the model (see the shader).
+    pub const THIN: [egui::Color32; 2] = [
+        egui::Color32::from_rgb(214, 48, 58),
+        egui::Color32::from_rgb(250, 212, 72),
+    ];
 }
 
 pub mod icon {
@@ -79,8 +84,9 @@ pub mod icon {
         CUBE as BRAND, CUBE as SHAPE, DOTS_THREE as MORE, DROP as RESIN,
         DROP_HALF_BOTTOM as TOOL_DRAIN, EYE, EYE_SLASH, GEAR_SIX as GEAR, GRID_FOUR as ARRANGE,
         HOUSE as HOME, LINK, LOCK, LOCK_OPEN, PENCIL_SIMPLE as TOOL_EDIT, PERSPECTIVE, PLUS as ADD,
-        PRINTER, RESIZE as TOOL_SCALE, SQUARES_FOUR as TOOL_PLATE, STACK as LAYERS,
-        STACK_SIMPLE as TOOL_RAFT, TRASH, WARNING as WARN, WRENCH as REPAIR, X as CLOSE,
+        PRINTER, RESIZE as TOOL_SCALE, RULER as THICKNESS, SQUARES_FOUR as TOOL_PLATE,
+        STACK as LAYERS, STACK_SIMPLE as TOOL_RAFT, TRASH, WARNING as WARN, WRENCH as REPAIR,
+        X as CLOSE,
     };
 }
 

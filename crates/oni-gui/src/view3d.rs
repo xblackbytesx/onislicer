@@ -214,6 +214,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     );
     app.refresh_cap();
     app.refresh_blocked_edges();
+    app.refresh_thin();
     // The area a click would block, as a ring under the pointer.
     app.block_at = pointer
         .filter(|_| app.tool == Tool::Block && response.hovered() && app.sim.is_none())
@@ -400,7 +401,63 @@ pub(crate) fn overlay(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     toolbar(app, ui, rect);
     if app.sim.is_none() {
         plate_strip(app, ui, rect);
+        if app.thin.on && !app.view2d {
+            thin_card(app, ui, rect);
+        }
     }
+}
+
+/// What the colors of the wall thickness view mean, and the limit they follow.
+fn thin_card(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
+    egui::Area::new(egui::Id::new("thin-card"))
+        .fixed_pos(rect.left_top() + egui::vec2(14.0, 64.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(theme::CARD)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Walls thinner than").on_hover_text(
+                            "Measured straight in from the surface to the other side, or to the \
+                             hollow. Points and sharp edges are always thin.",
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut app.thin.limit_mm)
+                                .speed(0.02)
+                                .range(0.1..=10.0)
+                                .fixed_decimals(1)
+                                .suffix(" mm"),
+                        );
+                    });
+                    let width = ui.available_width().min(210.0);
+                    let (bar, _) =
+                        ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
+                    let mut mesh = egui::Mesh::default();
+                    for (x, color) in [
+                        (bar.left(), theme::view::THIN[0]),
+                        (bar.right(), theme::view::THIN[1]),
+                    ] {
+                        mesh.colored_vertex(egui::pos2(x, bar.top()), color);
+                        mesh.colored_vertex(egui::pos2(x, bar.bottom()), color);
+                    }
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(1, 2, 3);
+                    ui.painter().add(mesh);
+                    let small = |t: String| egui::RichText::new(t).small().color(theme::MUTED);
+                    ui.horizontal(|ui| {
+                        ui.set_width(width);
+                        ui.label(small("0".into()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(small(format!("{:.1} mm", app.thin.limit_mm)));
+                        });
+                    });
+                    if app.thin.busy() {
+                        ui.label(small("Measuring…".into()));
+                    }
+                });
+        });
 }
 
 /// The plate strip's area, so other cards can keep clear of it.
@@ -636,6 +693,14 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                                 } else {
                                     Projection::Perspective
                                 };
+                            }
+                            if icon_button(
+                                ui,
+                                theme::icon::THICKNESS,
+                                app.thin.on,
+                                "Wall thickness: color what is thin and may break",
+                            ) {
+                                app.thin.on = !app.thin.on;
                             }
                             let has_supports =
                                 app.editor.plate_objects().any(|o| o.supports().is_some());

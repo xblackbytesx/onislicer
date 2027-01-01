@@ -20,8 +20,9 @@
 //! draw shows what its [`Draw::owner`] showed last (supports before an edit, the cut face before
 //! the slider moved), or nothing for something new.
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use oni_geo::support::SupportStructure;
+use oni_geo::thickness::Piece;
 use oni_geo::Mesh;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -53,7 +54,7 @@ struct Uniforms {
     clip: vec4<f32>,
     tint: vec4<f32>,
     // x = ambient floor (how flat the shading is), y = 1 to apply the z clip,
-    // z = 1 for the soft shading.
+    // z = 1 for the soft shading, w = the thickness below which a wall is colored.
     params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -72,14 +73,42 @@ fn vs_mesh(@location(0) pos: vec3<f32>) -> MeshOut {
     return o;
 }
 
+struct ThinOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) thickness: f32,
+};
+
+@vertex
+fn vs_thin(@location(0) pos: vec3<f32>, @location(1) thickness: f32) -> ThinOut {
+    var o: ThinOut;
+    let wp = u.object * vec4<f32>(pos, 1.0);
+    o.clip = u.view_proj * wp;
+    o.world = wp.xyz;
+    o.thickness = thickness;
+    return o;
+}
+
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+    return surface(in.world, u.tint.rgb);
+}
+
+// Red at nothing, yellow at the limit, and the model's own color from there.
+@fragment
+fn fs_thin(in: ThinOut) -> @location(0) vec4<f32> {
+    let share = in.thickness / max(u.params.w, 0.001);
+    let thin = mix(vec3<f32>(0.80, 0.03, 0.05), vec3<f32>(1.0, 0.80, 0.10), clamp(share, 0.0, 1.0));
+    return surface(in.world, select(u.tint.rgb, thin, share < 1.0));
+}
+
+fn surface(world: vec3<f32>, tint: vec3<f32>) -> vec4<f32> {
     // The face's plane from how the world position changes between neighboring pixels: the flat
     // normal, up to its sign, which the shading below does not use. Taken before the discard, in
     // uniform control flow, as derivatives must be.
-    let across = cross(dpdx(in.world), dpdy(in.world));
+    let across = cross(dpdx(world), dpdy(world));
     let l = normalize(u.light_dir.xyz);
-    if (u.params.y > 0.5 && (in.world.z < u.clip.x || in.world.z > u.clip.y)) {
+    if (u.params.y > 0.5 && (world.z < u.clip.x || world.z > u.clip.y)) {
         discard;
     }
     var n = l;
@@ -90,7 +119,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         // Plain: lit from the eye. Two-sided: an inside-out or open mesh is still lit, so its
         // shape stays readable.
         let d = abs(dot(n, l)) * (1.0 - u.params.x) + u.params.x;
-        return vec4<f32>(u.tint.rgb * d, 1.0);
+        return vec4<f32>(tint * d, 1.0);
     }
     // Soft: the side of the face that looks at the viewer, so open meshes still read.
     var f = n;
@@ -106,7 +135,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     // A small, broad highlight: enough to show curvature, not enough to look like plastic.
     let half_vector = normalize(key + l);
     let spec = pow(max(dot(f, half_vector), 0.0), 36.0) * 0.10;
-    var c = u.tint.rgb * (sky + diffuse * 0.62) + vec3<f32>(spec);
+    var c = tint * (sky + diffuse * 0.62) + vec3<f32>(spec);
     // Faces seen edge-on: a faint light edge on everything, and the rim color around the
     // selected object.
     let edge = pow(1.0 - clamp(dot(f, l), 0.0, 1.0), 3.0);
@@ -160,6 +189,8 @@ pub enum Geometry {
     Mesh(Arc<Mesh>),
     /// Every solid of a support structure (columns, braces, raft), as one buffer.
     Supports(Arc<SupportStructure>),
+    /// A surface that knows how thick the model is under it.
+    Thin(Arc<Vec<Piece>>),
 }
 
 impl Geometry {
@@ -167,6 +198,7 @@ impl Geometry {
         match self {
             Geometry::Mesh(m) => Arc::as_ptr(m) as usize,
             Geometry::Supports(s) => Arc::as_ptr(s) as usize,
+            Geometry::Thin(p) => Arc::as_ptr(p) as usize,
         }
     }
 
@@ -174,12 +206,25 @@ impl Geometry {
         match self {
             Geometry::Mesh(m) => m.triangles.len(),
             Geometry::Supports(s) => s.solids.iter().map(|m| m.triangles.len()).sum(),
+            Geometry::Thin(p) => p.len(),
         }
     }
 
     /// Each distinct corner once, and the triangles as indices into them. Corners are shared
     /// when their positions are bit-identical, which is how an STL repeats them.
     fn prepare(&self) -> Prepared {
+        if let Geometry::Thin(pieces) = self {
+            // Neighbors differ in thickness, so they share no corners.
+            let corner = |p: &Piece, v: Vec3| [v.x, v.y, v.z, p.thickness_mm.min(1.0e6)];
+            let vertices: Vec<[f32; 4]> = pieces
+                .iter()
+                .flat_map(|p| p.corners.map(|v| corner(p, v)))
+                .collect();
+            return Prepared {
+                indices: (0..vertices.len() as u32).collect(),
+                vertices: bytemuck::cast_slice(&vertices).to_vec(),
+            };
+        }
         let n = self.triangles();
         let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n / 2 + 3);
         let mut indices: Vec<u32> = Vec::with_capacity(n * 3);
@@ -199,14 +244,19 @@ impl Geometry {
         match self {
             Geometry::Mesh(m) => push(m),
             Geometry::Supports(s) => s.solids.iter().for_each(&mut push),
+            Geometry::Thin(_) => {}
         }
-        Prepared { positions, indices }
+        Prepared {
+            vertices: bytemuck::cast_slice(&positions).to_vec(),
+            indices,
+        }
     }
 }
 
 /// Geometry ready to upload.
 struct Prepared {
-    positions: Vec<[f32; 3]>,
+    /// As the GPU reads them: a position, with the thickness behind it for [`Geometry::Thin`].
+    vertices: Vec<u8>,
     indices: Vec<u32>,
 }
 
@@ -247,6 +297,8 @@ pub struct Frame {
     /// The soft shading's key light, and whether it is on.
     pub key_dir: glam::Vec3,
     pub soft: bool,
+    /// Walls thinner than this (mm) are colored, on [`Geometry::Thin`].
+    pub thin_mm: f32,
     /// World z band left visible by the layer clip.
     pub clip_z: (f32, f32),
     pub background: [f64; 3],
@@ -260,7 +312,7 @@ struct GpuMesh {
     bytes: u64,
     /// Keeps the allocation alive, so its address cannot come to mean other geometry while
     /// this entry exists.
-    _source: Geometry,
+    source: Geometry,
     used: bool,
 }
 
@@ -274,6 +326,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     bgl: wgpu::BindGroupLayout,
     mesh_pipeline: wgpu::RenderPipeline,
+    thin_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     meshes: HashMap<usize, GpuMesh>,
@@ -358,6 +411,32 @@ impl Renderer {
             format,
             true,
         );
+        let thin_attributes = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 12,
+                shader_location: 1,
+            },
+        ];
+        let thin_pipeline = make_pipeline(
+            &device,
+            &layout,
+            &shader,
+            ("vs_thin", "fs_thin"),
+            wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &thin_attributes,
+            },
+            wgpu::PrimitiveTopology::TriangleList,
+            format,
+            true,
+        );
         let line_pipeline = make_pipeline(
             &device,
             &layout,
@@ -384,6 +463,7 @@ impl Renderer {
             queue: rs.queue.clone(),
             bgl,
             mesh_pipeline,
+            thin_pipeline,
             line_pipeline,
             overlay_pipeline,
             meshes: HashMap::new(),
@@ -584,7 +664,7 @@ impl Renderer {
                 tint: [d.color[0], d.color[1], d.color[2], 1.0],
                 params: match d.shading {
                     Shading::Lit | Shading::Selected => {
-                        [0.22, 1.0, if frame.soft { 1.0 } else { 0.0 }, 0.0]
+                        [0.22, 1.0, if frame.soft { 1.0 } else { 0.0 }, frame.thin_mm]
                     }
                     Shading::Marker => [0.75, 0.0, 0.0, 0.0],
                 },
@@ -647,11 +727,14 @@ impl Renderer {
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.draw(0..frame.lines.len() as u32, 0..1);
             }
-            pass.set_pipeline(&self.mesh_pipeline);
             for (i, pick) in chosen.iter().enumerate() {
                 let Some(m) = pick.and_then(|(k, _)| self.meshes.get(&k)) else {
                     continue;
                 };
+                pass.set_pipeline(match m.source {
+                    Geometry::Thin(_) => &self.thin_pipeline,
+                    _ => &self.mesh_pipeline,
+                });
                 pass.set_bind_group(0, &self.slots[i + 1].bind_group, &[]);
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -682,7 +765,7 @@ impl Renderer {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("viewport-mesh"),
-                contents: bytemuck::cast_slice(&p.positions),
+                contents: &p.vertices,
                 usage: wgpu::BufferUsages::VERTEX,
             });
         let indices = self
@@ -698,8 +781,8 @@ impl Renderer {
                 vertices,
                 indices,
                 count: p.indices.len() as u32,
-                bytes: (p.positions.len() * 12 + p.indices.len() * 4) as u64,
-                _source: geometry,
+                bytes: (p.vertices.len() + p.indices.len() * 4) as u64,
+                source: geometry,
                 // Uploaded between frames, it is kept until a frame does not draw it.
                 used: true,
             },
@@ -795,7 +878,9 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
-        for entry in ["vs_mesh", "fs_mesh", "vs_line", "fs_line"] {
+        for entry in [
+            "vs_mesh", "fs_mesh", "vs_thin", "fs_thin", "vs_line", "fs_line",
+        ] {
             assert!(
                 module.entry_points.iter().any(|p| p.name == entry),
                 "{entry}"
